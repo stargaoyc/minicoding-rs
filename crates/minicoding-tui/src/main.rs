@@ -21,7 +21,7 @@ use minicoding_core::policy::{PermissionPrompter, TuiPermissionRequest};
 use minicoding_core::storage::SessionListItem;
 use minicoding_policy::TuiPrompter;
 use minicoding_sdk::builder::{self, SessionLoadMode};
-use minicoding_storage::JsonlStorage;
+use minicoding_storage::StorageBundle;
 use minicoding_tui::{App, AppEvent, UiCommand, spawn_runtime_bridge};
 use std::io::IsTerminal;
 use tokio::sync::mpsc;
@@ -47,9 +47,7 @@ fn main() -> Result<()> {
     // ratatui 初始化（alternate screen + raw mode），整个会话切换过程保持开启
     let mut terminal = ratatui::init();
 
-    //  P1-附加：panic hook——任意线程 panic 时强制恢复终端（alternate screen
-    // 退出 + raw mode 关闭）。此前无防护，渲染/事件循环 panic 后终端残留 raw
-    // 模式（输入不回显、无换行），用户只能盲打 reset 或重开终端。
+    // Install panic hook so terminal alternate screen / raw mode is always restored on panic.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         ratatui::restore();
@@ -61,10 +59,7 @@ fn main() -> Result<()> {
     result
 }
 
-/// 安装 tracing subscriber——此前 TUI 入口从未
-/// 初始化任何 subscriber，全部 `tracing::*` 事件静默丢弃（观测性四入口缺一）。
-/// alternate screen 下 stderr 不可见，日志写 `~/.minicoding/logs/tui.log`
-/// （按天轮转，保留 3 份）；home 不可解析时跳过（best-effort，不阻塞启动）。
+/// 初始化 TUI 文件日志（写 `~/.minicoding/logs/tui.log`，按天轮转保留 3 份，避免污染 alternate screen）。
 fn init_tui_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     use tracing_subscriber::prelude::*;
     let home = minicoding_core::paths::minicoding_home().ok()?;
@@ -151,13 +146,7 @@ fn build_and_start(
     // 但未注入 `ContextManager`（需 async `restore_history`）。桥接线程首个
     // `run_turn` 前会通过 `Runtime::restore_history` 回填——见 builder.rs 文档。
 
-    // UI ↔ Runtime channel
-    //  不再获取并注入 cancel token——Runtime 每轮结束重建 token，
-    // build 时克隆在首轮取消后失效。Ctrl-C 改发 `UiCommand::CancelTurn` 由
-    // 桥接层实时 `rt.cancel_token().cancel()`（见 runtime_bridge.rs）。
-    // 恢复会话历史 → UI 聊天区初始行（§11-P1：此前 restore_history 只回填
-    // 上下文，UI 从空白开始）。工具输出行不回放（噪音大），带 tool_calls 的
-    // assistant 显示为已完成的工具行。
+    // Populate initial chat history from resumed session messages (excluding raw tool outputs).
     let history: Vec<ChatLine> = rt
         .session()
         .messages
@@ -191,8 +180,7 @@ fn build_and_start(
     spawn_runtime_bridge(rt, ui_rx, perm_rx, rt_tx);
 
     let mut app = App::new(ui_tx, sessions, current_session_id);
-    //  输入历史跨启动持久化——重开 TUI 后按 ↑ 仍可回读之前的对话
-    // （此前仅内存，进程退出即丢）。文件行尾每行一条，简单可靠。
+    // Persist line-delimited input history across TUI launches.
     let history_file = minicoding_core::paths::minicoding_home()
         .map(|home| home.join("tui-history.txt"))
         .ok();
@@ -207,15 +195,17 @@ fn build_and_start(
     Ok((app, rt_rx))
 }
 
-/// 加载最近会话列表（按 `last_message_at` 倒序，最多 50 条）。
+/// 加载最近会话列表（按 `last_message_at` 倒序，最多 50 条；自动支持 JSONL 与 SQLite）。
 fn load_sessions() -> Vec<SessionListItem> {
-    let Ok(sessions_dir) = minicoding_core::paths::sessions_dir() else {
+    let backend = minicoding_core::config::load_config()
+        .map_or(minicoding_core::config::StorageBackend::Jsonl, |c| {
+            c.storage.backend
+        });
+    let Ok(bundle) = StorageBundle::open_default(backend) else {
         return Vec::new();
     };
-    let storage = JsonlStorage::new(sessions_dir);
-    match storage.list_sessions_sync() {
+    match bundle.list_sessions_sync() {
         Ok(mut sessions) => {
-            // 按 last_message_at 倒序
             sessions.sort_by_key(|s| std::cmp::Reverse(s.last_message_at));
             sessions.truncate(50);
             sessions

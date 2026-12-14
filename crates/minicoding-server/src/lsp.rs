@@ -101,9 +101,7 @@ struct MinicodingLspServer {
     prompter: LspPrompter,
     /// 当前会话（LSP 端通常单会话，惰性创建）。
     session: TokioMutex<Option<Arc<ServerSession>>>,
-    /// turn 互斥（2026-08-28收尾）：并发 `executeCommand` 各自订阅
-    /// 全会话事件转发会产出双份 token/进度通知。串行化 turn 执行（LSP 一次
-    /// 一个 code action 是标准语义），避免重复订阅。
+    /// 串行化 turn 执行，确保每次仅有一个事件转发订阅者推送进度通知。
     turn_gate: TokioMutex<()>,
 }
 

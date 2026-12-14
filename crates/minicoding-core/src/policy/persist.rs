@@ -327,7 +327,7 @@ impl PolicyPersist {
 /// mutate 的 tmp 文件序号（tmp 名含 pid+序号，防并发覆盖）。
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// 当前时间 RFC3339（`created_at` 用；格式化失败回退 epoch，理论不可达）。
+/// 当前 UTC 时间的 RFC3339 字符串（格式化失败时回退 epoch）。
 fn now_rfc3339() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)

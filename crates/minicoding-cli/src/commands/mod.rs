@@ -20,6 +20,7 @@ pub mod exec;
 pub mod mcp;
 #[cfg(feature = "memory")]
 pub mod memory_cmd;
+pub mod migrate;
 #[cfg(feature = "serve")]
 pub mod serve;
 pub mod session_cmd;
@@ -32,6 +33,7 @@ pub use exec::ExecCommand;
 pub use mcp::McpCommand;
 #[cfg(feature = "memory")]
 pub use memory_cmd::{MemoryCommand, run_memory_command};
+pub use migrate::{MigrateStorageCommand, run_migrate_storage_command};
 #[cfg(feature = "serve")]
 pub use serve::{ServeCommand, run_serve_command};
 pub use session_cmd::{SessionCommand, run_session_command};

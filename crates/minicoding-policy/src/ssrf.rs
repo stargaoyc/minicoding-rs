@@ -97,19 +97,10 @@ pub fn check_url(url: &str, opts: SsrfOptions) -> Result<(), SsrfError> {
 
 /// 校验主机名（域名或 IP 字面量）。
 ///
-/// # DNS 重绑定边界（2026-08-28收尾）
+/// # DNS 重绑定边界
 ///
-/// check 与 connect 各自解析域名——攻击者可让两次解析返回不同 IP（重绑定），
-/// 绕过本校验（首查公网 IP 通过、二次解析指向内网）。属文档化的已知边界
-/// （规划 M5+ 接入 IP pinning，见 `security.md` §5）；`minicoding-tools::web`
-/// 侧已有解析-连接 IP pinning 兜底。
-///
-/// # 同步 DNS 语义
-///
-/// 本函数是同步 API——域名解析用 `ToSocketAddrs`（阻塞 DNS）。**生产路径
-/// 不使用本函数**：`minicoding-tools::web` 走 `validate_url_resolved`
-/// （`tokio::net::lookup_host` 异步解析 + IP pinning）。外部调用方在 async
-/// 上下文使用本函数时应在 `spawn_blocking` 中执行，避免阻塞 tokio worker。
+/// 本函数为同步域名解析校验（生产 HTTP 工具使用 `minicoding-tools::web` 的异步解析与
+/// IP pinning）。在 async 上下文调用时应放入 `spawn_blocking`。
 ///
 /// # Errors
 /// - `SsrfError::Unresolvable`：域名 DNS 解析失败；

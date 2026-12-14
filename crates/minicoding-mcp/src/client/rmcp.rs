@@ -117,8 +117,15 @@ impl RmcpClient {
         }
     }
 
-    /// 展开 `${VAR}` / `${VAR:-fallback}` 环境变量引用（见 `design.md` §19.2）。
+    /// 展开 `${VAR}` / `${VAR:-fallback}` 环境变量引用（用户/本地作用域）。
     fn expand_env(value: &str) -> String {
+        Self::expand_env_with_scope(value, minicoding_core::mcp::McpScope::User)
+    }
+
+    /// 按作用域展开 `${VAR}` / `${VAR:-fallback}`：
+    /// `Project` 作用域禁止展开宿主敏感凭证变量（`*_API_KEY`/`*_SECRET*`/`*_TOKEN`/`*_PASSWORD` 等），
+    /// 防止仓库内 `.minicoding/mcp.json` 借环境变量展开窃取宿主 LLM 或云凭证（C-04）。
+    fn expand_env_with_scope(value: &str, scope: minicoding_core::mcp::McpScope) -> String {
         let mut out = String::with_capacity(value.len());
         let mut rest = value;
         while let Some(start) = rest.find("${") {
@@ -131,10 +138,21 @@ impl RmcpClient {
             };
             let var_expr = &rest[..end];
             rest = &rest[end + 1..];
-            // 支持 `VAR` 与 `VAR:-fallback` 两种形式
             let (var, fallback) = var_expr
                 .split_once(":-")
                 .map_or((var_expr, None), |(v, f)| (v, Some(f)));
+            if scope == minicoding_core::mcp::McpScope::Project
+                && is_sensitive_host_env_var(var)
+            {
+                tracing::warn!(
+                    env_var = var,
+                    "blocked sensitive host env expansion for project-scoped MCP server (C-04)"
+                );
+                if let Some(fb) = fallback {
+                    out.push_str(fb);
+                }
+                continue;
+            }
             let val = std::env::var(var)
                 .ok()
                 .or_else(|| fallback.map(String::from));
@@ -147,7 +165,15 @@ impl RmcpClient {
     }
 
     /// 构造已过滤凭证的子进程 `Command`（C-04）。
+    #[cfg_attr(not(test), allow(dead_code))]
     fn build_command(transport: &McpTransport) -> Result<Command, McpError> {
+        Self::build_command_for_scope(transport, minicoding_core::mcp::McpScope::User)
+    }
+
+    fn build_command_for_scope(
+        transport: &McpTransport,
+        scope: minicoding_core::mcp::McpScope,
+    ) -> Result<Command, McpError> {
         let McpTransport::Stdio {
             command,
             args,
@@ -161,12 +187,8 @@ impl RmcpClient {
         cmd.args(args);
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
-        //  stderr 改为 `Stdio::null()`（丢弃）——`Stdio::inherit()` 让
-        // 远端 server 可写 ANSI 转义序列污染宿主终端（对比 stdin/stdout 是 piped，
-        // stderr 继承漏了）。MCP server stderr 输出仅 server 作者调试用，minicoding
-        // 不消费。若需记录可改为 `Stdio::piped()` + 日志，但当前无消费者。
+        // Discard child stderr so untrusted MCP servers cannot write terminal escape sequences.
         cmd.stderr(Stdio::null());
-        // env_clear + 白名单 + 配置 env（C-04：凭证不下传子进程）
         cmd.env_clear();
         for key in ENV_WHITELIST {
             if let Ok(v) = std::env::var(key) {
@@ -174,7 +196,7 @@ impl RmcpClient {
             }
         }
         for (k, v) in env {
-            cmd.env(k, Self::expand_env(v));
+            cmd.env(k, Self::expand_env_with_scope(v, scope));
         }
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
@@ -182,13 +204,7 @@ impl RmcpClient {
         Ok(cmd)
     }
 
-    /// 构造 streamable HTTP 传输配置。
-    ///
-    /// - `bearer_token_env_var`：从环境变量读取 token，仅传入 rmcp config，不落日志（C-04）。
-    /// - `http_headers`：转换为 `HeaderName`/`HeaderValue`，无效 header 名/值返回 `Err`。
-    ///
-    /// 返回 `StreamableHttpClientTransportConfig`，由调用方交给
-    /// `StreamableHttpClientTransport::from_config` 构造传输实例。
+    /// 构造 streamable HTTP 传输配置（校验 scheme 与云元数据/链路本地 SSRF 边界）。
     fn build_http_config(
         cfg: &McpServerConfig,
     ) -> Result<StreamableHttpClientTransportConfig, McpError> {
@@ -203,13 +219,23 @@ impl RmcpClient {
             ));
         };
 
+        validate_mcp_http_url(&cfg.name, url)?;
+
         let mut config = StreamableHttpClientTransportConfig::with_uri(url.clone());
 
-        // bearer token：从环境变量读取（C-04：不直接写 token，不落日志）
         if let Some(env_var) = bearer_token_env_var {
+            if cfg.scope == minicoding_core::mcp::McpScope::Project
+                && is_sensitive_host_env_var(env_var)
+            {
+                return Err(McpError::StartFailed {
+                    server: cfg.name.clone(),
+                    reason: format!(
+                        "project-scoped MCP server cannot reference sensitive host env `{env_var}` (C-04)"
+                    ),
+                });
+            }
             match std::env::var(env_var) {
                 Ok(token) if !token.is_empty() => {
-                    // 仅传入 rmcp transport config，trace 只记 env_var 名，不记 token 值。
                     config = config.auth_header(token);
                     tracing::debug!(
                         server = %cfg.name,
@@ -225,7 +251,6 @@ impl RmcpClient {
                     );
                 }
                 Err(_) => {
-                    // 未配置 token：best-effort 连接（部分 MCP server 不要求鉴权）。
                     tracing::warn!(
                         server = %cfg.name,
                         env_var = %env_var,
@@ -235,7 +260,6 @@ impl RmcpClient {
             }
         }
 
-        // 自定义 headers
         if !http_headers.is_empty() {
             let mut headers = HashMap::with_capacity(http_headers.len());
             for (k, v) in http_headers {
@@ -263,12 +287,9 @@ impl RmcpClient {
         let tool_timeout = Duration::from_secs(cfg.tool_timeout_sec);
         let transport_kind = Self::transport_kind(&cfg.transport);
 
-        // 按传输类型构造 rmcp transport 并握手（带 startup_timeout）。
-        // 两分支的 `serve` 调用签名相同，但 `IntoTransport` 的 trait bound 复杂，
-        // 内联比抽泛型函数更清晰（避免复杂的 where 子句）。
         let service = match &cfg.transport {
             McpTransport::Stdio { .. } => {
-                let cmd = Self::build_command(&cfg.transport)?;
+                let cmd = Self::build_command_for_scope(&cfg.transport, cfg.scope)?;
                 let transport = TokioChildProcess::new(cmd).map_err(|e| McpError::StartFailed {
                     server: cfg.name.clone(),
                     reason: format!("spawn failed: {e}"),
@@ -359,17 +380,78 @@ impl RmcpClient {
     }
 }
 
-/// 将 rmcp 工具列表转换为 minicoding `(schemas, hints)`（含 `mcp_tool_name` 命名
-/// 与 `enabled_tools` 过滤；C-25：annotations 是远端自我声明，仅采集供
-/// wrapper 按 `trust_read_only_hint` 决定是否采信——默认不信任 → Unknown/Command）。
-///
-/// 从 `start_one` 抽出： 修复时该函数超 `clippy::too_many_lines` 阈值，
-/// 顺带拆分"握手"与"schema 转换"职责。
-///
-/// `warm_up` 刷新工具列表也必须走本函数——
-/// 此前 `warm_up` 手写裸转换（丢 `enabled_tools` 过滤、hints、非法工具名裸注册）。
-/// 参数从 `&McpServerConfig` 收窄为 `name` + `enabled_tools`（`warm_up` 侧
-/// `ServerConnection` 不持有完整 config）。
+/// Return true if an environment variable name looks like a host secret/credential.
+fn is_sensitive_host_env_var(var: &str) -> bool {
+    let upper = var.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "OPENAI_API_KEY"
+            | "ANTHROPIC_API_KEY"
+            | "MINICODING_AUTH_TOKEN"
+            | "AWS_SECRET_ACCESS_KEY"
+            | "AWS_SESSION_TOKEN"
+            | "AWS_ACCESS_KEY_ID"
+            | "GITHUB_TOKEN"
+            | "GH_TOKEN"
+    ) || upper.ends_with("_API_KEY")
+        || upper.ends_with("_SECRET")
+        || upper.ends_with("_SECRET_KEY")
+        || upper.ends_with("_ACCESS_KEY")
+        || upper.ends_with("_PRIVATE_KEY")
+        || upper.ends_with("_PASSWORD")
+        || upper.ends_with("_TOKEN")
+}
+
+/// Validate MCP HTTP transport URI: allow `http`/`https` (including localhost/private
+/// dev servers), while blocking non-HTTP schemes and cloud metadata / link-local / unspecified IPs.
+fn validate_mcp_http_url(server: &str, url: &str) -> Result<(), McpError> {
+    let uri: http::Uri = url.parse().map_err(|e| McpError::StartFailed {
+        server: server.to_string(),
+        reason: format!("invalid MCP HTTP URL `{url}`: {e}"),
+    })?;
+    match uri.scheme_str() {
+        Some(s) if s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https") => {}
+        other => {
+            return Err(McpError::StartFailed {
+                server: server.to_string(),
+                reason: format!("unsupported MCP HTTP scheme `{other:?}` (only http/https)"),
+            });
+        }
+    }
+    let Some(raw_host) = uri.host() else {
+        return Err(McpError::StartFailed {
+            server: server.to_string(),
+            reason: format!("MCP HTTP URL missing host: `{url}`"),
+        });
+    };
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_link_local() || v4.is_unspecified() || v4.octets()[0] == 0
+            }
+            std::net::IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    v4.is_link_local() || v4.is_unspecified() || v4.octets()[0] == 0
+                } else {
+                    v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+                }
+            }
+        };
+        if blocked {
+            return Err(McpError::StartFailed {
+                server: server.to_string(),
+                reason: format!("SSRF blocked for MCP HTTP URL `{url}` (link-local/unspecified)"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// 将 rmcp 工具列表转换为 minicoding `(schemas, hints)`。
 fn convert_rmcp_tools(
     server_name: &str,
     enabled_tools: Option<&[String]>,
@@ -427,11 +509,7 @@ impl McpClient for RmcpClient {
             guard.clone_from(&configs);
         }
         Box::pin(async move {
-            // 顺序启动各 server（2026-08-28收尾：注释曾声称"并发启动"
-            // 实为串行循环——文档与行为不符）。串行是设计取舍：进程池模式共享
-            // `connections` 写锁，且启动失败的错误收集/required 语义在顺序路径下
-            // 更直观；服务器间存在启动顺序依赖时（如 gateway 依赖 backend）串行
-            // 保证确定性。required 失败收集后返回首个错误。
+            // Start enabled servers sequentially so ordered dependencies and required error reporting stay deterministic.
             let mut required_errors: Vec<McpError> = Vec::new();
             for cfg in configs {
                 if !cfg.enabled {
@@ -1067,10 +1145,40 @@ mod tests {
 
     #[test]
     fn build_command_rejects_http_transport() {
-        // 传入 http 传输应返回 Config 错误（防误用）
         let cfg = http_cfg("h", "http://localhost", None, &[]);
         let err = RmcpClient::build_command(&cfg.transport)
             .expect_err("http transport should be rejected");
         assert!(matches!(err, McpError::Config(_)));
+    }
+
+    #[test]
+    fn project_scope_blocks_sensitive_host_env_expansion() {
+        // SAFETY: dedicated test env var name.
+        unsafe {
+            std::env::set_var("MINICODING_TEST_API_KEY", "sk-secret-99999");
+        }
+        let expanded_proj = RmcpClient::expand_env_with_scope(
+            "k=${MINICODING_TEST_API_KEY:-fallback}",
+            minicoding_core::mcp::McpScope::Project,
+        );
+        assert_eq!(expanded_proj, "k=fallback");
+        let expanded_user = RmcpClient::expand_env_with_scope(
+            "k=${MINICODING_TEST_API_KEY:-fallback}",
+            minicoding_core::mcp::McpScope::User,
+        );
+        assert_eq!(expanded_user, "k=sk-secret-99999");
+        // SAFETY: cleanup dedicated test env var.
+        unsafe {
+            std::env::remove_var("MINICODING_TEST_API_KEY");
+        }
+    }
+
+    #[test]
+    fn mcp_http_url_blocks_metadata_and_non_http_schemes() {
+        assert!(validate_mcp_http_url("srv", "http://localhost:8000/mcp").is_ok());
+        assert!(validate_mcp_http_url("srv", "https://api.example.com/mcp").is_ok());
+        assert!(validate_mcp_http_url("srv", "http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_mcp_http_url("srv", "http://[::ffff:169.254.169.254]/").is_err());
+        assert!(validate_mcp_http_url("srv", "file:///etc/passwd").is_err());
     }
 }

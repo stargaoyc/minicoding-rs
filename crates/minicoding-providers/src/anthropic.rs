@@ -83,9 +83,7 @@ impl AnthropicProvider {
         api_key: impl Into<String>,
         model: impl Into<String>,
     ) -> Result<Self, LlmError> {
-        // 读超时：此前未设任何超时——服务端建立连接
-        // 后停止发送数据会导致消费端永久挂起（RetryProvider 的超时仅覆盖建立
-        // 阶段）。取宽裕值 300s：容忍推理模型静默思考期；空闲超过即判死。
+        // Idle read timeout guards against half-open streams while allowing long reasoning pauses.
         let client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(30))
             .read_timeout(std::time::Duration::from_secs(300))
@@ -654,23 +652,13 @@ fn map_stop_reason(reason: &str) -> StopReason {
 
 /// 近似分词器（Anthropic 未公开分词器，`design.md` §4.4）。
 ///
-/// 估算策略：CJK 字符按 **1 token/字** 计权
-/// （Claude 分词器对汉字实测约 1~1.5 token/字），其余字符按 4 字符 ≈ 1 token。
-/// 此前统一 `chars / 4` 对中文低估约 4 倍，导致压缩预算判定显著滞后、长中文
-/// 会话在真实超限后才触发压缩。
+/// 估算策略：CJK 字符按 1 token/字计权，非 BMP 字符按 4 token/个计权，
+/// `\uXXXX` JSON 转义序列按解码字符计数，其余字符按 4 字符 ≈ 1 token。
 #[derive(Debug, Default)]
 pub struct ApproxTokenizer;
 
 impl ApproxTokenizer {
-    /// 单文本估算：CJK 字符逐字计 1 token，其余字符 4 字符 ≈ 1 token。
-    ///
-    ///   修复（系统性低估两处）：
-    /// - `\uXXXX` 转义序列（工具参数/结果常以 JSON 序列化进入上下文）：按
-    ///   解码后的字符计数——此前按 6 个 ASCII 字符（`6/4≈2` token）计，
-    ///   JSON 转义中文实测低估 −52.6%；
-    /// - 非 BMP 字符（emoji/补充平面）：保守计 4 token/个——此前按 1 个
-    ///   普通字符（`1/4→0` token）计，5 个 emoji 实测真实 13 token 被估成 2
-    ///   （−84.6%）。4 token/个为保守上界，低估方向收口。
+    /// 单文本 token 估算。
     fn count_str(text: &str) -> usize {
         let mut cjk = 0usize;
         let mut emoji = 0usize;
@@ -735,11 +723,7 @@ impl Tokenizer for ApproxTokenizer {
     fn count_messages(&self, msgs: &[Message]) -> usize {
         msgs.iter()
             .map(|m| {
-                // 每条消息加 4 token overhead（角色标记等），与 tiktoken 习惯对齐
-                // 用 `full_text()`（含 tool_calls 的
-                // name+args JSON）而非 `extract_text`——agentic 会话中工具调用
-                // JSON 往往是 token 大头，漏计导致压缩触发滞后、真实超窗 400
-                // （tiktoken 侧 §8-P0 同型修复未同步到此处）。
+                // Include message framing overhead (+4) and full serialized tool_calls/tool_results.
                 4 + Self::count_str(&m.full_text())
             })
             .sum()

@@ -40,11 +40,8 @@ export function useMessages(sessionId: string | null) {
 }
 
 /**
- * 会话 turn 运行状态（`GET /sessions/{id}` 的 `turn_running` 字段）。
- *
- *  ：SSE 断线/页面刷新后前端据此恢复 `isStreaming`——此前 turn 卡死
- * 时前端状态与后端失同步（SSE 无事件、`turn_end` 未达），用户再输入消息被
- * 静默排队或 UI 误判空闲。`turn_running=true` 时前端恢复"运行中"指示。
+ * 会话 turn 运行状态（`GET /sessions/{id}` 的 `turn_running` 字段），
+ * 用于 SSE 断线或页面刷新后恢复 `isStreaming` 指示。
  */
 export function useTurnRunning(sessionId: string | null) {
   return useQuery({
@@ -62,9 +59,7 @@ export function useSendMessage(sessionId: string | null) {
   //  乐观消息 id 唯一性计数器（跨会话单调，防同毫秒双发冲突）。
   const optimisticSeq = useRef(0);
   return useMutation({
-    // POST /messages 改 202 Accepted——结果走 SSE，不消费响应体。
-    // F-202residue：后端已删除残留的空 stop_reason/final_text，
-    // 前端同步移除 `as unknown as {...}` 双重断言
+    // POST /messages 返回 202 Accepted，实际流式结果由 SSE 推送。
     mutationFn: (text: string) => sendMessage(sessionId!, text),
     // 乐观更新：发送时立即在 UI 显示用户消息（不等 POST 完成）
     onMutate: async (text: string) => {
@@ -225,7 +220,7 @@ export function useSSEStream(
         optsRef.current?.onTaskUpdated?.();
       }
     },
-    [runEffects],
+    [qc, runEffects, sessionId],
   );
 
   useEffect(() => {

@@ -70,19 +70,7 @@ fn canonical_key(path: &Utf8Path) -> String {
     }
 }
 
-/// 组件级路径包含判定：`dir` 与 `base` 逐组件比较前缀，
-/// 消除裸字符串 `starts_with` 的兄弟目录误判与尾斜杠退化。
-///
-/// 比较前先词法消解 `..` 段——此前
-/// `repo/.../deep/../../../../etc/passwd` 的组件前缀与 `base_dir` 命中即放行，
-/// `..` 逃逸不被察觉，恶意仓库可经 `@import ../../etc/passwd` 把本机任意文件
-/// 展开进 `<project_doc>` 外发 LLM 厂商（防护被绕过）。已实测复现。
-///
-/// 2026-08-27 发布修复（跨平台）：`dir` 与 `base` **都必须**过 `resolve_lexical`——
-/// 该规范化会把 Windows 绝对路径 `C:\...` 的驱动前缀并入根（`Prefix` 后被
-/// `RootDir` 清空、再补 `/` 根），裸 `base` 保留 `Prefix("C:")`，与规范化后的
-/// `dir` 组件首位不一致，Windows 上所有合法 import 都被误判越界、`dir_chain`
-/// 退化为单级。两侧对称规范化后比较一致。
+/// Component-level containment check after symmetric lexical normalization of both paths.
 fn path_within(dir: &Utf8Path, base: &Utf8Path) -> bool {
     let norm_dir = resolve_lexical(dir);
     let norm_base = resolve_lexical(base);
@@ -91,17 +79,9 @@ fn path_within(dir: &Utf8Path, base: &Utf8Path) -> bool {
     d.len() >= b.len() && d[..b.len()] == b[..]
 }
 
-/// canonicalize 消解 symlink 后的组件级包含判定。
+/// Canonicalize both `target` and `base_dir` to resolve symlinks and `..`, then verify containment.
 ///
-///  的修复只堵了 `..` 词法逃逸：`resolve_lexical` 明确"不触碰文件系统、
-/// 不解 symlink"，而读取方 `read_to_string` 跟随 symlink——恶意仓库提交的符号
-/// 链接（`subdir/link -> /etc/`）指向仓库外时，词法包含判定通过、实际读取
-/// 任意本机文件并展开进 `<project_doc>` 外发。读取前必须 canonicalize 消解
-/// symlink 后再做组件级前缀比较（与 `path_sandbox::resolve_under` 同口径）。
-///
-/// 返回 `Some(规范化后的目标)`（读取用规范化路径，消除二次跟随窗口）；
-/// 目标不存在、不可规范化或越界时返回 `None`（调用方按 unreadable/outside
-/// 分别标注，fail-closed）。
+/// Returns `Some(canonical_target)` when inside `base_dir`, or `None` if missing/unreadable/escaped.
 fn canonicalize_within(target: &Utf8Path, base_dir: &Utf8Path) -> Option<Utf8PathBuf> {
     let canon_target = std::fs::canonicalize(target.as_std_path()).ok()?;
     let canon_target = Utf8PathBuf::from_path_buf(canon_target).ok()?;
@@ -419,15 +399,7 @@ pub fn expand_imports_sync<S: std::hash::BuildHasher>(
                 } else {
                     cur_dir.join(&target)
                 };
-                //  + （修正，2026-08-28）：包含约束统一经
-                // `canonicalize_within`——内部对 target 与 base **两侧**都
-                // canonicalize（消解 symlink 与 `..`）后做逐组件前缀比较。
-                // 此前"先词法 `path_within`（target vs base 原始串）再
-                // canonicalize"在 macOS/Windows 上失灵：递归 `inner_dir`
-                // 已是 canonical 路径（macOS `/tmp`→`/private/tmp`），与
-                // 原始（非 canonical）`base_dir` 词法前缀失配，**合法**的
-                // 递归 import 被误判 `OUTSIDE`。统一 canonical 比较后跨平台
-                // 一致；目标存在但越界 → outside；不存在 → unreadable。
+                // Enforce containment via symmetric canonicalization (resolves symlinks and platform prefixes).
                 let Some(resolved) = canonicalize_within(&target_path, base_dir) else {
                     if target_path.exists() {
                         out.push_str(IMPORT_SKIP_OUTSIDE);
@@ -501,10 +473,7 @@ async fn expand_imports_async<S: std::hash::BuildHasher>(
                 } else {
                     cur_dir.join(&target)
                 };
-                //  + （修正，2026-08-28）：同同步版——统一经
-                // `canonicalize_within`（两侧 canonicalize 后前缀比较），
-                // 消除 macOS/Windows 上 canonical 递归 inner_dir 与原始
-                // base_dir 词法失配导致的合法 import 误判 OUTSIDE。
+                // Enforce containment via symmetric canonicalization (same invariant as sync loader).
                 let Some(resolved) = canonicalize_within(&target_path, base_dir) else {
                     if target_path.exists() {
                         out.push_str(IMPORT_SKIP_OUTSIDE);

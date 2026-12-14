@@ -57,9 +57,7 @@ pub struct SessionState {
     /// 消息列表（snapshot 时刻的完整快照）。
     pub messages: Vec<Message>,
     /// 会话安全上下文：快照时刻的 `PermissionMode`（serde `snake_case` 字符串，
-    /// 如 `"plan"`/`"default"`）。：此前不随快照
-    /// 持久化，重启恢复后回落默认值，权限语义与中断前不一致。旧快照缺此字段
-    /// 兼容读 `None`（serde default），调用方回落启动默认并告警。
+    /// 如 `"plan"`/`"default"`）。旧快照缺此字段兼容读 `None`，恢复侧回落启动默认并告警。
     #[serde(default)]
     pub permission_mode: Option<String>,
     /// 会话安全上下文：快照时刻的沙箱 preset 标识（`SandboxPolicy::preset_tag`，

@@ -4,8 +4,8 @@
 //! 适用于 CI/脚本场景：`minicoding exec --sandbox read-only "读 README 并总结"`。
 //!
 //! 与默认单次模式（`minicoding "prompt"`）的区别：
-//! - 默认沙箱 `read-only`（security.md §9.1），`--sandbox` 显式放宽；
-//! - 非交互：Ask 默认拒绝，`--auto-approve` 显式启用自动放行（§9-P0）；
+//! - 默认沙箱 `read-only`，`--sandbox` 显式放宽；
+//! - 非交互：Ask 与未批准的 project MCP server 默认拒绝，`--auto-approve` 显式放行；
 //! - 退出码语义与单次模式一致（0 成功 / 1 错误 / 130 中断）。
 
 use anyhow::{Context, Result};
@@ -50,15 +50,11 @@ impl SandboxArg {
 /// `exec` 子命令选项。
 #[derive(Args, Debug)]
 pub struct ExecCommand {
-    /// 沙箱策略（默认 `read-only`，与 security.md §9.1 一致——CI 中恶意仓库
-    /// AGENTS.md 注入 + workspace-write 是供应链攻击面；需要写权限时显式
-    /// `--sandbox workspace-write`。§9-P0）。
+    /// 沙箱策略（默认 `read-only`；需要写权限时显式传 `--sandbox workspace-write`）。
     #[arg(long, value_enum, default_value_t = SandboxArg::ReadOnly)]
     pub sandbox: SandboxArg,
 
-    /// 自动批准所有 Ask 级权限请求（批量执行语义）。**缺省时一切 Ask 均拒绝**
-    /// （fail-closed：黑名单外的写操作在无人值守场景不应静默放行，
-    /// §9-P0）。每次决策仍落 audit.log（C-01）。
+    /// 自动批准 Ask 级权限请求（缺省时 fail-closed 拒绝，决策仍落 `audit.log`）。
     #[arg(long)]
     pub auto_approve: bool,
 
@@ -125,10 +121,7 @@ pub fn run_exec_command(cmd: &ExecCommand) -> Result<i32> {
     }
 
     #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
-    // exec 为无人值守批量场景——`build_runtime_fail_closed(true)` 使沙箱
-    // 不可用/初始化失败时**拒绝执行**而非经 `AutoApprovePrompter` 自动批准为
-    // `DangerFullAccess` 重跑（此前 CI/容器内 landlock 不可用时静默裸奔，击穿
-    // README 承诺的"external-sandbox 默认沙箱拒绝熔断"）。
+    // 无人值守批量执行：沙箱不可用或初始化失败时 fail-closed 拒绝，不降级到沙箱外运行。
     let mut rt = crate::builder::build_runtime_fail_closed(
         cmd.provider.as_deref(),
         cmd.provider_name.as_deref(),

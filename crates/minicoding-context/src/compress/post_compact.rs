@@ -53,9 +53,7 @@ pub fn extract_read_files(messages: &[Message], max_files: usize) -> Vec<String>
         if msg.role != Role::Assistant {
             continue;
         }
-        // 运行时 assistant 消息的工具调用存于 `msg.tool_calls` 字段
-        // （DeltaAccumulator::finalize 构造），content 里只有 Text——
-        // 此前扫描 ContentBlock::ToolUse 恒为空（死代码，§8-P0）。
+        // Assistant tool calls are stored in `msg.tool_calls` (produced by DeltaAccumulator).
         for tool_call in &msg.tool_calls {
             if tool_call.name != "fs.read" {
                 continue;
@@ -188,11 +186,8 @@ pub async fn inject_post_compact(
     )
 }
 
-/// 按 token 数截断文本（保留前 `max_tokens` 个 token 对应的字符）。
-/// 组件级 workdir 包含判定（2026-08-28收尾）：拒绝 `..` 段；
-/// 且两侧先做词法规范化（消解 workdir 自身的 `..`——调用方传入非规范化
-/// workdir 时裸组件前缀比较会失配）。与 `memory::loader` 的
-/// `resolve_lexical` 修复同模式。
+/// Component-level workdir containment check: rejects `..` segments and lexically
+/// normalizes `workdir` before prefix comparison.
 fn path_within_workdir(path: &Path, workdir: &Path) -> bool {
     for comp in path.components() {
         if matches!(comp, std::path::Component::ParentDir) {

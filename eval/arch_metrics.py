@@ -35,9 +35,12 @@ def read_text(rel_path: str) -> str:
     return (REPO_ROOT / rel_path).read_text(encoding="utf-8", errors="replace")
 
 
+TEST_MOD_PATTERN = re.compile(r"(?m)^#\[cfg\(test\)\]\s*\r?\n\s*mod\s+")
+
+
 def strip_test_module(content: str) -> str:
-    idx = content.find("#[cfg(test)]")
-    return content if idx == -1 else content[:idx]
+    match = TEST_MOD_PATTERN.search(content)
+    return content if match is None else content[: match.start()]
 
 
 def collect_size_and_hygiene_metrics() -> dict:
@@ -117,24 +120,29 @@ def evaluate_invariants() -> dict[str, dict]:
 
     # 1. Policy blacklist covers fs.multiedit and git.apply
     builtin = strip_test_module(read_text("crates/minicoding-policy/src/builtin.rs"))
+    patch_rules = strip_test_module(read_text("crates/minicoding-policy/src/patch_rules.rs"))
+    shell_rules = strip_test_module(read_text("crates/minicoding-policy/src/shell_rules.rs"))
     record(
         "policy_blacklist_multiedit_and_git_apply",
-        '"fs.multiedit"' in builtin and '"git.apply"' in builtin and "patch_hits_blacklist" in builtin,
-        "builtin.rs must blacklist fs.multiedit VCS writes and git.apply VCS/symlink patches",
+        '"fs.multiedit"' in builtin
+        and '"git.apply"' in builtin
+        and "patch_hits_blacklist" in builtin
+        and "fn patch_hits_blacklist(" in patch_rules,
+        "builtin.rs + patch_rules.rs must blacklist fs.multiedit VCS writes and git.apply VCS/symlink patches",
     )
 
     # 2. Harmless git commands block --output / --ext-diff / remote URL
     record(
         "policy_harmless_git_blocks_write_flags",
-        '"--output"' in builtin and '"--ext-diff"' in builtin,
-        "is_harmless_command must reject git --output/--ext-diff flags",
+        '"--output"' in shell_rules and '"--ext-diff"' in shell_rules,
+        "shell_rules::is_harmless_command must reject git --output/--ext-diff flags",
     )
 
     # 3. strip_wrappers skips parameterized wrapper args (timeout 10 / env K=V / sudo -u)
     record(
         "policy_strip_wrappers_handles_args",
-        'cur == "timeout"' in builtin and 'cur == "env"' in builtin,
-        "strip_wrappers must skip wrapper flags/durations/env assignments",
+        'cur == "timeout"' in shell_rules and 'cur == "env"' in shell_rules,
+        "shell_rules strip_wrappers must skip wrapper flags/durations/env assignments",
     )
 
     # 4. Redaction engine has no early returns and uses LazyLock
@@ -322,7 +330,8 @@ def evaluate_invariants() -> dict[str, dict]:
     resolve_fn = doc_loader.split("fn resolve_lexical", 1)[-1].split("pub struct ProjectDocLoaderImpl", 1)[0]
     record(
         "project_doc_windows_drive_preserved",
-        "let mut prefix: Option<String>" in resolve_fn and "if let Some(p) = prefix" in resolve_fn,
+        "let mut prefix: Option<String>" in resolve_fn
+        and ("match (prefix, has_root)" in resolve_fn or "if let Some(p) = prefix" in resolve_fn),
         "resolve_lexical must preserve Windows drive Prefix independently from RootDir",
     )
 
@@ -389,6 +398,195 @@ def evaluate_invariants() -> dict[str, dict]:
         and "remove_file(lock_path" not in jsonl_rs
         and "remove_file(&lock_path)" not in jsonl_rs,
         "hooks/script.rs must use bounded streaming pipe capture and jsonl.rs must not unlink held lock files",
+    )
+
+    # 34. Server runtime_builder reuses SDK single assembly root (tools, hooks, pipeline, subagent)
+    server_builder = strip_test_module(read_text("crates/minicoding-server/src/runtime_builder.rs"))
+    record(
+        "server_reuses_sdk_assembly_root",
+        "assemble_sdk_tool_registry" in server_builder
+        and "build_hook_registry_with_audit" in server_builder
+        and "build_prompt_pipeline" in server_builder
+        and "InProcessSubagentRunner" in server_builder,
+        "minicoding-server/src/runtime_builder.rs must delegate to minicoding-sdk shared assembly primitives",
+    )
+
+    # 35. AutoMemory eviction precomputes entry metrics in O(N) instead of O(N^2) re-rendering
+    auto_rs = strip_test_module(read_text("crates/minicoding-memory/src/auto.rs"))
+    record(
+        "auto_memory_linear_eviction",
+        "fn render_single_entry(" in auto_rs and "fn exceeds_limits(" not in auto_rs,
+        "AutoMemory::evict_until_fit must precompute per-entry line/byte stats once instead of O(N^2) re-rendering",
+    )
+
+    # 36. SSE EventCursor maps cursor_seq <-> durable_seq across ephemeral Token streams
+    cursor_rs = strip_test_module(read_text("crates/minicoding-protocol/src/cursor.rs"))
+    record(
+        "sse_cursor_durable_seq_mapping",
+        "fn push_with_durable(" in cursor_rs
+        and "fn translate_cursor_to_durable(" in cursor_rs
+        and "fn cursor_seq_for_durable(" in cursor_rs
+        and "push_with_durable(" in session_mgr,
+        "EventCursor and ServerSession must maintain cursor_seq <-> durable_seq checkpoint mapping",
+    )
+
+    # 37. Runtime exposes explicit lock-free TurnPhase FSM
+    record(
+        "runtime_explicit_turn_phase_fsm",
+        "pub enum TurnPhase" in rt_rs and "TurnPhase::Cancelling" in rt_rs,
+        "Runtime must track explicit TurnPhase FSM transitions including Preparing/Streaming/Compacting/ExecutingTools/Cancelling",
+    )
+
+    # 38. Read-only tool bucket enforces PermissionPolicy::check and PreToolUse hooks
+    dispatch_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/dispatch.rs"))
+    ro_section = dispatch_rs.split("async fn run_readonly_bucket", 1)[-1].split("fn emit_readonly_finished", 1)[0]
+    record(
+        "readonly_bucket_enforces_policy_check",
+        "policy.check(&tool_name, &call.input, &perm_ctx)" in ro_section
+        and "HookEvent::PreToolUse" in ro_section,
+        "Runtime::run_readonly_bucket (dispatch.rs) must enforce PermissionPolicy::check and PreToolUse hooks",
+    )
+
+    # 39. web.fetch enforces SSRF via explicit flag (no cfg!(test) bypass in production path) & IPv6 host handling
+    web_fetch = strip_test_module(read_text("crates/minicoding-tools/src/web/fetch.rs"))
+    record(
+        "web_fetch_no_cfg_test_bypass_and_ipv6_pin",
+        "cfg!(test)" not in web_fetch
+        and "fetch_and_convert_with_ssrf(&url, max_bytes, true)" in web_fetch
+        and "url::Host::Ipv6" in web_fetch,
+        "web.fetch must not use cfg!(test) to disable SSRF checks and must normalize IPv6 hosts",
+    )
+
+    # 40. web.search precompiles DDG regexes with LazyLock
+    web_search = strip_test_module(read_text("crates/minicoding-tools/src/web/search.rs"))
+    record(
+        "web_search_lazylock_regex",
+        "static DDG_TITLE_RE" in web_search and "regex::Regex::new" not in web_search.split("fn parse_ddg_results", 1)[-1],
+        "web.search must precompile HTML extraction regexes using LazyLock",
+    )
+
+    # 41. MCP stdio/http transport blocks project-scoped host secret expansion and SSRF targets
+    record(
+        "mcp_env_expansion_blocks_host_secrets",
+        "fn is_sensitive_host_env_var(" in mcp_rmcp
+        and "build_command_for_scope(" in mcp_rmcp
+        and "validate_mcp_http_url(" in mcp_rmcp,
+        "RmcpClient must block project-scoped sensitive host env expansion and validate HTTP MCP URLs",
+    )
+
+    # 42. MCP Server ToolExposer enforces L0 policy Deny boundaries and serve.rs wires it
+    mcp_expose = strip_test_module(read_text("crates/minicoding-mcp/src/server/expose.rs"))
+    record(
+        "mcp_server_enforces_l0_policy_deny",
+        "pub async fn serve_as_mcp_server_with_policy(" in mcp_expose
+        and "Verdict::Deny(reason)" in mcp_expose
+        and "serve_as_mcp_server_with_policy(" in serve_rs,
+        "ToolExposer must enforce L0 Verdict::Deny and CLI serve must call serve_as_mcp_server_with_policy",
+    )
+
+    # 43. Phase 3: SQLite WAL + FTS5 single-source-of-truth store implements all 4 storage traits
+    sqlite_mod = strip_test_module(read_text("crates/minicoding-storage/src/sqlite/mod.rs"))
+    record(
+        "phase3_sqlite_wal_fts5_unified_store",
+        "PRAGMA journal_mode = WAL;" in sqlite_mod
+        and "USING fts5(" in sqlite_mod
+        and "impl Storage for SqliteStore" in sqlite_mod
+        and "impl EventStore for SqliteStore" in sqlite_mod
+        and "impl SnapshotStore for SqliteStore" in sqlite_mod
+        and "impl AuditSink for SqliteStore" in sqlite_mod,
+        "SqliteStore must enable WAL + FTS5 and implement Storage/EventStore/SnapshotStore/AuditSink",
+    )
+
+    # 44. Phase 3: Idempotent JSONL -> SQLite migration utility exists
+    sqlite_mig = strip_test_module(read_text("crates/minicoding-storage/src/sqlite/migrate.rs"))
+    record(
+        "phase3_sqlite_idempotent_jsonl_migration",
+        "pub fn migrate_jsonl_to_sqlite(" in sqlite_mig and "INSERT OR IGNORE INTO events" in sqlite_mig,
+        "minicoding-storage must provide idempotent migrate_jsonl_to_sqlite utility",
+    )
+
+    # 45. Phase 3: Tower-like ToolPipeline middleware abstraction defined and wired into Runtime
+    pipeline_rs = strip_test_module(read_text("crates/minicoding-core/src/tool/pipeline.rs"))
+    record(
+        "phase3_tool_middleware_pipeline",
+        "pub trait ToolMiddleware" in pipeline_rs
+        and "pub struct ToolPipeline" in pipeline_rs
+        and "execute_with(" in dispatch_rs
+        and "execute_with(" in perm_rs,
+        "ToolMiddleware/ToolPipeline must be defined in core and wired into both readonly and side-effect dispatch via execute_with",
+    )
+
+    # 46. Phase 3: God-file decomposition of rt.rs -> dispatch.rs and builtin.rs -> shell_rules/patch_rules
+    record(
+        "phase3_god_file_decomposition",
+        "async fn run_readonly_bucket" not in rt_rs
+        and "async fn run_readonly_bucket" in dispatch_rs
+        and len(builtin.splitlines()) <= 400,
+        "rt.rs must delegate tool dispatch to dispatch.rs and builtin.rs production code must stay <= 400 LOC",
+    )
+
+    # 47. Phase 3: StorageBackend config + StorageBundle wired across SDK, Server, and CLI
+    core_cfg = strip_test_module(read_text("crates/minicoding-core/src/config.rs"))
+    bundle_rs = strip_test_module(read_text("crates/minicoding-storage/src/bundle.rs"))
+    sdk_builder = strip_test_module(read_text("crates/minicoding-sdk/src/builder.rs"))
+    record(
+        "phase3_storage_backend_bundle_wired",
+        "pub enum StorageBackend" in core_cfg
+        and "pub struct StorageBundle" in bundle_rs
+        and "StorageBundle::open_default(config.storage.backend)" in sdk_builder
+        and "StorageBundle::open_default(config.storage.backend)" in server_builder
+        and "StorageBundle::open_default(backend)" in session_mgr,
+        "StorageBackend and StorageBundle must be wired uniformly across core config, SDK, and Server",
+    )
+
+    # 48. Phase 3: CLI exposes `migrate-storage` subcommand for JSONL -> SQLite migration
+    cli_main = strip_test_module(read_text("crates/minicoding-cli/src/main.rs"))
+    cli_migrate = strip_test_module(read_text("crates/minicoding-cli/src/commands/migrate.rs"))
+    record(
+        "phase3_cli_migrate_storage_subcommand",
+        '#[command(name = "migrate-storage")]' in cli_main
+        and "migrate_jsonl_to_sqlite(" in cli_migrate,
+        "minicoding-cli must expose migrate-storage subcommand calling migrate_jsonl_to_sqlite",
+    )
+
+    # 49. Phase 3: SDK builder.rs decomposed into session_load.rs and provider_setup.rs (<= 850 LOC)
+    sdk_session_load = strip_test_module(read_text("crates/minicoding-sdk/src/session_load.rs"))
+    sdk_provider_setup = strip_test_module(read_text("crates/minicoding-sdk/src/provider_setup.rs"))
+    record(
+        "phase3_sdk_builder_decomposed",
+        "fn load_session_by_mode(" in sdk_session_load
+        and "pub fn build_prompt_pipeline(" in sdk_provider_setup
+        and len(sdk_builder.splitlines()) <= 850,
+        "minicoding-sdk/src/builder.rs must delegate session_load & provider_setup and stay <= 850 LOC",
+    )
+
+    # 50. Phase 3: SubagentRunner uses trait-object Storage (compatible with both JSONL and SQLite)
+    record(
+        "phase3_subagent_uses_dyn_storage",
+        "storage: Arc<dyn Storage>" in subagent_rs and "JsonlStorage" not in subagent_rs,
+        "InProcessSubagentRunner must accept Arc<dyn Storage> instead of hardcoding JsonlStorage",
+    )
+
+    # 51. Phase 3: ToolPipeline execute_with wraps sandbox denial & fallback (no security bypass)
+    record(
+        "phase3_tool_pipeline_preserves_sandbox_denial",
+        "if !self.tool_pipeline.is_empty()" not in perm_rs
+        and "if tool_pipeline.is_empty()" not in dispatch_rs
+        and "self.handle_sandbox_denial(" in perm_rs.split("execute_with(", 1)[-1]
+        and "Self::build_denial_result(" in dispatch_rs.split("execute_with(", 1)[-1],
+        "ToolPipeline must wrap dispatch + sandbox denial/fallback via execute_with so middlewares cannot bypass C-30",
+    )
+
+    # 52. Phase 3: CLI session_cmd, TUI load_sessions, and Server SessionManager all use shared StorageBundle
+    cli_session_cmd = strip_test_module(read_text("crates/minicoding-cli/src/commands/session_cmd.rs"))
+    tui_main = strip_test_module(read_text("crates/minicoding-tui/src/main.rs"))
+    record(
+        "phase3_storage_bundle_universal_and_shared",
+        "StorageBundle::open_default(" in cli_session_cmd
+        and "StorageBundle::open_default(" in tui_main
+        and "build_runtime_with_storage(" in session_mgr
+        and "build_runtime_with_storage(" in server_builder,
+        "CLI session_cmd, TUI main, and Server SessionManager must all use StorageBundle (and share it in Server)",
     )
 
     return checks

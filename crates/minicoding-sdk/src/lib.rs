@@ -36,6 +36,8 @@ pub mod builder;
 pub mod cred;
 #[cfg(feature = "mcp")]
 pub mod mcp_setup;
+mod provider_setup;
+mod session_load;
 mod store;
 mod stream;
 pub mod subagent;
@@ -382,8 +384,7 @@ impl ClientBuilder {
     /// 构造 `Client`。
     ///
     /// # Errors
-    /// - `provider` 未设置时返回 `SdkError::Build`。
-    /// - `RuntimeBuilder::build` 失败时返回错误（理论不可达，因 SDK 提供了所有必填项）。
+    /// - `provider` 未设置或 `RuntimeBuilder::build` 失败时返回 `SdkError::Build`。
     pub fn build(self) -> Result<Client, SdkError> {
         let provider = self
             .provider

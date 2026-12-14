@@ -250,9 +250,7 @@ impl Tool for OrderProbeTool {
     }
 }
 
-/// 验收 4（A-P1 保序回退）：LLM 原始顺序为 [写, 读] 时，
-/// "先并行读再串行写"的常规调度会颠倒语义——必须回退为**全串行且按原始
-/// 顺序**执行。锁定 read-after-write 的顺序不变式。
+/// 验收 4：LLM 原始顺序为 [写, 读] 时，按原始顺序执行以维持 read-after-write 不变式。
 #[tokio::test]
 async fn mixed_order_falls_back_to_serial_in_llm_order() {
     let order = Arc::new(std::sync::Mutex::new(Vec::new()));

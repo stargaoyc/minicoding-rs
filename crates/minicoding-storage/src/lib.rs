@@ -20,6 +20,7 @@
 //! 详见 `docs/modules.md` §9、`docs/data-model.md`、`docs/design.md` §25。
 
 mod audit;
+mod bundle;
 mod event_store;
 mod export;
 mod index;
@@ -27,8 +28,11 @@ mod jsonl;
 mod lock;
 mod replay;
 mod snapshot_store;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 
 pub use audit::FileAuditSink;
+pub use bundle::StorageBundle;
 pub use event_store::JsonlEventStore;
 pub use export::{ExportFormat, export_session_jsonl, export_session_md};
 pub use index::{SessionIndex, SessionIndexEntry};
@@ -36,3 +40,5 @@ pub use jsonl::JsonlStorage;
 pub use lock::SessionLock;
 pub use replay::{ReplayError, ReplayedSession, replay_session_state, session_from_messages};
 pub use snapshot_store::JsonlSnapshotStore;
+#[cfg(feature = "sqlite")]
+pub use sqlite::{MemoryHit, MigrationReport, SqliteStore, migrate_jsonl_to_sqlite};

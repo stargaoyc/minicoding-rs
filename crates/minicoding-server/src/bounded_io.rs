@@ -42,8 +42,7 @@ pub async fn read_line_bounded<R: AsyncBufRead + Unpin>(
             (available.iter().position(|&b| b == b'\n'), available.len())
         };
         if let Some(pos) = newline_pos {
-            // 换行在块内：整行长度 = 已累积 + pos，同样受 max 约束
-            // （大块缓冲内换行晚出现时此前会漏检，超限行被当作正常行返回）
+            // Check full accumulated line length against `max` before copying.
             if !too_long && buf.len() + pos > max {
                 too_long = true;
             }

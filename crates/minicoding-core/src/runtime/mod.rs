@@ -10,6 +10,7 @@
 mod accumulator;
 mod builder;
 mod denial;
+mod dispatch;
 mod event;
 pub(crate) mod hot_config;
 mod permission;
@@ -23,4 +24,4 @@ mod workdir;
 pub use accumulator::DeltaAccumulator;
 pub use builder::RuntimeBuilder;
 pub use event::{Event, EventBus};
-pub use rt::Runtime;
+pub use rt::{Runtime, TurnPhase};

@@ -1,76 +1,35 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 303,
-    "total_rust_loc": 93177,
-    "god_files_gt_1000_loc": 20,
-    "large_files_501_1000_loc": 25,
+    "rust_file_count": 314,
+    "total_rust_loc": 94945,
+    "god_files_gt_1000_loc": 19,
+    "large_files_501_1000_loc": 28,
     "max_file": {
       "path": "crates/minicoding-policy/src/builtin.rs",
-      "loc": 2865
+      "loc": 2142
     },
-    "ai_diary_comment_lines": 124,
-    "top_ai_diary_files": [
-      {
-        "path": "crates/minicoding-server/src/http.rs",
-        "lines": 9
-      },
-      {
-        "path": "crates/minicoding-policy/src/builtin.rs",
-        "lines": 8
-      },
-      {
-        "path": "crates/minicoding-core/src/runtime/rt.rs",
-        "lines": 6
-      },
-      {
-        "path": "crates/minicoding-desktop/src/main.rs",
-        "lines": 4
-      },
-      {
-        "path": "crates/minicoding-providers/src/openai.rs",
-        "lines": 4
-      },
-      {
-        "path": "crates/minicoding-server/src/ndjson.rs",
-        "lines": 4
-      },
-      {
-        "path": "crates/minicoding-server/src/session_mgr.rs",
-        "lines": 4
-      },
-      {
-        "path": "crates/minicoding-tools/src/shell/background.rs",
-        "lines": 4
-      },
-      {
-        "path": "crates/minicoding-cli/src/commands/exec.rs",
-        "lines": 3
-      },
-      {
-        "path": "crates/minicoding-context/src/manager.rs",
-        "lines": 3
-      }
-    ],
-    "non_test_unwrap_expect_calls": 34,
+    "ai_diary_comment_lines": 0,
+    "top_ai_diary_files": [],
+    "non_test_unwrap_expect_calls": 35,
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 27,
-    "total": 27,
+    "passed": 52,
+    "total": 52,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
         "passed": true,
-        "detail": "builtin.rs must blacklist fs.multiedit VCS writes and git.apply VCS/symlink patches"
+        "detail": "builtin.rs + patch_rules.rs must blacklist fs.multiedit VCS writes and git.apply VCS/symlink patches"
       },
       "policy_harmless_git_blocks_write_flags": {
         "passed": true,
-        "detail": "is_harmless_command must reject git --output/--ext-diff flags"
+        "detail": "shell_rules::is_harmless_command must reject git --output/--ext-diff flags"
       },
       "policy_strip_wrappers_handles_args": {
         "passed": true,
-        "detail": "strip_wrappers must skip wrapper flags/durations/env assignments"
+        "detail": "shell_rules strip_wrappers must skip wrapper flags/durations/env assignments"
       },
       "redact_pipeline_no_early_return_and_lazylock": {
         "passed": true,
@@ -167,6 +126,106 @@
       "hook_audit_real_session_id": {
         "passed": true,
         "detail": "HookRegistryImpl must record HookInput.session_id in hook protocol error audit entries"
+      },
+      "workdir_switch_syncs_all_anchors": {
+        "passed": true,
+        "detail": "Runtime::switch_workdir must synchronize sandbox_policy, policy_persist, journal, ctx, and skill_store"
+      },
+      "unified_subprocess_env_whitelist": {
+        "passed": true,
+        "detail": "hooks/script.rs and mcp/client/rmcp.rs must reuse minicoding_core::tool::SAFE_ENV_WHITELIST"
+      },
+      "post_tool_hooks_full_lifecycle": {
+        "passed": true,
+        "detail": "Runtime post-tool hooks must query registry directly, pass extras, buffer inject_contexts, and schedule asyncRewake"
+      },
+      "event_seq_atomic_append_no_gap": {
+        "passed": true,
+        "detail": "sourcing.rs and plan_handle.rs must increment event_seq only after append succeeds while holding the seq lock"
+      },
+      "subagent_reanchors_sandbox_and_full_cherrypick": {
+        "passed": true,
+        "detail": "InProcessSubagentRunner must re-anchor sandbox_policy and WorktreeSubagentRunner must cherry-pick HEAD..branch"
+      },
+      "hook_script_bounded_pipe_and_no_flock_unlink": {
+        "passed": true,
+        "detail": "hooks/script.rs must use bounded streaming pipe capture and jsonl.rs must not unlink held lock files"
+      },
+      "server_reuses_sdk_assembly_root": {
+        "passed": true,
+        "detail": "minicoding-server/src/runtime_builder.rs must delegate to minicoding-sdk shared assembly primitives"
+      },
+      "auto_memory_linear_eviction": {
+        "passed": true,
+        "detail": "AutoMemory::evict_until_fit must precompute per-entry line/byte stats once instead of O(N^2) re-rendering"
+      },
+      "sse_cursor_durable_seq_mapping": {
+        "passed": true,
+        "detail": "EventCursor and ServerSession must maintain cursor_seq <-> durable_seq checkpoint mapping"
+      },
+      "runtime_explicit_turn_phase_fsm": {
+        "passed": true,
+        "detail": "Runtime must track explicit TurnPhase FSM transitions including Preparing/Streaming/Compacting/ExecutingTools/Cancelling"
+      },
+      "readonly_bucket_enforces_policy_check": {
+        "passed": true,
+        "detail": "Runtime::run_readonly_bucket (dispatch.rs) must enforce PermissionPolicy::check and PreToolUse hooks"
+      },
+      "web_fetch_no_cfg_test_bypass_and_ipv6_pin": {
+        "passed": true,
+        "detail": "web.fetch must not use cfg!(test) to disable SSRF checks and must normalize IPv6 hosts"
+      },
+      "web_search_lazylock_regex": {
+        "passed": true,
+        "detail": "web.search must precompile HTML extraction regexes using LazyLock"
+      },
+      "mcp_env_expansion_blocks_host_secrets": {
+        "passed": true,
+        "detail": "RmcpClient must block project-scoped sensitive host env expansion and validate HTTP MCP URLs"
+      },
+      "mcp_server_enforces_l0_policy_deny": {
+        "passed": true,
+        "detail": "ToolExposer must enforce L0 Verdict::Deny and CLI serve must call serve_as_mcp_server_with_policy"
+      },
+      "phase3_sqlite_wal_fts5_unified_store": {
+        "passed": true,
+        "detail": "SqliteStore must enable WAL + FTS5 and implement Storage/EventStore/SnapshotStore/AuditSink"
+      },
+      "phase3_sqlite_idempotent_jsonl_migration": {
+        "passed": true,
+        "detail": "minicoding-storage must provide idempotent migrate_jsonl_to_sqlite utility"
+      },
+      "phase3_tool_middleware_pipeline": {
+        "passed": true,
+        "detail": "ToolMiddleware/ToolPipeline must be defined in core and wired into both readonly and side-effect dispatch via execute_with"
+      },
+      "phase3_god_file_decomposition": {
+        "passed": true,
+        "detail": "rt.rs must delegate tool dispatch to dispatch.rs and builtin.rs production code must stay <= 400 LOC"
+      },
+      "phase3_storage_backend_bundle_wired": {
+        "passed": true,
+        "detail": "StorageBackend and StorageBundle must be wired uniformly across core config, SDK, and Server"
+      },
+      "phase3_cli_migrate_storage_subcommand": {
+        "passed": true,
+        "detail": "minicoding-cli must expose migrate-storage subcommand calling migrate_jsonl_to_sqlite"
+      },
+      "phase3_sdk_builder_decomposed": {
+        "passed": true,
+        "detail": "minicoding-sdk/src/builder.rs must delegate session_load & provider_setup and stay <= 850 LOC"
+      },
+      "phase3_subagent_uses_dyn_storage": {
+        "passed": true,
+        "detail": "InProcessSubagentRunner must accept Arc<dyn Storage> instead of hardcoding JsonlStorage"
+      },
+      "phase3_tool_pipeline_preserves_sandbox_denial": {
+        "passed": true,
+        "detail": "ToolPipeline must wrap dispatch + sandbox denial/fallback via execute_with so middlewares cannot bypass C-30"
+      },
+      "phase3_storage_bundle_universal_and_shared": {
+        "passed": true,
+        "detail": "CLI session_cmd, TUI main, and Server SessionManager must all use StorageBundle (and share it in Server)"
       }
     }
   }

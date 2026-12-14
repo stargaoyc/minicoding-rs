@@ -26,9 +26,8 @@ use minicoding_core::policy::{PermissionMode, PermissionPolicy, PermissionPrompt
 use minicoding_core::provider::{BoxFuture, LlmProvider, Tokenizer};
 use minicoding_core::runtime::RuntimeBuilder;
 use minicoding_core::sandbox::SandboxDriver;
-use minicoding_core::storage::AuditSink;
+use minicoding_core::storage::{AuditSink, Storage};
 use minicoding_core::tool::ToolRegistry;
-use minicoding_storage::JsonlStorage;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
@@ -57,8 +56,8 @@ pub struct InProcessSubagentRunner {
     tokenizer: Arc<dyn Tokenizer>,
     /// 父 system prompt（`spec.system_prompt` 为空时的类型预设兜底）。
     system_prompt: String,
-    /// 父 JSONL 存储（复用 `sessions_dir`；子会话独立 id 持久化便于审计）。
-    storage: Arc<JsonlStorage>,
+    /// 父会话存储（复用 `Arc<dyn Storage>`，同时兼容 JSONL 与 SQLite；子会话以独立 ID 持久化便于审计）。
+    storage: Arc<dyn Storage>,
     /// 权限交互器（继承父，使权限弹窗冒泡到同一 UI，C-01）。
     prompter: Arc<dyn PermissionPrompter>,
     /// 权限策略（继承父，含 `ReplayPolicy` 包装后的最终值，C-02 黑名单不失效）。
@@ -74,9 +73,7 @@ pub struct InProcessSubagentRunner {
     base_config: RuntimeConfig,
     /// 父工作目录（`spec.workdir` 缺省时使用）。
     workdir: camino::Utf8PathBuf,
-    /// 父权限模式（子 Runtime 继承父 `permission_mode`——此前子 Agent
-    /// 以 `Default` 启动，Plan 模式硬门可被 `task.spawn` 绕过；取父模式保证
-    /// "子级不比父级更宽松"）。
+    /// 父权限模式（子 Runtime 继承父模式，保证子级权限不比父级更宽松）。
     permission_mode: PermissionMode,
     /// 并发闸门（F2）。信号量许可跨整个 `spawn` future 持有。
     semaphore: Arc<Semaphore>,
@@ -101,7 +98,7 @@ impl InProcessSubagentRunner {
         provider: Arc<dyn LlmProvider>,
         tokenizer: Arc<dyn Tokenizer>,
         system_prompt: String,
-        storage: Arc<JsonlStorage>,
+        storage: Arc<dyn Storage>,
         prompter: Arc<dyn PermissionPrompter>,
         policy: Arc<dyn PermissionPolicy>,
         audit: Arc<dyn AuditSink>,

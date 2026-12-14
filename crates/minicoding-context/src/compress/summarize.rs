@@ -54,8 +54,7 @@ impl Default for SummarizeConfig {
 /// system 消息权重恒 ≥ 1.0（见 `weight.rs`），不会被选中。
 ///
 /// # Errors
-/// 降级链（§3.8）保证 LLM 失败时不抛错。仅当降级链终端也失败时返回错误
-/// （理论不可达，启发式兜底恒成功）。
+/// 仅当降级链终端发生不可恢复错误时返回错误（LLM 失败由启发式兜底吸收）。
 pub async fn summarize_old_messages(
     messages: &mut Vec<Message>,
     tokenizer: &dyn Tokenizer,

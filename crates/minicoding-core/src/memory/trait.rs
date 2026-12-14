@@ -74,7 +74,7 @@ pub trait SessionSummarizer: Send + Sync {
     /// 保留 `Result` 类型以与管道 `?` 兼容并为未来扩展预留。
     ///
     /// # Errors
-    /// 主/备 provider 均失败且启发式兜底也失败（理论不可达）时返回 `MemoryError`。
+    /// 当摘要生成及启发式兜底均失败时返回 `MemoryError`。
     fn summarize<'a>(
         &'a self,
         messages: &'a [Message],

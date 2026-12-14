@@ -294,8 +294,6 @@ mod tests {
 
     #[test]
     fn redact_multiple_assignments_on_one_line() {
-        // §6.2-S9：首个分隔符字段非敏感的多赋值行，
-        // 此前整行漏检
         let input = "PORT=8080 API_KEY=sk-secret123\n";
         let out = redact(input);
         assert!(out.contains("PORT=8080"));

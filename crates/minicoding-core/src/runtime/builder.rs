@@ -109,6 +109,7 @@ pub struct RuntimeBuilder {
     snapshot_store: Option<Arc<dyn SnapshotStore>>,
     policy_persist: Option<Arc<crate::policy::PolicyPersist>>,
     rewake: Option<Arc<dyn crate::hooks::AsyncRewakeScheduler>>,
+    tool_pipeline: crate::tool::ToolPipeline,
 }
 
 impl Default for RuntimeBuilder {
@@ -154,6 +155,7 @@ impl RuntimeBuilder {
             skill_store: None,
             policy_persist: None,
             rewake: None,
+            tool_pipeline: crate::tool::ToolPipeline::new(),
         }
     }
 
@@ -182,6 +184,20 @@ impl RuntimeBuilder {
     #[must_use]
     pub fn tools(mut self, t: ToolRegistry) -> Self {
         self.tools = t;
+        self
+    }
+
+    /// 注入自定义工具执行中间件管道（替换现有管道）。
+    #[must_use]
+    pub fn tool_pipeline(mut self, pipeline: crate::tool::ToolPipeline) -> Self {
+        self.tool_pipeline = pipeline;
+        self
+    }
+
+    /// 追加单个工具执行中间件到管道末尾。
+    #[must_use]
+    pub fn with_tool_middleware(mut self, mw: Arc<dyn crate::tool::ToolMiddleware>) -> Self {
+        self.tool_pipeline = self.tool_pipeline.with_middleware(mw);
         self
     }
 
@@ -506,6 +522,9 @@ impl RuntimeBuilder {
         // 子进程无法得知，故无法伪造 `build_denial_result` 追加的权威标记。
         let denial_nonce = uuid::Uuid::new_v4().to_string();
 
+        let root_cancel_token = self.cancel_token.unwrap_or_default();
+        let turn_cancel_token = root_cancel_token.child_token();
+
         Ok(Runtime {
             provider,
             ctx,
@@ -529,8 +548,11 @@ impl RuntimeBuilder {
             policy: self.policy.unwrap_or_else(|| Arc::new(NoopPolicy)),
             prompter: self.prompter.unwrap_or_else(|| Arc::new(NoopPrompter)),
             audit: self.audit.unwrap_or_else(|| Arc::new(NoopAudit)),
-            cancel_token: std::sync::Mutex::new(self.cancel_token.unwrap_or_default()),
-            turn_active: std::sync::atomic::AtomicBool::new(false),
+            root_cancel_token,
+            cancel_token: std::sync::Mutex::new(turn_cancel_token),
+            turn_phase: std::sync::atomic::AtomicU8::new(
+                crate::runtime::TurnPhase::Idle as u8,
+            ),
             session_summarizer: self.session_summarizer,
             sandbox_driver: self.sandbox_driver.unwrap_or_else(|| Arc::new(NoopDriver)),
             sandbox_policy: std::sync::RwLock::new(sandbox_policy),
@@ -569,6 +591,7 @@ impl RuntimeBuilder {
             event_seq: Arc::new(TokioMutex::new(1)),
             message_since_snapshot: AtomicU64::new(0),
             durable_seq: Arc::new(TokioMutex::new(0)),
+            tool_pipeline: self.tool_pipeline,
             turn_gate: TokioMutex::new(()),
         })
     }

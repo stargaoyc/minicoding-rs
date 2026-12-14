@@ -16,7 +16,7 @@
 use std::io::IsTerminal;
 
 use anyhow::{Context, Result};
-use minicoding_storage::JsonlStorage;
+use minicoding_storage::StorageBundle;
 use time::format_description::well_known::Rfc3339;
 
 /// `session` 子命令动作。
@@ -38,23 +38,24 @@ pub struct SessionCommand {
     pub action: SessionAction,
 }
 
-/// 执行 `session` 子命令。
-///
-/// 不构建 `Runtime`，直接构造 `JsonlStorage` 调用同步方法。
+/// 执行 `session` 子命令（按 `config.storage.backend` 自动支持 JSONL 与 SQLite）。
 ///
 /// # Errors
-/// 存储目录不可解析、列表/删除失败时返回错误。
+/// 存储后端打开失败、列表/删除失败时返回错误。
 pub fn run_session_command(cmd: &SessionCommand) -> Result<()> {
-    let sessions_dir = minicoding_core::paths::sessions_dir().context("无法确定会话存储目录")?;
-    let storage = JsonlStorage::new(sessions_dir);
+    let backend = minicoding_core::config::load_config()
+        .map_or(minicoding_core::config::StorageBackend::Jsonl, |c| {
+            c.storage.backend
+        });
+    let bundle = StorageBundle::open_default(backend).context("初始化会话存储后端失败")?;
     match &cmd.action {
-        SessionAction::List => list_sessions(&storage),
-        SessionAction::Delete { id } => delete_session(&storage, id),
+        SessionAction::List => list_sessions(&bundle),
+        SessionAction::Delete { id } => delete_session(&bundle, id),
     }
 }
 
 /// 列出会话并按最近活动倒序渲染。
-fn list_sessions(storage: &JsonlStorage) -> Result<()> {
+fn list_sessions(storage: &StorageBundle) -> Result<()> {
     let mut metas = storage.list_sessions_sync().context("列出会话失败")?;
     // 按最近活动倒序（最新在最前），便于用户快速找到近期会话。
     metas.sort_by_key(|m| std::cmp::Reverse(m.last_message_at));
@@ -97,8 +98,8 @@ fn list_sessions(storage: &JsonlStorage) -> Result<()> {
     Ok(())
 }
 
-/// 删除会话文件 + 索引项。
-fn delete_session(storage: &JsonlStorage, id: &str) -> Result<()> {
+/// 删除会话（同时清理消息、事件流与快照）。
+fn delete_session(storage: &StorageBundle, id: &str) -> Result<()> {
     storage
         .delete_session_sync(&id.to_string())
         .with_context(|| format!("删除会话 {id} 失败"))?;

@@ -134,8 +134,6 @@ impl PermissionPrompter for ServerPrompter {
             match timeout(timeout_dur, rx).await {
                 Ok(Ok(decision)) => decision,
                 Ok(Err(_)) => {
-                    // sender drop（理论不可达：sender 在 mutex guard 中，只有
-                    // resolve_permission 或超时移除时 drop）
                     tracing::warn!(
                         permission_id = %perm_id,
                         "permission sender dropped unexpectedly"

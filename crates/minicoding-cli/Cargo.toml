@@ -97,7 +97,8 @@ lsp = ["serve", "minicoding-server/lsp"]
 # server 已 default-features=false，此处显式传播 server/otel——
 # 否则 CLI 的 serve 子命令不会初始化 server 侧 OTLP。
 otel = ["dep:tracing-opentelemetry", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "minicoding-server/otel"]
-full = ["memory", "hooks", "file-undo", "sandbox", "mcp", "serve", "web", "lsp", "otel", "extensions"]
+sqlite = ["minicoding-storage/sqlite", "minicoding-sdk/sqlite", "minicoding-server?/sqlite"]
+full = ["memory", "hooks", "file-undo", "sandbox", "mcp", "serve", "web", "lsp", "otel", "extensions", "sqlite"]
 
 [dev-dependencies]
 minicoding-core = { workspace = true, features = ["test-util"] }

@@ -1,19 +1,4 @@
-# CI 门禁（AGENTS.md §6.3）
-#
-# 10 道门禁：fmt / clippy -D warnings / test / coverage(≥80%) / cargo audit / cargo deny / typos / cross-platform / web / desktop
-# 平台策略（features ）：
-#   - Linux：完整门禁（fmt/clippy/test/coverage/audit/deny/typos）+ Landlock 沙箱拒绝语义测试；
-#   - macOS：编译 + 单测 matrix（Seatbelt 沙箱驱动，sandbox_init FFI）；
-#   - Windows：编译 + 单测 matrix（Job Object 沙箱驱动，windows-sys FFI）。
-# 三平台均有原生沙箱驱动（landlock/seatbelt/windows-sys），不再降级 NoopDriver。
-#
-# desktop feature 策略：
-#   - `minicoding-desktop` 的 `desktop` feature 依赖 Tauri（需 webkit2gtk/glib 系统库），
-#     不在常规 `--all-features` 中编译，单独在 `desktop` job 中安装依赖后编译。
-#
-# Rust 工具链：nightly（项目用 `let chains` 等 2024 edition 特性，MSRV 1.99，
-#             见 `rust-toolchain.toml`）。ICE 修复后改为滚动 nightly。
-
+# CI gates: fmt / clippy -D warnings / test / coverage / audit / deny / typos / arch-invariants / cross-platform / web / desktop
 name: CI
 
 on:
@@ -287,12 +272,10 @@ jobs:
   desktop:
     name: cargo build desktop feature
     runs-on: ubuntu-latest
-    timeout-minutes: 45 # ：防 job 挂起烧满 runner 上限
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
-      # nightly 滚动：曾钉住 nightly-2026-08-18 因 tokio opaque type ICE，
-      # 2026-08-27（e457a7b0d）已修复。
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master snapshot（@master 浮动引用改为 SHA 钉版）
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
           toolchain: nightly
           components: clippy
@@ -317,3 +300,19 @@ jobs:
         run: cargo build -p minicoding-desktop --features desktop
       - name: cargo clippy desktop
         run: cargo clippy -p minicoding-desktop --features desktop -- -D warnings
+
+  arch-invariants:
+    name: architecture & security invariants
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pytest
+        run: python3 -m pip install --no-cache-dir pytest
+      - name: Collect metrics & verify architecture invariants
+        run: |
+          python3 eval/arch_metrics.py --output eval/arch_metrics_report.json
+          python3 -m pytest -v eval/test_arch_invariants.py

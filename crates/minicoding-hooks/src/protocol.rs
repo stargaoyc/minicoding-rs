@@ -18,7 +18,7 @@ pub const EXIT_DENY: i32 = 2;
 /// 把 `HookInput` 序列化为单行 JSON（写入子进程 stdin）。
 ///
 /// # Errors
-/// 序列化失败时返回 `HookError::InvalidOutput`（理论不可达，`HookInput` 派生 `Serialize`）。
+/// 序列化失败时返回 `HookError::InvalidOutput`。
 pub fn encode_input(input: &HookInput) -> Result<String, HookError> {
     serde_json::to_string(input).map_err(|e| HookError::InvalidOutput {
         name: String::new(),

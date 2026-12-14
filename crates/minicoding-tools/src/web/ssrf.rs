@@ -106,12 +106,9 @@ pub(crate) async fn resolve_and_validate_host(
 
 /// 判断 IP 是否在 SSRF 黑名单内。
 ///
-/// §9-P1 增强：
-/// - **IPv4-mapped IPv6**（`::ffff:169.254.169.254` 等）先解包为 IPv4 再走
-///   v4 检查——内核 dual-stack socket 会将其映射为目标 IPv4，此前全部放行，
-///   云元数据/内网直达；
-/// - NAT64（`64:ff9b::/96`）与 6to4（`2002::/16`）末 32 位嵌 IPv4，同法解包；
-/// - 补 CGNAT（`100.64/10`）与运营商基准测试（`198.18/15`）段。
+/// 解包嵌 IPv4 的 IPv6 变体（IPv4-mapped `::ffff:0:0/96`、NAT64 `64:ff9b::/96`、
+/// 6to4 `2002::/16`）后走统一 IPv4 检查，同时屏蔽 CGNAT（`100.64/10`）、
+/// 基准测试段（`198.18/15`）、回环、私网与链路本地地址。
 fn is_blocked_ip(ip: &IpAddr) -> bool {
     // 嵌 IPv4 的 IPv6 形态：解包后按 v4 检查
     if let IpAddr::V6(v6) = ip

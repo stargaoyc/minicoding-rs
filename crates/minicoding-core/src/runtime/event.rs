@@ -23,11 +23,7 @@ pub enum Event {
     TurnStreamingStarted,
     /// 一轮结束。
     TurnEnd { stop_reason: StopReason },
-    /// 工具调用开始。
-    ///
-    /// 携带 `input`（工具输入参数 JSON）供前端渲染工具卡片（如 `shell.run` 显示
-    /// 实际命令、`fs.write` 显示目标路径）——此前仅工具名，可读性差
-    /// （前端可观测性批次）。
+    /// 工具调用开始（携带参数 JSON 供前端展示调用卡片）。
     ToolCallStarted {
         call_id: ToolCallId,
         tool: String,
@@ -74,27 +70,23 @@ pub enum Event {
         tool_call_ids: Vec<String>,
     },
     /// step 结束：该次迭代的工具结果已全部回灌（含中断时合成的结果）。
-    ///
-    /// 与 `PersistedEvent::StepEnded` 一一映射。cancel/timeout 中断时可能只出现
-    /// `StepStarted` 而无 `StepEnded`——正是中断点定位依据。
     StepEnded { iter: u32 },
 }
 
-/// 事件总线默认容量（`EventBus::new` 用，依据见类型级文档）。
+impl Event {
+    /// 判断是否为高频瞬态流式增量（仅实时渲染，不参与持久化事件流）。
+    #[must_use]
+    pub const fn is_ephemeral(&self) -> bool {
+        matches!(self, Self::Token(_) | Self::ReasoningDelta(_))
+    }
+}
+
+/// 事件总线默认容量（`EventBus::new` 用）。
 pub const DEFAULT_CAPACITY: usize = 1024;
 
-/// 事件总线（broadcast channel）。
+/// 事件总线（基于 `tokio::sync::broadcast`，仅通知无回复）。
 ///
-/// 默认容量 1024（C1）：`Token` 与 `MessageAppended` 等事件
-/// 混流于同一通道，容量过小时慢消费者频繁 `Lagged`，控制事件（`Permission*`/
-/// `TurnEnd`/`StepStarted` 等）与 token 一同被挤掉——tokio broadcast **无优先级
-/// 丢弃能力**，不存在"控制事件不可丢"的通道级保证。1024 在典型 turn 的 token
-/// 增量峰值下给直连订阅者留出调度余量；更大收益递减且浪费内存。慢消费者
-/// `Lagged(n)` 后的恢复兜底是 durable 重放（server SSE cursor /
-/// `EventStore::load_after`），订阅者应保持轻量并对 `Lagged` 容忍续跑。
-///
-/// 不做双通道拆分：会破坏 `Token` 与 `MessageAppended` 的跨通道顺序不变量，
-/// SSE/TUI 流式渲染依赖该顺序。
+/// 慢消费者 `Lagged(n)` 后通过服务端 SSE cursor 与 `EventStore` 恢复持久化状态。
 #[derive(Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<Event>,

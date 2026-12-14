@@ -128,10 +128,7 @@ impl Tokenizer for TiktokenTokenizer {
         for m in msgs {
             total += TOKENS_PER_MESSAGE + TOKENS_PER_NAME;
             total += self.count_text(role_str(&m.role));
-            // full_text 含 Text + ToolResult 内容 + tool_calls name/args——与
-            // wire 序列化实际发送给 API 的内容对齐（§8-P0：
-            // 此前 text() 不计工具结果，工具输出占大头的会话被严重低估，
-            // 压缩永不触发直至 context length 400）。
+            // Count full serialized text (Text + ToolResult + tool_calls name/args).
             total += self.count_text(&m.full_text());
         }
         total += TOKENS_REPLY_PRIMING;
@@ -158,8 +155,6 @@ mod tests {
 
     #[test]
     fn count_messages_includes_tool_result_content() {
-        // §8-P0 回归：工具结果内容必须计入——此前只用 text()，
-        // 100KB 工具输出被记为 ~7 token，预算系统性低估、压缩永不触发。
         let big = "x".repeat(10_000);
         let mut m = Message::assistant_text("read file");
         m.tool_calls = vec![minicoding_core::model::ToolCall {

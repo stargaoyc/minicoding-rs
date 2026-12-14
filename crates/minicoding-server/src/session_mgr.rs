@@ -13,7 +13,7 @@
 //! 不再自行 `push_event`。SSE 流用 `seq` 做 cursor 恢复（见 `sse.rs`）。
 
 use crate::prompter::{PendingPermissions, ServerPrompter};
-use crate::runtime_builder::{ServerRuntimeParams, build_runtime};
+use crate::runtime_builder::{ServerRuntimeParams, build_runtime_with_storage};
 use minicoding_core::metrics;
 use minicoding_core::model::{
     Message, Session, SessionId, SessionMeta, Task, TurnOutcome, UserInput,
@@ -23,7 +23,7 @@ use minicoding_core::runtime::{Event, Runtime};
 use minicoding_core::storage::Storage;
 use minicoding_protocol::cursor::EventCursor;
 use minicoding_protocol::event::EventKind;
-use minicoding_storage::{JsonlEventStore, JsonlSnapshotStore, JsonlStorage, replay_session_state};
+use minicoding_storage::{StorageBundle, replay_session_state};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -119,22 +119,27 @@ impl ServerSession {
 
     /// 分配 seq 并把事件推入 cursor ring buffer，返回分配的 seq。
     ///
-    /// `EventKind` 序列化为 JSON 后存入 `EventCursor`，SSE 流用 `replay_after_with_seq`
-    /// 重放，把 seq 填入 SSE `id:` 字段。同时把 `(seq, EventKind)` 广播到
-    /// `sequenced_tx`，供 SSE/ACP/LSP 订阅端实时消费。
-    ///
-    /// **seq 单一写者**：本方法只被会话级常驻 sequencer
-    /// task（见 [`SessionManager::insert_session`]）调用；订阅端从
-    /// `subscribe_sequenced`/`replay_after` 读取已带 seq 的事件，不得自行分配。
+    /// 持久化事件同时登记 `(cursor_seq, durable_seq)` 检查点，使高频瞬态 `Token`
+    /// 淘汰内存环后仍可精确定位 `EventStore` 恢复起点并保持游标空间一致。
     pub async fn push_event(&self, event: &Event) -> u64 {
         let kind = EventKind::from(event);
         let json = serde_json::to_value(&kind).unwrap_or(serde_json::Value::Null);
+        let is_persisted = !event.is_ephemeral()
+            && minicoding_core::storage::try_persist(event).is_some();
+        let runtime_durable = if is_persisted {
+            self.runtime.durable_seq().await
+        } else {
+            0
+        };
         let seq = {
             let mut cursor = self.cursor.lock().await;
-            cursor.push(json)
+            let durable_opt = if is_persisted && runtime_durable > cursor.durable_seq() {
+                Some(cursor.durable_seq().saturating_add(1).min(runtime_durable))
+            } else {
+                None
+            };
+            cursor.push_with_durable(json, durable_opt)
         };
-        let durable = self.runtime.durable_seq().await;
-        self.cursor.lock().await.set_durable(durable);
         let _ = self.sequenced_tx.send((seq, kind));
         seq
     }
@@ -158,56 +163,43 @@ impl ServerSession {
         self.sequenced_tx.subscribe()
     }
 
-    /// 从 `after_seq` 之后重放事件（SSE 恢复用），返回 `(seq, Value)` 列表。
-    ///
-    /// 重放策略（见 `design.md` §25.5）：
-    /// 1. **内存 ring buffer 命中**：`after_seq` 仍在 `EventCursor` buffer 中，
-    ///    直接重放 buffer 中 `seq > after_seq` 的事件；
-    /// 2. **durable recovery**：`after_seq` 已 evict 但 ≤ `Runtime::durable_seq`，
-    ///    调 `EventStore::load_after(after_seq)` 从持久化事件流重放。仅持久化事件
-    ///    子集可恢复（瞬态事件如 `Token` 不可恢复，客户端应容忍缺失）；
-    /// 3. **不可恢复**：`after_seq` > `durable_seq`（或 `EventStore` 为 `NoopEventStore`），
-    ///    返回 `None`——SSE handler 应发 `RehydrateRequired`。
-    ///
-    /// `EventStore::load_after` 返回 `EventRecord`（含 `PersistedEvent`），需转为
-    /// `EventKind` JSON 以与内存路径一致（SSE `data:` payload 格式统一）。
+    /// 从 `after_seq` 之后重放事件（SSE 恢复用），返回 `(cursor_seq, Value)` 列表。
     pub async fn replay_after(&self, after_seq: u64) -> Option<Vec<(u64, serde_json::Value)>> {
-        // 1. 内存 ring buffer 命中（三态分类，durable 路径可达）
-        {
+        let durable_after = {
             let cursor = self.cursor.lock().await;
             match cursor.classify_replay(after_seq) {
                 minicoding_protocol::cursor::ReplayOutcome::Buffer(replay) => {
                     return Some(replay.into_iter().map(|(s, v)| (s, v.clone())).collect());
                 }
-                // evict 但 ≤ durable_seq：落入下方 EventStore 重放
-                minicoding_protocol::cursor::ReplayOutcome::NeedsDurable => {}
+                minicoding_protocol::cursor::ReplayOutcome::NeedsDurable => {
+                    cursor.translate_cursor_to_durable(after_seq)?
+                }
                 minicoding_protocol::cursor::ReplayOutcome::Unrecoverable => return None,
             }
-        }
+        };
 
-        // 2. durable recovery：检查 after_seq 是否 ≤ durable_seq
         let durable_seq = self.runtime.durable_seq().await;
-        if after_seq > durable_seq {
-            return None; // 不可恢复
-        }
-
-        // 从 EventStore 重放持久化事件
-        let event_store = self.runtime.event_store();
-        let records = event_store
-            .load_after(&self.runtime.session().id, after_seq)
-            .await
-            .ok()?;
-        if records.is_empty() {
-            // `NoopEventStore` 或事件文件不存在——回退到 RehydrateRequired
+        if durable_after > durable_seq {
             return None;
         }
 
-        // 转为 (seq, EventKind JSON) 格式（与内存路径一致）
+        let event_store = self.runtime.event_store();
+        let records = event_store
+            .load_after(&self.runtime.session().id, durable_after)
+            .await
+            .ok()?;
+        if records.is_empty() {
+            return None;
+        }
+
+        // Map persisted durable_seq back into the live cursor sequence space so SSE `id:` stays monotonic.
+        let cursor = self.cursor.lock().await;
         let mut result = Vec::with_capacity(records.len());
         for record in records {
+            let mapped_seq = cursor.cursor_seq_for_durable(record.seq);
             let kind = minicoding_protocol::event::EventKind::from_persisted(&record.event);
             let json = serde_json::to_value(&kind).unwrap_or(serde_json::Value::Null);
-            result.push((record.seq, json));
+            result.push((mapped_seq, json));
         }
         Some(result)
     }
@@ -230,15 +222,9 @@ pub struct SessionManager {
     disk: Option<DiskSessionStore>,
 }
 
-/// 磁盘会话存储访问（列表合并 + 懒恢复用）。
-///
-/// 与 `runtime_builder::build_runtime` 内部构造的 `JsonlStorage`/`JsonlEventStore`/
-/// `JsonlSnapshotStore` 共用同一 `sessions_dir`，因此此处只读访问即看到
-/// 所有会话（含重启前的历史会话）的持久化状态。
+/// 磁盘会话存储访问（列表合并 + 懒恢复用，复用统一 `StorageBundle` 支持 JSONL/SQLite）。
 struct DiskSessionStore {
-    storage: JsonlStorage,
-    event_store: JsonlEventStore,
-    snapshot_store: JsonlSnapshotStore,
+    bundle: StorageBundle,
 }
 
 /// 从快照恢复的会话安全上下文（v3 snapshot schema）。
@@ -275,13 +261,13 @@ impl SessionManager {
     /// 避免 `sessions_dir` 失败（如 HOME 未设置）导致 server 无法启动。
     #[must_use]
     pub fn new(default_params: ServerRuntimeParams, permission_timeout: Duration) -> Self {
-        let disk = minicoding_core::paths::sessions_dir()
-            .ok()
-            .map(|dir| DiskSessionStore {
-                storage: JsonlStorage::new(dir.clone()),
-                event_store: JsonlEventStore::new(dir.clone()),
-                snapshot_store: JsonlSnapshotStore::new(dir),
+        let backend = minicoding_core::config::load_config()
+            .map_or(minicoding_core::config::StorageBackend::Jsonl, |c| {
+                c.storage.backend
             });
+        let disk = StorageBundle::open_default(backend)
+            .ok()
+            .map(|bundle| DiskSessionStore { bundle });
         Self {
             sessions: std::sync::Mutex::new(HashMap::new()),
             last_activity: std::sync::Mutex::new(HashMap::new()),
@@ -368,9 +354,6 @@ impl SessionManager {
     ///
     /// # Errors
     /// Runtime 构造失败时返回 `SessionManagerError::BuildFailed`。
-    ///
-    /// # Panics
-    /// 内部 `sessions` Mutex poisoned 时 panic（理论不可达，除非另一线程 panic）。
     pub fn create_session(
         &self,
         params_override: Option<ServerRuntimeParams>,
@@ -424,7 +407,8 @@ impl SessionManager {
         pending: PendingPermissions,
         preloaded: Option<Session>,
     ) -> Result<Arc<ServerSession>, SessionManagerError> {
-        let runtime = build_runtime(params, prompter, preloaded)
+        let shared = self.disk.as_ref().map(|d| d.bundle.clone());
+        let runtime = build_runtime_with_storage(params, prompter, preloaded, shared)
             .map_err(|e| SessionManagerError::BuildFailed(e.to_string()))?;
         Ok(self.insert_session(Arc::new(runtime), pending))
     }
@@ -458,10 +442,7 @@ impl SessionManager {
         }
         let session = Arc::new(ServerSession::new(runtime, pending));
 
-        // 最终插入用 entry 语义**原子判定**——此前
-        // 开头查重与末尾无条件 insert 之间存在 TOCTOU：并发 get_or_load 同一
-        // 未加载会话会产生双 Runtime/双 sequencer，败者的订阅 task 环永不退出、
-        // 双写同一会话 jsonl。冲突时丢弃本实例（task 尚未 spawn，无泄漏）。
+        // Double-check under mutex to keep concurrent get_or_load races atomic without spawning duplicate tasks.
         {
             let mut guard = self
                 .sessions
@@ -576,7 +557,7 @@ impl SessionManager {
         let disk_metas = self
             .disk
             .as_ref()
-            .and_then(|d| d.storage.list_sessions_sync().ok())
+            .and_then(|d| d.bundle.list_sessions_sync().ok())
             .unwrap_or_default();
 
         let mut metas = Vec::new();
@@ -681,7 +662,8 @@ impl SessionManager {
         let prompter: Arc<dyn minicoding_core::policy::PermissionPrompter> = Arc::new(
             ServerPrompter::new(pending.clone(), self.permission_timeout),
         );
-        let runtime = build_runtime(&params, prompter, Some(session))
+        let shared = self.disk.as_ref().map(|d| d.bundle.clone());
+        let runtime = build_runtime_with_storage(&params, prompter, Some(session), shared)
             .map_err(|e| SessionManagerError::BuildFailed(e.to_string()))?;
         let runtime = Arc::new(runtime);
         // 3. 回填上下文 + 初始化事件流（幂等：新/旧会话路径见 `init_event_stream`）
@@ -748,12 +730,14 @@ impl SessionManager {
         disk: &DiskSessionStore,
         session_id: &str,
     ) -> Result<(Session, Option<RestoredSecurityContext>), SessionManagerError> {
-        // 1. Event Sourcing 路径：snapshot + 事件流重放
+        // 1. Event Sourcing 路径：经 async SnapshotStore/EventStore 加载，避免阻塞 Tokio worker
+        let sid = session_id.to_string();
         let snapshot = disk
-            .snapshot_store
-            .load_sync(&session_id.to_string())
+            .bundle
+            .snapshot_store()
+            .load(&sid)
+            .await
             .map_err(|e| SessionManagerError::BuildFailed(format!("snapshot 加载失败: {e}")))?;
-        // replay 消费 snapshot 前先捕获安全上下文（旧快照字段缺省 → None）
         let security = snapshot.as_ref().map(|s| RestoredSecurityContext {
             permission_mode: s.state.permission_mode.as_deref().and_then(|raw| {
                 let parsed = parse_permission_mode(raw);
@@ -769,8 +753,10 @@ impl SessionManager {
             sandbox_preset: s.state.sandbox_preset.clone(),
         });
         let events = disk
-            .event_store
-            .load_events_sync(&session_id.to_string())
+            .bundle
+            .event_store()
+            .load(&sid)
+            .await
             .map_err(|e| SessionManagerError::BuildFailed(format!("事件流加载失败: {e}")))?;
         if !events.is_empty() || snapshot.is_some() {
             match replay_session_state(snapshot.as_ref(), events) {
@@ -786,7 +772,8 @@ impl SessionManager {
         }
         // 2. 回退：消息日志路径（旧会话无事件流）
         let messages = disk
-            .storage
+            .bundle
+            .storage()
             .load(&session_id.to_string())
             .await
             .map_err(|e| SessionManagerError::BuildFailed(e.to_string()))?;
@@ -809,14 +796,7 @@ impl SessionManager {
         ))
     }
 
-    /// 删除会话（同步——仅从 `HashMap` 移除）。
-    ///
-    ///  删除前置位 `closed` 标志——已排队/已持 `turn_lock` 的 task 在
-    /// 真正执行前检查（`send_message_boxed`），删除后不再跑 turn（此前
-    /// `cancel` 只置 Runtime 取消 token，排队的 task 仍执行并写存储）。
-    ///
-    /// # Panics
-    /// 内部 `sessions` Mutex poisoned 时 panic。
+    /// 删除会话：置位 `closed`、触发取消信号（回收后台任务），并从活跃表移除。
     pub fn delete(&self, session_id: &str) -> bool {
         let mut guard = self
             .sessions
@@ -908,10 +888,8 @@ impl SessionManager {
     /// 返回的 future 无外部借用（`'static`），避免 `async fn(&self, ..)` 与 axum
     /// `Handler` trait HRTB 的冲突。
     ///
-    /// 内部获取 `turn_lock`（串行化），调用 `Runtime::run_turn_owned`。
-    /// 事件 seq 分配由会话级常驻 sequencer task 负责（见 `insert_session`），
-    /// 此处不再临时订阅 EventBus——F-seq：turn 内再开一个
-    /// 消费 task 会与订阅端各自 `push_event`，同一事件在 ring buffer 中出现多份。
+    /// 内部获取 `turn_lock`（串行化），调用 `Runtime::run_turn`。
+    /// 事件 seq 分配由会话级常驻 sequencer task 统一负责（见 `insert_session`）。
     ///
     /// # Errors
     /// - 会话不存在：`NotFound`；
@@ -995,6 +973,7 @@ mod tests {
     use super::*;
     use camino::Utf8PathBuf;
     use minicoding_core::sandbox::SandboxPolicy;
+    use minicoding_storage::{JsonlSnapshotStore, JsonlStorage};
 
     fn test_params() -> ServerRuntimeParams {
         ServerRuntimeParams {

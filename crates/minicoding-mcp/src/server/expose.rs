@@ -3,34 +3,10 @@
 //! 实现 `rmcp::handler::server::ServerHandler` trait，把 minicoding 内置工具
 //! 通过 MCP 协议暴露给外部 client（如 Claude Desktop）。
 //!
-//! ## 数据流
-//!
-//! ```text
-//! MCP client (Claude Desktop etc.)
-//!    │  JSON-RPC over stdio
-//!    ▼
-//! rmcp serve_server(ToolExposer, (stdin, stdout))
-//!    │
-//!    ├─ tools/list → ToolExposer::list_tools
-//!    │     └─ ToolRegistry::schemas() → 转换为 rmcp Tool
-//!    │
-//!    └─ tools/call  → ToolExposer::call_tool
-//!          └─ ToolRegistry::get(name) → Tool::execute(input, ctx)
-//!                └─ ToolResult → 转换为 rmcp CallToolResult（text/image/mixed）
-//! ```
-//!
-//! ## 安全约束
-//!
-//! - **C-08 工具 schema 正确暴露**：`input_schema` 直接来自 `ToolSchema`，
-//!   与本地 LLM 调用使用的 schema 一致；
-//! - **C-25 只读性 hint 正确声明**：当前 `ToolSchema` 不携带 `side_effect`，
-//!   `ToolAnnotations` 暂留 `None`（MCP client 按保守默认处理）。后续若在
-//!   `ToolSchema` 增加 `side_effect` 字段，可在此处填充 `readOnlyHint`/
-//!   `destructiveHint`。
-//!
-//! 注意：MCP server 模式下不再走 minicoding 的 `PermissionPolicy`（权限决策是
-//! minicoding 进程内的 LLM 调用才有的）——MCP client（如 Claude Desktop）自行
-//! 决定调用方权限。本 server 仅做工具执行，不做权限审批。
+//! 安全约束：
+//! - 工具 schema 与本地 Runtime 一致，按本地 `side_effect` 填充 `readOnlyHint`/`destructiveHint`；
+//! - 外部 client 负责 Ask 级交互确认，但注入 `PermissionPolicy` 后服务端仍强制执行
+//!   L0 `Verdict::Deny`（黑名单、VCS 保护与 C-03 路径越界不可绕过）并记录审计日志。
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -52,23 +28,16 @@ use rmcp::{ErrorData as McpError, ServerHandler, serve_server};
 /// `ToolRegistry` 与 `ToolContext` 均来自 `minicoding-core`，故 `minicoding-mcp`
 /// 不依赖 `minicoding-tools`（依赖方向：core ◄ mcp ◄ cli/tools）。
 pub struct ToolExposer {
-    /// 已注册工具集（由调用方填充，CLI 用 `register_readonly_tools` 等）。
     registry: Arc<ToolRegistry>,
-    /// 工具执行上下文模板（每轮 `call_tool` clone 一份）。
     ctx_template: ToolContext,
-    /// server 实现信息（name/version，握手时返回给 client）。
     server_impl: Implementation,
-    /// 可选审计 sink（补）：注入后每次 `call_tool` 落审计
-    /// （best-effort 不阻塞工具结果）。未注入时无审计（仅进程内/测试）。
     audit: Option<Arc<dyn minicoding_core::storage::AuditSink>>,
+    /// Optional server-side policy enforcing non-bypassable L0 `Verdict::Deny` rules (C-02/C-03).
+    policy: Option<Arc<dyn minicoding_core::policy::PermissionPolicy>>,
 }
 
 impl ToolExposer {
     /// 创建暴露器。
-    ///
-    /// - `registry`：已填充工具的注册表（`Arc` 共享，避免拷贝）；
-    /// - `ctx_template`：工具执行上下文模板（`workdir`/`session_id`/`timeout` 等）；
-    /// - `server_impl`：MCP `Implementation` 元信息（name/version）。
     #[must_use]
     pub fn new(
         registry: Arc<ToolRegistry>,
@@ -80,14 +49,24 @@ impl ToolExposer {
             ctx_template,
             server_impl,
             audit: None,
+            policy: None,
         }
     }
 
-    /// 注入审计 sink：每次工具调用落 `audit.log`
-    /// （AGENTS.md §5.5——MCP server 暴露的破坏性工具此前零审计）。
+    /// 注入审计 sink：每次工具调用落 `audit.log`。
     #[must_use]
     pub fn with_audit(mut self, audit: Arc<dyn minicoding_core::storage::AuditSink>) -> Self {
         self.audit = Some(audit);
+        self
+    }
+
+    /// 注入策略引擎：强制执行 L0 `Verdict::Deny`（黑名单、VCS 与工作区边界不可绕过）。
+    #[must_use]
+    pub fn with_policy(
+        mut self,
+        policy: Arc<dyn minicoding_core::policy::PermissionPolicy>,
+    ) -> Self {
+        self.policy = Some(policy);
         self
     }
 }
@@ -116,8 +95,6 @@ impl ServerHandler for ToolExposer {
     ) -> impl std::future::Future<Output = Result<ListToolsResult, McpError>>
     + rmcp::service::MaybeSendFuture
     + '_ {
-        // annotations：按本地 side_effect 填 readOnlyHint
-        // ——此前恒 None，外部 client 无法做只读优化/提示。
         let tools: Vec<rmcp::model::Tool> =
             self.registry
                 .schemas()
@@ -157,18 +134,55 @@ impl ServerHandler for ToolExposer {
         let tool = self.registry.get(&name);
         let ctx = self.ctx_template.clone();
         let audit = self.audit.clone();
+        let policy = self.policy.clone();
         let session_id = ctx.session_id.clone();
         async move {
             let Some(tool) = tool else {
-                // 工具不存在 → 协议错误（method not found），让 client 看到清晰错误
                 return Err(McpError::method_not_found::<
                     rmcp::model::CallToolRequestMethod,
                 >());
             };
-            //   工具调用落审计（AGENTS.md §5.5）。权限仍由调用方
-            // client 决定（本 server 不做审批——设计使然），但**审计不可缺**——
-            // 此前 MCP 暴露的破坏性工具（shell.run/fs.write 等）零追踪。
-            // best-effort：审计失败不阻塞工具结果（与同语义）。
+            // Enforce L0 policy Deny boundaries even for external MCP clients (C-02/C-03).
+            if let Some(policy) = policy {
+                let perm_ctx = minicoding_core::policy::PermissionContext {
+                    session: session_id.clone(),
+                    workdir: ctx.workdir.clone(),
+                    side_effect: tool.side_effect(),
+                    turn: 0,
+                    history: Vec::new(),
+                    permission_mode: minicoding_core::policy::PermissionMode::Default,
+                    allowed_prompts: Vec::new(),
+                };
+                match policy.check(tool.name(), &input, &perm_ctx).await {
+                    Ok(minicoding_core::policy::Verdict::Deny(reason)) => {
+                        if let Some(audit) = audit {
+                            let rec = minicoding_core::storage::AuditRecord {
+                                ts: time::OffsetDateTime::now_utc(),
+                                session: session_id,
+                                kind: minicoding_core::storage::AuditKind::PermissionResolved,
+                                tool: Some(tool.name().to_string()),
+                                decision: Some("deny".to_string()),
+                                detail: format!("mcp_server_exposed policy denied: {reason}"),
+                            };
+                            if let Err(e) = audit.record(rec).await {
+                                tracing::warn!(error = %e, "mcp exposed deny audit failed");
+                            }
+                        }
+                        return Ok(CallToolResult::error(vec![rmcp::model::ContentBlock::text(
+                            format!("permission denied: {reason}"),
+                        )]));
+                    }
+                    Err(e) => {
+                        return Ok(CallToolResult::error(vec![rmcp::model::ContentBlock::text(
+                            format!("permission check error: {e}"),
+                        )]));
+                    }
+                    Ok(
+                        minicoding_core::policy::Verdict::Allow
+                        | minicoding_core::policy::Verdict::Ask(_),
+                    ) => {}
+                }
+            }
             let result = tool.execute(input, &ctx).await;
             if let Some(audit) = audit {
                 let is_error = match &result {
@@ -219,19 +233,42 @@ pub async fn serve_as_mcp_server(
     server_version: &str,
     audit: Option<Arc<dyn minicoding_core::storage::AuditSink>>,
 ) -> Result<(), Box<rmcp::RmcpError>> {
+    serve_as_mcp_server_with_policy(
+        registry,
+        ctx_template,
+        server_name,
+        server_version,
+        audit,
+        None,
+    )
+    .await
+}
+
+/// 启动带服务端策略门控的 MCP stdio server（强制 L0 `Verdict::Deny` 不可绕过）。
+///
+/// # Errors
+/// 握手或 stdio 传输错误时返回装箱后的 `rmcp::RmcpError`。
+pub async fn serve_as_mcp_server_with_policy(
+    registry: Arc<ToolRegistry>,
+    ctx_template: ToolContext,
+    server_name: &str,
+    server_version: &str,
+    audit: Option<Arc<dyn minicoding_core::storage::AuditSink>>,
+    policy: Option<Arc<dyn minicoding_core::policy::PermissionPolicy>>,
+) -> Result<(), Box<rmcp::RmcpError>> {
     let server_impl = Implementation::new(server_name, server_version);
     let mut exposer = ToolExposer::new(registry, ctx_template, server_impl);
     if let Some(audit) = audit {
         exposer = exposer.with_audit(audit);
     }
+    if let Some(policy) = policy {
+        exposer = exposer.with_policy(policy);
+    }
     let (stdin, stdout) = rmcp::transport::stdio();
-    // 先 `RmcpError::from` 把 `ServerInitializeError`/`JoinError` 统一成 `RmcpError`，
-    // 再 `Box::new` 装箱避免 `result_large_err`。
     let service = serve_server(exposer, (stdin, stdout))
         .await
         .map_err(rmcp::RmcpError::from)
         .map_err(Box::new)?;
-    // 阻塞至 client 断开连接或 server 被取消
     let _ = service
         .waiting()
         .await
@@ -242,15 +279,7 @@ pub async fn serve_as_mcp_server(
 
 // ─── 转换辅助 ─────────────────────────────────────────────────────────────
 
-/// minicoding `ToolSchema` → rmcp `Tool`。
-///
-/// `input_schema`（`serde_json::Value::Object`）转为 `Arc<JsonObject>`；
-/// 非 object（如 Null）退化为空对象，避免 rmcp schema 校验失败。
-///
-/// 本函数只做 schema 转换，**不填**
-/// `annotations`——readOnlyHint/destructiveHint 由调用方 `list_tools` 按本地
-/// registry 的 `side_effect` 填充（已落地），此前的过时注释与该实现
-/// 矛盾，已按现状修正。
+/// minicoding `ToolSchema` → rmcp `Tool`（`annotations` 由 `list_tools` 按 `side_effect` 填充）。
 fn convert_schema_to_mcp_tool(schema: ToolSchema) -> rmcp::model::Tool {
     let input_schema = match schema.input_schema {
         serde_json::Value::Object(map) => Arc::new(map),

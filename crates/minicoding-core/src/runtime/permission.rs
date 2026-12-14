@@ -39,11 +39,7 @@ fn merge_verdicts_stricter(a: &Verdict, b: Verdict) -> Verdict {
 }
 
 impl Runtime {
-    /// 发送被拒绝调用的生命周期事件对（Started + Finished，§4-P2）。
-    ///
-    /// 拒绝/权限错误路径不经过 `execute_allowed_call`（其内含正常的事件发射），
-    /// 由本辅助补齐同一语义：SSE 消费者可见"卡片出现 → 以错误结果终结"，
-    /// 与只读桶、Allow 路径的生命周期事件保持一致。
+    /// 发送被拒绝调用的生命周期事件对（Started + Finished），保证事件流消费者视图一致。
     fn emit_denied_lifecycle(
         &self,
         call_id: &ToolCallId,
@@ -117,7 +113,7 @@ impl Runtime {
     ///
     /// `Deny`（策略/Hook/用户）返回 `Ok` 带 `is_error=true` 的结果；仅 `dispatch`
     /// 失败返回 `Err`（与原 `?` 传播语义一致）。
-    #[allow(clippy::too_many_lines)] // 权限决策 + Hook + 执行 + 审计 + 详细日志，拆分反而降低因果链可读性
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn execute_side_effect_call(
         &self,
         call: &ToolCall,
@@ -491,7 +487,7 @@ impl Runtime {
     /// 返回 `(Decision, Option<prompt_id>, Option<audit_note>)`：`prompt_id` 为
     /// `Some` 表示经用户交互；`audit_note` 为 `Some` 时覆盖审计 detail（Always
     /// 决策折叠后仍能区分"持久化@目录"/"会话级"来源）。
-    #[allow(clippy::too_many_lines)] // Ask 分支含会话缓存/持久化查表/Hook/交互四段决策路径，拆分反而切断因果链
+    #[allow(clippy::too_many_lines)]
     async fn resolve_decision(
         &self,
         verdict: &Verdict,
@@ -504,13 +500,7 @@ impl Runtime {
             Verdict::Allow => Ok((Decision::Allow, None, None)),
             Verdict::Deny(msg) => Ok((Decision::Deny(msg.clone()), None, None)),
             Verdict::Ask(prompt) => {
-                // 此处曾有**未门控**的 session_allows
-                // 早退——同工具先获 Always 后，restricted ask（C-23/C-27 的
-                // AGENTS.md/auto.md 写入，options 不含 AllowAlways）会被静默
-                // 放行，击穿"不可 Always"通道。已删除：缓存命中统一走下方
-                //  门控版本（先过 Hook 再按 options 判定），语义等价且
-                // 审计溯源不失真。
-                // PermissionRequest Hook（Verdict::Ask 时、prompter 前）
+                // PermissionRequest Hook runs before persisted/session caches and interactive prompt.
                 let hook_input = self
                     .build_hook_input(
                         HookEvent::PermissionRequest,
@@ -527,16 +517,11 @@ impl Runtime {
                     return Err(RuntimeError::Hook(fatal.to_string()));
                 }
                 match result.decision {
-                    HookDecision::Allow if !is_hard_deny => {
-                        // Hook 自动批准归因——此前记为
-                        // "policy allowed"，事后取证无法区分"策略放行"
-                        // 与"Hook 自动批准"。
-                        Ok((
-                            Decision::Allow,
-                            None,
-                            Some(format!("hook auto-approved {tool}", tool = call.name)),
-                        ))
-                    }
+                    HookDecision::Allow if !is_hard_deny => Ok((
+                        Decision::Allow,
+                        None,
+                        Some(format!("hook auto-approved {tool}", tool = call.name)),
+                    )),
                     HookDecision::Deny => {
                         let reason = result
                             .reason
@@ -548,28 +533,16 @@ impl Runtime {
                         ))
                     }
                     _ => {
-                        // fs.* 类工具取 input.path 相对路径（持久化查表与目录
-                        // 粒度 Always 持久化共用）。：
-                        // 先做词法规范化——原始输入可能含 `..`/`.` 段，未规范化
-                        // 的前缀匹配会把 `src/gen/../secret.txt` 误判进已批准的
-                        // `src/gen` 目录范围。
                         let rule_path = call
                             .input
                             .get("path")
                             .and_then(|v| v.as_str())
                             .map(crate::util::normalize_lexical_rel_path);
-                        // 持久化查表与会话级缓存
-                        // **同门控**——仅当本 prompt 提供 Always 选项时才可命中。
-                        // C-23/C-27 的 restricted ask（options 不含 AllowAlways）
-                        // 若被此前对同工具的 Always 批准静默放行，即击穿"不可
-                        // Always"通道（如指令性 auto.md 写入的记忆投毒路径）。
+                        // Session and persisted Always rules only apply when the prompt offers AllowAlways.
                         let always_allowed = prompt
                             .options
                             .contains(&crate::policy::PromptOption::AllowAlways);
                         if always_allowed {
-                            // 无路径工具的 AllowAlways 会话级缓存命中免弹窗
-                            //（会话结束即失效，不跨项目）。：审计注记保留
-                            // "session-scoped cache hit" 来源，与首次批准同源可追溯。
                             if self
                                 .session_allows
                                 .lock()
@@ -583,17 +556,11 @@ impl Runtime {
                                     Decision::Allow,
                                     None,
                                     Some(format!(
-                                        "user allowed {tool} always \
-                                         (session-scoped cache hit)",
+                                        "user allowed {tool} always (session-scoped cache hit)",
                                         tool = call.name
                                     )),
                                 ));
                             }
-                            // 持久化规则查表
-                            // 命中来源归因——此前与策略直出同记
-                            // "policy allowed"，无法区分"用户曾 Always@目录 的
-                            // 持久化授权"与内置策略直出；取证时"谁批的、按什么
-                            // 粒度"是关键信息。
                             if let Some(decision) =
                                 self.lookup_persisted_decision(call, rule_path.as_deref())
                             {
@@ -611,7 +578,6 @@ impl Runtime {
                                 return Ok((decision, None, note));
                             }
                         }
-                        // Hook 未决策 → 走 prompter 交互
                         let prompt_id = prompt.id.clone();
                         self.events.emit(Event::PermissionRequested {
                             id: prompt.id.clone(),
@@ -620,18 +586,7 @@ impl Runtime {
                             risk: prompt.risk,
                         });
                         let mut d = self.prompter.prompt(prompt.clone()).await;
-                        // 决策入口最后防线——本
-                        // prompt 未提供 `AllowAlways` 选项时，前端回传的
-                        // Always 决策一律折叠为一次性语义（C-23/C-27：不可被
-                        // Always 放行）。策略层正确下发了 restricted prompt，
-                        // 但 Web 等前端曾恒渲染"始终允许"按钮（协议 DTO 未携带
-                        // options）——约束必须在 core 决策入口强制，而非依赖
-                        // 各前端自觉。DenyAlways 折叠为 Deny 方向 fail-closed。
-                        // Allow/Deny 对称校验——此前只检查
-                        // AllowAlways 是否提供过，若 prompt 只提供 AllowAlways
-                        // 而未提供 DenyAlways，失控前端回传 DenyAlways 仍会把
-                        // 跨会话全局 deny 落盘（方向 fail-closed 非安全洞，但
-                        // 违背"约束在 core 强制"的自定原则）。
+                        // Collapse any unoffered AllowAlways/DenyAlways decision to one-shot semantics.
                         let allow_always_offered = prompt
                             .options
                             .contains(&crate::policy::PromptOption::AllowAlways);
@@ -818,48 +773,56 @@ impl Runtime {
             tool: original_call.name.clone(),
             input: original_call.input.clone(),
         });
-        let result = match self.tools.dispatch(effective_call, ctx).await {
-            Ok(r) => r,
-            Err(e) => {
-                // 沙箱拒绝检测：识别 EPERM/EACCES/landlock 等
-                // 内核级硬反馈，更新熔断器（C-30 不可被 LLM 绕过）。
-                if let Some((_, denial_result)) =
-                    self.handle_sandbox_denial(&original_call.id, &original_call.name, &e)
-                {
-                    // 拒绝路径必须补发 Finished——此前提前 return
-                    // 跳过函数尾部成对事件，SSE/TUI/Web 工具卡片永久悬挂在
-                    // running 态。denial 既非成功也非执行失败（工具未运行），
-                    // 跳过 PostToolUse/PostToolUseFailure Hook，仅补生命周期。
-                    self.events.emit(Event::ToolCallFinished {
-                        call_id: original_call.id.clone(),
-                        result: denial_result.clone(),
-                    });
-                    return Ok((original_call.id.clone(), denial_result));
-                }
-                // 沙箱初始化失败（apply/post_spawn，如 Windows Job Object 恢复线程
-                // 竞态）：询问用户是否在沙箱外重试一次（C-22 用户显式选定）。
-                if let Some(fallback_ctx) =
-                    self.maybe_sandbox_fallback(original_call, &e, ctx).await
-                {
-                    // 沙箱外重试：仅重试一次，不再二次询问（避免询问循环）
-                    match self.tools.dispatch(effective_call, &fallback_ctx).await {
-                        Ok(r) => r,
-                        Err(e2) => {
-                            // PostToolUseFailure Hook（重试仍失败，非 denial 错误）
-                            self.run_post_failure_hook(effective_call, side_effect, &e2)
-                                .await;
-                            ToolResult::err_text(format!("tool error: {e2}"))
+        let sandbox_denied = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sandbox_denied_term = std::sync::Arc::clone(&sandbox_denied);
+        let req = crate::tool::ToolCallRequest::new(
+            effective_call.clone(),
+            ctx.clone(),
+            side_effect,
+        );
+        let result = self
+            .tool_pipeline
+            .execute_with(req, move |r| {
+                Box::pin(async move {
+                    match self.tools.dispatch(&r.call, &r.ctx).await {
+                        Ok(res) => Ok(res),
+                        Err(e) => {
+                            if let Some((_, denial_result)) = self.handle_sandbox_denial(
+                                &original_call.id,
+                                &original_call.name,
+                                &e,
+                            ) {
+                                sandbox_denied_term
+                                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                                return Ok(denial_result);
+                            }
+                            if let Some(fallback_ctx) =
+                                self.maybe_sandbox_fallback(original_call, &e, &r.ctx).await
+                            {
+                                match self.tools.dispatch(&r.call, &fallback_ctx).await {
+                                    Ok(res) => Ok(res),
+                                    Err(e2) => {
+                                        self.run_post_failure_hook(&r.call, side_effect, &e2)
+                                            .await;
+                                        Ok(ToolResult::err_text(format!("tool error: {e2}")))
+                                    }
+                                }
+                            } else {
+                                self.run_post_failure_hook(&r.call, side_effect, &e).await;
+                                Ok(ToolResult::err_text(format!("tool error: {e}")))
+                            }
                         }
                     }
-                } else {
-                    // PostToolUseFailure Hook（非 denial 错误）
-                    self.run_post_failure_hook(effective_call, side_effect, &e)
-                        .await;
-                    // design.md §4.5：工具错误以 is_error=true 回灌 LLM 自我修正，不中止 turn。
-                    ToolResult::err_text(format!("tool error: {e}"))
-                }
-            }
-        };
+                })
+            })
+            .await?;
+        if sandbox_denied.load(std::sync::atomic::Ordering::SeqCst) {
+            self.events.emit(Event::ToolCallFinished {
+                call_id: original_call.id.clone(),
+                result: result.clone(),
+            });
+            return Ok((original_call.id.clone(), result));
+        }
         // PostToolUse Hook（执行成功后）
         self.run_post_success_hook(effective_call, side_effect, &result)
             .await;
@@ -891,8 +854,6 @@ impl Runtime {
         HookInput {
             event,
             session_id: self.session.id.clone(),
-            // 真实轮次（此前恒 0，Hook 脚本拿到的轮次信息无效——
-            // §10-P2）
             turn: self.current_turn.load(std::sync::atomic::Ordering::Relaxed),
             tool: Some(call.clone()),
             side_effect: Some(side_effect),

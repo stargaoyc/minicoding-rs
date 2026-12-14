@@ -18,6 +18,7 @@ extensions = ["dep:minicoding-extension-sdk"]
 mcp = ["dep:minicoding-mcp"]
 web = ["minicoding-tools/web"]
 cred-keyring = ["dep:keyring"]
+sqlite = ["minicoding-storage/sqlite"]
 
 [dependencies]
 minicoding-core = { workspace = true }

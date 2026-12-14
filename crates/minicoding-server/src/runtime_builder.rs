@@ -27,7 +27,7 @@ use minicoding_providers::{
     OllamaProvider, OpenAiProvider, PROVIDER_ID as OPENAI_PROVIDER_ID, RetryConfig, RetryProvider,
     TiktokenTokenizer,
 };
-use minicoding_storage::{FileAuditSink, JsonlStorage};
+use minicoding_storage::StorageBundle;
 use std::sync::Arc;
 
 /// Server 端 Runtime 构造参数。
@@ -97,6 +97,20 @@ pub fn build_runtime(
     params: &ServerRuntimeParams,
     prompter: Arc<dyn PermissionPrompter>,
     preloaded: Option<Session>,
+) -> Result<Runtime> {
+    build_runtime_with_storage(params, prompter, preloaded, None)
+}
+
+/// 构造 server 端 `Runtime`，允许 `SessionManager` 注入共享的 [`StorageBundle`]（避免每会话重复打开 SQLite 连接）。
+///
+/// # Errors
+/// API key 缺失、provider 构造失败、存储目录不可用时返回错误。
+#[allow(clippy::too_many_lines)]
+pub fn build_runtime_with_storage(
+    params: &ServerRuntimeParams,
+    prompter: Arc<dyn PermissionPrompter>,
+    preloaded: Option<Session>,
+    shared_storage: Option<StorageBundle>,
 ) -> Result<Runtime> {
     let ServerRuntimeParams {
         provider_kind,
@@ -192,9 +206,12 @@ pub fn build_runtime(
         .clone()
         .map_or_else(|| main_provider.clone(), |p| p);
 
-    // 4. 构造审计、OS 沙箱、Hooks、记忆与技能存储（与 SDK/CLI 保持完全一致的能力矩阵）
-    let audit_path = minicoding_core::paths::audit_log_path().context("无法确定审计日志路径")?;
-    let audit: Arc<dyn AuditSink> = Arc::new(FileAuditSink::new(audit_path));
+    // 4. 复用共享存储包或按 config.storage.backend 构造统一存储包（JSONL 或 SQLite WAL）
+    let storage_bundle = match shared_storage {
+        Some(bundle) => bundle,
+        None => StorageBundle::open_default(config.storage.backend).context("初始化存储后端失败")?,
+    };
+    let audit: Arc<dyn AuditSink> = storage_bundle.audit_sink();
 
     let driver: Arc<dyn SandboxDriver> = Arc::from(minicoding_sandbox::detect_driver());
     let sandbox_pair = (driver.clone(), sandbox_policy.clone());
@@ -293,14 +310,10 @@ pub fn build_runtime(
         )),
     };
 
-    // 6. 构造 storage（JsonlStorage + EventStore + SnapshotStore）
-    let sessions_dir = minicoding_core::paths::sessions_dir().context("无法确定会话存储目录")?;
-    let storage = Arc::new(JsonlStorage::new(sessions_dir.clone()));
-    let event_store: Arc<dyn minicoding_core::storage::EventStore> = Arc::new(
-        minicoding_storage::JsonlEventStore::new(sessions_dir.clone()),
-    );
-    let snapshot_store: Arc<dyn minicoding_core::storage::SnapshotStore> =
-        Arc::new(minicoding_storage::JsonlSnapshotStore::new(sessions_dir));
+    // 6. 从统一存储包获取 Storage + EventStore + SnapshotStore
+    let storage = storage_bundle.storage();
+    let event_store = storage_bundle.event_store();
+    let snapshot_store = storage_bundle.snapshot_store();
 
     // 7. 构造 tool registry（与 SDK 共用单一装配函数）
     let tools = minicoding_sdk::builder::assemble_sdk_tool_registry(

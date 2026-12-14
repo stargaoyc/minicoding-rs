@@ -1,15 +1,7 @@
-//! 通用熔断器骨架（熔断去重）。
+//! 通用熔断器骨架（单计数器 + 双阈值 + 三态状态）。
 //!
-//! 沙箱拒绝熔断（C-30，`minicoding-sandbox::SandboxCircuitBreaker` / core 兜底
-//! `NoopDenialTracker`）与上下文压缩熔断（C-29，`minicoding-context` 的
-//! `CircuitBreaker`）此前各自实现了"计数 + 双阈值"逻辑，重复。本模块抽出通用
-//! 骨架：**单计数器 + 双阈值 + 三态状态**，两处领域实现复用，各自保留领域状态
-//! 映射（沙箱映射为 Closed/SoftTripped/HardTripped，压缩把 `fail` 计数复用骨架、
-//! 另维护 thrash 计数器）。
-//!
-//! 骨架为纯数据（`&mut` API + `Clone`/`Debug`），由领域层自行用
-//! `std::sync::Mutex`/`tokio::sync::Mutex` 适配 `&self` 的 trait 接口
-//! （如 `SandboxDenialTracker`）。
+//! 供沙箱拒绝熔断（C-30）与上下文压缩熔断（C-29）共用；骨架保持纯数据
+//! （`&mut` API），由领域层自行包裹同步锁适配并发接口。
 
 /// 熔断器配置（双阈值）。
 #[derive(Debug, Clone, Copy)]

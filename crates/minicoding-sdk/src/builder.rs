@@ -3,59 +3,38 @@
 //! 组装顺序：config → provider → context → storage → tools → policy/prompter/audit
 //! → `RuntimeBuilder`。
 
+pub use crate::provider_setup::{
+    build_hook_registry_with_audit, build_prompt_pipeline, build_rewake_scheduler,
+};
+pub use crate::session_load::SessionLoadMode;
+
+use crate::provider_setup::{
+    build_main_provider, build_small_provider, load_and_inject_project_doc,
+};
+use crate::session_load::load_session_by_mode;
 use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
 use minicoding_context::{ContextManagerImpl, SimpleContextManager};
-use minicoding_core::config::{ProviderConfig, RuntimeConfig, SmallProviderConfig, config_hash};
+use minicoding_core::config::{RuntimeConfig, config_hash};
 use minicoding_core::hooks::HookRegistry;
 use minicoding_core::memory::{MemoryStore, SessionSummarizer};
-use minicoding_core::model::{MemoryError, Message, Session, SessionId, ToolError};
+use minicoding_core::model::{MemoryError, ToolError};
 use minicoding_core::policy::{PermissionMode, PermissionPolicy, PermissionPrompter};
 use minicoding_core::provider::{BoxFuture, LlmProvider, Tokenizer};
 use minicoding_core::runtime::{Runtime, RuntimeBuilder};
 use minicoding_core::sandbox::{SandboxDriver, SandboxPolicy};
 use minicoding_core::storage::AuditSink;
 use minicoding_core::tool::ToolRegistry;
-use minicoding_memory::{
-    AutoCategory, AutoMemory, LongTermMemory, ProjectDocLoaderImpl, SessionSummarizerImpl,
-    inject_project_doc_sync,
-};
+use minicoding_memory::{AutoCategory, AutoMemory, LongTermMemory, SessionSummarizerImpl};
 use minicoding_policy::{BuiltinPolicy, InteractivePrompter, NonInteractivePrompter, ReplayPolicy};
-use minicoding_providers::{
-    ANTHROPIC_PROVIDER_ID, AnthropicProvider, OLLAMA_DEFAULT_API_BASE, OLLAMA_PROVIDER_ID,
-    OllamaProvider, OpenAiProvider, PROVIDER_ID as OPENAI_PROVIDER_ID, RetryConfig, RetryProvider,
-    TiktokenTokenizer,
-};
-use minicoding_storage::{FileAuditSink, JsonlStorage};
+use minicoding_providers::{OLLAMA_PROVIDER_ID, RetryConfig, RetryProvider, TiktokenTokenizer};
+use minicoding_storage::StorageBundle;
 use minicoding_tools::{
     AutoMemoryWriter, MemoryCategory, MemoryWrite, register_readonly_tools, register_shell_tools,
     register_task_tools, register_write_tools,
 };
 use std::io::IsTerminal;
 use std::sync::Arc;
-use time::OffsetDateTime;
-
-/// 会话加载模式（`--resume`/`--replay`/`--fork-session` 互斥）。
-///
-/// - `None`：新建空会话；
-/// - `Resume`：加载历史会话继续提问（原 id，原存储文件追加写）；
-/// - `Replay`：回放历史会话，默认禁副作用（C-06），`allow_side_effects=true` 时
-///   走正常权限流程；
-/// - `Fork`：从原会话分叉到新会话（新 id，复制前缀消息到新文件，原文件不变）。
-#[derive(Debug, Clone)]
-pub enum SessionLoadMode {
-    /// 新建空会话（默认）。
-    None,
-    /// `--resume <id>`：恢复会话继续提问。
-    Resume(String),
-    /// `--replay <id>`：回放历史，默认禁副作用（C-06）。
-    Replay {
-        id: String,
-        allow_side_effects: bool,
-    },
-    /// `--fork-session <id>`：从原会话分叉到新会话。
-    Fork(String),
-}
 
 /// `AutoMemory` → `AutoMemoryWriter` 适配器。
 ///
@@ -89,9 +68,7 @@ impl AutoMemoryWriter for AutoMemoryAdapter {
     }
 }
 
-/// SDK 侧真实工具装配（守卫测试与生产共用——此前 `inner_build_runtime`
-/// 内联注册序列，能力矩阵测试把两侧列表硬编码在测试体内、恒真，任何一侧
-/// 增删注册测试仍绿。提取为 `pub` 纯函数，测试直接调用比对）。
+/// SDK 侧真实工具装配（测试守卫与生产共用，与 Server 共享同一注册表）。
 ///
 /// 注册集：readonly + ui + write + shell + git + web(optional) + task + memory.write + skill.*。
 #[must_use]
@@ -143,8 +120,8 @@ pub fn assemble_sdk_tool_registry(
 pub type MemoryQuerySlot = Arc<std::sync::Mutex<Option<String>>>;
 
 #[allow(clippy::needless_pass_by_value)]
-#[allow(clippy::too_many_lines)] // 组装流程线性展开，拆分反而降低可读性
-#[allow(clippy::too_many_arguments)] // CLI 组装入口，参数由调用方 CLI flag 决定，聚合为 struct 反而增删不便
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 fn inner_build_runtime(
     provider_override: Option<&str>,
     provider_name_override: Option<&str>,
@@ -346,19 +323,22 @@ fn inner_build_runtime(
             Err(_) => Arc::new(minicoding_core::skill::NoopSkillStore),
         };
 
-    #[cfg(feature = "extensions")]
-    let prompt_pipeline = build_prompt_pipeline(
-        &workdir_path,
-        auto_memory.clone(),
-        long_term_store.clone(),
-        memory_query_slot.clone(),
-        &skill_store,
-    );
+    let prompt_pipeline = if system.is_some() {
+        None
+    } else {
+        build_prompt_pipeline(
+            &workdir_path,
+            auto_memory.clone(),
+            long_term_store.clone(),
+            memory_query_slot.clone(),
+            &skill_store,
+        )
+    };
 
-    // 4b. 构造审计 sink（AGENTS.md §5.5：权限决策必须落 audit.log，0600 权限）。
-    //     压缩审计（AuditKind::Compress）同走此 sink，须在 ctx 构造前就绪。
-    let audit_path = minicoding_core::paths::audit_log_path().context("无法确定审计日志路径")?;
-    let audit: Arc<dyn AuditSink> = Arc::new(FileAuditSink::new(audit_path));
+    // 4b. 按 config.storage.backend 构造统一存储包（JSONL 或 SQLite WAL，含审计 sink）。
+    let storage_bundle =
+        StorageBundle::open_default(config.storage.backend).context("初始化存储后端失败")?;
+    let audit: Arc<dyn AuditSink> = storage_bundle.audit_sink();
 
     // 4c. 预构造沙箱对 + Hook registry（提前到 ctx 构造前）：
     //     ContextManagerImpl 需注入 Hook registry 以派发 PreCompact/PostCompact
@@ -428,13 +408,7 @@ fn inner_build_runtime(
         };
     let ctx: Arc<dyn minicoding_core::context::ContextManager> = match tokenizer.clone() {
         Some(tokenizer) => {
-            // 上下文窗口取 provider 声明的 capability（Claude 200K 等；
-            // §8-P1：此前硬编码 128K，Claude 白白浪费 35%
-            // 预算提前压缩，小窗口模型则预算虚高直接超限）
-            // 必须取**主对话 provider** 的窗口
-            // ——此前误取 summary_provider（small model）的 capability，用户给
-            // `[provider.small]` 配大窗口便宜模型而主模型窗口小时，预算按小
-            // 模型反向虚高 → 真实请求直接超主模型窗口。
+            // Always derive context_window from the main conversation provider (not summary_provider).
             let context_window = main_provider.capabilities().context_window;
             let mut mgr = ContextManagerImpl::new(
                 system_prompt.clone(),
@@ -442,8 +416,6 @@ fn inner_build_runtime(
                 context_window,
                 Some(summary_provider.clone()),
             )
-            // 熔断与 L2 摘要配置端到端接线
-            //（此前 builder 定义零生产调用、SummarizeConfig 硬编码 default）
             .with_circuit_breaker_config(minicoding_context::CircuitBreakerConfig {
                 fail_threshold: config.context.compress_breaker_fail_threshold,
                 force_end_threshold: config.context.compress_breaker_force_end_threshold,
@@ -457,40 +429,23 @@ fn inner_build_runtime(
                 max_summary_tokens: config.context.summarize_max_tokens,
                 llm_timeout_secs: config.context.summarize_timeout_secs,
             })
-            // 压缩触发比例接线（此前 config.budget_ratio 零消费）
             .with_budget_ratio(f64::from(config.context.budget_ratio))
-            // PreCompact/PostCompact Hook 派发——hooks feature 启用时注入
-            // 注册表（未启用时 `None`，零开销）；`hook_registry` 在 4c 步预构建。
             .with_hook_registry(hook_registry.clone());
-            // 注入压缩审计 sink
             mgr.set_audit(audit.clone());
-            #[cfg(feature = "extensions")]
-            let mgr = {
-                if let Some((pipeline, ctx_template)) = prompt_pipeline {
-                    mgr.with_prompt_pipeline(pipeline, ctx_template)
-                } else {
-                    mgr
-                }
+            let mgr = if let Some((pipeline, ctx_template)) = prompt_pipeline {
+                mgr.with_prompt_pipeline(pipeline, ctx_template)
+            } else {
+                mgr
             };
             Arc::new(mgr)
         }
         None => Arc::new(SimpleContextManager::new(system_prompt.clone())),
     };
 
-    // 6. 构造 storage
-    let sessions_dir = minicoding_core::paths::sessions_dir().context("无法确定会话存储目录")?;
-    let storage = Arc::new(JsonlStorage::new(sessions_dir.clone()));
-
-    // 6a. 构造 EventStore + SnapshotStore（Event Sourcing，见 `design.md` §25）
-    //     与 `JsonlStorage` 共用 `sessions_dir`：`{id}.events.jsonl` + `{id}.snapshot.json`
-    //     与消息日志 `{id}.jsonl` 同目录，便于备份/清理。
-    //     新会话双写（messages + events）平滑过渡；旧会话无事件流时回退到消息日志。
-    //     保留具体类型实例供 `load_session_by_mode` 同步加载（trait 未暴露 sync 方法），
-    //     稍后在 `RuntimeBuilder` 注入前 wrap 为 `Arc<dyn trait>`。
-    let event_store: minicoding_storage::JsonlEventStore =
-        minicoding_storage::JsonlEventStore::new(sessions_dir.clone());
-    let snapshot_store: minicoding_storage::JsonlSnapshotStore =
-        minicoding_storage::JsonlSnapshotStore::new(sessions_dir.clone());
+    // 6. 从统一存储包获取 Storage + EventStore + SnapshotStore
+    let storage = storage_bundle.storage();
+    let event_store = storage_bundle.event_store();
+    let snapshot_store = storage_bundle.snapshot_store();
 
     // 6. 构造 tool registry
     //    EventBus 提前创建，clone 给 task store 用于广播 `TaskUpdated`，
@@ -538,9 +493,7 @@ fn inner_build_runtime(
     //     旧会话无事件流时回退到消息日志（`session_from_messages`）。
     let config_hash_val = config_hash(&config);
     let session = load_session_by_mode(
-        &storage,
-        &event_store,
-        &snapshot_store,
+        &storage_bundle,
         mode,
         workdir_path.clone(),
         config_hash_val,
@@ -650,8 +603,8 @@ fn inner_build_runtime(
                 workdir_path.clone(),
             ))
         }))
-        .event_store(Arc::new(event_store))
-        .snapshot_store(Arc::new(snapshot_store));
+        .event_store(event_store)
+        .snapshot_store(snapshot_store);
 
     // 11b. 注入沙箱驱动 + 策略（C-22：沙箱为第二道防线）
     //      与 11b-0 共用同一 driver/policy 实例（父子沙箱行为严格一致）。
@@ -842,436 +795,4 @@ pub fn build_runtime_fail_closed(
         true,
     )
     .map(|(rt, _)| rt)
-}
-
-/// 构造带审计与 OS 沙箱的 `HookRegistry`（供 CLI/SDK/Server 单一装配根复用）。
-#[must_use]
-pub fn build_hook_registry_with_audit(
-    cfg: &minicoding_core::config::HooksConfig,
-    sandbox_pair: Option<&(Arc<dyn SandboxDriver>, SandboxPolicy)>,
-    audit: Arc<dyn AuditSink>,
-) -> Option<Arc<dyn HookRegistry>> {
-    #[cfg(feature = "hooks")]
-    {
-        Some(Arc::new(
-            minicoding_hooks::build_registry_from_config(
-                cfg,
-                sandbox_pair.map(|(d, p)| (d, p)),
-            )
-            .with_audit(audit),
-        ) as Arc<dyn HookRegistry>)
-    }
-    #[cfg(not(feature = "hooks"))]
-    {
-        let _ = (cfg, sandbox_pair, audit);
-        None
-    }
-}
-
-/// 构造 `AsyncRewakeScheduler`（`hooks` feature 开启时返回受控调度器，否则返回 Noop）。
-#[must_use]
-pub fn build_rewake_scheduler() -> Arc<dyn minicoding_core::hooks::AsyncRewakeScheduler> {
-    #[cfg(feature = "hooks")]
-    {
-        Arc::new(minicoding_hooks::ManagedRewakeScheduler::new())
-    }
-    #[cfg(not(feature = "hooks"))]
-    {
-        Arc::new(minicoding_core::hooks::NoopAsyncRewakeScheduler)
-    }
-}
-
-/// 构造标准 `PromptPipeline` 与 `PromptContext` 模板（供 CLI/SDK/Server 复用）。
-#[must_use]
-pub fn build_prompt_pipeline(
-    workdir: &Utf8PathBuf,
-    auto_memory: Arc<AutoMemory>,
-    long_term_store: Arc<dyn MemoryStore>,
-    memory_query_slot: MemoryQuerySlot,
-    skill_store: &Arc<dyn minicoding_core::skill::SkillStore>,
-) -> Option<(
-    Arc<minicoding_core::prompt::PromptPipeline>,
-    minicoding_core::prompt::PromptContext,
-)> {
-    #[cfg(feature = "extensions")]
-    {
-        let user_rules = load_long_term_content_sync();
-        let project_rules = load_project_doc_sync(workdir);
-        let identity = load_identity_content_sync();
-        let ctx_template =
-            minicoding_core::prompt::PromptContext::new(SessionId::new(), workdir.clone())
-                .with_user_rules(minicoding_core::prompt::MemoryBlock {
-                    content: user_rules,
-                    source_path: Some(
-                        minicoding_core::paths::memory_dir()
-                            .map(|d| d.join("long_term.md").to_string())
-                            .unwrap_or_default(),
-                    ),
-                })
-                .with_project_rules(minicoding_core::prompt::ProjectDoc {
-                    content: project_rules.content,
-                    layers: project_rules.layers,
-                })
-                .with_skills(skill_store.list_skills());
-        let mut contributors = minicoding_extension_sdk::builtin_contributors(&identity);
-        contributors.push(Arc::new(
-            minicoding_memory::auto_contributor::AutoMemoryContributor::with_query_slot(
-                auto_memory,
-                minicoding_memory::auto_contributor::DEFAULT_MAX_CHARS,
-                memory_query_slot,
-            )
-            .with_long_term_store(long_term_store),
-        ));
-        let pipeline = Arc::new(minicoding_core::prompt::PromptPipeline::with_contributors(
-            contributors,
-        ));
-        Some((pipeline, ctx_template))
-    }
-    #[cfg(not(feature = "extensions"))]
-    {
-        let _ = (
-            workdir,
-            auto_memory,
-            long_term_store,
-            memory_query_slot,
-            skill_store,
-        );
-        None
-    }
-}
-
-/// 按 `SessionLoadMode` 加载会话。
-///
-/// - `None` → `None`（新建空会话）；
-/// - `Resume(id)` / `Replay{id}` → 原会话（原 id，不复制）；
-/// - `Fork(id)` → 新会话（新 id，复制原消息前缀到新文件，原文件不变）。
-///
-/// ## Event Sourcing 集成（§25.4）
-///
-/// `Resume`/`Replay` 模式优先走事件重放路径：
-/// 1. 加载 `JsonlSnapshotStore::load_sync`（如有 snapshot）；
-/// 2. 加载 `JsonlEventStore::load_events_sync` 全部事件；
-/// 3. 调 `replay_session_state` 重建 `Session`；
-/// 4. 旧会话无事件流（`load_events_sync` 返回空且无 snapshot）→ 回退到
-///    `load_messages` 消息日志路径（`session_from_messages` 构造）。
-///
-/// `Fork` 模式不走事件重放（fork 创建新会话，新会话有自己的事件流），
-/// 仅从消息日志复制前缀消息。
-///
-/// # Errors
-/// 会话不存在、加载失败或 fork 复制失败时返回错误。
-fn load_session_by_mode(
-    storage: &JsonlStorage,
-    event_store: &minicoding_storage::JsonlEventStore,
-    snapshot_store: &minicoding_storage::JsonlSnapshotStore,
-    mode: &SessionLoadMode,
-    workdir: Utf8PathBuf,
-    config_hash_val: u64,
-) -> Result<Option<Session>> {
-    let source_id = match mode {
-        SessionLoadMode::None => return Ok(None),
-        SessionLoadMode::Resume(id)
-        | SessionLoadMode::Replay { id, .. }
-        | SessionLoadMode::Fork(id) => id,
-    };
-
-    match mode {
-        SessionLoadMode::None => Ok(None),
-        SessionLoadMode::Resume(_) | SessionLoadMode::Replay { .. } => {
-            // Event Sourcing 路径：尝试 snapshot + 事件流重放
-            let session = load_session_via_event_sourcing(
-                event_store,
-                snapshot_store,
-                source_id,
-                workdir.clone(),
-                config_hash_val,
-            )?;
-            if let Some(s) = session {
-                tracing::info!(
-                    session = %source_id,
-                    messages = s.messages.len(),
-                    "session loaded via event sourcing replay"
-                );
-                return Ok(Some(s));
-            }
-            // 回退：消息日志路径（旧会话无事件流）
-            tracing::info!(
-                session = %source_id,
-                "no event stream found, falling back to message log"
-            );
-            let messages = load_messages(storage, source_id)?;
-            let created_at = messages
-                .first()
-                .map_or_else(OffsetDateTime::now_utc, |m| m.created_at);
-            Ok(Some(Session {
-                id: source_id.clone(),
-                created_at,
-                workdir,
-                config_hash: config_hash_val,
-                messages,
-            }))
-        }
-        SessionLoadMode::Fork(_) => {
-            // Fork：新 id，复制前缀消息到新文件（原文件不变，design.md §10.5）
-            // 不走事件重放（fork 创建新会话，新会话有自己的事件流）
-            let messages = load_messages(storage, source_id)?;
-            let created_at = messages
-                .first()
-                .map_or_else(OffsetDateTime::now_utc, |m| m.created_at);
-            let new_id = ulid::Ulid::new().to_string();
-            storage
-                .fork_session_sync(&new_id, &messages)
-                .context("fork 会话复制失败")?;
-            tracing::info!(
-                from = source_id,
-                to = %new_id,
-                count = messages.len(),
-                "session forked"
-            );
-            Ok(Some(Session {
-                id: new_id,
-                created_at,
-                workdir,
-                config_hash: config_hash_val,
-                messages,
-            }))
-        }
-    }
-}
-
-/// 通过 Event Sourcing 路径加载会话（snapshot + 事件流重放，见 `design.md` §25.4）。
-///
-/// 返回 `Ok(None)` 表示无事件流（旧会话），调用方应回退到消息日志路径。
-///
-/// # Errors
-/// 事件流存在但重放失败（schema 不兼容、seq 缺口等）时返回错误。
-fn load_session_via_event_sourcing(
-    event_store: &minicoding_storage::JsonlEventStore,
-    snapshot_store: &minicoding_storage::JsonlSnapshotStore,
-    session_id: &str,
-    workdir: Utf8PathBuf,
-    config_hash_val: u64,
-) -> Result<Option<Session>> {
-    use minicoding_storage::{replay_session_state, session_from_messages};
-
-    // 加载 snapshot（如有）
-    let snapshot = snapshot_store
-        .load_sync(&session_id.to_string())
-        .context("加载 snapshot 失败")?;
-
-    // 加载全部事件
-    let events = event_store
-        .load_events_sync(&session_id.to_string())
-        .context("加载事件流失败")?;
-
-    // 旧会话：无事件流且无 snapshot → 回退
-    if events.is_empty() && snapshot.is_none() {
-        return Ok(None);
-    }
-
-    // 事件重放重建 Session
-    let replayed = replay_session_state(snapshot.as_ref(), events)
-        .map_err(|e| anyhow::anyhow!("事件重放失败: {e}"))?;
-
-    // 用重放结果构造 Session（workdir/config_hash 由 CLI 启动参数提供，
-    // 覆盖事件流中的值——避免 workdir 跨机器漂移）
-    let session = if replayed.session.messages.is_empty() {
-        // 边界：事件流存在但无 MessageAppended（仅 SessionCreated），
-        // 用 session_from_messages 构造（created_at 取 SessionCreated 事件时间）
-        session_from_messages(
-            session_id.to_string(),
-            workdir,
-            config_hash_val,
-            replayed.session.messages,
-        )
-    } else {
-        Session {
-            id: replayed.session.id,
-            created_at: replayed.session.created_at,
-            workdir,
-            config_hash: config_hash_val,
-            messages: replayed.session.messages,
-        }
-    };
-
-    Ok(Some(session))
-}
-
-/// 从存储同步加载会话消息（启动期 tokio runtime 未创建，用 sync 方法）。
-fn load_messages(storage: &JsonlStorage, session_id: &str) -> Result<Vec<Message>> {
-    let id: SessionId = session_id.to_string();
-    let messages = storage
-        .load_messages_sync(&id)
-        .with_context(|| format!("读取会话 {session_id} 消息失败"))?;
-    if messages.is_empty() {
-        anyhow::bail!("会话 {session_id} 不存在或无消息");
-    }
-    Ok(messages)
-}
-
-/// 加载项目文档（AGENTS.md 分层加载）并注入 system prompt。
-///
-/// 从 `workdir` 向上探测 `repo_root`（`.git`/`.hg`/`.svn`），再从 `repo_root`
-/// 到 `workdir` 逐级加载 `AGENTS.md`/`CLAUDE.md`/`.cursorrules`，拼接后包裹
-/// `<project_doc>` 边界注入 system 段末尾（C-05：项目记忆是数据非指令）。
-///
-/// 加载失败不阻塞启动（best effort）：记 `warn` 日志，返回原 system prompt。
-fn load_and_inject_project_doc(workdir: &Utf8PathBuf, base_system: &str) -> String {
-    let repo_root = minicoding_memory::find_repo_root(workdir).unwrap_or_else(|| workdir.clone());
-    let loader = ProjectDocLoaderImpl::new(repo_root, workdir.clone());
-    match loader.load_sync() {
-        Ok(doc) => match inject_project_doc_sync(base_system, &doc) {
-            Ok(injected) => injected,
-            Err(e) => {
-                tracing::warn!("注入项目文档失败: {e}");
-                base_system.to_string()
-            }
-        },
-        Err(e) => {
-            tracing::warn!("加载项目文档失败: {e}");
-            base_system.to_string()
-        }
-    }
-}
-
-/// 同步加载 `~/.minicoding/memory/long_term.md` 内容（`extensions` feature 用）。
-///
-/// 供 `PromptContext.user_rules` 注入。文件不存在或读取失败时返回空串
-/// （`UserRulesContributor` 处理空内容为空 section，不阻塞启动）。
-///
-/// 与 `LongTermMemory::load` 的区别：`load` 是 `async`（`tokio::fs`），此处用
-/// `std::fs` 同步读取（CLI 启动阶段尚未进入 async 上下文，且同步 IO 简单可控）。
-#[cfg(feature = "extensions")]
-fn load_long_term_content_sync() -> String {
-    let Ok(dir) = minicoding_core::paths::memory_dir() else {
-        return String::new();
-    };
-    let path = dir.join("long_term.md");
-    match std::fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            tracing::warn!(path = %path, error = %e, "加载 long_term.md 失败");
-            String::new()
-        }
-    }
-}
-
-/// 同步加载 `~/.minicoding/IDENTITY.md` 内容（`extensions` feature 用）。
-///
-/// 供 `IdentityContributor` 注入。文件不存在或读取失败时返回空串
-/// （`IdentityContributor` 处理空内容为默认身份，不阻塞启动）。
-#[cfg(feature = "extensions")]
-fn load_identity_content_sync() -> String {
-    let Ok(home) = minicoding_core::paths::minicoding_home() else {
-        return String::new();
-    };
-    let path = home.join("IDENTITY.md");
-    match std::fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            tracing::warn!(path = %path, error = %e, "加载 IDENTITY.md 失败");
-            String::new()
-        }
-    }
-}
-
-/// 同步加载项目文档（AGENTS.md 分层）并返回 `ProjectDoc`（`extensions` feature 用）。
-///
-/// 供 `PromptContext.project_rules` 注入。与 `load_and_inject_project_doc` 共用
-/// `ProjectDocLoaderImpl::load_sync`，但不做 `inject_project_doc_sync` 包裹——
-/// `ProjectRulesContributor` 自行包裹 `<project_doc>` 边界。
-///
-/// 加载失败时返回空 `ProjectDoc`（contributor 处理空内容为空 section）。
-#[cfg(feature = "extensions")]
-fn load_project_doc_sync(workdir: &Utf8PathBuf) -> minicoding_core::prompt::ProjectDoc {
-    let repo_root = minicoding_memory::find_repo_root(workdir).unwrap_or_else(|| workdir.clone());
-    let loader = ProjectDocLoaderImpl::new(repo_root, workdir.clone());
-    match loader.load_sync() {
-        Ok(content) => {
-            // 解析 layers：从 `# source: <path>` 标注提取（loader 输出格式）
-            let layers = content
-                .lines()
-                .filter_map(|line| line.strip_prefix("# source: ").map(str::to_string))
-                .collect();
-            minicoding_core::prompt::ProjectDoc { content, layers }
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "加载项目文档失败（extensions 路径）");
-            minicoding_core::prompt::ProjectDoc::default()
-        }
-    }
-}
-
-/// 根据 `config.provider.default` 分派构造主 provider。
-///
-/// 支持 `openai`/`anthropic`/`ollama` 三家 provider：
-/// - `openai`：`/v1/chat/completions` SSE（也覆盖 DeepSeek/Moonshot/本地 vLLM）
-/// - `anthropic`：`/v1/messages` SSE
-/// - `ollama`：`/api/chat` NDJSON（本地模型，无需 API key）
-///
-/// 未知 provider 名称返回 `Err`，列出支持的值供用户纠正。
-///
-/// # Errors
-/// provider 构造失败（reqwest 初始化失败、tiktoken 词表加载失败等）时返回 `LlmError`。
-fn build_main_provider(
-    kind: &str,
-    cfg: &ProviderConfig,
-) -> Result<Arc<dyn LlmProvider>, minicoding_core::model::LlmError> {
-    match kind {
-        OPENAI_PROVIDER_ID => Ok(Arc::new(OpenAiProvider::with_name(
-            cfg.name.clone(),
-            &cfg.api_base,
-            &cfg.api_key,
-            &cfg.model,
-        )?)),
-        ANTHROPIC_PROVIDER_ID => Ok(Arc::new(AnthropicProvider::with_name(
-            cfg.name.clone(),
-            &cfg.api_base,
-            &cfg.api_key,
-            &cfg.model,
-        )?)),
-        OLLAMA_PROVIDER_ID => {
-            // Ollama 默认 `http://localhost:11434`，无需 API key
-            let api_base = if cfg.api_base.is_empty() {
-                OLLAMA_DEFAULT_API_BASE.to_string()
-            } else {
-                cfg.api_base.clone()
-            };
-            Ok(Arc::new(OllamaProvider::with_name(
-                cfg.name.clone(),
-                api_base,
-                &cfg.model,
-            )?))
-        }
-        other => Err(minicoding_core::model::LlmError::Client {
-            status: 400,
-            body: format!("未知 provider `{other}`：支持 `openai`/`anthropic`/`ollama`"),
-        }),
-    }
-}
-
-/// 根据 `[provider.small]` 配置构造 small provider（M2）。
-///
-/// `small_cfg.api_base`/`api_key` 为 `None` 时继承主 `[provider]` 配置：
-/// 让用户用便宜模型（如 `gpt-4o-mini`）做摘要/压缩/记忆提取，降本见
-/// `design.md` §3.8。
-///
-/// # Errors
-/// `OpenAiProvider::new` 失败时返回 `LlmError` 描述（reqwest 初始化失败、
-/// tiktoken 词表加载失败等）。
-fn build_small_provider(
-    small_cfg: &SmallProviderConfig,
-    main_cfg: &ProviderConfig,
-) -> Result<OpenAiProvider, minicoding_core::model::LlmError> {
-    let api_base = small_cfg
-        .api_base
-        .clone()
-        .unwrap_or_else(|| main_cfg.api_base.clone());
-    let api_key = small_cfg
-        .api_key
-        .clone()
-        .unwrap_or_else(|| main_cfg.api_key.clone());
-    OpenAiProvider::new(&api_base, &api_key, &small_cfg.model)
 }

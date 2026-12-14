@@ -43,6 +43,10 @@ time = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
 
+[features]
+default = []
+sqlite = ["minicoding-storage/sqlite", "minicoding-sdk/sqlite"]
+
 # 继承 workspace lints（clippy::all + pedantic deny）
 [lints]
 workspace = true

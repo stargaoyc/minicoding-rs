@@ -107,10 +107,7 @@ impl std::fmt::Debug for ToolContext {
 }
 
 impl ToolContext {
-    /// 创建默认上下文（无沙箱/journal 注入，兼容 M1-M3 测试）。
-    ///
-    /// `env` 按白名单从当前进程环境填充（C-04；§6-P1）：
-    /// `git.*`/后台 shell 等经 `ctx.env` 下传子进程的工具不再拿到空环境。
+    /// 创建默认上下文，`env` 按 [`SAFE_ENV_WHITELIST`] 从当前进程环境填充（C-04）。
     #[must_use]
     pub fn new(workdir: Utf8PathBuf, session_id: String) -> Self {
         Self {
@@ -131,9 +128,7 @@ impl ToolContext {
         }
     }
 
-    /// 链式注入执行限制：超时与输出/读取上限
-    /// 来自 `RuntimeConfig.tools`——此前三字段死配置，`ToolContext` 硬编码
-    /// 120s/1MiB，用户配置被静默截杀（C-07 可配承诺落空）。
+    /// 链式注入执行限制（超时与输出/读取字节上限，来自 `RuntimeConfig.tools`）。
     #[must_use]
     pub fn with_limits(
         mut self,
@@ -147,12 +142,7 @@ impl ToolContext {
         self
     }
 
-    /// 链式注入协作取消令牌。
-    ///
-    /// 此前每次构造新建孤立 token，Runtime 的 `cancel_token` 从不下传、22 个内置
-    /// 工具无一读取——协作式取消契约空转，Ctrl-C 只能靠 drop future 硬中断。
-    /// 注入后长任务工具可轮询 `canceller.is_cancelled()` 优雅收尾（分批落盘/
-    /// 清理子进程后再返回）。
+    /// 链式注入协作取消令牌，供长任务工具响应优雅中断。
     #[must_use]
     pub fn with_canceller(mut self, token: tokio_util::sync::CancellationToken) -> Self {
         self.canceller = token;

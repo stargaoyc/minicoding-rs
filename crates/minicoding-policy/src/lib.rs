@@ -15,10 +15,12 @@
 
 mod builtin;
 mod mode;
+mod patch_rules;
 mod path_sandbox;
 mod prompter;
 mod redact;
 mod replay;
+mod shell_rules;
 mod ssrf;
 mod tui;
 

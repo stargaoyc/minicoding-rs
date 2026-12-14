@@ -1161,9 +1161,7 @@ mod tests {
         test_router(auth_token, "")
     }
 
-    /// 可离线创建会话的变体：api_key 非空避免触发 keyring fallback
-    /// （F-routes：Undo/permission-mode/202 响应体测试需真实建会话，
-    /// OpenAI provider 构造不发网络请求）。
+    /// 可离线创建会话的测试路由（api_key 非空，避免触发 keyring fallback）。
     fn offline_app() -> axum::Router {
         test_router(None, "sk-test")
     }
@@ -1362,10 +1360,7 @@ mod tests {
         }
     }
 
-    // ── F-routes / F-202residue：Undo / SetPermissionMode / 202 响应体 ──
-    //（端点级 handler 测试，跟随本模块 oneshot 模式；
-    // 会话创建需磁盘隔离——MINICODING_HOME 指向临时目录，与 session_mgr
-    // 测试共用 crate::test_support 的锁防并行竞争）
+    // ── Undo / SetPermissionMode / 202 响应体端点测试 ──
 
     use crate::test_support::{ENV_LOCK, EnvGuard};
 
@@ -1411,7 +1406,6 @@ mod tests {
 
     #[tokio::test]
     async fn send_message_202_body_has_no_residual_fields() {
-        // F-202residue：202 响应体瘦身为 {accepted: true}，无 stop_reason/final_text
         let _lock = ENV_LOCK.lock().await;
         let (app, sid, _keep) = setup_session().await;
         let resp = post_json(

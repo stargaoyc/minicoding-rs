@@ -233,10 +233,7 @@ impl SubagentRunner for WorktreeSubagentRunner {
                                     worktree = %worktree_path,
                                     "worktree 已创建"
                                 );
-                                // 把 worktree 绝对路径写入
-                                // spec.workdir 再委托内层 runner——内层 runner 构造
-                                // 子 Runtime 时以该字段为工作目录。此前未传递，
-                                // 子 Agent 在父进程 CWD 工作，worktree 隔离空转。
+                                // Pass the created worktree path to the inner subagent runner.
                                 spec.workdir = Some(worktree_path.clone());
                                 Some((worktree_path, branch, wt_spec))
                             }
@@ -262,11 +259,7 @@ impl SubagentRunner for WorktreeSubagentRunner {
                 let merge_result = self.merge_back(&branch, wt_spec.merge_back).await;
                 let merge_error = merge_result.as_ref().err().map(ToString::to_string);
 
-                // 合并失败时**跳过** `git branch -D`
-                // ——auto_cleanup 的语义是"清理临时工作区"，不是"销毁唯一改动副本"。
-                // 此前强删分支会把刚在 summary 里警告"改动丢失"的未合并提交
-                // 连同 ref 一起永久销毁，用户连手工恢复的机会都没有。worktree
-                // 目录仍删除（--force 只作用于工作树），分支保留待人工处置。
+                // Preserve the branch when merge fails so unmerged commits remain recoverable.
                 let keep_branch = merge_error.is_some();
                 if wt_spec.auto_cleanup {
                     self.cleanup_worktree(&worktree_path, &branch, keep_branch)

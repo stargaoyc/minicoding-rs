@@ -217,12 +217,7 @@ pub struct App {
     // 任务列表（由 `Event::TaskUpdated` 维护）
     tasks: Vec<Task>,
     task_panel_state: ratatui::widgets::ListState,
-    /// 当前 Runtime 的取消 token（§11-P0：Ctrl-C 中断 turn——
-    /// 此前仅设状态文案不调 cancel，长 turn 唯一手段是杀进程）。turn 间隙为
-    /// `None`（`cancel()` 对非运行 turn 本就不生效）。
-    ///  已废弃——Runtime 每轮重建 token，旧克隆取消无效；Ctrl-C 改为
-    /// 发送 `UiCommand::CancelTurn` 由桥接层实时 `rt.cancel_token().cancel()`，
-    /// 该字段保留编译兼容但不再使用。
+    /// Deprecated compatibility handle; Ctrl-C cancels via `UiCommand::CancelTurn`.
     cancel_token: Option<tokio_util::sync::CancellationToken>,
     /// 输入历史持久化文件路径（`~/.minicoding/tui-history.txt`），由 main.rs 设置。
     /// 每次 submit 后 best-effort 追加保存，重开 TUI 时恢复。
@@ -477,8 +472,7 @@ impl App {
         self.cancel_token = Some(token);
     }
 
-    /// 注入恢复会话的历史消息（§11-P1：此前 `restore_history` 只回填上下文，
-    /// UI 聊天区从空白开始，会话切换形同虚设）。
+    /// 注入恢复会话的历史消息到聊天区。
     pub fn set_history(&mut self, history: Vec<ChatLine>) {
         self.lines = history;
     }
@@ -522,12 +516,7 @@ impl App {
             (KeyCode::Enter, _) => self.submit_input(),
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
                 if self.is_turning {
-                    // 中断当前 turn（C-13 graceful：已落盘消息保留，
-                    // run_turn 返回 Interrupted）——§11-P0
-                    //  改为发 CancelTurn 由桥接层实时取当前 token——
-                    // 此前的 `self.cancel_token` 是 build 时克隆，Runtime 每轮
-                    // 结束重建 token（rt.rs ），首轮取消后旧克隆对后续
-                    // turn 无效（"卡死后 Ctrl-C 无法中断"）。
+                    // Request graceful cancellation via bridge so the active per-turn token is cancelled.
                     let _ = self.ui_tx.try_send(UiCommand::CancelTurn);
                     self.status_msg = "正在中断…".to_string();
                 } else {

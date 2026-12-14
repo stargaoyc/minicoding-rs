@@ -70,11 +70,7 @@ pub async fn spawn_sidecar_standalone() -> Result<SessionInfo> {
         std::env::var("MINICODING_SERVER_BIN").unwrap_or_else(|_| "minicoding-server".to_string());
 
     let web_dir = crate::resolve_web_dir();
-    // desktop 生成 token，经环境变量 `MINICODING_AUTH_TOKEN` 传给 sidecar
-    // （F-token：不再放 argv——argv 可被本机任意进程经
-    // `/proc/<pid>/cmdline` 读取，与拒传 --api-key 的 C-04 理由一致；
-    // env 仅父进程与子进程可）。server 端 clap 定义
-    // `env = "MINICODING_AUTH_TOKEN"` 接收。
+    // Pass auth token via MINICODING_AUTH_TOKEN env var instead of argv (C-04).
     let token = minicoding_core::util::generate_auth_token();
     let mut cmd = Command::new(&bin);
     cmd.args(["--bind", "127.0.0.1:0"]);
@@ -228,18 +224,9 @@ fn force_kill_by_pid(pid: u32) {
     }
 }
 
-/// `Tauri` `WebView` 页面的 origin 常量（按平台区分）。
+/// Tauri WebView origin allowlist (`http://tauri.localhost` on Windows, `tauri://localhost` on macOS/Linux).
 ///
-/// 桌面前端运行在系统 `WebView` 中，对 sidecar 的 HTTP 调用受浏览器 CORS 模型
-/// 约束：Windows 下 origin 为 `http://tauri.localhost`，macOS/Linux 下为
-/// `tauri://localhost`。两者均不在 server 默认本机白名单（`localhost` /
-/// `127.0.0.1` / `[::1]`，S2 精确 host 匹配）内，preflight 被拒后前端表现为
-/// `Failed to fetch`（2026-08-24 用户反馈"创建失败"根因）。sidecar 启动时经
-/// `--cors-origin` 显式加白这两个来源（非空列表走精确匹配路径），不改动
-/// serve 子命令的默认收敛策略。
-///
-/// 安全性：origin 白名单只影响带凭证读取响应；桌面 token 仅本机 `WebView`
-/// 持有，外部站点伪造 tauri origin 仍因无 token 而 401。
+/// Passed explicitly to the sidecar via `--cors-origin` while preserving strict token authentication.
 #[cfg(feature = "desktop")]
 const TAURI_WEBVIEW_ORIGINS: &[&str] = &["http://tauri.localhost", "tauri://localhost"];
 
@@ -264,8 +251,7 @@ pub async fn spawn_sidecar(app: &tauri::AppHandle) -> Result<SessionInfo> {
         .map_err(|e| anyhow::anyhow!("sidecar 配置错误: {e}"))?;
 
     let web_dir = crate::resolve_web_dir();
-    // 同 standalone 路径——token 经环境变量传递（F-token：
-    // argv 会经 /proc cmdline 泄露给本机进程，与拒传 --api-key 的 C-04 理由一致）
+    // Pass auth token via MINICODING_AUTH_TOKEN env var instead of argv (C-04).
     let token = minicoding_core::util::generate_auth_token();
     let mut args: Vec<String> = vec!["--bind".into(), "127.0.0.1:0".into()];
     // WebView origin 加白（见 [`TAURI_WEBVIEW_ORIGINS`] 文档）

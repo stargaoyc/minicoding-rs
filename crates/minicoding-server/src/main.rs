@@ -72,11 +72,8 @@ struct Cli {
     #[arg(long, default_value = "auto")]
     preset: String,
 
-    /// API 鉴权 token。省略时自动生成并以 `SERVER_TOKEN=<t>` 打印到 stdout。
-    ///
-    /// F-token：支持环境变量 `MINICODING_AUTH_TOKEN`——desktop
-    /// sidecar 由父进程注入 env 而非 argv（argv 经 `/proc/<pid>/cmdline` 对本机
-    /// 所有进程可读，与同文件拒传 `--api-key` 的 C-04 理由一致）。
+    /// API 鉴权 token（支持通过 `MINICODING_AUTH_TOKEN` 环境变量传入，避免暴露在 argv）。
+    /// 省略时自动生成并以 `SERVER_TOKEN=<t>` 打印到 stdout。
     #[arg(long, env = "MINICODING_AUTH_TOKEN")]
     auth_token: Option<String>,
 

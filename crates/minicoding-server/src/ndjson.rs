@@ -291,11 +291,7 @@ async fn dispatch_command(
 ) -> Result<(), NdjsonError> {
     match cmd {
         Command::CreateSession { config } => {
-            // 13（2026-08-28收尾）：与 HTTP 路径对齐——CreateSession
-            // 预校验 workdir 存在 + 规范化（canonicalize），否则相对路径隐式绑定
-            // server CWD、目录不存在首个 turn 才报错。
-            //   C-22 二次确认补口——NDJSON 历史路径此前无 confirm_danger
-            // 门控，per-session 可直建 bypass_permissions 会话（HTTP 侧已修）。
+            // C-22: require explicit confirmation for BypassPermissions.
             if config.permission_mode == PermissionMode::BypassPermissions
                 && config.confirm_danger != Some(true)
             {
@@ -323,11 +319,7 @@ async fn dispatch_command(
             }
             let session = mgr.create_session(Some(params))?;
             let session_id = session.session_id().clone();
-            // 此前此处手动发 `seq=0` 的
-            // SessionCreated，首次 turn 初始化事件流时 Runtime 又经 sequencer
-            // 发 `seq=1` 的 SessionCreated——客户端收到双份（序列号空间也不一致）。
-            // 改为创建即初始化事件流（触发 Runtime 的 SessionCreated 事件），
-            // 订阅并转发真实 seq 事件，消除合成 seq=0 与运行期 seq=1 的重复。
+            // Initialize event stream immediately so SessionCreated is emitted with its real sequence number.
             session.runtime.init_event_stream().await.map_err(|e| {
                 NdjsonError::Session(SessionManagerError::BuildFailed(e.to_string()))
             })?;
@@ -384,11 +376,7 @@ async fn dispatch_command(
             Ok(())
         }
         Command::ResolvePermission { id, decision } => {
-            // ResolvePermission 在 protocol 中无 session_id 字段——
-            // NDJSON 通常单会话，遍历已加载会话查找 pending permission。
-            //  只查内存会话（pending 是运行期状态，磁盘未恢复的
-            // 会话不可能有活跃权限请求）——此前逐会话 get_or_load 会为每个
-            // 磁盘会话触发完整事件流重放（N 次放大）。
+            // Only scan in-memory loaded sessions; pending permissions exist only for active sessions.
             if mgr.resolve_permission_loaded_only(&id, decision).await {
                 return Ok(());
             }
@@ -403,9 +391,6 @@ async fn dispatch_command(
             Ok(())
         }
         Command::Undo { session_id, steps } => {
-            // journal 已在 server 端注入
-            // （runtime_builder §11b），与 HTTP `/undo` 行为对齐——原实现硬编码
-            // "不支持"造成同一进程内 HTTP 可用、NDJSON 被拒的分裂。
             let Ok(session) = mgr.get_or_load(&session_id).await else {
                 // 会话不存在：写错误响应后提前退出（let-else，clippy 手册推荐形态）
                 write_command(
@@ -523,11 +508,7 @@ async fn handle_send_user_message(
         .await
         .map_err(|_| NdjsonError::SessionNotFound(session_id.clone()))?;
 
-    // 先订阅带 seq 的会话级事件流（2026-08-28收尾）：此前 NDJSON
-    // 自造每 turn seq=1..n，与 SSE/ACP/LSP 的会话级 cursor seq 空间不一致——
-    // 跨协议切换/重连破坏游标语义。改走 `subscribe_sequenced`（seq 由会话
-    // 常驻 sequencer 单一分配），与其余协议对齐。避免 spawn turn task 后错过
-    // 早期事件（先订阅后 spawn）。
+    // Subscribe to the session-wide sequenced stream before spawning the turn task so early events are never missed.
     let mut rx = session.subscribe_sequenced();
 
     // 后台 task 执行 send_message_boxed（持有 turn_lock，串行化）

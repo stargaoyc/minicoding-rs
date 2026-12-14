@@ -1,14 +1,9 @@
-//! turn 边界白名单配置热更新（自 rt.rs 抽出；
-//! 见 `tech-stack.md` §13 决策记录）。
+//! turn 边界白名单配置热更新（见 `tech-stack.md` §13）。
 //!
 //! [`ConfigWatcher`] 仅探测变更并广播 `Event::ConfigChanged`，具体应用由
 //! [`Runtime::reload_safe_config`] 在每次 `run_turn` 开头执行：
-//! - **不做全量热重载**（C-29 压缩熔断状态机与 provider 依赖构造时配置）；
-//! - 白名单字段仅当文件中显式存在该 key 时应用；
-//! - 显式覆盖保护（重构）：此前用"基线比对"（运行期值 == 基线才应用），
-//!   但基线捕获自组装完成的最终配置——CLI 覆盖后两者恒等，守卫失效；且
-//!   `/model` 同步基线的方向恰好相反。现改为**显式覆盖集合**：CLI flag/env
-//!   覆盖与 `/model` 运行期切换时登记字段名，登记字段永不被文件回退。
+//! - 仅应用白名单字段且仅当配置文件中显式存在该 key 时更新；
+//! - 通过 `explicit_overrides` 集合保护 CLI/env 与运行期 `/model` 覆盖不被配置文件回退。
 
 use super::rt::Runtime;
 use crate::config::RuntimeConfig;
@@ -105,9 +100,7 @@ impl Runtime {
         }
     }
 
-    /// 单次解析——先解析 `toml::Value` 供白名单
-    /// 字段存在性检查，再转换为目标配置（此前同一字符串解析两遍，turn 边界
-    /// 热路径双倍开销）。
+    /// 单次解析 `toml::Value`（用于白名单存在性判断）并转换为目标 `RuntimeConfig`。
     fn parse_config_file(
         raw: &str,
         path: &camino::Utf8PathBuf,

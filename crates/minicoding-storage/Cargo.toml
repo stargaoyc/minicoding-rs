@@ -18,6 +18,12 @@ thiserror = { workspace = true }
 camino = { workspace = true }
 fs2 = { workspace = true }
 time = { workspace = true }
+rusqlite = { workspace = true, optional = true }
+
+[features]
+default = []
+# SQLite WAL + FTS5 单一真相源后端（Storage + EventStore + SnapshotStore + AuditSink + FTS5）
+sqlite = ["dep:rusqlite"]
 
 [dev-dependencies]
 tempfile = { workspace = true }

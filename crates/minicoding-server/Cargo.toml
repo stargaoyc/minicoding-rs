@@ -75,6 +75,8 @@ default = ["otel"]
 otel = ["dep:tracing-opentelemetry", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
 # LSP 适配器（tower-lsp 重依赖，feature gate）
 lsp = ["dep:tower-lsp"]
+# SQLite WAL + FTS5 存储后端
+sqlite = ["minicoding-storage/sqlite", "minicoding-sdk/sqlite"]
 # ACP 适配器
 
 # 可选重依赖（feature gate 才引入）

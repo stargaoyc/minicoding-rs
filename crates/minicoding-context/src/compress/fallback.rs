@@ -7,17 +7,12 @@
 //! L2 主 provider → 失败
 //!   └─ L2 备用 provider（如有）→ 失败
 //!        └─ 启发式兜底（取每条消息首 200 字符拼接为摘要）→ 必成功
-//!             └─ 跳过 L2，直接进 L3（仅当启发式也失败，理论不可达）
+//!             └─ 跳过 L2，直接进 L3
 //! ```
 //!
-//! 降级时记 `tracing::warn!` 日志。启发式兜底标注 `[heuristic fallback]`。
-//!
-//! ：每次 provider 调用包 `tokio::time::timeout`（默认 30s，
-//! 对齐 `memory/session_sum.rs`），超时按失败进入降级链。此前无超时——调用方
-//! `ContextManagerImpl::compress` 持 messages 写锁跨整个管道，provider 挂起会
-//! 无限期阻塞所有消息读写。曾评估"快照→放锁→压缩→回写"的锁收窄方案：放锁窗口
-//! 内并发 append/restore 与回写竞态会丢失增量（append 尾插、restore 整表换血），
-//! 正确合并需引入版本号协议，超出缺陷修复范围；现以超时封顶锁持有时长兜底。
+//! 降级时记 `tracing::warn!` 日志，启发式兜底标注 `[heuristic fallback]`。
+//! 每次 provider 调用均受 `tokio::time::timeout`（默认 30s）约束，超时按失败进入降级链，
+//! 以限定 `ContextManagerImpl::compress` 写锁持有时长。
 
 use std::time::Duration;
 

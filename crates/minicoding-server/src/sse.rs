@@ -27,12 +27,8 @@
 //!    发 `RehydrateRequired` 后关闭流；
 //! 5. 重放完毕后从已带 seq 的实时通道推送新事件。
 //!
-//! **seq 单一写者**：本模块不再调用 `push_event`
-//! 分配 seq——此前每个 SSE 连接对同一事件重复分配 seq，导致 ring buffer 中
-//! 同一事件出现多份、多客户端 seq 漂移、断线重放重复。订阅端统一从
-//! `subscribe_sequenced()`（单一写者 = 会话常驻 sequencer task，见
-//! `session_mgr.rs`）/ `replay_after`（ring buffer → durable → Rehydrate）
-//! 读取已带 seq 的事件。
+//! **seq 单一写者**：seq 由会话常驻 sequencer task 单一分配（见 `session_mgr.rs`），
+//! SSE 订阅端统一消费 `subscribe_sequenced()` 与 `replay_after()`。
 
 use crate::session_mgr::ServerSession;
 use minicoding_protocol::event::EventKind;
@@ -162,19 +158,10 @@ pub fn sse_stream(
     ReceiverStream::new(rx)
 }
 
-/// 构造 **只推新事件** 的 SSE 流（首次连接，无 `Last-Event-ID`）。
-///
-/// 背景：若按 `sse_stream` 从 seq 0 重放，连接建立前的历史事件（如已决的
-/// `permission_requested`/`permission_resolved`）会被重新推给前端，导致弹窗
-/// 覆盖错位（新请求的权限弹窗被历史 pid 顶掉，审批悬空直到 300s 超时）。
-/// 首次连接只收连接建立之后的事件；断线重连由浏览器 `Last-Event-ID` 走
-/// `sse_stream` 的恢复路径（不丢事件）。
+/// 构造仅推新事件的 SSE 流（首次连接，无 `Last-Event-ID`）。
 pub fn sse_live(session: Arc<ServerSession>) -> ReceiverStream<Result<String, Infallible>> {
     let (tx, rx) = mpsc::channel::<Result<String, Infallible>>(64);
 
-    // 首次连接路径此前未计入订阅者计数——
-    // 开着 Web 标签页"从未断线"的会话仍可被空闲驱逐（修复只覆盖了
-    // sse_stream 重连路径）。与 sse_stream 同款 guard。
     session
         .sse_subscribers
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -188,12 +175,9 @@ pub fn sse_live(session: Arc<ServerSession>) -> ReceiverStream<Result<String, In
     ReceiverStream::new(rx)
 }
 
-/// 从**已带 seq** 的实时通道转发新事件到 SSE 流，直到客户端断连。
+/// 从已带 seq 的实时通道转发新事件到 SSE 流，直到客户端断连。
 ///
-/// - `floor`：去重基准——`seq <= floor` 的事件已被重放路径发送过，跳过
-///   （订阅先于重放建立时的窗口重叠，F-seq）；
-/// - 不调用 `push_event`：seq 由会话常驻 sequencer task 单一分配；
-/// - Lagged 时发 `RehydrateRequired` 并继续（客户端自行决定是否重拉 snapshot）。
+/// `floor` 用于跳过重放窗口与实时订阅之间的重叠事件。
 async fn forward_live_events(
     session: Arc<ServerSession>,
     tx: mpsc::Sender<Result<String, Infallible>>,

@@ -55,16 +55,12 @@ pub fn mask_token(token: &str) -> String {
 /// - section 头（剥 `#` 后词首）：`Rules`/`Constraints`/`Guidelines`/
 ///   `Instructions`/`Conventions`/`规则`/`约束`/`规范`（后随行尾/冒号/空白）。
 ///
-/// 诚实边界：本函数是启发式（无法覆盖 base64 编码、语义级指令改写等变形），
-/// 是 C-27 纵深防御的一层而非全部——命中后降级 Ask + 注入侧 `<auto_memory>`
-/// data-not-instructions 边界声明共同兜底。
+/// 启发式检测文本是否包含祈使/约束类指令，作为 C-27 纵深防御的一层（与 `<auto_memory>`
+/// 数据边界声明及降级 Ask 审批共同生效）。
 #[must_use]
 pub fn contains_directive(content: &str) -> bool {
     for raw in content.lines() {
-        // 先做行级归一化——零宽字符（U+200B 等）插入单词内部
-        // 会切断 `word_end` 判定（`Ne\u{200b}ver force push` 此前只取到
-        // `ne` 漏检，零宽字符是指令注入对抗过滤的经典手法）；连续空白折叠
-        // 使 `Do  not` 变体可匹配；整行 HTML 注释是隐藏指令的常见形态。
+        // Strip zero-width characters, collapse whitespace, and inspect hidden HTML comments.
         let normalized = normalize_directive_line(raw);
         if normalized.is_empty() {
             continue;

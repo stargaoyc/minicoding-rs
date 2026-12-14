@@ -1,16 +1,10 @@
 //! Windows Job Object 进程遏制沙箱驱动。
 //!
-//! 基于 `windows-sys` crate（MIT/Apache-2.0）实现 `SandboxDriver` trait。
-//! **单层遏制**（诚实边界，§6.2-S5 措辞修正）：
-//! 1. **Job Object**：限制子进程创建数量、UI 访问（剪贴板等）、
-//!    `CREATE_SUSPENDED` 两阶段确保首条指令前生效；
+//! 基于 `windows-sys` 实现 `SandboxDriver` trait，提供进程级遏制（限制子进程数、
+//! UI 隔离、`CREATE_SUSPENDED` 两阶段确保首条指令前生效）。
 //!
-//! Job Object **不提供**：文件系统隔离（不像 Linux Landlock / macOS Seatbelt）、
-//! 网络过滤（需 WFP）、CPU/内存资源上限（当前未设置 JOBOBJECT 限额字段）。
-//! 文件系统隔离需要 AppContainer 或 Mandatory Integrity Control，作为后续增强。
-//! 当前实现提供进程级遏制（限制子进程数、UI 隔离），是 Windows 平台
-//! 最佳实践的子集，优于完全无沙箱（NoopDriver）——`is_hardened()` 如实
-//! 返回 false，doctor 不高估防护。
+//! 能力边界：Job Object 不提供文件系统隔离或网络过滤（`is_hardened()` 返回 `false`），
+//! 文件与网络管控由应用层策略与审批承担。
 //!
 //! ## apply + post_spawn 两阶段
 //!
@@ -377,10 +371,7 @@ fn try_resume_thread(pid: u32) -> Result<bool, SandboxError> {
             // SAFETY: thread_id 来自快照，请求 SUSPEND_RESUME 权限。
             let thread_handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
             if !thread_handle.is_null() && thread_handle != INVALID_HANDLE_VALUE {
-                // SAFETY: thread_handle 有效，ResumeThread 恢复挂起的线程。
-                // 返回值为前次挂起计数，`u32::MAX`
-                //（即 -1）表示失败——此前 `let _ =` 丢弃导致失败仍记 resumed=true，
-                // 子进程永久挂起泄漏至驱动 drop。
+                // SAFETY: thread_handle is valid; ResumeThread returns `u32::MAX` (-1) on failure.
                 let prev = unsafe { ResumeThread(thread_handle) };
                 if prev == u32::MAX {
                     tracing::warn!(

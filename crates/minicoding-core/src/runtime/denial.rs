@@ -35,24 +35,14 @@ fn structured_denial_errno(error: &crate::model::ToolError) -> Option<i32> {
     }
 }
 
-/// `EPERM`（unix errno 1，操作不允许）。
-///
-/// 平台差异（2026-08-25 第三次 v0.3.4 CI 教训）：Windows 的 raw OS error code
-/// 体系不同——`raw_os_error(1)` 在 Windows 是 `ERROR_INVALID_FUNCTION`，权限
-/// 拒绝是 code 5。权威判定按平台取正确编码。
+/// `EPERM` (Unix errno 1).
 #[cfg(not(target_os = "windows"))]
 const ERRNO_EPERM: i32 = 1;
-/// Windows `ERROR_ACCESS_DENIED`（5）。
+/// Windows `ERROR_ACCESS_DENIED` (5).
 #[cfg(target_os = "windows")]
 const ERRNO_EPERM: i32 = 5;
 
-/// `EACCES`（unix errno 13，权限不足）。
-///
-/// Windows 的 raw code 13 是
-/// `ERROR_INVALID_DATA`（数据错误），与权限无关——若不平台化，普通业务 IO
-/// 失败携带 code 13 会被误判为权威沙箱拒绝并计入 C-30 熔断（累计 5 次硬熔断
-/// 误杀正常负载）。Windows 权限拒绝统一为 code 5（上方 `ERRNO_EPERM`），
-/// 故 Windows 下不设 EACCES 权威信号。
+/// `EACCES` (Unix errno 13; omitted on Windows where code 13 is `ERROR_INVALID_DATA`).
 #[cfg(not(target_os = "windows"))]
 const ERRNO_EACCES: i32 = 13;
 
@@ -87,11 +77,7 @@ impl Runtime {
         if !Self::is_sandbox_setup_failure(error) {
             return None;
         }
-        // 沙箱 fail-closed——CI/exec 场景配置 `sandbox_fail_closed = true`
-        // 时，沙箱不可用直接拒绝（返回 None → 调用方按原错误处理），**不**询问
-        // "是否沙箱外运行"。此前 `AutoApprovePrompter`（`exec` 使用）对该弹窗
-        // 恒 `Allow` → 策略切为 `DangerFullAccess` 重跑 = 完全无隔离执行，静默
-        // 击穿 README 承诺的"默认沙箱拒绝熔断"。
+        // Fail-closed mode (e.g. CI/exec): refuse execution instead of prompting to run unsandboxed.
         if self.sandbox_fail_closed {
             tracing::warn!(
                 tool = %call.name,
@@ -172,9 +158,7 @@ impl Runtime {
             &self.denial_nonce,
         )
         .map(|r| (call_id.clone(), r));
-        // 沙箱拒绝落 audit.log——authoritative
-        // 熔断是最值得取证的事件，此前仅 tracing（非 append-only、无 0600
-        // 保证），与 §5.5 审计标准不对齐。best-effort：审计失败不影响拒绝语义。
+        // Record authoritative sandbox denials to the append-only 0600 audit sink (best-effort).
         if let Some((_, r)) = &result
             && let Some(info) = &r.metadata.sandbox_denied
         {
@@ -194,10 +178,7 @@ impl Runtime {
         result
     }
 
-    /// 构造沙箱拒绝的审计记录。
-    ///
-    /// 副作用串行路径（[`Self::handle_sandbox_denial`]）与只读并行桶
-    /// （rt.rs，  补口——熔断计数共用但此前审计只覆盖副作用路径）
+    /// 构造沙箱拒绝的审计记录（副作用串行路径与只读并行桶共用）。
     /// 共用本构造，保证两条路径的取证格式一致。
     pub(crate) fn sandbox_denial_audit_record(
         session_id: &str,

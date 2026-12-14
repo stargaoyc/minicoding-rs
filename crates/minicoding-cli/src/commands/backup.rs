@@ -77,6 +77,18 @@ fn create_backup(home: &Utf8Path, output: Option<Utf8PathBuf>) -> Result<()> {
         backups_dir.join(format!("minicoding-{timestamp}.tar.gz"))
     };
 
+    // 若存在 SQLite 数据库且启用了 sqlite feature，打包前先执行 WAL checkpoint 刷回主库文件
+    #[cfg(feature = "sqlite")]
+    {
+        let db_path = home.join("state.db");
+        if db_path.exists()
+            && let Ok(store) = minicoding_storage::SqliteStore::open(&db_path)
+            && let Err(e) = store.checkpoint_truncate()
+        {
+            tracing::warn!(error = %e, "SQLite WAL checkpoint before backup failed");
+        }
+    }
+
     // 以 0600 权限创建备份归档，防止多用户主机上同机其他用户读取会话与审计数据
     let file = create_private_archive(&output_path)
         .with_context(|| format!("创建备份文件失败: {output_path}"))?;
@@ -112,11 +124,14 @@ fn add_dir_to_tar(
         let path_ref: &Utf8Path = &path;
         let name = path_ref.strip_prefix(base).unwrap_or(path_ref);
 
-        // 排除项与临时锁文件不入归档
+        // 排除项、临时锁文件与 SQLite 瞬态 WAL/SHM 文件不入归档
+        let file_name = path.file_name().unwrap_or("");
         if exclude
             .iter()
             .any(|&ex| name.as_str() == ex || name.starts_with(ex))
             || path.extension().is_some_and(|ext| ext == "lock")
+            || file_name.ends_with("-wal")
+            || file_name.ends_with("-shm")
         {
             continue;
         }

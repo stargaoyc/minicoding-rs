@@ -49,6 +49,12 @@ def test_eval_readme_matches_actual_tasks() -> None:
         assert phantom not in readme, f"eval/README.md lists non-existent task {phantom}"
 
 
+def test_no_ai_diary_comment_regression() -> None:
+    diary_lines = REPORT["hygiene"]["ai_diary_comment_lines"]
+    top_files = REPORT["hygiene"]["top_ai_diary_files"]
+    assert diary_lines == 0, f"AI patch-diary comments found ({diary_lines}): {top_files}"
+
+
 def test_metrics_report_snapshot_is_valid_json() -> None:
     report_path = EVAL_DIR / "arch_metrics_report.json"
     assert report_path.exists(), "eval/arch_metrics_report.json must be generated"

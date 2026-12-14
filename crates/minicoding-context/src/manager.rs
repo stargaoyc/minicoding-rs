@@ -320,7 +320,7 @@ impl ContextManagerImpl {
     ///
     /// # Errors
     /// - 熔断触发（`should_trip`/`should_force_end`/`is_thrashing`）→ `BudgetExceeded`
-    /// - 压缩管道失败（降级链终端也失败，理论不可达）→ 原始 `RuntimeError`
+    /// - 压缩管道发生不可恢复错误 → 原始 `RuntimeError`
     #[tracing::instrument(
         skip(self),
         fields(
@@ -819,7 +819,11 @@ impl ContextManager for ContextManagerImpl {
                 stop: Vec::new(),
                 seed: None,
                 thinking_budget_tokens: None,
-                cache_key: self.session_id.lock().expect("session_id poisoned").clone(),
+                cache_key: self
+                    .session_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
             };
             Ok(ChatRequest {
                 system,

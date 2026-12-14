@@ -21,8 +21,8 @@ use crate::journal::Journal;
 use crate::memory::SessionSummarizer;
 use crate::metrics;
 use crate::model::{
-    ContentBlock, Message, Role, RuntimeError, Session, SideEffect, StopReason, ToolCall,
-    ToolCallId, ToolResult, TurnOutcome, UserInput,
+    ContentBlock, Message, Role, RuntimeError, Session, StopReason, ToolResult, TurnOutcome,
+    UserInput,
 };
 use crate::otel::span_name;
 use crate::policy::{PermissionPolicy, PermissionPrompter, PlanModeController, PlanModeSnapshot};
@@ -31,7 +31,7 @@ use crate::runtime::accumulator::DeltaAccumulator;
 use crate::runtime::{Event, EventBus};
 use crate::sandbox::{SandboxDriver, SandboxPolicy};
 use crate::storage::{AuditSink, EventStore, SnapshotStore, Storage};
-use crate::tool::{ToolContext, ToolRegistry};
+use crate::tool::ToolRegistry;
 use camino::Utf8PathBuf;
 use futures::StreamExt;
 use std::collections::{HashMap, HashSet};
@@ -43,16 +43,45 @@ use tokio::sync::{Mutex as TokioMutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-/// 只读工具并发执行的 future 类型（装箱擦除生命周期，避免 HRTB 问题）。
-type ToolFuture =
-    std::pin::Pin<Box<dyn Future<Output = Result<(ToolCallId, ToolResult), RuntimeError>> + Send>>;
+/// Explicit turn execution state machine phase (lock-free atomic observability).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TurnPhase {
+    /// No active turn.
+    Idle = 0,
+    /// Turn accepted; running pre-turn config reload, hooks, and prompt assembly.
+    Preparing = 1,
+    /// Streaming tokens or tool calls from the LLM provider.
+    Streaming = 2,
+    /// Executing read-only or side-effect tool calls.
+    ExecutingTools = 3,
+    /// Running emergency context compaction after a context-length error.
+    Compacting = 4,
+    /// Graceful cancellation requested; draining and backfilling dangling tool calls.
+    Cancelling = 5,
+}
 
-/// turn 运行标记 guard：drop 时复位 `turn_active`（覆盖 `?` 早退与 panic 路径）。
-struct TurnActiveGuard<'a>(&'a std::sync::atomic::AtomicBool);
+impl TurnPhase {
+    #[must_use]
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Preparing,
+            2 => Self::Streaming,
+            3 => Self::ExecutingTools,
+            4 => Self::Compacting,
+            5 => Self::Cancelling,
+            _ => Self::Idle,
+        }
+    }
+}
 
-impl Drop for TurnActiveGuard<'_> {
+/// RAII guard resetting `turn_phase` back to [`TurnPhase::Idle`] on exit or panic.
+struct TurnPhaseGuard<'a>(&'a std::sync::atomic::AtomicU8);
+
+impl Drop for TurnPhaseGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.0
+            .store(TurnPhase::Idle as u8, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -99,16 +128,15 @@ pub struct Runtime {
     pub(crate) policy: Arc<dyn PermissionPolicy>,
     pub(crate) prompter: Arc<dyn PermissionPrompter>,
     pub(crate) audit: Arc<dyn AuditSink>,
-    /// Ctrl-C 取消 token（graceful stop，C-13：已落盘消息不丢失）。
+    /// Root cancellation token (optional external handle from `RuntimeBuilder::cancel_token`).
     ///
-    /// `CancellationToken` 取消后**永久 cancelled**，无法复位；若一次取消
-    /// 永久生效，会话会被"砖化"（之后所有 turn 秒取消）。故每次 `run_turn`
-    /// 结束（含取消/超时）时重建 token；`turn_active` 标记使 `cancel()` 仅
-    /// 对**运行中的 turn** 生效——turn 间隙的取消调用不毒化下一轮。
-    /// （std Mutex 临界区无 await；`turn_active` 用原子避免锁。）
+    /// Per-turn tokens are derived via `child_token()` so per-turn resets never sever
+    /// an externally held shutdown/abort token.
+    pub(crate) root_cancel_token: CancellationToken,
+    /// Active per-turn cancellation token (derived from `root_cancel_token`).
     pub(crate) cancel_token: std::sync::Mutex<CancellationToken>,
-    /// 当前是否有 turn 在运行（`cancel()` 的生效条件，原子读写）。
-    pub(crate) turn_active: std::sync::atomic::AtomicBool,
+    /// Current turn FSM phase (`TurnPhase` encoded as `u8`).
+    pub(crate) turn_phase: std::sync::atomic::AtomicU8,
     /// 会话摘要生成器（可选）。
     ///
     /// `None` 时 `summarize_session` 为 no-op；`Some` 时由 CLI 在会话退出前
@@ -186,6 +214,8 @@ pub struct Runtime {
     ///
     /// `Arc<TokioMutex>` 因 `--replay`/SSE handler 需读取此值判断 `durable_seq`。
     pub(crate) durable_seq: Arc<TokioMutex<u64>>,
+    /// 工具执行中间件管道（默认空；注入后同时拦截只读与副作用工具调用）。
+    pub(crate) tool_pipeline: crate::tool::ToolPipeline,
     /// Hook 注入上下文缓冲：PreToolUse Hook 的
     /// `inject_context` 在工具调用间隙**不能**直接 append（会插入
     /// `assistant(tool_calls)` 与 `tool_result` 之间，破坏配对）——先缓冲，
@@ -302,26 +332,29 @@ impl Runtime {
             .clone()
     }
 
-    /// 当前是否有 turn 在运行（`turn_active` 原子查询）。
-    ///
-    /// 供 server/前端在 SSE 断线重连或页面刷新后恢复 `isStreaming` 状态：
-    /// 若返回 true 但前端已失去流式状态，说明旧 turn 仍在执行（可能卡死），
-    /// 新消息应触发打断（见 `send_message` 的预占取消逻辑）而非静默排队。
+    /// 查询当前 turn 状态机阶段。
     #[must_use]
-    pub fn turn_running(&self) -> bool {
-        self.turn_active.load(std::sync::atomic::Ordering::SeqCst)
+    pub fn turn_phase(&self) -> TurnPhase {
+        TurnPhase::from_u8(self.turn_phase.load(std::sync::atomic::Ordering::SeqCst))
     }
 
-    /// 触发取消（CLI 的 Ctrl-C handler 调用）。
-    ///
-    /// 取消是 graceful 的：当前 in-flight 的迭代被丢弃，已落盘的消息保留
-    /// （C-13：Ctrl-C 不丢已生成消息），`run_turn` 返回 `TurnOutcome::Interrupted`。
-    /// **仅当有 turn 正在运行时生效**：turn 间隙调用（如用户点取消但 turn
-    /// 已结束）不取消任何 token，避免毒化下一轮（turn 结束时 token 会重建）。
+    fn set_turn_phase(&self, phase: TurnPhase) {
+        self.turn_phase
+            .store(phase as u8, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 当前是否有 turn 在运行（`turn_phase() != TurnPhase::Idle`）。
+    #[must_use]
+    pub fn turn_running(&self) -> bool {
+        self.turn_phase() != TurnPhase::Idle
+    }
+
+    /// 触发当前运行中 turn 的优雅取消（仅在非 `Idle` 时生效，不毒化下一轮）。
     pub fn cancel(&self) {
-        if !self.turn_active.load(std::sync::atomic::Ordering::SeqCst) {
+        if !self.turn_running() {
             return;
         }
+        self.set_turn_phase(TurnPhase::Cancelling);
         self.cancel_token
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -470,11 +503,10 @@ impl Runtime {
         let summary = match summarizer.summarize(&snap.messages).await {
             Ok(s) => s,
             Err(e) => {
-                // 理论不可达：启发式兜底恒成功（C-29）。但保留兜底以防实现 bug。
                 tracing::warn!(
                     error = %e,
                     session = %self.session.id,
-                    "会话摘要生成失败（理论不可达，C-29 兜底应保证成功）"
+                    "session summary generation failed"
                 );
                 return Ok(None);
             }
@@ -508,15 +540,14 @@ impl Runtime {
     ///
     /// 三道终止防御（C-13 单轮调用上限的补充）：
     /// - `max_tool_iters`：迭代轮次硬上限（默认 50）
-    /// - 重复检测：整轮签名连续 ≥ 末级阈值轮（默认配置 [3,5,8] 下为 8 轮；
-    ///   空阈值数组回退 3 轮）相同 → 判定死循环提前终止（口径修正）
+    /// - 重复检测：整轮签名连续命中末级阈值（默认 `[3, 5, 8]` 为 8 轮；空数组回退 3 轮）则提前终止
     /// - `turn_timeout`：整个 turn 超时（默认 600s）→ `Stopped`
     /// - Ctrl-C cancel：`cancel()` 触发 → `Interrupted`（已落盘消息不丢失）
     /// - 沙箱拒绝熔断（C-30）：单 turn 内 ≥3 次拒绝注入提醒，≥5 次强制 `TurnEnd`
     ///
     /// # Errors
     /// LLM 调用失败、工具执行失败、存储失败等返回 `RuntimeError`。
-    #[allow(clippy::too_many_lines)] // Event Sourcing persist 调用扩展了函数体，拆分反而降低可读性
+    #[allow(clippy::too_many_lines)]
     pub fn run_turn(
         &self,
         user_input: UserInput,
@@ -533,10 +564,9 @@ impl Runtime {
                 .try_lock()
                 .map_err(|_| RuntimeError::TurnInProgress)?;
 
-            // turn 开始：标记运行中（`cancel()` 仅在 turn 运行时生效，
-            // 见字段注释）；guard drop 时复位（含 `?` 早退/panic 路径）。
-            self.turn_active.store(true, std::sync::atomic::Ordering::SeqCst);
-            let turn_guard = TurnActiveGuard(&self.turn_active);
+            // Enter Preparing phase; RAII guard resets back to Idle on any exit or panic.
+            self.set_turn_phase(TurnPhase::Preparing);
+            let turn_guard = TurnPhaseGuard(&self.turn_phase);
 
             // turn 开始：重置沙箱拒绝熔断器（单 turn 内有效，C-30）
             self.sandbox_breaker.reset();
@@ -649,12 +679,10 @@ impl Runtime {
                     // tool_use/tool_result 配对 → 严格 provider 400 死局。幂等
                     // 纯函数，仅作用于本次请求副本，不回写 storage/ctx。
                     req.messages = super::repair::repair_request_messages(req.messages);
-                    // `ContextLength` 紧急压缩联动——
-                    // LlmError::ContextLength（真实 400 超窗）此前只回灌 LLM 自修正
-                    // （compress 永不触发）。改为：首次命中触发一次 `ctx.compress()`
-                    // + 重建请求 + 重试一次；再失败才回灌（防循环）。
+                    // Emergency compaction: on a first ContextLength error, compact once and retry.
                     let mut emergency_compressed = false;
                     let (assistant_msg, llm_stop_reason, llm_usage) = loop {
+                        self.set_turn_phase(TurnPhase::Streaming);
                         match self.stream_llm(req).await {
                             Ok(msg) => break msg,
                             Err(e)
@@ -665,6 +693,7 @@ impl Runtime {
                                     error = %e,
                                     "LLM 400 上下文超长：紧急压缩后重试一次"
                                 );
+                                self.set_turn_phase(TurnPhase::Compacting);
                                 emergency_compressed = true;
                                 if let Err(ce) = self.ctx.force_compress().await {
                                     metrics::record_error("context");
@@ -733,10 +762,7 @@ impl Runtime {
                         return Ok(TurnOutcome::Finished(assistant_msg));
                     }
 
-                    // 5.1 重复检测：先软提醒，后硬停止。
-                    //     硬停止阈值 = thresholds 末级（默认配置 [3,5,8] 下为
-                    //     **8**；空数组时回退 3—— 口径修正，与 config 注释
-                    //     一致）。中间各级仅软提醒。
+                    // 5.1 重复检测：中间级触发软提醒，末级阈值（空数组回退 3）触发硬停止。
                     let thresholds = &config_snapshot.tools.repeat_guard_thresholds;
                     let hard_stop_count = thresholds.last().copied().unwrap_or(3);
                     let sig = repeat_guard::tool_calls_signature(&assistant_msg.tool_calls);
@@ -823,6 +849,7 @@ impl Runtime {
                     self.persist_event(&event).await;
                     self.events.emit(event);
 
+                    self.set_turn_phase(TurnPhase::ExecutingTools);
                     let results = match self.execute_tool_calls(&assistant_msg.tool_calls).await {
                         Ok(r) => r,
                         Err(e) => {
@@ -896,12 +923,9 @@ impl Runtime {
             let cancel_fut = cancel_token_now.cancelled();
             let result: Result<TurnOutcome, RuntimeError> = tokio::select! {
                 () = cancel_fut => {
+                    self.set_turn_phase(TurnPhase::Cancelling);
                     tracing::info!("turn cancelled by user");
-                    // 取消可能发生在工具执行中途，回填悬空 tool_calls
-                    // 的合成错误结果，保证 resume 后历史对严格 provider 合法。
                     self.backfill_missing_tool_results().await;
-                    // 终态消息先落盘再广播（A-P2）：UI 已展示的 [已取消] 需入
-                    // transcript，否则 resume 后 UI 与历史永久分歧
                     self.append_terminal_notice("[已取消]").await;
                     let event = Event::TurnEnd {
                         stop_reason: StopReason::Interrupted,
@@ -913,11 +937,11 @@ impl Runtime {
                     )))
                 }
                 () = tokio::time::sleep(turn_timeout) => {
+                    self.set_turn_phase(TurnPhase::Cancelling);
                     tracing::warn!(
                         timeout_sec = turn_timeout.as_secs(),
                         "turn timed out"
                     );
-                    // 超时同样可能留下悬空 tool_calls，回填合成结果。
                     self.backfill_missing_tool_results().await;
                     self.append_terminal_notice("[turn 超时终止]").await;
                     let event = Event::TurnEnd {
@@ -952,19 +976,14 @@ impl Runtime {
                     "turn failed"
                 ),
             }
-            // 每次 `run_turn` 结束时重建取消 token：`CancellationToken` 一旦 cancel
-            // 永久 cancelled，不重建则后续 turn 全部秒取消（会话被砖化，用户
-            // 反馈"手动终止后无法再回复"）。重建对 CLI Ctrl-C 无影响——handler
-            // 每轮经 `cancel_token()` 重新获取当前 token。
-            // 先释放 turn_active 再重建——若顺序
-            // 相反，两步之间到达的 `cancel()` 会取消**新** token，下一次 run_turn
-            // 秒取消一轮（再下一轮自愈）。窗口内新 run_turn 被 `_turn_gate` 排除，
-            // 无其他竞态。显式 drop 复位 guard（`_` 前缀仅为避免未读告警）。
+            // Reset phase to Idle before deriving a fresh child token for the next turn
+            // so concurrent cancel() calls between turns cannot cancel the new child token.
             drop(turn_guard);
             *self
                 .cancel_token
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = CancellationToken::new();
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                self.root_cancel_token.child_token();
             // 清空本轮未消费的 Hook 注入缓冲——软重复提醒/
             // inject_context 在第 N 轮迭代末尾入缓冲，若随后硬停止/超时/取消，
             // 缓冲残留到下一个用户轮次的首个请求 system 头部（用户看到针对
@@ -1185,325 +1204,6 @@ impl Runtime {
         }
         .instrument(span)
         .await
-    }
-
-    /// 执行工具调用（无副作用并行、有副作用串行 + 权限检查）。
-    ///
-    /// 副作用工具（`SideEffect != None`）在 dispatch 前必须经
-    /// `PermissionPolicy::check` → 必要时 `PermissionPrompter::prompt` → 决策落
-    /// `AuditSink`（C-01、AGENTS.md §5.5）。只读工具直接并行执行（BuiltinPolicy
-    /// 对 `SideEffect::None` 返回 `Allow`，此处跳过以避免无谓 IO）。
-    /// 分桶 + 权限 + 并行/串行调度的完整循环体，行数由分支复杂度决定
-    /// （分桶、权限决策、Hook、沙箱拒绝、fallback 五层逻辑无法再安全拆分）。
-    #[allow(clippy::too_many_lines)]
-    async fn execute_tool_calls(
-        &self,
-        calls: &[ToolCall],
-    ) -> Result<Vec<(ToolCallId, ToolResult)>, RuntimeError> {
-        // 构造 ToolContext：注入沙箱驱动/策略/journal（M4，shell.run/fs 用）+
-        // 点对点 prompter（`ui.ask` 主动提问用，与权限链同一实例）。
-        // 执行限制来自 `RuntimeConfig.tools`
-        // （此前死配置）；cancel_token 下传（此前孤立 token，协作式取消空转）。
-        let (timeout_sec, max_out, max_read) = {
-            let cfg = self
-                .config
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (
-                Duration::from_secs(cfg.tools.shell_timeout_sec),
-                cfg.tools.shell_max_output_bytes,
-                cfg.tools.fs_max_read_bytes,
-            )
-        };
-        let cancel_token = self
-            .cancel_token
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let sandbox_policy = self
-            .sandbox_policy
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let ctx = ToolContext::new(self.workdir.read().await.clone(), self.session.id.clone())
-            .with_limits(timeout_sec, max_out, max_read)
-            .with_canceller(cancel_token)
-            .with_sandbox(self.sandbox_driver.clone(), sandbox_policy)
-            .with_journal_opt(self.journal.clone())
-            .with_prompter_opt(Some(self.prompter.clone()))
-            .with_events_opt(Some(self.events.clone()))
-            .with_audit_opt(Some(self.audit.clone()))
-            // 沙箱 fail-closed 标志下传（exec/CI 场景沙箱不可用即拒绝）
-            .with_sandbox_fail_closed(self.sandbox_fail_closed);
-
-        // 分桶：无副作用 → 并行；有副作用 → 串行（含权限检查）
-        // 查不到的工具归入副作用桶（fail-closed）——走权限链后再由 dispatch
-        // 报 NotFound，避免懒注册语义变化演变为免检绕过
-        let readonly_of = |c: &ToolCall| {
-            self.tools
-                .get(&c.name)
-                .is_some_and(|t| t.side_effect() == SideEffect::None)
-        };
-
-        //  波次调度：
-        // 按 LLM 原始调用序扫描，把**相邻的只读调用**聚为"读块"整体并行执行，
-        // 副作用调用保持严格串行。严格优于旧逻辑：
-        //   - 旧逻辑仅在"全部只读位于全部副作用之前"时并行读，混合顺序
-        //     （写→读→读→写→读）退化为全串行；
-        //   - 新逻辑把任意位置的相邻读并行化（读块与前后副作用按原始序隔离），
-        //     且**不引入启发式依赖判定**——顺序由原始调用序保证，无 DAG 误判
-        //     风险（启发式 DAG 对 shell.run 等 opaque 工具的路径依赖无法覆盖，
-        //     误判"独立"会在真实文件系统上造成数据竞争，C-11 序错误不可检测）。
-        //   只读块内部并行上限仍受 `tools.parallel_reads` 约束（0 = 串行）。
-        //   结果最终按原始顺序统一回填（sort），两条路径一致。
-        let mut results: Vec<(ToolCallId, ToolResult)> = Vec::with_capacity(calls.len());
-        let mut pending_reads: Vec<&ToolCall> = Vec::new();
-        for call in calls {
-            if readonly_of(call) {
-                pending_reads.push(call);
-                continue;
-            }
-            // 遇到副作用调用：先并行执行已累积的读块（读块内只读、相互独立），
-            // 再串行执行副作用（含权限 + Hook）。读块在副作用**之后**于原始序
-            // 中出现时同样聚合并行——被写文件已由前序副作用完成，序正确。
-            if !pending_reads.is_empty() {
-                results.extend(self.run_readonly_bucket(&pending_reads, &ctx).await?);
-                pending_reads.clear();
-            }
-            let call_side_effect = self.tool_side_effect(&call.name);
-            // `tool_call` span（design.md §15.1）：副作用桶串行执行，包裹权限检查 + dispatch。
-            // 用 `.instrument` 而非跨 await 持有
-            // `enter()` guard——多线程 runtime 下 future 会被 worker 迁移，
-            // 线程局部 span 上下文在迁移后失真（与并行路径同理）。
-            let span = tracing::debug_span!(
-                "tool_call",
-                session.id = %ctx.session_id,
-                tool.name = %call.name,
-                tool.side_effect = ?call_side_effect,
-                tool.parallel = false,
-                call_id = %call.id,
-                otel.name = span_name::TOOL_CALL,
-            );
-            results.push(
-                self.execute_side_effect_call(call, &ctx)
-                    .instrument(span)
-                    .await?,
-            );
-        }
-        // 尾部只读块
-        if !pending_reads.is_empty() {
-            results.extend(self.run_readonly_bucket(&pending_reads, &ctx).await?);
-        }
-
-        // 按 LLM 原始顺序回填，保证 tool_result 与 tool_calls 一一对应
-        results.sort_by_key(|(id, _)| calls.iter().position(|c| c.id == *id).unwrap_or(usize::MAX));
-
-        Ok(results)
-    }
-
-    /// 工具副作用分级查询（查不到返回 `SideEffect::None`，span 属性用）。
-    fn tool_side_effect(&self, name: &str) -> SideEffect {
-        self.tools
-            .get(name)
-            .map_or(SideEffect::None, |t| t.side_effect())
-    }
-
-    /// 执行只读桶：按 `tools.parallel_reads` 并发（0 = 串行）。
-    ///
-    /// 从 `execute_tool_calls` 提取（A-P1 保序回退需要按单调用
-    /// 复用该路径）。克隆 `events`/`tools` 到闭包外，让 async 块只捕获 owned
-    /// 数据，避免捕获 `&self` 导致 future 非 `'static`（无法被 SDK `tokio::spawn`）。
-    ///
-    /// **HRTB 修复**：`readonly.iter().map(|call| async move { ... })` 中 `call`
-    /// 是 `&&ToolCall`，闭包签名 `fn(&'a &'b ToolCall) -> impl Future + 'a` 不满足
-    /// `buffer_unordered` 要求的 HRTB（future 类型对任意 `'a` 必须相同）。把每个
-    /// future 装箱为 `Pin<Box<dyn Future + Send>>`，擦除生命周期参数，统一类型。
-    //  只读桶审计补口（成功调用落 audit.log）新增约 15 行，行数压缩
-    // 收益低于保持闭包结构的可读性（与 `execute_tool_calls` 共用 allow）。
-    #[allow(clippy::too_many_lines)]
-    async fn run_readonly_bucket(
-        &self,
-        readonly: &[&ToolCall],
-        ctx: &crate::tool::ToolContext,
-    ) -> Result<Vec<(ToolCallId, ToolResult)>, RuntimeError> {
-        let events = self.events.clone();
-        let tools = self.tools.clone();
-        let denial_detector = self.denial_detector.clone();
-        let sandbox_breaker = self.sandbox_breaker.clone();
-        // 审计补口——熔断计数两条路径共用，审计此前
-        // 只覆盖副作用串行路径，只读工具（含 MCP SideEffect::None）的权威
-        // 拒绝不落 audit.log，最值得取证的事件无痕。
-        let audit = self.audit.clone();
-        let session_id = self.session.id.clone();
-        // 防伪 nonce 克隆进闭包（子进程不可知的随机值）
-        let denial_nonce = self.denial_nonce.clone();
-        let ro_futs: Vec<ToolFuture> = readonly
-            .iter()
-            .map(|call| {
-                let ctx = ctx.clone();
-                let call_id = call.id.clone();
-                let tool_name = call.name.clone();
-                let events = events.clone();
-                let tools = tools.clone();
-                let denial_detector = denial_detector.clone();
-                let sandbox_breaker = sandbox_breaker.clone();
-                let audit = audit.clone();
-                let session_id = session_id.clone();
-                let denial_nonce = denial_nonce.clone();
-                // `call` 是 `&&ToolCall`（来自 `Vec<&ToolCall>::iter`），需解引用到
-                // `ToolCall` 再 clone，否则只克隆引用，async 块仍借用 `readonly`。
-                let call: ToolCall = (**call).clone();
-                // `tool_call` span（design.md §15.1）：只读桶并行执行，每个调用独立
-                // span。：`.instrument()` 替代
-                // `span.enter()`——buffer_unordered 下 future 会被 tokio 在 worker
-                // 线程间迁移，`Entered` 的线程局部语义在迁移后失真。
-                let span = tracing::debug_span!(
-                    "tool_call",
-                    session.id = %ctx.session_id,
-                    tool.name = %tool_name,
-                    tool.side_effect = "none",
-                    tool.parallel = true,
-                    call_id = %call_id,
-                    otel.name = span_name::TOOL_CALL,
-                );
-                let body = async move {
-                    let tool_timer = metrics::start_timer();
-                    tracing::info!(
-                        tool.name = %tool_name,
-                        call_id = %call_id,
-                        phase = "start",
-                        "tool_call started"
-                    );
-                    events.emit(Event::ToolCallStarted {
-                        call_id: call_id.clone(),
-                        tool: tool_name.clone(),
-                        input: call.input.clone(),
-                    });
-                    let result = match tools.dispatch(&call, &ctx).await {
-                        Ok(r) => r,
-                        // 沙箱拒绝检测（只读桶与副作用路径共用，C-30 不可绕过）。
-                        Err(e) => {
-                            if let Some(r) = Self::build_denial_result(
-                                denial_detector.as_ref(),
-                                sandbox_breaker.as_ref(),
-                                &tool_name,
-                                &e,
-                                &denial_nonce,
-                            ) {
-                                // 审计与副作用路径同格式落盘
-                                if let Some(info) = &r.metadata.sandbox_denied {
-                                    let rec = Self::sandbox_denial_audit_record(
-                                        &session_id,
-                                        sandbox_breaker.count(),
-                                        &tool_name,
-                                        &e,
-                                        info,
-                                    );
-                                    Self::record_sandbox_denial_audit(audit.clone(), rec);
-                                }
-                                r
-                            } else {
-                                // design.md §4.5：工具错误以 is_error=true 回灌 LLM
-                                // 自我修正，不中止 turn（未知工具/参数不合法等模型可自行纠正）。
-                                ToolResult::err_text(format!("tool error: {e}"))
-                            }
-                        }
-                    };
-                    //  只读工具成功调用也落 audit.log——此前只读桶仅
-                    // 沙箱拒绝落审计，成功调用无痕（策略层对
-                    // SideEffect::None 的权威 Allow 是最应留痕的取证事件）。
-                    // 审计为 best-effort（record 失败仅告警，不阻断工具执行）。
-                    if let Err(e) = audit.record(crate::storage::AuditRecord {
-                        ts: time::OffsetDateTime::now_utc(),
-                        session: session_id.clone(),
-                        kind: crate::storage::AuditKind::ToolCall,
-                        tool: Some(tool_name.clone()),
-                        decision: Some("allow".to_string()),
-                        detail: format!("readonly tool call ({})", if result.is_error { "error" } else { "ok" }),
-                    }).await {
-                        tracing::warn!(error = %e, tool = %tool_name, "readonly audit record failed");
-                    }
-                    Self::emit_readonly_finished(
-                        &events, &tool_name, &call_id, &result, tool_timer,
-                    );
-                    Ok::<_, RuntimeError>((call.id.clone(), result))
-                };
-                let fut: ToolFuture = Box::pin(body.instrument(span));
-                fut
-            })
-            .collect();
-        let mut results: Vec<(ToolCallId, ToolResult)> = Vec::with_capacity(readonly.len());
-        let parallel_reads = {
-            let cfg = self
-                .config
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cfg.tools.parallel_reads
-        };
-        // `parallel_reads = 0` 时串行执行（顺序与 LLM 原始顺序一致，便于定位）。
-        // 并行分支用 `buffer_unordered`；结果由调用方按原始顺序统一回填（sort）。
-        if parallel_reads == 0 {
-            for fut in ro_futs {
-                results.push(fut.await?);
-            }
-        } else {
-            let mut ro_stream =
-                futures::stream::iter(ro_futs).buffer_unordered(parallel_reads as usize);
-            while let Some(r) = ro_stream.next().await {
-                results.push(r?);
-            }
-        }
-        Ok(results)
-    }
-
-    /// 只读桶调用收尾：Finished 事件 + 耗时日志 + metrics（自闭包提取，
-    /// 收敛 `run_readonly_bucket` 行数）。
-    fn emit_readonly_finished(
-        events: &EventBus,
-        tool_name: &str,
-        call_id: &ToolCallId,
-        result: &ToolResult,
-        tool_timer: std::time::Instant,
-    ) {
-        events.emit(Event::ToolCallFinished {
-            call_id: call_id.clone(),
-            result: result.clone(),
-        });
-        tracing::info!(
-            tool.name = %tool_name,
-            call_id = %call_id,
-            tool.elapsed_ms = u64::try_from(tool_timer.elapsed().as_millis()).unwrap_or(u64::MAX),
-            tool.is_error = result.is_error,
-            tool.output_bytes = result.metadata.bytes,
-            phase = "finish",
-            "tool_call finished"
-        );
-        // Metrics: 记录工具调用
-        let result_str = if result.is_error { "err" } else { "ok" };
-        metrics::record_tool_call(tool_name, "none", result_str);
-        metrics::record_elapsed("tool_call_duration_ms", "tool", tool_name, tool_timer);
-    }
-    fn tool_result_message(call_id: ToolCallId, result: ToolResult) -> Message {
-        use crate::model::{ContentBlock, MessageMeta, MessageSource};
-        let content = vec![ContentBlock::ToolResult {
-            call_id,
-            content: result.content,
-            is_error: result.is_error,
-            metadata: result.metadata,
-        }];
-        Message {
-            id: ulid::Ulid::new().to_string(),
-            role: crate::model::Role::Tool,
-            content,
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-            created_at: time::OffsetDateTime::now_utc(),
-            metadata: MessageMeta {
-                source: MessageSource::Tool,
-                compressed_range: None,
-                ..Default::default()
-            },
-        }
     }
 }
 

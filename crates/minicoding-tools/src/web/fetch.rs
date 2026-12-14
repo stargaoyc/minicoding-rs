@@ -3,7 +3,6 @@
 //! SSRF 防护（[`super::ssrf::validate_url`]）→ reqwest GET → `htmd` 转 Markdown。
 //! `SideEffect::Network`（需经权限审批）。输出截断到 `ctx.max_output_bytes`。
 
-use super::ssrf::validate_url;
 use minicoding_core::model::{SideEffect, ToolError, ToolResult, ToolSchema};
 use minicoding_core::provider::BoxFuture;
 use minicoding_core::tool::{RenderIntent, Tool};
@@ -66,13 +65,14 @@ impl Tool for WebFetch {
                 .ok_or_else(|| ToolError::InvalidInput("url 缺失".into()))?
                 .to_string();
 
-            // 1. SSRF 防护
-            validate_url(&url).await?;
-
-            // 2. HTTP GET + 转换 + 截断
-            // 整个抓取链路（重定向循环 + 读体 + 转换）
-            // 纳入 ctx.timeout 窗口——慢速/挂起的服务端此前可无限占用 turn。
-            match tokio::time::timeout(timeout, fetch_and_convert(&url, max_bytes)).await {
+            // Full fetch pipeline (per-hop SSRF validation + IP pinning + redirects + body read)
+            // runs inside `ctx.timeout`.
+            match tokio::time::timeout(
+                timeout,
+                fetch_and_convert_with_ssrf(&url, max_bytes, true),
+            )
+            .await
+            {
                 Ok(result) => result,
                 Err(elapsed) => Ok(ToolResult::err_text(format!(
                     "web.fetch 执行超时（超过 {elapsed:?}）"
@@ -87,20 +87,11 @@ impl Tool for WebFetch {
     }
 }
 
-/// 响应体读取上限下限。
-///
-/// body 需经 HTML→Markdown 转换后才截断到输出预算——若直接把 body 上限压到
-/// `ctx.max_output_bytes`（配置可小至 KB 级），HTML 页连解析都读不完。
-/// body 上限取 `max_output_bytes.max(MIN_BODY_CAP_BYTES)`：既让上限跟随用户
-/// 配置（此前 10MiB 硬编码不可配），又保证小输出配置下解析不塌。
+/// Minimum HTTP response body read cap (256 KiB) so HTML conversion can parse full pages
+/// even when `ctx.max_output_bytes` is small.
 const MIN_BODY_CAP_BYTES: usize = 256 * 1024;
 
-/// 流式读取响应体并限制最大字节数。
-///
-/// 用 `bytes_stream` 逐 chunk 累积，达到上限即停止消费（丢弃剩余连接），返回
-/// `(body, 是否被截断)`；截断标记与下游 `truncate_output`（`ctx.max_output_bytes`）
-/// 的输出级截断衔接。上限由调用方给定（`web.fetch`/`web.search` 各自按
-/// `ctx.max_output_bytes` 派生， 起可配置）。
+/// Stream response body up to `max_bytes`, returning `(body, was_capped)`.
 pub(crate) async fn read_body_capped_with_limit(
     resp: reqwest::Response,
     max_bytes: usize,
@@ -127,36 +118,32 @@ pub(crate) async fn read_body_capped_with_limit(
     Ok((String::from_utf8_lossy(&body).into_owned(), capped))
 }
 
-/// 执行 HTTP GET 并按 content-type 转换/截断（SSRF 校验后的核心逻辑）。
+/// Execute HTTP GET with manual per-hop redirect following, HTML-to-Markdown conversion,
+/// and bounded output truncation.
 ///
-/// 抽取为自由函数便于单测：测试用 wiremock 起本地 server（127.0.0.1），
-/// 但 SSRF 会拒绝 loopback，故测试直接调用本函数绕过 SSRF（SSRF 由
-/// `validate_url` 单独覆盖，见 `ssrf.rs` 测试）。
-///
-/// 每一跳先校验 URL 并解析出全部合规 IP，再以 `Client::resolve()` 把
-/// 连接目标钉住为已校验 IP——"校验时解析"与"连接时解析"合并为同一次，
-/// 关闭 DNS rebinding 的 TOCTOU 窗口。测试态跳过校验与 pinning（wiremock
-/// 在 loopback，与逐跳复检同一豁免语义）。
-async fn fetch_and_convert(url: &str, max_bytes: usize) -> Result<ToolResult, ToolError> {
-    // 禁用自动重定向，手动逐跳跟随——每一跳都重过 SSRF 校验 + IP pinning
-    // （防"公网入口 302 → 内网/元数据地址"绕过与 DNS rebinding）。首跳校验在
-    // 调用方 `WebFetch::execute` 已执行，此处每跳强制复检。
+/// When `enforce_ssrf` is `true` (all production calls), every hop validates the URL and
+/// pins the resolved IP via `Client::resolve()` to close DNS rebinding TOCTOU windows.
+async fn fetch_and_convert_with_ssrf(
+    url: &str,
+    max_bytes: usize,
+    enforce_ssrf: bool,
+) -> Result<ToolResult, ToolError> {
     const MAX_REDIRECTS: usize = 5;
     let mut hops = 0usize;
 
     let mut current = url.to_string();
     let resp = loop {
-        // 校验 + 解析 + 钉住决策（生产路径）。测试态跳过：wiremock 起在本机
-        // loopback，SSRF/pinning 会拒绝——与原逐跳 validate_url 豁免语义一致。
-        let pinned_ip = if cfg!(test) {
-            None
-        } else {
+        let pinned_ip = if enforce_ssrf {
             let validated_ips = super::ssrf::validate_url_resolved(&current).await?;
             let (host, port) = host_port_of(&current)?;
             Some((pin_decision(&host, &validated_ips)?, port, host))
+        } else {
+            None
         };
         let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
-        if let Some((ip, port, ref host)) = pinned_ip {
+        if let Some((ip, port, ref host)) = pinned_ip
+            && host.parse::<IpAddr>().is_err()
+        {
             tracing::debug!(host = %host, pinned = %ip, "web.fetch 连接目标已钉住");
             builder = builder.resolve(host, SocketAddr::new(ip, port));
         }
@@ -207,7 +194,6 @@ async fn fetch_and_convert(url: &str, max_bytes: usize) -> Result<ToolResult, To
     let (body, body_capped) =
         read_body_capped_with_limit(resp, max_bytes.max(MIN_BODY_CAP_BYTES)).await?;
 
-    // HTML → Markdown（仅 HTML 内容；其他类型直接返回文本）
     let markdown = if content_type.contains("text/html") {
         match htmd::convert(&body) {
             Ok(md) => md,
@@ -220,28 +206,29 @@ async fn fetch_and_convert(url: &str, max_bytes: usize) -> Result<ToolResult, To
         body
     };
 
-    // 截断：经 `truncate_output` 在 UTF-8 字符边界上截断——直接字节切片
-    // `&markdown[..max_bytes]` 会在多字节字符中间 panic（远程内容可控，
-    // 中文长页面必现；§5-P0/§6-P0）
     let (truncated, was_truncated) = crate::util::truncate_output(markdown, max_bytes);
 
     let mut result = ToolResult::ok_text(truncated);
-    // 响应体级截断与输出级截断统一标注 metadata.truncated
     result.metadata.truncated = was_truncated || body_capped;
     Ok(result)
 }
 
-/// 从 URL 提取 `(host, port)`（port 缺省按 scheme 补全）。
+#[cfg(test)]
+async fn fetch_and_convert(url: &str, max_bytes: usize) -> Result<ToolResult, ToolError> {
+    fetch_and_convert_with_ssrf(url, max_bytes, false).await
+}
+
+/// Extract `(host, port)` with IPv6 brackets stripped so literal IP parsing works uniformly.
 fn host_port_of(url_str: &str) -> Result<(String, u16), ToolError> {
     let parsed = url::Url::parse(url_str)
         .map_err(|e| ToolError::InvalidInput(format!("URL 解析失败: {e}")))?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| ToolError::InvalidInput("URL 缺少 hostname".into()))?;
-    Ok((
-        host.to_string(),
-        parsed.port_or_known_default().unwrap_or(80),
-    ))
+    let host = match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => v4.to_string(),
+        Some(url::Host::Ipv6(v6)) => v6.to_string(),
+        Some(url::Host::Domain(domain)) => domain.to_string(),
+        None => return Err(ToolError::InvalidInput("URL 缺少 hostname".into())),
+    };
+    Ok((host, parsed.port_or_known_default().unwrap_or(80)))
 }
 
 /// DNS 解析-连接 IP pinning 决策（纯函数，便于单测）。
@@ -677,8 +664,6 @@ mod tests {
             .await
             .expect("fetch should succeed");
         let text = result_text(&result);
-        // 截断经 truncate_output：字符边界截断 + 追加截断标记（
-        // §5-P0：原字节切片在多字节字符中间会 panic）
         assert!(
             text.len() <= 1024,
             "截断后不应超过 max_bytes: {}",

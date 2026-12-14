@@ -66,9 +66,6 @@ impl Tool for WebSearch {
         params: serde_json::Value,
         ctx: &minicoding_core::tool::ToolContext,
     ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
-        // 超时与有界缓冲对齐 web.fetch——此前
-        // client 零超时（挂起请求不受 ctx.timeout 约束，违反 C-07）、
-        // `resp.text()` 无界缓冲。
         let timeout = ctx.timeout;
         let max_output_bytes = ctx.max_output_bytes;
         let max_body = max_output_bytes.max(64 * 1024);
@@ -78,20 +75,13 @@ impl Tool for WebSearch {
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| ToolError::InvalidInput("query 缺失".into()))?
                 .to_string();
-            // max_results 来自 LLM 输入，截断为 usize（32-bit 平台极端值不影响实际用途）
             #[allow(clippy::cast_possible_truncation)]
             let max_results: usize = params
                 .get("max_results")
                 .and_then(serde_json::Value::as_u64)
                 .map_or(5, |n| n as usize);
 
-            // 1. HTTP POST（DDG HTML 端点用 POST 表单）：连接/读取超时 + 整体
-            //    ctx.timeout 兜底。禁用自动重定向、手动逐跳跟随——
-            //    此前 3xx 一律报错——DDG 实际部署偶发 302
-            //    使功能脆弱；且开放重定向可把请求带向内网/元数据地址，自动跟随
-            //    会绕过 SSRF 校验。逐跳跟随（上限 5）：每跳解析 Location 后
-            //    先过 `validate_url`（拒绝私有/loopback/metadata），再发起下一跳，
-            //    与 `web.fetch` 的 S22 逐跳复检同口径。
+            // Disable automatic redirects and validate every redirect hop against SSRF rules.
             let client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(timeout)
@@ -172,10 +162,6 @@ impl Tool for WebSearch {
                 );
             }
 
-            // 最终文本此前不受 `ctx.max_output_bytes`
-            // 约束（只有 HTTP body 读取用 `max(64KiB)` 下限）——配置 1KB 仍吃
-            // 至少 64KB 上下文预算。格式化的结果文本经 `truncate_output` 截断。
-            // （HTTP body 读取保留 64KiB 下限以支持 DDG 页面解析，不属上下文预算。）
             let (text, truncated) = crate::util::truncate_output(text, max_output_bytes);
             let mut result = ToolResult::ok_text(text);
             result.metadata.truncated = truncated;
@@ -196,24 +182,26 @@ struct SearchResult {
     snippet: String,
 }
 
-/// 从 `DuckDuckGo` HTML 结果页解析搜索结果。
-///
-/// 简易解析：提取 `class="result__a"` 的 `<a>` 标签（title + href）和
-/// `class="result__snippet"` 的文本。不引入 HTML parser 依赖（用正则，够用）。
+static DDG_TITLE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"<a[^>]*class="result__a"[^>]*>(.*?)</a>"#).expect("DDG title regex")
+});
+
+static DDG_HREF_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"href="([^"]+)""#).expect("DDG href regex")
+});
+
+static DDG_SNIPPET_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"<a[^>]*class="result__snippet"[^>]*>(.*?)</a>"#)
+        .expect("DDG snippet regex")
+});
+
+static HTML_TAG_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"<[^>]+>").expect("HTML tag regex"));
+
+/// Parse search results from a DuckDuckGo HTML page.
 fn parse_ddg_results(html: &str, max: usize) -> Vec<SearchResult> {
-    let title_re = regex::Regex::new(r#"<a[^>]*class="result__a"[^>]*>(.*?)</a>"#).ok();
-    let href_re = regex::Regex::new(r#"href="([^"]+)""#).ok();
-    let snippet_re = regex::Regex::new(r#"<a[^>]*class="result__snippet"[^>]*>(.*?)</a>"#).ok();
-
-    let titles: Vec<&str> = title_re
-        .as_ref()
-        .map(|re| re.find_iter(html).map(|m| m.as_str()).collect())
-        .unwrap_or_default();
-
-    let snippets: Vec<&str> = snippet_re
-        .as_ref()
-        .map(|re| re.find_iter(html).map(|m| m.as_str()).collect())
-        .unwrap_or_default();
+    let titles: Vec<&str> = DDG_TITLE_RE.find_iter(html).map(|m| m.as_str()).collect();
+    let snippets: Vec<&str> = DDG_SNIPPET_RE.find_iter(html).map(|m| m.as_str()).collect();
 
     titles
         .iter()
@@ -221,9 +209,8 @@ fn parse_ddg_results(html: &str, max: usize) -> Vec<SearchResult> {
         .take(max)
         .map(|(t, s)| {
             let title = strip_tags(t);
-            let url = href_re
-                .as_ref()
-                .and_then(|re| re.captures(t))
+            let url = DDG_HREF_RE
+                .captures(t)
                 .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
                 .unwrap_or_default();
             let snippet = strip_tags(s);
@@ -236,13 +223,9 @@ fn parse_ddg_results(html: &str, max: usize) -> Vec<SearchResult> {
         .collect()
 }
 
-/// 移除 HTML 标签，保留纯文本。
+/// Strip HTML tags and decode basic entities.
 fn strip_tags(html: &str) -> String {
-    let re = regex::Regex::new(r"<[^>]+>").ok();
-    let text = re.as_ref().map_or_else(
-        || html.to_string(),
-        |re| re.replace_all(html, "").to_string(),
-    );
+    let text = HTML_TAG_RE.replace_all(html, "");
     text.trim().replace("&amp;", "&").replace("&lt;", "<")
 }
 

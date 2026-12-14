@@ -604,8 +604,6 @@ fn map_stop_reason(reason: &str) -> StopReason {
         "stop" => StopReason::EndTurn,
         "length" => StopReason::MaxTokens,
         "tool_calls" | "function_call" => StopReason::ToolUse,
-        // 内容过滤结构化上报（此前落 `Stopped`，用户看到"模型
-        // 莫名闭嘴"；`LlmError::Filtered` 已定义、流式信号通路此前未接线）。
         "content_filter" => StopReason::Filtered {
             reason: "content_filter".to_string(),
         },
@@ -752,8 +750,6 @@ mod tests {
 
     #[test]
     fn parse_usage_folds_reasoning_tokens_into_output() {
-        // o1/o3/o4 推理模型的 reasoning_tokens
-        // 计入计费 output——此前未解析，推理模型输出 token 系统性低估。
         let chunk = json!({
             "choices": [],
             "usage": {

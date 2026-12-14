@@ -75,7 +75,7 @@ pub mod prelude {
         BoxFuture, Capabilities, ChatRequest, Delta, GenerationParams, LlmProvider, Tokenizer,
         ToolCallDelta, Usage,
     };
-    pub use crate::runtime::{Runtime, RuntimeBuilder};
+    pub use crate::runtime::{Runtime, RuntimeBuilder, TurnPhase};
     pub use crate::sandbox::{
         BreakerState, DenialMatch, DenialSignature, NoopDenialDetector, NoopDenialTracker,
         NoopDriver, SandboxDenialDetector, SandboxDenialTracker, SandboxDenyKind, SandboxDriver,
@@ -87,7 +87,10 @@ pub mod prelude {
         NoopSnapshotStore, PersistedEvent, SCHEMA_VERSION, SNAPSHOT_INTERVAL, SessionSnapshot,
         SessionState, SnapshotStore, Storage, try_persist,
     };
-    pub use crate::tool::{Tool, ToolContext, ToolGroup, ToolRegistry};
+    pub use crate::tool::{
+        Tool, ToolCallRequest, ToolContext, ToolGroup, ToolMiddleware, ToolNext, ToolPipeline,
+        ToolRegistry,
+    };
     pub use crate::util::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
     // 注：`util::slash::SlashCommand` 不入 prelude——与 `extension::SlashCommand`
     // （扩展清单按键绑定）同名，双导出会产生歧义；前端显式

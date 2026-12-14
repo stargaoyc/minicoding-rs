@@ -43,8 +43,7 @@ pub struct OllamaProvider {
     model: String,
     client: reqwest::Client,
     tokenizer: Arc<TiktokenTokenizer>,
-    /// 构造时读取的 `OLLAMA_KEEP_ALIVE`（模型驻留）。
-    ///   构造时固定读取——运行期改 env 行为不一致。
+    /// 构造时快照的 `OLLAMA_KEEP_ALIVE`（模型驻留时间）。
     keep_alive: Option<String>,
     /// 构造时读取的 `OLLAMA_NUM_CTX`（显式上下文）。
     num_ctx: Option<usize>,
@@ -88,16 +87,13 @@ impl OllamaProvider {
     ) -> Result<Self, LlmError> {
         let model_str = model.into();
         let tokenizer = TiktokenTokenizer::new_for_model(&model_str).map_err(LlmError::Parse)?;
-        // 读超时：此前未设任何超时——服务端建立连接
-        // 后停止发送数据会导致消费端永久挂起（RetryProvider 的超时仅覆盖建立
-        // 阶段）。取宽裕值 300s：容忍推理模型静默思考期；空闲超过即判死。
+        // Idle read timeout guards against half-open streams while allowing long local inference.
         let client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(30))
             .read_timeout(std::time::Duration::from_secs(300))
             .build()
             .map_err(|e| LlmError::Network(e.to_string()))?;
-        //  构造时固定读取 Ollama 环境变量（运行期改 env 行为不一致，
-        // 且每请求读 env 无法在测试中隔离）。
+        // Snapshot Ollama environment options at construction time for deterministic behavior.
         let keep_alive = std::env::var("OLLAMA_KEEP_ALIVE")
             .ok()
             .filter(|v| !v.trim().is_empty());
@@ -140,10 +136,7 @@ impl OllamaProvider {
             "messages": messages,
             "stream": true,
         });
-        // 模型驻留时间——不设时默认 5 分钟卸载，
-        // 交互间隔稍长即冷启动（数秒级重复加载）。`OLLAMA_KEEP_ALIVE` 可覆盖
-        // （如 `30m`/`-1` 常驻；Go duration 语法由 Ollama 侧解析）。
-        //  改用构造时快照（`self.keep_alive`），不再每请求读 env。
+        // 模型驻留时间（Go duration 语法，由构造时快照自 OLLAMA_KEEP_ALIVE）。
         if let Some(ka) = &self.keep_alive {
             body["keep_alive"] = json!(ka);
         }
@@ -183,13 +176,7 @@ impl OllamaProvider {
         if let Some(seed) = req.params.seed {
             options.insert("seed".to_string(), json!(seed));
         }
-        // num_ctx 显式下发：本地 Ollama 默认上下文仅
-        // 2048/4096，长对话会被**静默截断**（capability 却声明 8192）。
-        // 仅在环境变量显式设置 `OLLAMA_NUM_CTX` 时下发——此前
-        // 恒插默认 8192，请求 options 优先级高于 Modelfile 默认值，用户在
-        // Modelfile 配的 32K 上下文被静默压回 8192 造成截断；未设置时交给
-        // Modelfile/模型默认（不干预）。
-        //  改用构造时快照（`self.num_ctx`），不再每请求读 env。
+        // Forward `num_ctx` only when explicitly configured via `OLLAMA_NUM_CTX` so Modelfile defaults remain intact.
         if let Some(num_ctx) = self.num_ctx {
             options.insert("num_ctx".to_string(), json!(num_ctx));
         }

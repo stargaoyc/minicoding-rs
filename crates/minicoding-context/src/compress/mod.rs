@@ -79,8 +79,7 @@ fn seq_of(i: usize, total: usize, anchor_seq: u64) -> u64 {
 /// 为 `None` 时跳过 L2（L1→L3→L4 仍按序执行）。
 ///
 /// # Errors
-/// L2 摘要走降级链（§3.8），启发式兜底恒成功，故 LLM 失败不传播。仅当降级链
-/// 终端也失败时返回 `RuntimeError`（理论不可达）。
+/// 仅当压缩管道发生不可恢复错误时返回 `RuntimeError`（L2 摘要内置启发式降级兜底）。
 pub async fn compress_pipeline(
     messages: &mut Vec<Message>,
     tokenizer: &dyn Tokenizer,

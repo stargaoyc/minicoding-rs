@@ -132,9 +132,7 @@ impl JsonlStorage {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            // （2026-08-28 /R6）：跳过 `{session}.events.jsonl` 事件
-            // 流文件——同步扫描路径此前未跳过（async 路径已修），误解析产生
-            // warn 噪音 + IO 浪费。
+            // Skip `{session}.events.jsonl` event stream files during message index scan.
             if stem.ends_with(".events") {
                 continue;
             }
@@ -1392,24 +1390,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_removes_lock_file_if_exists() {
+    async fn delete_keeps_lock_file_to_avoid_flock_split_brain() {
         let dir = tempdir().unwrap();
         let st = storage(&dir);
         let id = "01LOCKDEL";
         st.append(&id.to_string(), &Message::user_text("data"))
             .await
             .unwrap();
-        // 创建模拟锁文件
+        let session_path = st.session_path(&id.to_string());
         let lock_path = st.base_dir.join(format!("{id}.lock"));
-        tokio::fs::write(lock_path.as_std_path(), "lock")
-            .await
-            .unwrap();
+        assert!(session_path.as_std_path().exists());
         assert!(lock_path.as_std_path().exists());
-        // 删除会话应同时清理锁文件
+        // 删除会话应删除正文文件，但保留 .lock 文件防止 POSIX flock unlink 脑裂
         st.delete(&id.to_string()).await.unwrap();
         assert!(
-            !lock_path.as_std_path().exists(),
-            "lock file should be removed"
+            !session_path.as_std_path().exists(),
+            "session jsonl file should be removed"
+        );
+        assert!(
+            lock_path.as_std_path().exists(),
+            "lock file must stay in place to prevent flock inode split-brain"
         );
     }
 

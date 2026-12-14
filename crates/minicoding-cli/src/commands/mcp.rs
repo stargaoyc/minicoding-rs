@@ -75,9 +75,7 @@ pub fn run_mcp_command(cmd: &McpCommand, workdir: &str) -> Result<()> {
     let choices_path = paths::mcp_choices_path().context("无法确定 mcp_choices.toml 路径")?;
     let store = minicoding_mcp::FileChoicesStore::new(choices_path);
 
-    //  approve/reject 前校验 server 名存在——`minicoding mcp approve xxx`
-    // 拼写错误此前直接写入孤儿批准记录（无配置对应该名），真 server 仍弹窗，
-    // 用户困惑"我批准过了为什么还要问"。加载全部配置核对名字。
+    // 校验目标 server 存在于已加载配置中，避免写入孤儿批准记录。
     let known_servers: Vec<String> = minicoding_mcp::load_all_configs(&project_root)
         .map(|configs| configs.into_iter().map(|c| c.name).collect())?;
 

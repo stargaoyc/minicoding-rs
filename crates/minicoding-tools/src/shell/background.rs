@@ -137,17 +137,13 @@ impl BackgroundShellStore for InMemoryBackgroundShellStore {
             cmd.current_dir(workdir);
             cmd.env_clear();
             cmd.envs(env);
-            //  后台命令缺 `.stdin(null)`——继承宿主 stdin 使
-            // `cat`/`read` 等读 stdin 的命令**永久挂起并占住槽位**，且偷吃
-            // 宿主输入（前台 shell.run 已设 null，后台路径此前漏了）。
+            // Detach stdin so interactive commands fail fast instead of hanging or consuming host input.
             cmd.stdin(std::process::Stdio::null());
             cmd.stdout(std::process::Stdio::piped());
             cmd.stderr(std::process::Stdio::piped());
-            // SAFETY: 不依赖 pre_exec hook 的安全不变式（`pre_exec` 未设置）。
             cmd.kill_on_drop(true);
 
-            //  后台 spawn 同样自成进程组长，
-            // kill 时可 killpg 整树清理（此前仅 run 有，后台路径是旁路）。
+            // Place background process in its own process group so killpg terminates the whole tree.
             #[cfg(unix)]
             // SAFETY: pre_exec 闭包在 fork 后 exec 前的子进程上下文运行；
             // setpgid(0,0) 仅设置自身进程组，纯 syscall，async-signal-safe。
@@ -212,7 +208,7 @@ impl BackgroundShellStore for InMemoryBackgroundShellStore {
             // 4. 生成 shell_id（ULID，与 task_id 一致策略）
             let shell_id = ulid::Ulid::new().to_string();
 
-            // 5. 共享缓冲区 + 退出码 + child 句柄（kill 用，§6-P1）
+            // 5. 共享缓冲区 + 退出码 + child 句柄
             let stdout_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
             let stderr_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
             let exit_code: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
@@ -241,9 +237,7 @@ impl BackgroundShellStore for InMemoryBackgroundShellStore {
                         match guard.as_mut() {
                             Some(c) => match c.try_wait() {
                                 Ok(Some(status)) => {
-                                    // 信号终止（killpg/SIGKILL）无退出码——记 -1，
-                                    // 保证"已退出"语义成立（此前 killed 进程永远
-                                    // 显示未退出，§6-P1 测试暴露）
+                                    // Signal-terminated processes have no exit code; record -1 as exited.
                                     let code = status.code().unwrap_or(-1);
                                     *exit_code_clone.lock().await = Some(code);
                                     true

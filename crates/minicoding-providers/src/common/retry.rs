@@ -187,8 +187,6 @@ impl LlmProvider for RetryProvider {
                     }
                 }
             }
-            // 理论不可达：循环要么 return Ok，要么 return Err（attempt == max 时）。
-            // 此处仅满足类型系统。
             Err(last_err.unwrap_or(LlmError::Network("retry loop exhausted".to_string())))
         })
     }

@@ -66,6 +66,14 @@ pub fn audit_log_path() -> Result<Utf8PathBuf, std::io::Error> {
     Ok(minicoding_home()?.join("audit.log"))
 }
 
+/// SQLite 单一真相源数据库路径（`~/.minicoding/state.db`）。
+///
+/// # Errors
+/// 当 home 目录无法确定时返回错误。
+pub fn state_db_path() -> Result<Utf8PathBuf, std::io::Error> {
+    Ok(minicoding_home()?.join("state.db"))
+}
+
 /// 记忆目录。
 ///
 /// # Errors

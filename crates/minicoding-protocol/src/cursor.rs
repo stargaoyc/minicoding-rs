@@ -4,48 +4,47 @@
 //! buffer 中，命中则从 `last_seq+1` 重放；未命中但 ≤ `durable_seq` 则从
 //! `EventStore` 重放；否则发 `RehydrateRequired`（见 `rehydrate.rs`）。
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 /// 重放请求的三态结果。
-///
-/// 旧 API 用 `Option<Vec>` 二态表达三语义——"evict 但 ≤ `durable_seq`"返回
-/// `Some(vec![])`，调用方提前返回空重放，`EventStore::load_after` 成为死代码，
-/// server 重启后断线期间持久化事件静默丢失。分类枚举让 durable recovery
-/// 路径真正可达。
 #[derive(Debug)]
 pub enum ReplayOutcome<'a> {
     /// ring buffer 命中：可直接重放的事件列表（可能为空 = 无新事件）。
     Buffer(Vec<(u64, &'a serde_json::Value)>),
-    /// `after_seq` 已 evict 但 ≤ `durable_seq`——调用方应从 `EventStore`
-    /// 重放持久化事件。
+    /// `after_seq` 已 evict 但可通过持久化事件流恢复，调用方应从 `EventStore` 重放。
     NeedsDurable,
-    /// `after_seq` > `durable_seq`（或无持久化）——不可恢复，应发
-    /// `RehydrateRequired`。
+    /// 不可恢复，调用方应发 `RehydrateRequired`。
     Unrecoverable,
 }
 
-/// 事件 cursor 管理器（每会话一个，内存 ring buffer）。
+/// 单个会话映射表上限，避免极端长会话下双索引无界增长。
+const MAX_DURABLE_MAPPINGS: usize = 16_384;
+
+/// 事件 cursor 管理器（每会话一个，内存 ring buffer + 持久化序号映射）。
 ///
-/// 容量有限：超过 `capacity` 后丢弃最旧事件。`durable_seq` 标记已持久化的最大
-/// seq，用于判断 `last_seq` 是否可从 `EventStore` 重放（M8 仅内存实现，
-/// `durable_seq` 始终为 0，即不持久化）。
+/// 高频瞬态事件（如 `Token`）与持久化事件共享单调递增的 cursor `seq` 空间，
+/// 同时维护 `cursor_seq <-> persisted_seq` 双向检查点映射，确保 ring buffer
+/// 溢出或服务重启后仍能把客户端 `Last-Event-ID` 精确换算到 `EventStore` 序号。
 #[derive(Debug)]
 pub struct EventCursor {
-    /// ring buffer（按 seq 升序）。
+    /// ring buffer（按 cursor seq 升序）。
     buffer: VecDeque<(u64, serde_json::Value)>,
     /// 最大容量。
     capacity: usize,
-    /// 当前最大 seq（下一个事件的 seq = `next_seq`）。
+    /// 下一个待分配的 cursor seq。
     next_seq: u64,
-    /// 已持久化的最大 seq（0 = 无持久化）。
+    /// 已持久化的最大 EventStore seq（0 = 无持久化）。
     durable_seq: u64,
+    /// 通过 `seed` 播种的重启前持久化最大 seq（此区间内 cursor_seq == persisted_seq）。
+    seeded_durable: u64,
+    /// 进程内 `cursor_seq -> persisted_seq` 检查点表。
+    cursor_to_durable: BTreeMap<u64, u64>,
+    /// 进程内 `persisted_seq -> cursor_seq` 反向映射表。
+    durable_to_cursor: BTreeMap<u64, u64>,
 }
 
 impl EventCursor {
     /// 创建 cursor 管理器。
-    ///
-    /// `capacity` 为 ring buffer 最大容量，超过后丢弃最旧事件。生产环境建议 ≥1024；
-    /// 测试可用小值（如 2）验证 evict 行为。
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         let cap = capacity.max(1);
@@ -54,10 +53,13 @@ impl EventCursor {
             capacity: cap,
             next_seq: 1,
             durable_seq: 0,
+            seeded_durable: 0,
+            cursor_to_durable: BTreeMap::new(),
+            durable_to_cursor: BTreeMap::new(),
         }
     }
 
-    /// 追加事件，返回分配的 seq。
+    /// 追加事件，返回分配的 cursor seq。
     pub fn push(&mut self, event: serde_json::Value) -> u64 {
         let seq = self.next_seq;
         self.next_seq += 1;
@@ -66,6 +68,78 @@ impl EventCursor {
         }
         self.buffer.push_back((seq, event));
         seq
+    }
+
+    /// 追加事件并在该事件首次推进持久化进度时登记 `cursor_seq <-> persisted_seq` 检查点映射。
+    pub fn push_with_durable(
+        &mut self,
+        event: serde_json::Value,
+        persisted_seq: Option<u64>,
+    ) -> u64 {
+        let cursor_seq = self.push(event);
+        if let Some(p_seq) = persisted_seq
+            && p_seq > self.durable_seq
+        {
+            if self.cursor_to_durable.len() >= MAX_DURABLE_MAPPINGS
+                && let Some((&oldest_c, &oldest_p)) = self.cursor_to_durable.iter().next()
+            {
+                self.cursor_to_durable.remove(&oldest_c);
+                self.durable_to_cursor.remove(&oldest_p);
+            }
+            self.cursor_to_durable.insert(cursor_seq, p_seq);
+            self.durable_to_cursor.insert(p_seq, cursor_seq);
+            self.durable_seq = p_seq;
+        }
+        cursor_seq
+    }
+
+    /// 返回当前已记录的最大持久化 seq。
+    #[must_use]
+    pub fn durable_seq(&self) -> u64 {
+        self.durable_seq
+    }
+
+    /// 将客户端携带的 cursor `after_seq` 换算为 `EventStore::load_after` 所需的持久化 seq。
+    ///
+    /// 返回 `None` 表示不可通过持久化流恢复（无持久化数据或游标超出已知范围）。
+    #[must_use]
+    pub fn translate_cursor_to_durable(&self, after_cursor_seq: u64) -> Option<u64> {
+        if self.durable_seq == 0 {
+            return None;
+        }
+        if after_cursor_seq == 0 {
+            return Some(0);
+        }
+        if after_cursor_seq <= self.seeded_durable {
+            return Some(after_cursor_seq);
+        }
+        if self.cursor_to_durable.is_empty() {
+            return (after_cursor_seq <= self.durable_seq).then_some(after_cursor_seq);
+        }
+        if after_cursor_seq >= self.next_seq {
+            return None;
+        }
+        let mapped = self
+            .cursor_to_durable
+            .range(..=after_cursor_seq)
+            .next_back()
+            .map_or(self.seeded_durable, |(_, &p_seq)| p_seq);
+        Some(mapped)
+    }
+
+    /// [`Self::translate_cursor_to_durable`] 的兼容别名（供服务端 durable recovery 调用）。
+    #[must_use]
+    pub fn durable_after_for_cursor(&self, after_cursor_seq: u64) -> Option<u64> {
+        self.translate_cursor_to_durable(after_cursor_seq)
+    }
+
+    /// 将 `EventStore` 持久化序号映射回对外 SSE cursor 序号（未命中则原样返回）。
+    #[must_use]
+    pub fn cursor_seq_for_durable(&self, persisted_seq: u64) -> u64 {
+        self.durable_to_cursor
+            .get(&persisted_seq)
+            .copied()
+            .unwrap_or(persisted_seq)
     }
 
     /// 从 `after_seq` 之后重放事件（不含 `after_seq`）。
@@ -112,16 +186,19 @@ impl EventCursor {
         }
     }
 
-    /// 三态重放分类（供 server 区分 buffer/durable/unrecoverable）。
+    /// 三态重放分类（供 server 区分 buffer / durable / unrecoverable）。
     #[must_use]
     pub fn classify_replay(&self, after_seq: u64) -> ReplayOutcome<'_> {
-        // after_seq = 0 表示从头重放；否则先检查 after_seq 是否已 evict
+        // 服务重启后内存 buffer 为空但存在更早持久化区间时，直接路由至 durable recovery。
+        if after_seq > 0 && self.buffer.is_empty() && after_seq < self.seeded_durable {
+            return ReplayOutcome::NeedsDurable;
+        }
+        // 已从内存 ring buffer 淘汰时，校验是否可通过持久化检查点恢复。
         if after_seq > 0
             && let Some((oldest, _)) = self.buffer.front()
             && after_seq < *oldest
         {
-            // 已 evict，检查是否可从 durable 恢复
-            if after_seq <= self.durable_seq {
+            if self.translate_cursor_to_durable(after_seq).is_some() {
                 return ReplayOutcome::NeedsDurable;
             }
             return ReplayOutcome::Unrecoverable;
@@ -142,20 +219,11 @@ impl EventCursor {
         self.next_seq.saturating_sub(1)
     }
 
-    /// 播种 seq 空间（懒恢复会话跨重启续接）。
-    ///
-    /// 磁盘会话恢复后调用：`persisted_seq` 为持久化事件流的最大 seq。
-    /// - `next_seq` 推进到 `max(当前, persisted+1)`——此后新事件在持久化 seq
-    ///   之后**连续编号**，不再从 1 重发与重启前记录撞号；
-    /// - `durable_seq` 提升到 `max(当前, persisted)`——老客户端携带
-    ///   `Last-Event-ID ≤ persisted` 重连时，即使内存 buffer 尚无该区间，
-    ///   也正确落入 durable recovery（`EventStore::load_after`）路径，
-    ///   而非被误判为不可恢复。
-    ///
-    /// 取 max 保证重复播种/播种晚于若干 push 的顺序安全（幂等）。
+    /// 播种 seq 空间（懒恢复会话跨重启续接，幂等）。
     pub fn seed(&mut self, persisted_seq: u64) {
         self.next_seq = self.next_seq.max(persisted_seq.saturating_add(1));
         self.durable_seq = self.durable_seq.max(persisted_seq);
+        self.seeded_durable = self.seeded_durable.max(persisted_seq);
     }
 
     /// 更新 durable seq（持久化完成后调用）。
@@ -244,6 +312,44 @@ mod tests {
         assert!(matches!(
             cursor2.classify_replay(1),
             ReplayOutcome::Unrecoverable
+        ));
+    }
+
+    #[test]
+    fn ephemeral_tokens_map_accurately_to_durable_checkpoints() {
+        let mut cursor = EventCursor::new(4);
+        // Persisted event 1 at cursor seq 1
+        let c1 = cursor.push_with_durable(serde_json::json!({"type": "message_appended"}), Some(1));
+        assert_eq!(c1, 1);
+        // 10 ephemeral tokens evict c1 and early tokens from the 4-slot ring buffer
+        for i in 0..10 {
+            cursor.push_with_durable(serde_json::json!({"type": "token", "i": i}), None);
+        }
+        // Persisted event 2 at cursor seq 12
+        let c2 = cursor.push_with_durable(serde_json::json!({"type": "turn_end"}), Some(2));
+        assert_eq!(c2, 12);
+
+        // Client disconnected at evicted token cursor seq 5 (between persisted 1 and persisted 2)
+        assert!(matches!(
+            cursor.classify_replay(5),
+            ReplayOutcome::NeedsDurable
+        ));
+        assert_eq!(cursor.translate_cursor_to_durable(5), Some(1));
+        assert_eq!(cursor.cursor_seq_for_durable(2), 12);
+    }
+
+    #[test]
+    fn post_restart_empty_buffer_routes_older_cursor_to_durable() {
+        let mut cursor = EventCursor::new(64);
+        cursor.seed(10);
+        assert!(matches!(
+            cursor.classify_replay(5),
+            ReplayOutcome::NeedsDurable
+        ));
+        assert_eq!(cursor.translate_cursor_to_durable(5), Some(5));
+        assert!(matches!(
+            cursor.classify_replay(10),
+            ReplayOutcome::Buffer(ref v) if v.is_empty()
         ));
     }
 }

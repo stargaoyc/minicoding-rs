@@ -373,44 +373,24 @@ pub async fn run_serve_command(cmd: &ServeCommand) -> Result<()> {
         .context("HTTP server 运行失败")
 }
 
-/// 启动 MCP stdio server：构造 `ToolRegistry` + `ToolContext` 模板，
-/// 调 `minicoding_mcp::serve_as_mcp_server` 阻塞当前 task。
-///
-/// 不构建完整 `Runtime`——MCP server 模式仅做工具执行转发，不需要 LLM provider、
-/// 上下文管理、权限策略（权限由调用方 client 自行决定，见 `expose.rs` 文档）。
+/// 启动 MCP stdio server：暴露内置工具，强制执行 L0 权限策略、OS 沙箱与审计日志。
 #[cfg(feature = "mcp")]
 async fn run_as_mcp_server(cmd: &ServeCommand) -> Result<()> {
-    // 1. 解析 workdir
     let workdir = Utf8PathBuf::from(&cmd.workdir)
         .canonicalize_utf8()
         .unwrap_or_else(|_| Utf8PathBuf::from(&cmd.workdir));
 
-    // 2. 构造 ToolRegistry：注册全部内置工具（fs.read/write/edit/delete/glob/grep +
-    //    shell.run + task.create/update/list/spawn + plan.exit）。
-    //    不注入 EventBus（task 工具退化为本地状态，不广播 TaskUpdated 事件——MCP
-    //    server 模式下没有 Runtime 事件总线消费者）。
-    //
-    //    只读暴露的判据统一为
-    //    `SideEffect::None`——此前旗标只 gate 了 fs 写工具，shell.run（Command）、
-    //    git.apply（FileWrite）、web.fetch/search（Network）无条件注册且
-    //    prompter=None 直通 execute，"默认只读"名不副实。现在凡有副作用的
-    //    工具组一律需要 `--expose-write-tools`。
+    // 默认仅暴露只读工具（SideEffect::None）；副作用工具组须显式传入 `--expose-write-tools`。
     let mut tools = ToolRegistry::new();
     register_readonly_tools(&mut tools);
     register_task_tools(&mut tools, None);
     if cmd.expose_write_tools {
-        // MCP server 模式默认只读暴露（对端无审批通道，写 fail-closed）。
-        // 仅在显式传入 `--expose-write-tools` 时注册副作用工具——此前旗标之后
-        // 紧跟一条无条件注册调用，导致 fail-closed 完全失效。
         register_write_tools(&mut tools);
         register_shell_tools(&mut tools);
-        // git + web 工具组（git.diff 只读但与 apply 同组注册；
-        // web.* 为 Network 副作用，同属需显式暴露）
         minicoding_tools::register_git_tools(&mut tools);
         #[cfg(feature = "web")]
         minicoding_tools::register_web_tools(&mut tools);
     } else {
-        // 只读暴露保留 git.diff（SideEffect::None）
         let mut git_all = ToolRegistry::new();
         minicoding_tools::register_git_tools(&mut git_all);
         if let Some(diff) = git_all.get("git.diff") {
@@ -418,15 +398,23 @@ async fn run_as_mcp_server(cmd: &ServeCommand) -> Result<()> {
         }
     }
 
-    // 3. 构造 ToolContext 模板（每轮 call_tool clone 一份）
-    //    - 不注入 sandbox_driver / sandbox_policy：shell.run 退化为无 OS 沙箱（MCP
-    //      server 模式下，OS 沙箱由调用方进程负责；本 server 仅做工具执行）；
-    //    - 不注入 journal：fs.write/edit/delete 不记录改动（无 /undo 需求）；
-    //    - timeout 用 `--permission-timeout-sec`（复用既有 flag，避免新增参数）；
-    //    - max_output_bytes 用默认 1 MiB（与 Runtime 默认一致）；
-    //    - env 用白名单子集（C-04）：此前 `std::env::vars().collect()` 全量透传，
-    //      会把凭证变量经 ctx.env 下传 git/shell 子进程（§6-P1
-    //      单一来源化时发现的旁路，一并修复）。
+    #[cfg(feature = "sandbox")]
+    let (sandbox_driver, sandbox_policy) = {
+        let driver: Arc<dyn minicoding_core::sandbox::SandboxDriver> =
+            Arc::from(minicoding_sandbox::detect_driver());
+        let policy = if cmd.expose_write_tools {
+            minicoding_core::sandbox::SandboxPolicy::WorkspaceWrite {
+                workdir: workdir.clone(),
+                writable: Vec::new(),
+            }
+        } else {
+            minicoding_core::sandbox::SandboxPolicy::ReadOnly
+        };
+        (Some(driver), Some(policy))
+    };
+    #[cfg(not(feature = "sandbox"))]
+    let (sandbox_driver, sandbox_policy) = (None, None);
+
     let ctx_template = ToolContext {
         workdir: workdir.clone(),
         session_id: "mcp-stdio".to_string(),
@@ -435,8 +423,8 @@ async fn run_as_mcp_server(cmd: &ServeCommand) -> Result<()> {
         timeout: std::time::Duration::from_secs(cmd.permission_timeout_sec),
         max_output_bytes: 1024 * 1024,
         max_read_bytes: 1024 * 1024,
-        sandbox_driver: None,
-        sandbox_policy: None,
+        sandbox_driver,
+        sandbox_policy,
         journal: None,
         prompter: None,
         events: None,
@@ -444,22 +432,20 @@ async fn run_as_mcp_server(cmd: &ServeCommand) -> Result<()> {
         sandbox_fail_closed: false,
     };
 
-    // 4. 启动 MCP server（阻塞至 client 断开 stdin）
-    //    `serve_as_mcp_server` 内部用 `Implementation::new(name, version)` 构造
-    //    握手信息，调用方只需传字符串，不接触 `rmcp` 类型。
-    //     注入 FileAuditSink——MCP 暴露的破坏性工具（--expose-write-tools
-    //    时）此前零审计，违背 AGENTS.md §5.5。
     let registry = Arc::new(tools);
     let audit_path = minicoding_core::paths::audit_log_path().ok().map(|p| {
         std::sync::Arc::new(minicoding_storage::FileAuditSink::new(p))
             as std::sync::Arc<dyn minicoding_core::storage::AuditSink>
     });
-    minicoding_mcp::serve_as_mcp_server(
+    let policy: Arc<dyn minicoding_core::policy::PermissionPolicy> =
+        Arc::new(minicoding_policy::BuiltinPolicy::new());
+    minicoding_mcp::serve_as_mcp_server_with_policy(
         registry,
         ctx_template,
         "minicoding",
         env!("CARGO_PKG_VERSION"),
         audit_path,
+        Some(policy),
     )
     .await
     .map_err(|e| anyhow::anyhow!("MCP server 运行失败: {e}"))

@@ -124,8 +124,6 @@ pub struct ContextConfig {
     /// 单次摘要最大 token 数（默认 200）。
     pub summarize_max_tokens: usize,
     /// L2 摘要 LLM 调用超时秒数（默认 30）。
-    ///
-    /// 此前该值在 context crate 内硬编码，端到端不可配。
     pub summarize_timeout_secs: u64,
 }
 
@@ -160,11 +158,9 @@ pub struct ToolsConfig {
     pub fs_max_read_bytes: usize,
     pub shell_timeout_sec: u64,
     pub shell_max_output_bytes: usize,
-    /// 重复工具调用升级阈值（对齐 dsh）：单工具指纹连续命中
-    /// `thresholds[i]` 轮时注入一级 system 提醒（软提醒，不替换输出、不终止；
-    /// 提醒经缓冲并入下一请求 system 头部，不进消息历史—— ）。
-    /// 硬停止阈值 = 本数组**末级**（默认 `[3,5,8]` 下为 8 轮；口径修正）。
-    /// 空数组 = 关闭软提醒，仅保留硬停止（回退 3 轮 → `Stopped`）。
+    /// 重复工具调用升级阈值：单工具指纹连续命中 `thresholds[i]` 轮时向下一请求
+    /// system 头部注入软提醒；末级阈值（默认 `[3, 5, 8]` 中的 8）作为硬停止阈值。
+    /// 空数组表示关闭软提醒，硬停止回退为 3 轮。
     #[serde(default = "default_repeat_thresholds")]
     pub repeat_guard_thresholds: Vec<u32>,
     /// 只读工具并行度：`0` = 串行顺序执行，`>0` = 至多 N 个并发。
@@ -197,17 +193,31 @@ impl Default for ToolsConfig {
     }
 }
 
+/// 存储后端类型（`[storage] backend = "jsonl" | "sqlite"`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageBackend {
+    /// 传统 JSONL 多文件存储（默认，向后兼容）。
+    #[default]
+    Jsonl,
+    /// 单库 SQLite WAL + FTS5 存储（需启用 `sqlite` feature）。
+    Sqlite,
+}
+
 /// 存储配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StorageConfig {
     pub dir: String,
+    /// 存储后端（默认 `jsonl`，设为 `sqlite` 时使用 `~/.minicoding/state.db`）。
+    pub backend: StorageBackend,
 }
 
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             dir: "~/.minicoding/sessions".into(),
+            backend: StorageBackend::Jsonl,
         }
     }
 }

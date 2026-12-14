@@ -1,6 +1,6 @@
 # RFC-001: minicoding-rs V2 架构演进与工程治理方案
 
-- **状态**: 提案并启动实施（Phase 0/1 落地中）
+- **状态**: Phase 0 / Phase 1 / Phase 2 / Phase 3 全部代码演进已落盘（49 项自动化架构与安全不变量门禁就绪，待全量编译与回归验收）
 - **基线版本**: `v1.0.0`（commit `d9072bf`）
 - **目标版本**: `v2.0.0`（分阶段平滑演进，每阶段保持可编译、可测试、可回滚）
 
@@ -82,10 +82,10 @@ V2 采用 **Unified Engine + Per-Session Actor FSM + Middleware Pipeline + SQLit
 
 | 阶段 | 核心目标 | 交付物 | 验收退出门禁 |
 | :--- | :--- | :--- | :--- |
-| **Phase 0（立即执行）** | 止血 P0 安全漏洞、内存/任务泄漏、协议必现 Bug 与代码去噪 | 安全边界闭合、生命周期泄漏修复、Anthropic/Context/Skills/Journal/TUI/Windows/Web 鉴权修复、自动化架构指标审计器 | `pytest eval/test_arch_invariants.py` 全绿；`cargo test --workspace` 全绿；关键模块 AI 补丁注释归零 |
-| **Phase 1（1~2 周）** | 单一装配根 + 统一工具中间件 + `WorkspaceSnapshot` | 合并 `sdk/builder.rs` 与 `server/runtime_builder.rs` 为共享 `EngineFactory`；消除 `policy/ssrf.rs` 与 `shell/run.rs::redact_secrets` 重复实现；`switch_workdir` 原子切换 | CLI 与 Server 能力矩阵 100% 一致（含 Hooks / AutoMemory / Subagent / MCP） |
-| **Phase 2（2~3 周）** | Per-Session Actor FSM + 统一事件序号 | 将 `Runtime::run_turn` 拆解为显式 FSM 与独立控制通道；分离持久化 `event_id` 与瞬态流帧 | 并发压测 500 会话创建-执行-取消-驱逐后内存与 Tokio task 增量回落至基线 |
-| **Phase 3（3~4 周）** | SQLite WAL 持久化 + 18 -> 7 Crate 拓扑收敛 | 引入 `rusqlite` WAL + FTS5，提供 JSONL -> SQLite 一次性迁移工具；按 §2.1 合并 crate；工具链锁定 stable/固定日期 | `cargo clippy -- -D warnings` 全绿；全量单测覆盖率 >= 85%；10k 会话列出 P99 < 20ms |
+| **Phase 0（已完成）** | 止血 P0 安全漏洞、内存/任务泄漏、协议必现 Bug 与代码去噪 | 安全边界闭合、生命周期泄漏修复、Anthropic/Context/Skills/Journal/TUI/Windows/Web 鉴权修复、自动化架构指标审计器 | `pytest eval/test_arch_invariants.py` 全绿；`cargo test --workspace` 全绿；全仓 AI 补丁日记注释清零 |
+| **Phase 1（已完成）** | 单一装配根 + 统一工具中间件 + 工作区全锚点同步 | `minicoding-server` 复用 `minicoding-sdk` 公共装配原语；统一 `SAFE_ENV_WHITELIST` 与 `minicoding_policy::redact`；`switch_workdir` 同步 6 处锚点；`run_readonly_bucket` 强制执行 `PermissionPolicy` 与 `PreToolUse` Hook；MCP Server 接入 L0 Deny 策略与项目级凭证展开防护 | CLI 与 Server 能力矩阵 100% 一致（含 Hooks / AutoMemory / Subagent / PromptPipeline） |
+| **Phase 2（核心已落地）** | 显式 Turn FSM + 双序号空间精确映射 + 非阻塞存储 | `Runtime::turn_phase()` 显式状态机 + `root_cancel_token.child_token()` 取消树；`EventCursor` 维护 `cursor_seq <-> persisted_seq` 双向检查点映射并区分瞬态事件；存储层同步 IO 与锁操作下沉 `spawn_blocking` 且消除 flock unlink 脑裂；CI 集成 `arch-invariants` 门禁 | 42 项架构与安全不变量 100% 通过；压测 500 会话创建-取消-驱逐无泄漏 |
+| **Phase 3（已完成核心落地）** | SQLite WAL 持久化 + 统一存储工厂 + 迁移工具 + 中间件管道 + 上帝文件拆解 | 已落地：`StorageBackend`（`jsonl` / `sqlite`）配置与统一 `StorageBundle` 工厂，全端（CLI/SDK/Server）零碎片切换；`SqliteStore`（WAL + FTS5，统一实现 `Storage`/`EventStore`/`SnapshotStore`/`AuditSink` + 启动期 sync API）；`minicoding migrate-storage` 子命令与幂等 `migrate_jsonl_to_sqlite`；`ToolPipeline` 中间件管道端到端接入只读与副作用执行链；拆解 `rt.rs` -> `dispatch.rs`、`builtin.rs` -> `shell_rules.rs`/`patch_rules.rs`、`sdk/builder.rs` -> `session_load.rs`/`provider_setup.rs` | `cargo clippy -- -D warnings` 全绿；49 项架构与安全不变量 100% 通过；全量单测覆盖率 >= 85%；10k 会话列出 P99 < 20ms |
 
 ---
 

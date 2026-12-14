@@ -128,18 +128,11 @@ fn env_or_home(env_key: &str, default_rel: &str, home: Option<&Path>) -> Option<
 /// `~/.cache`、`~/.local`、`$NVM_DIR`||`~/.nvm`、`$VOLTA_HOME`||`~/.volta`、
 /// `~/.npm`、`~/go`、`$GOPATH`。
 ///
-/// 基于存在性过滤（不存在的条目跳过）并去重。**刻意不含 `$HOME` 本身**：凭证目录
-/// （`.ssh`/`.aws`/`.gnupg`）不可读，这是 A3 对"HOME 整体只读放行"旧语义的收敛
-/// （见 `linux.rs` 的 `build_ruleset` 与 `macos.rs` 的 `build_profile`）。
+/// 基于存在性过滤并去重；不包含 `$HOME` 根目录，避免暴露 `.ssh`/`.aws`/`.gnupg`。
 ///
-/// 白名单内 `~/.config`（gh/gcloud 凭证
-/// 落点）与 `~/.cargo`（crates.io 令牌 `credentials` 落点）属凭证通道——macOS
-/// 侧以 profile 尾部显式 deny 覆盖（`credential_dir_deny_paths`），Linux 侧经
-/// [`home_read_allow_paths_without_credentials`] 展开白名单排除（
-/// 2026-08-28修复；此前注释声称"依赖 ABI 5+ deny 规则"，但 landlock crate
-/// 0.4.x 不支持 deny 规则、`linux.rs` 亦未添加，属声明-实现裂缝）。
-// 仅 linux/macos 的 sandbox 驱动消费（windows 用 Job Object），非 linux/macos
-// 平台标注 allow 防 dead_code（与 credential_dir_deny_paths 同模式）。
+/// 对于 `~/.config` 与 `~/.cargo` 下的凭证路径：macOS 通过 Seatbelt 尾部 deny 规则
+/// 覆盖（[`credential_dir_deny_paths`]），Linux 通过 [`home_read_allow_paths_without_credentials`]
+/// 展开子目录排除。
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 #[must_use]
 pub fn home_read_allow_paths() -> Vec<PathBuf> {

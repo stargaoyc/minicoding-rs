@@ -1,21 +1,7 @@
-//! `ui.ask` 工具组：LLM 主动向用户提问（§6-P2 补齐，
-//! 对标 Claude Code 的 `AskUserQuestion`）。
+//! `ui.ask` 工具：LLM 主动向用户发起二值确认提问。
 //!
-//! 走 [`minicoding_core::policy::PermissionPrompter`] 点对点通道（架构 §3.9：
-//! 决策与交互分离的既有设施），并广播 `PermissionRequested`/`PermissionResolved`
-//! 事件——与 Runtime 权限链同一 UX 通路（TUI 弹窗/Web Dialog/SSE 推送）。
-//!
-//! ## v1 边界（有意为之）
-//!
-//! 二值问答（同意/拒绝）。`PermissionPrompt.options` 当前是固定枚举
-//! （`PromptOption`），多选自定义选项需扩展协议并贯通四端前端——列为后续项。
-//!
-//! ## 已知限制
-//!
-//! 经工具路径触发的提问不持久化 `PermissionResolved` 事件（那是 Runtime 权限
-//! 链的职责）；问答结果由 LLM 转述进对话消息，随会话落盘。
-//! ：Allow/Deny 决策现经 `ToolContext.audit`
-//! 落 `audit.log`（AGENTS.md §5.5：任何权限决策必落审计）；未注入时跳过。
+//! 经 [`minicoding_core::policy::PermissionPrompter`] 点对点通道交互，广播
+//! `PermissionRequested`/`PermissionResolved` 事件，并通过 `ToolContext.audit` 落盘审计。
 
 use minicoding_core::model::{SideEffect, ToolError, ToolResult, ToolSchema};
 use minicoding_core::policy::{Decision, PermissionPrompt, PromptOption};

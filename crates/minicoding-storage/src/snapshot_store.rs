@@ -48,10 +48,7 @@ impl JsonlSnapshotStore {
         self.base_dir.join(format!("{session}.snapshot.json"))
     }
 
-    /// 唯一 tmp 路径（2026-08-28收尾）：固定 `{session}.snapshot.json.tmp`
-    /// 跨进程并发写会互相截断/rename 交错（A 写一半 B truncate，A rename 把 B 的
-    /// 半写文件搬走）。加 pid + 单调计数使每个写者用独立 tmp 文件，rename 仍是
-    /// 同文件系统原子操作。
+    /// 生成带 PID 与单调计数的唯一临时文件路径，保证并发写入原子替换互不干扰。
     fn tmp_path(&self, session: &SessionId) -> Utf8PathBuf {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -163,9 +160,7 @@ impl SnapshotStore for JsonlSnapshotStore {
             file.sync_all().await?;
             drop(file);
             tokio::fs::rename(&tmp, &path).await?;
-            // 父目录 fsync 补齐（async 路径此前遗漏，sync 路径已有）。
-            // Windows 上以 File 打开目录会 Access denied（需 FILE_FLAG_BACKUP_SEMANTICS），
-            // 与 sync 路径同为 best-effort——成功才 sync，失败忽略。
+            // Best-effort parent directory fsync on Unix to ensure rename durability.
             #[cfg(unix)]
             if let Some(parent) = path.parent()
                 && let Ok(dir) = tokio::fs::File::open(parent).await

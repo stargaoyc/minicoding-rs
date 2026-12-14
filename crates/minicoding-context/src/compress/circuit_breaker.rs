@@ -39,10 +39,8 @@ pub struct CircuitBreakerConfig {
     pub force_end_threshold: usize,
     /// 连续"压缩完即超阈值"达到此阈值后判定 Thrash 并熔断（默认 2）。
     pub thrash_threshold: usize,
-    /// 熔断后的半开冷却窗口：超过此时长允许放行一次请求探测
-    /// （§8-P1：此前熔断后无任何恢复路径，会话在进程内
-    /// 永久锁死——文档建议的 `/clear` 也不存在）。再次失败立即重新熔断。
-    /// 默认 60s；置零退化为旧语义（永不放行）。
+    /// 熔断后的半开冷却窗口：超过此时长后允许放行一次探测请求，再次失败立即重新熔断。
+    /// 默认 60s；设为 0 表示永不自动半开恢复。
     pub cooldown: std::time::Duration,
 }
 

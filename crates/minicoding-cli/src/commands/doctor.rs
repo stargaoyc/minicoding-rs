@@ -38,12 +38,7 @@ pub fn run_doctor_command(cmd: &DoctorCommand) {
     print_capabilities();
 }
 
-/// 打印已编译能力集（类似 `docker version` 打印 plugins）。
-///
-/// CLI 的 feature 门控此前整体失效（SDK/server 依赖未关 default-features），
-/// 发布二进制可能静默缺少 web/hooks/extensions/lsp 而用户无从得知。此处按
-/// 编译期 feature 如实列出——`cfg!` 是编译期常量，release 构建后展示实际
-/// 能力，与 feature 矩阵一一对应。
+/// 打印编译期启用的能力清单（按 `cfg!(feature = ...)` 实报）。
 fn print_capabilities() {
     let mut caps: Vec<&str> = Vec::new();
     if cfg!(feature = "memory") {

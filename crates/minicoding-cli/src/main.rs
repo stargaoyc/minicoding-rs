@@ -33,7 +33,7 @@ use minicoding_cli::commands::McpCommand;
 #[cfg(feature = "serve")]
 use minicoding_cli::commands::ServeCommand;
 use minicoding_cli::commands::{
-    BackupCommand, CredCommand, DoctorCommand, ExecCommand, SessionCommand,
+    BackupCommand, CredCommand, DoctorCommand, ExecCommand, MigrateStorageCommand, SessionCommand,
 };
 use minicoding_cli::{commands, otel_init, session};
 use minicoding_core::model::{TurnOutcome, UserInput};
@@ -70,6 +70,9 @@ enum Command {
     /// 备份管理（create/list）。
     #[command(name = "backup")]
     Backup(BackupCommand),
+    /// 将历史 JSONL 存储一次性幂等迁移到 SQLite WAL (`state.db`)。
+    #[command(name = "migrate-storage")]
+    MigrateStorage(MigrateStorageCommand),
     /// 记忆管理（list/read/clear；`memory` feature）。
     #[cfg(feature = "memory")]
     #[command(name = "memory")]
@@ -200,11 +203,14 @@ async fn apply_restored_security_context(
     let SessionLoadMode::Resume(session_id) = mode else {
         return;
     };
-    let Ok(dir) = minicoding_core::paths::sessions_dir() else {
+    let backend = minicoding_core::config::load_config()
+        .map_or(minicoding_core::config::StorageBackend::Jsonl, |c| {
+            c.storage.backend
+        });
+    let Ok(bundle) = minicoding_storage::StorageBundle::open_default(backend) else {
         return;
     };
-    let store = minicoding_storage::JsonlSnapshotStore::new(dir);
-    let Ok(Some(snapshot)) = store.load_sync(session_id) else {
+    let Ok(Some(snapshot)) = bundle.load_snapshot_sync(session_id) else {
         return;
     };
     if let Some(raw) = snapshot.state.permission_mode.as_deref() {
@@ -293,6 +299,10 @@ fn main() -> Result<()> {
             commands::run_backup_command(backup_cmd).context("backup 子命令失败")?;
             return Ok(());
         }
+        Some(Command::MigrateStorage(mig_cmd)) => {
+            commands::run_migrate_storage_command(mig_cmd).context("migrate-storage 子命令失败")?;
+            return Ok(());
+        }
         #[cfg(feature = "memory")]
         Some(Command::Memory(mem_cmd)) => {
             commands::run_memory_command(mem_cmd).context("memory 子命令失败")?;
@@ -341,7 +351,7 @@ fn main() -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     let exit_code = if interactive {
         runtime.block_on(async {
-            // MCP client 接线（§7-P0）：加载配置 → C-24 批准 → 启动 → 注册工具
+            // Attach MCP tools: load config -> C-24 approval -> connect -> register.
             #[cfg(feature = "mcp")]
             {
                 let prompter = minicoding_policy::InteractivePrompter::new();
