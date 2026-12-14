@@ -1,0 +1,36 @@
+[package]
+name = "minicoding-store"
+description = "统一持久化与记忆存储（JSONL + SQLite WAL/FTS5 + audit.log + 长期/Auto 记忆 + AGENTS.md + Skills）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+minicoding-core = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+camino = { workspace = true }
+fs2 = { workspace = true }
+time = { workspace = true }
+sha2 = { workspace = true }
+rusqlite = { workspace = true, optional = true }
+
+[features]
+default = []
+# SQLite WAL + FTS5 单一真相源后端（Storage + EventStore + SnapshotStore + AuditSink + FTS5）
+sqlite = ["dep:rusqlite"]
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
+minicoding-core = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

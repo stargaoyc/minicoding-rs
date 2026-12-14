@@ -136,7 +136,7 @@ impl Tool for FsRead {
 
             // 敏感文件脱敏（C-04）：.env / credentials / *.pem 等
             let out = if is_sensitive_path(&path) {
-                let redacted = minicoding_policy::redact(&out);
+                let redacted = minicoding_core::policy::redact(&out);
                 tracing::debug!(
                     path = %path,
                     "fs.read 应用脱敏（敏感文件）"

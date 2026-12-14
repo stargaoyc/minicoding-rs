@@ -241,8 +241,8 @@ impl Tool for ShellRun {
                 combined.push_str(&stderr);
             }
 
-            // 统一经 minicoding_policy::redact 脱敏，再叠加 JSON 键值边界脱敏。
-            let combined = redact_secrets(&minicoding_policy::redact(&combined));
+            // 统一经 minicoding_core::policy::redact 脱敏，再叠加 JSON 键值边界脱敏。
+            let combined = redact_secrets(&minicoding_core::policy::redact(&combined));
 
             // 流式上限截断标记（cap 触顶即视为截断）+ 显示层二次截断
             let stream_truncated = out_bytes.len() >= cap || err_bytes.len() >= cap;

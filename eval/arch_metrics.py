@@ -363,7 +363,7 @@ def evaluate_invariants() -> dict[str, dict]:
 
     # 29. Subprocess env whitelists in hooks and MCP reuse core SAFE_ENV_WHITELIST
     hook_script = strip_test_module(read_text("crates/minicoding-hooks/src/script.rs"))
-    mcp_rmcp = strip_test_module(read_text("crates/minicoding-mcp/src/client/rmcp.rs"))
+    mcp_rmcp = strip_test_module(read_text("crates/minicoding-tools/src/mcp/client/rmcp.rs"))
     record(
         "unified_subprocess_env_whitelist",
         "SAFE_ENV_WHITELIST" in hook_script and "SAFE_ENV_WHITELIST" in mcp_rmcp,
@@ -481,7 +481,7 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 42. MCP Server ToolExposer enforces L0 policy Deny boundaries and serve.rs wires it
-    mcp_expose = strip_test_module(read_text("crates/minicoding-mcp/src/server/expose.rs"))
+    mcp_expose = strip_test_module(read_text("crates/minicoding-tools/src/mcp/server/expose.rs"))
     record(
         "mcp_server_enforces_l0_policy_deny",
         "pub async fn serve_as_mcp_server_with_policy(" in mcp_expose

@@ -8,7 +8,6 @@ members = [
     "crates/minicoding-hooks",
     "crates/minicoding-journal",
     "crates/minicoding-sandbox",
-    "crates/minicoding-mcp",
     "crates/minicoding-storage",
     "crates/minicoding-providers",
     "crates/minicoding-tools",
@@ -164,7 +163,6 @@ minicoding-memory = { path = "crates/minicoding-memory" }
 minicoding-hooks = { path = "crates/minicoding-hooks" }
 minicoding-journal = { path = "crates/minicoding-journal" }
 minicoding-sandbox = { path = "crates/minicoding-sandbox" }
-minicoding-mcp = { path = "crates/minicoding-mcp" }
 minicoding-storage = { path = "crates/minicoding-storage" }
 minicoding-providers = { path = "crates/minicoding-providers" }
 minicoding-tools = { path = "crates/minicoding-tools" }

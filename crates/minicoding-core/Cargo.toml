@@ -1,6 +1,6 @@
 [package]
 name = "minicoding-core"
-description = "抽象层：数据模型 + 核心 trait + Runtime 编排 + Event + Config + OTel"
+description = "核心引擎：数据模型 + Trait + Per-Session Actor Runtime + 上下文压缩 + Shell AST 策略 + Hooks + Journal + Extension SDK"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -27,15 +27,28 @@ semver = { workspace = true }
 # 文件监听（配置热更新 ConfigWatcher，见 tech-stack.md §8、features.md ）
 # notify 是跨平台文件系统通知库；core 通过其监听 config.toml 变更广播 Event::ConfigChanged。
 notify = { workspace = true }
+# Policy 脱敏/SSRF 与 Journal 内容哈希（原 policy / journal 合并入核心引擎）
+regex = { workspace = true }
+url = { workspace = true }
+sha2 = { workspace = true }
 
 # TypeScript 类型生成（M9，feature gate `ts`，见 AGENTS.md §8.4）
 # 仅 `cargo test --features ts` 时生效，正常构建不引入。
 ts-rs = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+# Hook 超时杀进程组（killpg）
+libc = { workspace = true }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 tempfile = { workspace = true }
 proptest = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "compress"
+harness = false
 
 # 内存后端契约测试依赖 test-util（testing 模块）；未启用时跳过该目标
 # （JSONL 侧由 minicoding-storage 的 dev-dep 强制启用，workspace 全量测试覆盖）。

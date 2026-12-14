@@ -11,6 +11,8 @@
 //!
 //! 详见 `docs/modules.md` §1、`docs/design.md` §1。
 
+extern crate self as minicoding_core;
+
 pub mod agent;
 pub mod config;
 pub mod context;

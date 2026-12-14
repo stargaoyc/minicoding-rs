@@ -14,6 +14,5 @@ fn architecture_deps_whitelist() {
         "minicoding-journal",
         "minicoding-sandbox",
         "minicoding-extension-sdk",
-        "minicoding-mcp",
     ]);
 }

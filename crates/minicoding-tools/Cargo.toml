@@ -26,12 +26,25 @@ htmd = { workspace = true }
 ulid = { workspace = true }
 time = { workspace = true }
 
-# 组合层可按需依赖多个领域 crate（见 modules.md §11.3）
-minicoding-policy = { workspace = true }
+# 工具层仅依赖 L1 核心引擎（含内置策略/脱敏/路径沙箱）
 
 # reqwest 仅 web.fetch/search 工具需要（feature gate `web`）
 reqwest = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
+
+# MCP client/server 可选依赖（feature gate `mcp`，合并自原 minicoding-mcp）
+tokio-util = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+rmcp = { version = "2.0", default-features = false, optional = true, features = [
+    "client",
+    "server",
+    "transport-child-process",
+    "transport-io",
+    "transport-streamable-http-client-reqwest",
+] }
+http = { version = "1", optional = true }
+jsonschema = { version = "0.51.0", optional = true }
 
 [dev-dependencies]
 # 架构守卫：复用 core 的 manifest 断言
@@ -41,14 +54,8 @@ wiremock = { workspace = true }
 
 [features]
 default = []
-# 按 modules.md §0.4 特性门控
-# memory = ["dep:minicoding-memory"]
-# hooks = ["dep:minicoding-hooks"]
-# file-undo = ["dep:minicoding-journal"]
-# sandbox = ["dep:minicoding-sandbox"]
-# mcp = ["dep:minicoding-mcp"]
 web = ["dep:reqwest", "dep:url"]
-# full = ["memory", "hooks", "file-undo", "sandbox", "mcp", "web"]
+mcp = ["dep:tokio-util", "dep:toml", "dep:base64", "dep:rmcp", "dep:http", "dep:jsonschema"]
 [target.'cfg(unix)'.dependencies]
 # C-07：进程组整树终止（pre_exec setpgid + 超时 killpg）
 libc = "0.2"

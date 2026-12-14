@@ -13,12 +13,9 @@ use minicoding_core::model::ToolError;
 /// 路径越界返回 `ToolError::PathEscaped`；父目录不存在返回 `ToolError::NotFound`；
 /// 其他 IO 失败返回 `ToolError::Io`。
 pub fn resolve_path(workdir: &Utf8PathBuf, input: &str) -> Result<Utf8PathBuf, ToolError> {
-    use minicoding_policy::PathSandboxError;
+    use minicoding_core::policy::PathSandboxError;
 
-    // 核心判定委托 `minicoding-policy::path_sandbox`（单一实现，消除双版本
-    // 漂移）。此处仅保留调用方契约：错误映射 + "父目录不存在 →
-    // NotFound"（write.rs 的 mkdir -p 重试依赖该信号）。
-    match minicoding_policy::resolve_under(workdir, input) {
+    match minicoding_core::policy::resolve_under(workdir, input) {
         Ok(resolved) => {
             let target_exists = resolved.exists();
             let parent_is_dir = resolved.parent().is_some_and(camino::Utf8Path::is_dir);
@@ -328,16 +325,10 @@ pub fn assert_within_workdir(
             })
             .map_err(|e| ToolError::Exec(format!("path normalize failed: {e}")))
     })?;
-    //  PATH-1 修复：最终包容判定用 policy 的 `is_under`（词法规范化 `..`
-    // 后组件级比较）——`starts_with` 不解析 `..`，候选含 `..` 段时仍会
-    // 误放行（mkdir 逃逸）。`is_under` 为纯组件操作，路径不必存在。
-    if minicoding_policy::is_under(&cand, &wd) {
+    // 组件级词法包容判定（消解 `..` 后比较），越界返回 `PathEscaped` 供 Runtime 计入审计。
+    if minicoding_core::policy::is_under(&cand, &wd) {
         Ok(())
     } else {
-        //  返回 `PathEscaped` 而非 `Exec`——Runtime 对 `PathEscaped`
-        // 有专门的 denial 计数/审计路径，`Exec` 归类为普通执行错误（绕过
-        // PathEscaped 的审计归类）。调用方 `write.rs` 的 NotFound 分支（mkdir
-        // 前防护）以 `?` 上抛，错误类型不变更调用语义。
         Err(ToolError::PathEscaped(format!(
             "path escapes workdir: {candidate}"
         )))

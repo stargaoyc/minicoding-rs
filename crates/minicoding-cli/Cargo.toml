@@ -60,7 +60,6 @@ minicoding-memory = { workspace = true, optional = true }
 minicoding-hooks = { workspace = true, optional = true }
 minicoding-journal = { workspace = true, optional = true }
 minicoding-sandbox = { workspace = true, optional = true }
-minicoding-mcp = { workspace = true, optional = true }
 # server 同样用 path + default-features=false——此前继承使
 # `server/default = ["otel"]` 的 OTLP 栈恒编入 CLI（而 CLI 自己的 otel feature
 # 不在 default，编译了却不初始化）。CLI 的 otel feature 显式传播。
@@ -85,7 +84,7 @@ memory = ["dep:minicoding-memory"]
 hooks = ["dep:minicoding-hooks", "minicoding-sdk/hooks"]
 file-undo = ["dep:minicoding-journal", "minicoding-sdk/file-undo"]
 sandbox = ["dep:minicoding-sandbox", "minicoding-sdk/sandbox"]
-mcp = ["dep:minicoding-mcp", "minicoding-sdk/mcp"]
+mcp = ["minicoding-tools/mcp", "minicoding-sdk/mcp"]
 serve = ["dep:minicoding-server"]
 # 扩展系统（PromptPipeline + BundledExtensionHost）
 extensions = ["dep:minicoding-extension-sdk", "minicoding-sdk/extensions"]

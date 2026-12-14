@@ -73,10 +73,10 @@ pub fn run_mcp_command(cmd: &McpCommand, workdir: &str) -> Result<()> {
         .unwrap_or_else(|_| Utf8PathBuf::from(workdir));
 
     let choices_path = paths::mcp_choices_path().context("无法确定 mcp_choices.toml 路径")?;
-    let store = minicoding_mcp::FileChoicesStore::new(choices_path);
+    let store = minicoding_tools::mcp::FileChoicesStore::new(choices_path);
 
     // 校验目标 server 存在于已加载配置中，避免写入孤儿批准记录。
-    let known_servers: Vec<String> = minicoding_mcp::load_all_configs(&project_root)
+    let known_servers: Vec<String> = minicoding_tools::mcp::load_all_configs(&project_root)
         .map(|configs| configs.into_iter().map(|c| c.name).collect())?;
 
     match &cmd.action {
@@ -88,10 +88,10 @@ pub fn run_mcp_command(cmd: &McpCommand, workdir: &str) -> Result<()> {
                      .minicoding/mcp.json）。请检查名字或先用 `minicoding mcp list` 确认"
                 );
             }
-            minicoding_mcp::set_project_approval(
+            minicoding_tools::mcp::set_project_approval(
                 &project_root,
                 server,
-                minicoding_mcp::ApprovalState::Approved,
+                minicoding_tools::mcp::ApprovalState::Approved,
                 &store,
             )
             .context("写入批准状态失败")?;
@@ -105,10 +105,10 @@ pub fn run_mcp_command(cmd: &McpCommand, workdir: &str) -> Result<()> {
                      .minicoding/mcp.json）。请检查名字或先用 `minicoding mcp list` 确认"
                 );
             }
-            minicoding_mcp::set_project_approval(
+            minicoding_tools::mcp::set_project_approval(
                 &project_root,
                 server,
-                minicoding_mcp::ApprovalState::Rejected,
+                minicoding_tools::mcp::ApprovalState::Rejected,
                 &store,
             )
             .context("写入拒绝状态失败")?;
@@ -116,7 +116,7 @@ pub fn run_mcp_command(cmd: &McpCommand, workdir: &str) -> Result<()> {
             Ok(())
         }
         McpAction::ResetProjectChoices => {
-            minicoding_mcp::reset_project_choices(&project_root, &store)
+            minicoding_tools::mcp::reset_project_choices(&project_root, &store)
                 .context("重置批准记录失败")?;
             println!("已重置项目 {project_root} 的所有 MCP 批准记录");
             Ok(())
@@ -127,13 +127,13 @@ pub fn run_mcp_command(cmd: &McpCommand, workdir: &str) -> Result<()> {
 /// 列出所有已配置 server 及批准状态。
 fn list_servers(
     project_root: &Utf8PathBuf,
-    store: &minicoding_mcp::FileChoicesStore,
+    store: &minicoding_tools::mcp::FileChoicesStore,
 ) -> Result<()> {
-    let configs = minicoding_mcp::config::load_all_configs(project_root)?;
+    let configs = minicoding_tools::mcp::config::load_all_configs(project_root)?;
 
     // 加载 project 批准状态
-    let project_choices: HashMap<String, minicoding_mcp::ApprovalState> =
-        minicoding_mcp::list_project_choices(project_root, store)
+    let project_choices: HashMap<String, minicoding_tools::mcp::ApprovalState> =
+        minicoding_tools::mcp::list_project_choices(project_root, store)
             .context("读取批准状态失败")?
             .into_iter()
             .collect();
@@ -163,8 +163,8 @@ fn list_servers(
             McpScope::Project => project_choices
                 .get(&cfg.name)
                 .map_or("pending", |s| match s {
-                    minicoding_mcp::ApprovalState::Approved => "approved",
-                    minicoding_mcp::ApprovalState::Rejected => "rejected",
+                    minicoding_tools::mcp::ApprovalState::Approved => "approved",
+                    minicoding_tools::mcp::ApprovalState::Rejected => "rejected",
                 }),
             _ => "n/a",
         };

@@ -439,7 +439,7 @@ async fn run_as_mcp_server(cmd: &ServeCommand) -> Result<()> {
     });
     let policy: Arc<dyn minicoding_core::policy::PermissionPolicy> =
         Arc::new(minicoding_policy::BuiltinPolicy::new());
-    minicoding_mcp::serve_as_mcp_server_with_policy(
+    minicoding_tools::mcp::serve_as_mcp_server_with_policy(
         registry,
         ctx_template,
         "minicoding",

@@ -14,10 +14,15 @@
 //! 静态校验 manifest 的 `permissions` 字段；IPC/MCP 扩展的输入经 `sandbox_path`。
 
 pub mod manifest;
+pub mod sdk;
 pub mod trait_def;
 
 pub use manifest::{
     Capability, ExtensionCarrier, ExtensionId, ExtensionInfo, ExtensionManifest, KeyBinding,
     Permission, SlashCommand, StatusItem,
+};
+pub use sdk::{
+    BundleRegistrar, BundledExtensionHost, DEFAULT_ALLOWED_PERMISSIONS, HOST_API_VERSION,
+    LoadedExtension, RegistrationBundle, builtin_contributors,
 };
 pub use trait_def::{Extension, ExtensionHost, NoopExtensionHost, NoopRegistrar, Registrar};

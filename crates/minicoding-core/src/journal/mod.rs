@@ -7,8 +7,10 @@
 //!
 //! 手动 `Pin<Box<dyn Future + Send>>` 返回类型保证 `dyn` 兼容。
 
+mod journal_impl;
 mod trait_def;
 
+pub use journal_impl::FileChangeJournal;
 pub use trait_def::{ChangeEntry, DiffEntry, FileChange, Journal, OpId, UndoReport};
 
 /// journal 错误已在 `model::error` 定义，此处复用（与 `storage::StorageError` 同模式）。

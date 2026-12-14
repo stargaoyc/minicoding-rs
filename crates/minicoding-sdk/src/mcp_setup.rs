@@ -18,8 +18,8 @@ use minicoding_core::mcp::{McpClient, ToolHint};
 use minicoding_core::paths;
 use minicoding_core::policy::PermissionPrompter;
 use minicoding_core::runtime::Runtime;
-use minicoding_mcp::client::rmcp::RmcpClient;
-use minicoding_mcp::client::wrapper::McpToolWrapper;
+use minicoding_tools::mcp::client::rmcp::RmcpClient;
+use minicoding_tools::mcp::client::wrapper::McpToolWrapper;
 use tracing::warn;
 
 /// 加载配置 → 批准 → 启动 → 注册 MCP 工具到 `rt`（best-effort，见模块文档）。
@@ -31,7 +31,7 @@ pub async fn attach_mcp_tools(
     workdir: &Utf8PathBuf,
     prompter: Arc<dyn PermissionPrompter>,
 ) -> anyhow::Result<()> {
-    let configs = match minicoding_mcp::config::load_all_configs(workdir) {
+    let configs = match minicoding_tools::mcp::config::load_all_configs(workdir) {
         Ok(c) => c,
         Err(e) => {
             warn!(error = %e, "mcp: 配置加载失败，跳过 MCP 工具注册");
@@ -46,8 +46,8 @@ pub async fn attach_mcp_tools(
     // 批准决策经 rt.audit() 落 audit.log（C-24 决策可取证）
     let approved = match paths::mcp_choices_path() {
         Ok(path) => {
-            let store = minicoding_mcp::approval::FileChoicesStore::new(path);
-            match minicoding_mcp::approval::check_project_scope_approval(
+            let store = minicoding_tools::mcp::approval::FileChoicesStore::new(path);
+            match minicoding_tools::mcp::approval::check_project_scope_approval(
                 configs,
                 workdir,
                 &store,
@@ -99,7 +99,7 @@ pub async fn attach_mcp_tools(
     let hints = client.tool_hints().await;
     let mut registered = 0usize;
     for schema in client.list_tools().await {
-        let Some((server, tool)) = minicoding_mcp::naming::parse_mcp_tool_name(&schema.name) else {
+        let Some((server, tool)) = minicoding_tools::mcp::naming::parse_mcp_tool_name(&schema.name) else {
             continue;
         };
         let hint = hints
