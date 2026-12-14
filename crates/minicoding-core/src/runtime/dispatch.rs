@@ -47,15 +47,11 @@ impl Runtime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let sandbox_policy = self
-            .sandbox_policy
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let ctx = ToolContext::new(self.workdir.read().await.clone(), self.session.id.clone())
+        let ws = self.workspace_snapshot();
+        let ctx = ToolContext::new(ws.workdir, self.session.id.clone())
             .with_limits(timeout_sec, max_out, max_read)
             .with_canceller(cancel_token)
-            .with_sandbox(self.sandbox_driver.clone(), sandbox_policy)
+            .with_sandbox(self.sandbox_driver.clone(), ws.sandbox_policy)
             .with_journal_opt(self.journal.clone())
             .with_prompter_opt(Some(self.prompter.clone()))
             .with_events_opt(Some(self.events.clone()))

@@ -12,6 +12,7 @@
 //!
 //! 详见 `design.md` §2、§9、§16、§20。
 
+use super::actor::{SessionHandle, WorkspaceSnapshot};
 use super::plan_handle::PlanControllerHandle;
 use super::repeat_guard;
 use crate::config::{ConfigWatcher, RuntimeConfig};
@@ -29,7 +30,7 @@ use crate::policy::{PermissionPolicy, PermissionPrompter, PlanModeController, Pl
 use crate::provider::{BoxFuture, ChatRequest, Delta, LlmProvider};
 use crate::runtime::accumulator::DeltaAccumulator;
 use crate::runtime::{Event, EventBus};
-use crate::sandbox::{SandboxDriver, SandboxPolicy};
+use crate::sandbox::SandboxDriver;
 use crate::storage::{AuditSink, EventStore, SnapshotStore, Storage};
 use crate::tool::ToolRegistry;
 use camino::Utf8PathBuf;
@@ -118,13 +119,8 @@ pub struct Runtime {
     pub(crate) explicit_overrides: std::sync::Mutex<HashSet<&'static str>>,
     pub(crate) session: Session,
     pub(crate) events: EventBus,
-    /// 当前工作目录（工作区切换：`switch_workdir` 在 `&self` 下更新，需内部可变）。
-    ///
-    /// 工具每次执行时经 `ToolContext::new(self.workdir.read().await.clone(), ..)`
-    /// 读取（见 `dispatch_calls`），切换后下一次工具调用自动生效（C-03 路径沙箱
-    /// 同步跟随新 root）。`Session.workdir` 是创建时快照（event sourcing 重建用），
-    /// 切换不反写。
-    pub(crate) workdir: RwLock<Utf8PathBuf>,
+    /// 原子工作区快照（统一封装 `workdir` 与 `sandbox_policy`，切换工作区时整体替换）。
+    pub(crate) workspace: std::sync::RwLock<WorkspaceSnapshot>,
     pub(crate) policy: Arc<dyn PermissionPolicy>,
     pub(crate) prompter: Arc<dyn PermissionPrompter>,
     pub(crate) audit: Arc<dyn AuditSink>,
@@ -144,8 +140,6 @@ pub struct Runtime {
     pub(crate) session_summarizer: Option<Arc<dyn SessionSummarizer>>,
     /// OS 沙箱驱动（`shell.run` / `git.apply` 在 spawn 子进程前 `apply`，C-22）。
     pub(crate) sandbox_driver: Arc<dyn SandboxDriver>,
-    /// OS 沙箱策略（与 `sandbox_driver` 配套；工作区切换时同步重锚定 workdir）。
-    pub(crate) sandbox_policy: std::sync::RwLock<SandboxPolicy>,
     /// 沙箱不可用/初始化失败时 fail-closed（`true` → 拒绝执行而非询问沙箱外运行）。
     pub(crate) sandbox_fail_closed: bool,
     /// 文件改动 journal（可选，`fs.write/edit/delete` 成功后 `record`，C-28）。
@@ -311,10 +305,25 @@ impl Runtime {
         &self.storage
     }
 
-    /// 返回当前工作目录（`RwLock` 读取，切换工作区后返回新值）。
+    /// 启动该会话的独立 Per-Session Actor 并返回可克隆的 [`SessionHandle`]。
+    #[must_use]
+    pub fn spawn_actor(self: Arc<Self>) -> SessionHandle {
+        SessionHandle::spawn(self)
+    }
+
+    /// 原子读取当前工作区快照（`workdir` + `sandbox_policy` 始终保持一致）。
+    #[must_use]
+    pub fn workspace_snapshot(&self) -> WorkspaceSnapshot {
+        self.workspace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// 返回当前工作目录（工作区切换后返回新值）。
     #[must_use]
     pub async fn workdir(&self) -> Utf8PathBuf {
-        self.workdir.read().await.clone()
+        self.workspace_snapshot().workdir
     }
 
     /// 返回沙箱拒绝标记 nonce（供 `build_denial_result` 防伪）。
@@ -1213,9 +1222,9 @@ impl std::fmt::Debug for Runtime {
             .field("session_id", &self.session.id)
             .field(
                 "workdir",
-                &self.workdir.try_read().map_or_else(
+                &self.workspace.try_read().map_or_else(
                     |_| camino::Utf8PathBuf::from("<locked>"),
-                    |guard| guard.clone(),
+                    |guard| guard.workdir.clone(),
                 ),
             )
             .field("tools_count", &self.tools.len())

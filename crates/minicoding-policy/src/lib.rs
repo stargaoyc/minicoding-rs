@@ -20,7 +20,7 @@ mod path_sandbox;
 mod prompter;
 mod redact;
 mod replay;
-mod shell_rules;
+mod shell_ast;
 mod ssrf;
 mod tui;
 

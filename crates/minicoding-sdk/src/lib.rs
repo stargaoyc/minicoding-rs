@@ -55,7 +55,7 @@ use minicoding_core::context::ContextManager;
 use minicoding_core::model::{RuntimeError, SessionId, TurnOutcome, UserInput};
 use minicoding_core::policy::{Decision, PermissionMode, PermissionPrompt, PermissionPrompter};
 use minicoding_core::provider::LlmProvider;
-use minicoding_core::runtime::{Event, EventBus, Runtime, RuntimeBuilder};
+use minicoding_core::runtime::{Event, EventBus, Runtime, RuntimeBuilder, SessionHandle};
 use minicoding_core::storage::{AuditSink, NoopAudit, Storage};
 use minicoding_core::tool::ToolRegistry;
 use minicoding_policy::{BuiltinPolicy, CallbackPrompter, NonInteractivePrompter};
@@ -184,6 +184,12 @@ impl Client {
     #[must_use]
     pub fn runtime(&self) -> &Runtime {
         &self.runtime
+    }
+
+    /// 启动本会话的独立 Per-Session Actor 并返回完全 `Send + Sync` 的 [`SessionHandle`]。
+    #[must_use]
+    pub fn spawn_actor(&self) -> SessionHandle {
+        SessionHandle::spawn(Arc::clone(&self.runtime))
     }
 
     /// 返回当前会话 ID。

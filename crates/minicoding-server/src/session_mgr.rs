@@ -19,7 +19,7 @@ use minicoding_core::model::{
     Message, Session, SessionId, SessionMeta, Task, TurnOutcome, UserInput,
 };
 use minicoding_core::policy::{Decision, PermissionMode};
-use minicoding_core::runtime::{Event, Runtime};
+use minicoding_core::runtime::{Event, Runtime, SessionHandle};
 use minicoding_core::storage::Storage;
 use minicoding_protocol::cursor::EventCursor;
 use minicoding_protocol::event::EventKind;
@@ -65,6 +65,8 @@ const TURN_QUEUE_LIMIT: usize = 4;
 pub struct ServerSession {
     /// Runtime 聚合根（单会话）。
     pub runtime: Arc<Runtime>,
+    /// Per-Session Actor 控制句柄（串行化控制命令与 turn，支持非阻塞取消与零锁状态读取）。
+    pub actor: SessionHandle,
     /// 事件 seq 分配器（SSE cursor 恢复用）。`TokioMutex` 因 `push_event`/`replay_after`
     /// 在 async 上下文中调用，且 lock 持续时间短。
     pub cursor: TokioMutex<EventCursor>,
@@ -94,11 +96,13 @@ pub struct ServerSession {
 }
 
 impl ServerSession {
-    /// 创建新会话状态。
+    /// 创建新会话状态（启动 Per-Session Actor）。
     fn new(runtime: Arc<Runtime>, pending: PendingPermissions) -> Self {
         let (sequenced_tx, _) = tokio::sync::broadcast::channel(1024);
+        let actor = SessionHandle::spawn(Arc::clone(&runtime));
         Self {
             runtime,
+            actor,
             cursor: TokioMutex::new(EventCursor::new(1024)),
             sequenced_tx,
             pending_permissions: pending,
@@ -451,6 +455,7 @@ impl SessionManager {
             if let Some(existing) = guard.get(&session_id) {
                 let existing = existing.clone();
                 drop(guard);
+                session.actor.shutdown();
                 return existing;
             }
             guard.insert(session_id, session.clone());
@@ -806,6 +811,7 @@ impl SessionManager {
             session
                 .closed
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            session.actor.shutdown();
             session.shutdown.cancel();
         }
         let removed = guard.remove(session_id).is_some();
@@ -910,26 +916,16 @@ impl SessionManager {
             return Err(SessionManagerError::NotFound(session_id));
         }
 
-        // Clone `Arc<Runtime>` 断开 `session.runtime` 的 Arc-deref 借用链。
-        let runtime = session.runtime.clone();
-
-        // Event Sourcing：首次 turn 前初始化事件流（新会话持久化 SessionCreated，
-        // 恢复会话加载 seq + snapshot，见 `design.md` §25.1）。
-        // 延迟到首次 send_message 而非 create_session 调用，因 create_session 是
-        // 同步函数（HTTP handler 直接返回），init_event_stream 是 async。
-        // 幂等：`init_event_stream` 内部按 `next_seq` 判断新/旧会话，重复调用安全。
-        runtime
+        // Event Sourcing：通过 Per-Session Actor 串行初始化事件流并驱动 turn
+        let actor = session.actor.clone();
+        actor
             .init_event_stream()
             .await
             .map_err(|e| SessionManagerError::BuildFailed(e.to_string()))?;
-        // 播种 cursor（新会话 SessionCreated seq=1 后同样适用；取 max
-        // 幂等，与 restore 路径的播种叠加安全）
         session.seed_cursor_from_runtime().await;
 
-        // 驱动 turn。`runtime` 是 owned `Arc<Runtime>`，`run_turn(&self)` 借用
-        // `&*runtime`（局部借用，future 自包含）。
         let user_input = UserInput::from_text(text);
-        let result = runtime.run_turn(user_input).await;
+        let result = actor.submit_turn(user_input).await;
 
         match result {
             Ok(outcome) => Ok(outcome),
@@ -937,13 +933,13 @@ impl SessionManager {
         }
     }
 
-    /// 取消当前 turn（`Runtime::cancel` 仅触发 `CancellationToken`，无 await）。
+    /// 取消当前 turn（经 Per-Session Actor 即时触发，永不阻塞于运行中 turn）。
     ///
     /// # Errors
     /// 会话不存在时返回 `NotFound`。
     pub async fn cancel(&self, session_id: &str) -> Result<(), SessionManagerError> {
         let session = self.get_or_load(session_id).await?;
-        session.runtime.cancel();
+        session.actor.cancel();
         Ok(())
     }
 

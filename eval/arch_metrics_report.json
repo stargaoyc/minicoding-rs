@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 314,
-    "total_rust_loc": 94945,
+    "rust_file_count": 319,
+    "total_rust_loc": 97225,
     "god_files_gt_1000_loc": 19,
-    "large_files_501_1000_loc": 28,
+    "large_files_501_1000_loc": 31,
     "max_file": {
       "path": "crates/minicoding-policy/src/builtin.rs",
       "loc": 2142
@@ -15,8 +15,8 @@
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 52,
-    "total": 52,
+    "passed": 54,
+    "total": 54,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -25,11 +25,11 @@
       },
       "policy_harmless_git_blocks_write_flags": {
         "passed": true,
-        "detail": "shell_rules::is_harmless_command must reject git --output/--ext-diff flags"
+        "detail": "shell_ast::analyzer::is_harmless_command must reject git --output/--ext-diff flags"
       },
       "policy_strip_wrappers_handles_args": {
         "passed": true,
-        "detail": "shell_rules strip_wrappers must skip wrapper flags/durations/env assignments"
+        "detail": "shell_ast::analyzer::strip_wrapper_prefix must skip wrapper flags/durations/env assignments"
       },
       "redact_pipeline_no_early_return_and_lazylock": {
         "passed": true,
@@ -65,7 +65,7 @@
       },
       "tui_cancel_turn_non_blocking": {
         "passed": true,
-        "detail": "TUI Submit must run in a spawned task so CancelTurn is processed immediately"
+        "detail": "TUI runtime_bridge must use Send+Sync SessionHandle without LocalSet so CancelTurn is never blocked"
       },
       "journal_reconciles_total_bytes": {
         "passed": true,
@@ -226,6 +226,14 @@
       "phase3_storage_bundle_universal_and_shared": {
         "passed": true,
         "detail": "CLI session_cmd, TUI main, and Server SessionManager must all use StorageBundle (and share it in Server)"
+      },
+      "rfc0002_shell_ast_parser_and_analyzer": {
+        "passed": true,
+        "detail": "minicoding-policy must replace lexical shell_rules.rs with pure-Rust recursive-descent shell_ast"
+      },
+      "rfc0002_per_session_actor_and_workspace_snapshot": {
+        "passed": true,
+        "detail": "Runtime must unify workdir+sandbox_policy in WorkspaceSnapshot and run SessionActor across Server/TUI/SDK"
       }
     }
   }

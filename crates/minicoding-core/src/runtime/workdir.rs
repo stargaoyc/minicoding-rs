@@ -94,14 +94,15 @@ impl Runtime {
 
         match decision {
             Decision::Allow | Decision::AllowAlways => {
-                // Synchronize all workspace-scoped anchors atomically.
-                *self.workdir.write().await = canonical.clone();
+                // Atomically swap WorkspaceSnapshot (workdir + sandbox_policy) and sync all anchors.
                 {
-                    let mut policy = self
-                        .sandbox_policy
+                    let mut ws = self
+                        .workspace
                         .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *policy = policy.with_workdir(&canonical);
+                    let next = ws.with_workdir(canonical.clone());
+                    debug_assert_eq!(next.workdir, canonical);
+                    *ws = next;
                 }
                 if let Some(persist) = &self.policy_persist {
                     persist.set_workdir(canonical.clone());
@@ -114,7 +115,7 @@ impl Runtime {
                 tracing::info!(
                     session = %self.session.id,
                     workdir = %canonical,
-                    "workspace switched (all anchors synchronized)"
+                    "workspace switched (WorkspaceSnapshot + sandbox_policy + all anchors synchronized)"
                 );
                 Ok(true)
             }

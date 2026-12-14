@@ -8,6 +8,7 @@
 //! 详见 `design.md` §1-§2。
 
 mod accumulator;
+mod actor;
 mod builder;
 mod denial;
 mod dispatch;
@@ -22,6 +23,7 @@ mod sourcing;
 mod workdir;
 
 pub use accumulator::DeltaAccumulator;
+pub use actor::{SessionActor, SessionCommand, SessionHandle, SessionStatus, WorkspaceSnapshot};
 pub use builder::RuntimeBuilder;
 pub use event::{Event, EventBus};
 pub use rt::{Runtime, TurnPhase};

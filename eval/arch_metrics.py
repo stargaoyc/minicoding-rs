@@ -121,7 +121,9 @@ def evaluate_invariants() -> dict[str, dict]:
     # 1. Policy blacklist covers fs.multiedit and git.apply
     builtin = strip_test_module(read_text("crates/minicoding-policy/src/builtin.rs"))
     patch_rules = strip_test_module(read_text("crates/minicoding-policy/src/patch_rules.rs"))
-    shell_rules = strip_test_module(read_text("crates/minicoding-policy/src/shell_rules.rs"))
+    shell_ast_analyzer = strip_test_module(
+        read_text("crates/minicoding-policy/src/shell_ast/analyzer.rs")
+    )
     record(
         "policy_blacklist_multiedit_and_git_apply",
         '"fs.multiedit"' in builtin
@@ -134,15 +136,15 @@ def evaluate_invariants() -> dict[str, dict]:
     # 2. Harmless git commands block --output / --ext-diff / remote URL
     record(
         "policy_harmless_git_blocks_write_flags",
-        '"--output"' in shell_rules and '"--ext-diff"' in shell_rules,
-        "shell_rules::is_harmless_command must reject git --output/--ext-diff flags",
+        '"--output"' in shell_ast_analyzer and '"--ext-diff"' in shell_ast_analyzer,
+        "shell_ast::analyzer::is_harmless_command must reject git --output/--ext-diff flags",
     )
 
-    # 3. strip_wrappers skips parameterized wrapper args (timeout 10 / env K=V / sudo -u)
+    # 3. strip_wrapper_prefix skips parameterized wrapper args (timeout 10 / env K=V / sudo -u)
     record(
         "policy_strip_wrappers_handles_args",
-        'cur == "timeout"' in shell_rules and 'cur == "env"' in shell_rules,
-        "shell_rules strip_wrappers must skip wrapper flags/durations/env assignments",
+        'base == "timeout"' in shell_ast_analyzer and 'base == "env"' in shell_ast_analyzer,
+        "shell_ast::analyzer::strip_wrapper_prefix must skip wrapper flags/durations/env assignments",
     )
 
     # 4. Redaction engine has no early returns and uses LazyLock
@@ -211,12 +213,16 @@ def evaluate_invariants() -> dict[str, dict]:
         "auth middleware must wrap api_routes only so --web index.html/JS loads in browser",
     )
 
-    # 12. TUI runtime_bridge does not block CancelTurn behind run_turn().await
+    # 12. TUI runtime_bridge drives turns via Send+Sync SessionHandle without LocalSet blocking CancelTurn
     tui_bridge = strip_test_module(read_text("crates/minicoding-tui/src/runtime_bridge.rs"))
     record(
         "tui_cancel_turn_non_blocking",
-        "spawn_local(async move" in tui_bridge and "rt_turn.run_turn" in tui_bridge,
-        "TUI Submit must run in a spawned task so CancelTurn is processed immediately",
+        "LocalSet" not in tui_bridge
+        and "spawn_local" not in tui_bridge
+        and "SessionHandle::spawn" in tui_bridge
+        and "h.submit_turn(" in tui_bridge
+        and "handle.cancel()" in tui_bridge,
+        "TUI runtime_bridge must use Send+Sync SessionHandle without LocalSet so CancelTurn is never blocked",
     )
 
     # 13. FileChangeJournal reconciles total_bytes on undo and reset
@@ -587,6 +593,33 @@ def evaluate_invariants() -> dict[str, dict]:
         and "build_runtime_with_storage(" in session_mgr
         and "build_runtime_with_storage(" in server_builder,
         "CLI session_cmd, TUI main, and Server SessionManager must all use StorageBundle (and share it in Server)",
+    )
+
+    # 53. RFC-0002 Track A: Zero-dependency pure-Rust recursive-descent Shell AST parser & analyzer
+    shell_ast_parser = strip_test_module(read_text("crates/minicoding-policy/src/shell_ast/parser.rs"))
+    shell_ast_lexer = strip_test_module(read_text("crates/minicoding-policy/src/shell_ast/lexer.rs"))
+    record(
+        "rfc0002_shell_ast_parser_and_analyzer",
+        "pub(crate) fn parse_program(" in shell_ast_parser
+        and "read_ansi_c_quote(" in shell_ast_lexer
+        and "function_is_fork_bomb(" in shell_ast_analyzer
+        and "malformed_command_fallback_blacklist(" in shell_ast_analyzer
+        and not (REPO_ROOT / "crates/minicoding-policy/src/shell_rules.rs").exists(),
+        "minicoding-policy must replace lexical shell_rules.rs with pure-Rust recursive-descent shell_ast",
+    )
+
+    # 54. RFC-0002 Track B: Per-Session Actor model with WorkspaceSnapshot & lock-free watch SessionStatus
+    actor_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/actor.rs"))
+    record(
+        "rfc0002_per_session_actor_and_workspace_snapshot",
+        "pub struct SessionActor" in actor_rs
+        and "pub struct SessionHandle" in actor_rs
+        and "pub struct WorkspaceSnapshot" in actor_rs
+        and "watch::channel(" in actor_rs
+        and "pub actor: SessionHandle" in session_mgr
+        and "actor.submit_turn(" in session_mgr
+        and "workspace: std::sync::RwLock<WorkspaceSnapshot>" in rt_rs,
+        "Runtime must unify workdir+sandbox_policy in WorkspaceSnapshot and run SessionActor across Server/TUI/SDK",
     )
 
     return checks

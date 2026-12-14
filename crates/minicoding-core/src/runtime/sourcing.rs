@@ -192,13 +192,9 @@ impl Runtime {
         let permission_mode = serde_json::to_value(mode)
             .ok()
             .and_then(|v| v.as_str().map(str::to_string));
-        let workdir_now = self.workdir.read().await.to_string();
-        let sandbox_preset = self
-            .sandbox_policy
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .preset_tag()
-            .to_string();
+        let ws = self.workspace_snapshot();
+        let workdir_now = ws.workdir.to_string();
+        let sandbox_preset = ws.sandbox_policy.preset_tag().to_string();
         let state = SessionState {
             id: self.session.id.clone(),
             created_at: self.session.created_at,

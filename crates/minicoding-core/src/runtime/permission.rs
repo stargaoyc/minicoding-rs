@@ -74,7 +74,7 @@ impl Runtime {
             tool: None,
             side_effect: None,
             verdict: None,
-            cwd: self.workdir.read().await.clone(),
+            cwd: self.workspace_snapshot().workdir,
             extras,
         };
         let cfg = {
@@ -163,7 +163,7 @@ impl Runtime {
         let plan_snap = self.plan_state.read().await.clone();
         let perm_ctx = PermissionContext {
             session: self.session.id.clone(),
-            workdir: self.workdir.read().await.clone(),
+            workdir: self.workspace_snapshot().workdir,
             side_effect,
             turn: self.current_turn.load(std::sync::atomic::Ordering::Relaxed),
             // （reserved）：近期决策历史。运行期消息不回写 `session.messages`
@@ -858,7 +858,7 @@ impl Runtime {
             tool: Some(call.clone()),
             side_effect: Some(side_effect),
             verdict: verdict_serde,
-            cwd: self.workdir.read().await.clone(),
+            cwd: self.workspace_snapshot().workdir,
             extras: serde_json::Value::Null,
         }
     }

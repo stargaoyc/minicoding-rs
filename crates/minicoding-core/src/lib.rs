@@ -75,7 +75,10 @@ pub mod prelude {
         BoxFuture, Capabilities, ChatRequest, Delta, GenerationParams, LlmProvider, Tokenizer,
         ToolCallDelta, Usage,
     };
-    pub use crate::runtime::{Runtime, RuntimeBuilder, TurnPhase};
+    pub use crate::runtime::{
+        Runtime, RuntimeBuilder, SessionActor, SessionCommand, SessionHandle, SessionStatus,
+        TurnPhase, WorkspaceSnapshot,
+    };
     pub use crate::sandbox::{
         BreakerState, DenialMatch, DenialSignature, NoopDenialDetector, NoopDenialTracker,
         NoopDriver, SandboxDenialDetector, SandboxDenialTracker, SandboxDenyKind, SandboxDriver,
