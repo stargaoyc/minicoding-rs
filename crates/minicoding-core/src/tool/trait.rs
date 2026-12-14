@@ -16,14 +16,27 @@ use std::time::Duration;
 // 时需要它，但不应直接依赖 `tokio-util`（重依赖按 crate 隔离，AGENTS.md §3.5）。
 pub use tokio_util::sync::CancellationToken;
 
-/// 子进程环境变量白名单（C-04 凭证不下传子进程；单一事实来源）。
-/// 此前 `shell.run` 私有一份、`ctx.env` 恒空，git/background 等
-/// 子进程拿到完全空环境——缺 HOME 使 git 无法解析身份/全局配置）。
-///
-/// 仅传递基础环境变量；`OPENAI_API_KEY`/`ANTHROPIC_API_KEY`/`*_KEY`/`*_TOKEN`/
-/// `*_SECRET` 等凭证变量绝不传递。
-pub const SAFE_ENV_WHITELIST: &[&str] =
-    &["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR"];
+/// Safe subprocess environment variable whitelist (excludes credentials).
+pub const SAFE_ENV_WHITELIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "TMPDIR",
+    // Windows runtime essentials for cmd/PowerShell/Winsock/DNS resolution
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+];
 
 /// 从当前进程环境按白名单提取安全子集（C-04）。
 #[must_use]

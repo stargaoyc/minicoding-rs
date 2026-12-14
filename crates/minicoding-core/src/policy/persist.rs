@@ -49,8 +49,7 @@ pub enum PolicyPersistError {
 #[derive(Debug, Clone)]
 pub struct PolicyPersist {
     path: Utf8PathBuf,
-    /// 权限作用域 workdir（规范化绝对路径）。`None` 时不带作用域前缀（旧行为）。
-    workdir: Option<Utf8PathBuf>,
+    workdir: std::sync::Arc<std::sync::RwLock<Option<Utf8PathBuf>>>,
 }
 
 /// policy.toml 磁盘结构。
@@ -75,13 +74,11 @@ impl PolicyPersist {
     pub fn new(path: Utf8PathBuf) -> Self {
         Self {
             path,
-            workdir: None,
+            workdir: std::sync::Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
-    /// 创建带 workdir 作用域的存储（跨项目同名路径不再误放行）。
-    ///
-    /// `workdir` 会 canonicalize 后作为键前缀；无法规范化时降级为原样路径。
+    /// 创建带 workdir 作用域的存储（跨项目同名路径不互通）。
     #[must_use]
     pub fn with_workdir(path: Utf8PathBuf, workdir: Utf8PathBuf) -> Self {
         let workdir = std::fs::canonicalize(workdir.as_std_path())
@@ -90,13 +87,27 @@ impl PolicyPersist {
             .unwrap_or(workdir);
         Self {
             path,
-            workdir: Some(workdir),
+            workdir: std::sync::Arc::new(std::sync::RwLock::new(Some(workdir))),
         }
+    }
+
+    /// 更新当前权限作用域工作目录（供 `Runtime::switch_workdir` 同步锚点）。
+    pub fn set_workdir(&self, workdir: Utf8PathBuf) {
+        let canonical = std::fs::canonicalize(workdir.as_std_path())
+            .ok()
+            .and_then(|p| Utf8PathBuf::from_path_buf(p).ok())
+            .unwrap_or(workdir);
+        *self
+            .workdir
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(canonical);
     }
 
     /// 当前 workdir 作用域前缀（`"<workdir>:"`）；无 workdir 时为空串。
     fn scope_prefix(&self) -> String {
         self.workdir
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map_or_else(String::new, |wd| format!("{wd}:"))
     }
@@ -109,13 +120,22 @@ impl PolicyPersist {
         }
     }
 
-    /// 判断键是否属于当前作用域（无前缀的旧键视为全局，仍匹配）。
-    fn in_scope(&self, key: &str) -> bool {
+    /// 剥离当前 workdir 作用域前缀，兼容 Windows 盘符冒号（如 `C:\proj:fs.write@src`）。
+    ///
+    /// 返回 `Some(body)` 表示命中当前作用域或旧式无作用域全局键；否则返回 `None`。
+    fn strip_scope_prefix<'a>(&self, key: &'a str) -> Option<&'a str> {
         let scope = self.scope_prefix();
-        key.starts_with(&scope) || !key.contains(':')
+        if !scope.is_empty() {
+            if let Some(rest) = key.strip_prefix(&scope) {
+                return Some(rest);
+            }
+        }
+        if !key.contains(':') {
+            return Some(key);
+        }
+        None
     }
 
-    /// 规则是否过期（`created_at` 缺失视为不过期——历史数据兼容）。
     /// 规则是否过期（`created_at` 缺失视为不过期——历史数据兼容）。
     fn expired(file: &PolicyFile, key: &str) -> bool {
         let Some(created) = file.created_at.get(key) else {
@@ -156,15 +176,11 @@ impl PolicyPersist {
             keys: impl Iterator<Item = &'a String> + Clone,
             tool: &str,
             p: &'a str,
-            in_scope: &impl Fn(&str) -> bool,
+            strip_scope: &impl Fn(&'a str) -> Option<&'a str>,
             not_expired: &impl Fn(&str) -> bool,
         ) -> Option<usize> {
-            keys.filter(|k| in_scope(k) && not_expired(k))
-                .filter_map(|k| {
-                    // 剥离可选 workdir 前缀后，剩余形如 `tool@prefix`
-                    let body = k.split_once(':').map_or(k.as_str(), |(_, rest)| rest);
-                    body.strip_prefix(&format!("{tool}@"))
-                })
+            keys.filter(|k| not_expired(k))
+                .filter_map(|k| strip_scope(k.as_str())?.strip_prefix(&format!("{tool}@")))
                 .filter(|prefix| {
                     p.starts_with(*prefix)
                         && (prefix.is_empty()
@@ -179,10 +195,10 @@ impl PolicyPersist {
         let file: PolicyFile = toml::from_str(&text).ok()?;
 
         if let Some(p) = path {
-            let in_scope = |k: &str| self.in_scope(k);
+            let strip_scope = |k: &str| self.strip_scope_prefix(k);
             let not_expired = |k: &str| !Self::expired(&file, k);
-            let deny_hit = longest(file.deny.keys(), tool, p, &in_scope, &not_expired);
-            let allow_hit = longest(file.allow.keys(), tool, p, &in_scope, &not_expired);
+            let deny_hit = longest(file.deny.keys(), tool, p, &strip_scope, &not_expired);
+            let allow_hit = longest(file.allow.keys(), tool, p, &strip_scope, &not_expired);
             match (deny_hit, allow_hit) {
                 (Some(d), Some(a)) => return Some(d < a),
                 (Some(_), None) => return Some(false),
@@ -275,9 +291,9 @@ impl PolicyPersist {
     fn mutate(&self, f: impl FnOnce(&mut PolicyFile)) -> Result<(), PolicyPersistError> {
         let mut file = match std::fs::read_to_string(&self.path) {
             Ok(text) => toml::from_str::<PolicyFile>(&text)
-                .map_err(|e| PolicyPersistError::Parse(e.to_string()))
-                .unwrap_or_default(),
-            Err(_) => PolicyFile::default(),
+                .map_err(|e| PolicyPersistError::Parse(e.to_string()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => PolicyFile::default(),
+            Err(e) => return Err(PolicyPersistError::Io(e)),
         };
         f(&mut file);
         let bytes = toml::to_string_pretty(&file)

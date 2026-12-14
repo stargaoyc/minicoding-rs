@@ -226,19 +226,17 @@ impl SubagentRunner for InProcessSubagentRunner {
                 .storage(storage.clone())
                 .tools(build_child_registry())
                 .config(child_config)
-                .workdir(workdir)
+                .workdir(workdir.clone())
                 .policy(policy)
                 .prompter(prompter)
                 .audit(audit)
-                // 子 Runtime 继承父 `permission_mode`——此前默认 Default，
-                // Plan 模式硬门（builtin.rs `ctx.permission_mode == Plan`）对子
-                // Agent 永不触发，`task.spawn` 即可绕过 Plan 只读保证。继承后
-                // 子 Agent 权限模式与父一致（"子级不比父级更宽松"）。
                 .permission_mode(self.permission_mode);
             if let Some((driver, sandbox_policy)) = sandbox {
+                // Re-anchor OS sandbox to the subagent's effective workdir (e.g., isolated worktree).
+                let anchored_policy = sandbox_policy.with_workdir(&workdir);
                 builder = builder
                     .sandbox_driver(driver)
-                    .sandbox_policy(sandbox_policy);
+                    .sandbox_policy(anchored_policy);
             }
             let rt = builder.build()?;
 

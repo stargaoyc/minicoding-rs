@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""Static architecture, security-invariant, and code-hygiene metrics collector.
+
+Produces a deterministic JSON report evaluating:
+- Workspace size, crate count, god-file distribution (>500 / >1000 LOC)
+- AI patch-diary comment density across Rust source files
+- Non-test unwrap()/expect() usage and cross-await span.enter() smells
+- Security, lifecycle, and protocol invariant checks defined in docs/rfc-v2-architecture.md
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CRATES_DIR = REPO_ROOT / "crates"
+
+AI_DIARY_PATTERNS = [
+    re.compile(r"此前[^。\n]{0,40}(?:现改为|已修|导致|漏|未)"),
+    re.compile(r"§\d+-P[0-3]"),
+    re.compile(r"\b(?:F|A|B|S)-\w+\b"),
+    re.compile(r"2026-\d{2}-\d{2}\s*(?:收尾|修复|发布修复|更新|二次修复|CI 修复|用户反馈)"),
+    re.compile(r"已实测复现"),
+    re.compile(r"理论不可达"),
+    re.compile(r"拆分反而降低"),
+    re.compile(r"口径修正|能力矩阵收拢|诚实边界"),
+]
+
+EMOJI_PATTERN = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+
+
+def read_text(rel_path: str) -> str:
+    return (REPO_ROOT / rel_path).read_text(encoding="utf-8", errors="replace")
+
+
+def strip_test_module(content: str) -> str:
+    idx = content.find("#[cfg(test)]")
+    return content if idx == -1 else content[:idx]
+
+
+def collect_size_and_hygiene_metrics() -> dict:
+    rs_files = sorted(CRATES_DIR.rglob("*.rs"))
+    total_loc = 0
+    god_files_1000: list[dict] = []
+    large_files_500: list[dict] = []
+    max_file = {"path": "", "loc": 0}
+
+    ai_diary_lines = 0
+    ai_diary_by_file: dict[str, int] = {}
+    non_test_unwrap_expect = 0
+    emoji_hits = 0
+
+    for path in rs_files:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
+        loc = len(lines)
+        total_loc += loc
+        if loc > max_file["loc"]:
+            max_file = {"path": rel, "loc": loc}
+        if loc > 1000:
+            god_files_1000.append({"path": rel, "loc": loc})
+        elif loc > 500:
+            large_files_500.append({"path": rel, "loc": loc})
+
+        file_diary = 0
+        for line in lines:
+            stripped = line.lstrip()
+            if stripped.startswith("//"):
+                if any(p.search(stripped) for p in AI_DIARY_PATTERNS):
+                    file_diary += 1
+            if EMOJI_PATTERN.search(line):
+                emoji_hits += 1
+        if file_diary:
+            ai_diary_lines += file_diary
+            ai_diary_by_file[rel] = file_diary
+
+        prod_code = strip_test_module(text)
+        if "/tests/" not in rel:
+            non_test_unwrap_expect += len(
+                re.findall(r"\.(?:unwrap|expect)\(", prod_code)
+            )
+
+    # Also check eval/*.py for emoji noise
+    for py_path in sorted((REPO_ROOT / "eval").glob("*.py")):
+        if py_path.name in {"arch_metrics.py", "test_arch_invariants.py"}:
+            continue
+        py_text = py_path.read_text(encoding="utf-8", errors="replace")
+        emoji_hits += len(EMOJI_PATTERN.findall(py_text))
+
+    top_diary_files = sorted(
+        ai_diary_by_file.items(), key=lambda kv: kv[1], reverse=True
+    )[:10]
+
+    return {
+        "rust_file_count": len(rs_files),
+        "total_rust_loc": total_loc,
+        "god_files_gt_1000_loc": len(god_files_1000),
+        "large_files_501_1000_loc": len(large_files_500),
+        "max_file": max_file,
+        "ai_diary_comment_lines": ai_diary_lines,
+        "top_ai_diary_files": [
+            {"path": p, "lines": c} for p, c in top_diary_files
+        ],
+        "non_test_unwrap_expect_calls": non_test_unwrap_expect,
+        "emoji_occurrences": emoji_hits,
+    }
+
+
+def evaluate_invariants() -> dict[str, dict]:
+    checks: dict[str, dict] = {}
+
+    def record(name: str, passed: bool, detail: str) -> None:
+        checks[name] = {"passed": passed, "detail": detail}
+
+    # 1. Policy blacklist covers fs.multiedit and git.apply
+    builtin = strip_test_module(read_text("crates/minicoding-policy/src/builtin.rs"))
+    record(
+        "policy_blacklist_multiedit_and_git_apply",
+        '"fs.multiedit"' in builtin and '"git.apply"' in builtin and "patch_hits_blacklist" in builtin,
+        "builtin.rs must blacklist fs.multiedit VCS writes and git.apply VCS/symlink patches",
+    )
+
+    # 2. Harmless git commands block --output / --ext-diff / remote URL
+    record(
+        "policy_harmless_git_blocks_write_flags",
+        '"--output"' in builtin and '"--ext-diff"' in builtin,
+        "is_harmless_command must reject git --output/--ext-diff flags",
+    )
+
+    # 3. strip_wrappers skips parameterized wrapper args (timeout 10 / env K=V / sudo -u)
+    record(
+        "policy_strip_wrappers_handles_args",
+        'cur == "timeout"' in builtin and 'cur == "env"' in builtin,
+        "strip_wrappers must skip wrapper flags/durations/env assignments",
+    )
+
+    # 4. Redaction engine has no early returns and uses LazyLock
+    redact = strip_test_module(read_text("crates/minicoding-policy/src/redact.rs"))
+    record(
+        "redact_pipeline_no_early_return_and_lazylock",
+        "static BEARER_RE" in redact
+        and "Regex::new(BEARER_PATTERN)" not in redact.split("fn redact_line", 1)[-1]
+        and "if PEM_BLOCK.is_match(input) {\n        return " not in redact,
+        "redact.rs must precompile regexes with LazyLock and apply all stages without early return",
+    )
+
+    # 5. workspace_read redacts sensitive files
+    workspace_rs = strip_test_module(read_text("crates/minicoding-server/src/workspace.rs"))
+    record(
+        "workspace_read_redacts_sensitive",
+        "minicoding_policy::redact" in workspace_rs and "is_sensitive_path" in workspace_rs,
+        "workspace_read must redact sensitive files before returning to Web/Desktop clients",
+    )
+
+    # 6. shell.run uses policy::redact and honors canceller
+    shell_run = strip_test_module(read_text("crates/minicoding-tools/src/shell/run.rs"))
+    record(
+        "shell_run_unified_redact_and_cancel",
+        "minicoding_policy::redact" in shell_run and "canceller.cancelled()" in shell_run,
+        "shell.run must route output through minicoding_policy::redact and honor ctx.canceller",
+    )
+
+    # 7. git.apply mounts OS sandbox
+    git_apply = strip_test_module(read_text("crates/minicoding-tools/src/git/apply.rs"))
+    record(
+        "git_apply_mounts_sandbox",
+        "ctx.sandbox_driver" in git_apply and "driver.apply(" in git_apply,
+        "git.apply must apply ctx.sandbox_driver and post_spawn",
+    )
+
+    # 8. exec.rs fails closed for MCP when --auto-approve is not set
+    exec_rs = strip_test_module(read_text("crates/minicoding-cli/src/commands/exec.rs"))
+    record(
+        "exec_mcp_fail_closed_default",
+        "NonInteractivePrompter" in exec_rs and "if cmd.auto_approve" in exec_rs,
+        "exec subcommand must use NonInteractivePrompter for MCP unless --auto-approve is set",
+    )
+
+    # 9. backup.rs creates 0600 archive and excludes credentials / lock files
+    backup_rs = strip_test_module(read_text("crates/minicoding-cli/src/commands/backup.rs"))
+    record(
+        "backup_private_mode_and_excludes_credentials",
+        "0o600" in backup_rs and '"credentials"' in backup_rs,
+        "backup create must use 0600 permissions and exclude plaintext credentials",
+    )
+
+    # 10. ServerSession breaks Arc strong reference cycle
+    session_mgr = strip_test_module(read_text("crates/minicoding-server/src/session_mgr.rs"))
+    record(
+        "server_session_no_arc_cycle_leak",
+        "Arc::downgrade" in session_mgr and "CancellationToken" in session_mgr,
+        "ServerSession background tasks must hold Weak<ServerSession> and cancel on close/delete",
+    )
+
+    # 11. HTTP auth middleware does not block ServeDir static SPA assets
+    http_rs = strip_test_module(read_text("crates/minicoding-server/src/http.rs"))
+    record(
+        "http_web_static_assets_not_blocked_by_auth",
+        "api_routes = api_routes.layer(" in http_rs or "let api_routes = if let Some(token) = auth_token" in http_rs,
+        "auth middleware must wrap api_routes only so --web index.html/JS loads in browser",
+    )
+
+    # 12. TUI runtime_bridge does not block CancelTurn behind run_turn().await
+    tui_bridge = strip_test_module(read_text("crates/minicoding-tui/src/runtime_bridge.rs"))
+    record(
+        "tui_cancel_turn_non_blocking",
+        "spawn_local(async move" in tui_bridge and "rt_turn.run_turn" in tui_bridge,
+        "TUI Submit must run in a spawned task so CancelTurn is processed immediately",
+    )
+
+    # 13. FileChangeJournal reconciles total_bytes on undo and reset
+    journal = strip_test_module(read_text("crates/minicoding-journal/src/journal_impl.rs"))
+    record(
+        "journal_reconciles_total_bytes",
+        "struct JournalState" in journal and "retry_changes.reverse()" in journal,
+        "FileChangeJournal must use unified state lock, reclaim total_bytes on undo/reset, and preserve retry order",
+    )
+
+    # 14. Windows sandbox terminates child on assign failure instead of resuming it
+    win_sbx = strip_test_module(read_text("crates/minicoding-sandbox/src/windows.rs"))
+    record(
+        "windows_sandbox_terminates_on_assign_failure",
+        "terminate_process(pid)" in win_sbx and "let _ = resume_thread(pid);" not in win_sbx,
+        "WindowsJobDriver must terminate suspended child if AssignProcessToJobObject fails",
+    )
+
+    # 15. Anthropic provider merges consecutive same-role messages and propagates is_error
+    anthropic = strip_test_module(read_text("crates/minicoding-providers/src/anthropic.rs"))
+    record(
+        "anthropic_merges_same_role_and_is_error",
+        "coalesce_anthropic_messages" in anthropic and '"is_error"' in anthropic,
+        "Anthropic provider must coalesce consecutive user/tool_result messages and pass is_error",
+    )
+
+    # 16. CredentialResolver separates static explicit keys from env refresh
+    cred = strip_test_module(read_text("crates/minicoding-providers/src/common/credential.rs"))
+    record(
+        "credential_resolver_static_key_isolated",
+        "pub fn static_key(" in cred,
+        "CredentialResolver must support static_key so custom api_base never leaks OPENAI_API_KEY after TTL",
+    )
+
+    # 17. SKILL.md peek functions split frontmatter and support CRLF
+    skills = strip_test_module(read_text("crates/minicoding-memory/src/skills/mod.rs"))
+    peek_block = skills.split("fn peek_description", 1)[-1].split("fn load_skill", 1)[0]
+    record(
+        "skills_peek_splits_frontmatter_and_crlf",
+        peek_block.count("split_frontmatter(") >= 2 and 'replace("\\r\\n", "\\n")' in peek_block,
+        "DiskSkillStore peek_* must call split_frontmatter and normalize CRLF",
+    )
+
+    # 18. Runtime repairs messages after force_compress and backfills on repeat/tool error
+    rt_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt.rs"))
+    record(
+        "runtime_repairs_emergency_compress_and_backfills",
+        rt_rs.count("repair_request_messages(") >= 2
+        and rt_rs.count("backfill_missing_tool_results().await") >= 4,
+        "Runtime must repair messages after force_compress and backfill dangling calls on repeat/error exits",
+    )
+
+    # 19. ContextManager passes effective threshold into compress_pipeline
+    ctx_mgr = strip_test_module(read_text("crates/minicoding-context/src/manager.rs"))
+    record(
+        "context_manager_aligns_pipeline_threshold",
+        "effective_budget" in ctx_mgr,
+        "ContextManagerImpl must pass effective threshold budget to compress_pipeline",
+    )
+
+    # 20. serve.rs default OpenAI api_base includes /v1
+    serve_rs = strip_test_module(read_text("crates/minicoding-cli/src/commands/serve.rs"))
+    record(
+        "serve_default_openai_base_has_v1",
+        '"https://api.openai.com/v1"' in serve_rs,
+        "serve.rs default OpenAI api_base must include /v1 suffix",
+    )
+
+    # 21. Windows PolicyPersist avoids ':' delimiter collision & never wipes corrupt policy file
+    persist_rs = strip_test_module(read_text("crates/minicoding-core/src/policy/persist.rs"))
+    record(
+        "policy_persist_windows_safe_and_no_wipe",
+        "strip_scope_prefix" in persist_rs and ".unwrap_or_default()" not in persist_rs.split("fn mutate", 1)[-1],
+        "PolicyPersist must strip workdir scope safely on Windows drive letters and fail closed on corrupt TOML",
+    )
+
+    # 22. Windows SAFE_ENV_WHITELIST includes core Windows system env vars
+    tool_trait = strip_test_module(read_text("crates/minicoding-core/src/tool/trait.rs"))
+    record(
+        "safe_env_whitelist_cross_platform",
+        "SYSTEMROOT" in tool_trait and "COMSPEC" in tool_trait,
+        "SAFE_ENV_WHITELIST must include Windows system variables (SYSTEMROOT, COMSPEC, USERPROFILE)",
+    )
+
+    # 23. task.spawn uses .instrument(span) instead of span.enter() across await
+    task_spawn = strip_test_module(read_text("crates/minicoding-tools/src/task/spawn.rs"))
+    record(
+        "task_spawn_no_enter_across_await",
+        "let _enter = span.enter();" not in task_spawn and ".instrument(span)" in task_spawn,
+        "task.spawn must use .instrument(span) instead of holding Entered guard across .await",
+    )
+
+    # 24. async_rewake uses Drop guard so panics never leak inflight slots
+    rewake = strip_test_module(read_text("crates/minicoding-hooks/src/async_rewake.rs"))
+    record(
+        "async_rewake_panic_safe_inflight_guard",
+        "struct InflightGuard" in rewake,
+        "AsyncRewakeManager must use RAII Drop guard to decrement inflight count on task panic",
+    )
+
+    # 25. SSRF URL validation uses parsed.host() to handle bracketed IPv6 literals
+    web_ssrf = strip_test_module(read_text("crates/minicoding-tools/src/web/ssrf.rs"))
+    record(
+        "ssrf_ipv6_host_parsed",
+        "url::Host::Ipv6" in web_ssrf and "parsed.host()" in web_ssrf,
+        "tools/web/ssrf.rs must match parsed.host() so bracketed IPv6 literals are validated directly",
+    )
+
+    # 26. ProjectDocLoader preserves Windows drive prefix across RootDir
+    doc_loader = strip_test_module(read_text("crates/minicoding-memory/src/project_doc/loader.rs"))
+    resolve_fn = doc_loader.split("fn resolve_lexical", 1)[-1].split("pub struct ProjectDocLoaderImpl", 1)[0]
+    record(
+        "project_doc_windows_drive_preserved",
+        "let mut prefix: Option<String>" in resolve_fn and "if let Some(p) = prefix" in resolve_fn,
+        "resolve_lexical must preserve Windows drive Prefix independently from RootDir",
+    )
+
+    # 27. Hook audit logs real session_id from HookInput rather than hardcoded placeholder
+    hook_reg = strip_test_module(read_text("crates/minicoding-hooks/src/registry.rs"))
+    record(
+        "hook_audit_real_session_id",
+        "&input.session_id" in hook_reg and 'session: "hook".to_string(),' not in hook_reg,
+        "HookRegistryImpl must record HookInput.session_id in hook protocol error audit entries",
+    )
+
+    # 28. switch_workdir atomically synchronizes all workspace-scoped anchors
+    workdir_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/workdir.rs"))
+    record(
+        "workdir_switch_syncs_all_anchors",
+        "sandbox_policy" in workdir_rs
+        and "policy_persist" in workdir_rs
+        and "journal.set_workdir(" in workdir_rs
+        and "ctx.set_workdir_hint(" in workdir_rs
+        and "skill_store.set_workdir(" in workdir_rs,
+        "Runtime::switch_workdir must synchronize sandbox_policy, policy_persist, journal, ctx, and skill_store",
+    )
+
+    # 29. Subprocess env whitelists in hooks and MCP reuse core SAFE_ENV_WHITELIST
+    hook_script = strip_test_module(read_text("crates/minicoding-hooks/src/script.rs"))
+    mcp_rmcp = strip_test_module(read_text("crates/minicoding-mcp/src/client/rmcp.rs"))
+    record(
+        "unified_subprocess_env_whitelist",
+        "SAFE_ENV_WHITELIST" in hook_script and "SAFE_ENV_WHITELIST" in mcp_rmcp,
+        "hooks/script.rs and mcp/client/rmcp.rs must reuse minicoding_core::tool::SAFE_ENV_WHITELIST",
+    )
+
+    # 30. PostToolUse / PostToolUseFailure hooks consume extras, inject_contexts, and async_rewake
+    perm_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/permission.rs"))
+    record(
+        "post_tool_hooks_full_lifecycle",
+        "fn consume_post_hook_result(" in perm_rs and "for_event_with_tool(HookEvent::PostToolUse" in perm_rs,
+        "Runtime post-tool hooks must query registry directly, pass extras, buffer inject_contexts, and schedule asyncRewake",
+    )
+
+    # 31. Event sourcing holds event_seq lock across append in both sourcing.rs and plan_handle.rs
+    sourcing_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/sourcing.rs"))
+    plan_handle = strip_test_module(read_text("crates/minicoding-core/src/runtime/plan_handle.rs"))
+    record(
+        "event_seq_atomic_append_no_gap",
+        "*seq_guard = seq + 1;" in sourcing_rs and "*seq_guard = seq + 1;" in plan_handle,
+        "sourcing.rs and plan_handle.rs must increment event_seq only after append succeeds while holding the seq lock",
+    )
+
+    # 32. Subagent re-anchors OS sandbox to effective workdir & worktree cherry-picks full range
+    subagent_rs = strip_test_module(read_text("crates/minicoding-sdk/src/subagent.rs"))
+    worktree_rs = strip_test_module(read_text("crates/minicoding-tools/src/worktree.rs"))
+    record(
+        "subagent_reanchors_sandbox_and_full_cherrypick",
+        "sandbox_policy.with_workdir(&workdir)" in subagent_rs and 'format!("HEAD..{branch}")' in worktree_rs,
+        "InProcessSubagentRunner must re-anchor sandbox_policy and WorktreeSubagentRunner must cherry-pick HEAD..branch",
+    )
+
+    # 33. Hook script uses bounded pipe reader & JsonlStorage never unlinks held flock files
+    jsonl_rs = strip_test_module(read_text("crates/minicoding-storage/src/jsonl.rs"))
+    record(
+        "hook_script_bounded_pipe_and_no_flock_unlink",
+        "fn read_pipe_capped" in hook_script
+        and "remove_file(lock_path" not in jsonl_rs
+        and "remove_file(&lock_path)" not in jsonl_rs,
+        "hooks/script.rs must use bounded streaming pipe capture and jsonl.rs must not unlink held lock files",
+    )
+
+    return checks
+
+
+def build_report() -> dict:
+    hygiene = collect_size_and_hygiene_metrics()
+    invariants = evaluate_invariants()
+    passed = sum(1 for v in invariants.values() if v["passed"])
+    total = len(invariants)
+    return {
+        "schema_version": 1,
+        "hygiene": hygiene,
+        "invariants": {
+            "passed": passed,
+            "total": total,
+            "pass_rate_pct": round(100.0 * passed / max(total, 1), 2),
+            "checks": invariants,
+        },
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Collect minicoding-rs architecture metrics")
+    parser.add_argument("--output", type=Path, default=None, help="Write JSON report to path")
+    args = parser.parse_args()
+
+    report = build_report()
+    rendered = json.dumps(report, ensure_ascii=False, indent=2)
+    if args.output:
+        args.output.write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
+
+
+if __name__ == "__main__":
+    main()

@@ -38,32 +38,30 @@ pub(super) struct PlanControllerHandle {
 }
 
 impl PlanControllerHandle {
-    /// 持久化 `PermissionModeChanged` 事件到 EventStore（best-effort，无 snapshot 触发）。
+    /// 持久化 `PermissionModeChanged` 事件到 EventStore（best-effort）。
     ///
-    /// 与 `Runtime::persist_event` 区别：不触发 snapshot（`PermissionModeChanged`
-    /// 非 `MessageAppended`，不计入 `message_since_snapshot`）；不调用
-    /// `try_persist`（调用方已知是持久化事件）。
+    /// 在 `event_seq` 互斥锁内完成 seq 分配与 `append`，失败时不递增 seq，防止产生缺口。
     async fn persist_mode_changed(&self, from: PermissionMode, to: PermissionMode) {
         let seq = {
-            let mut guard = self.event_seq.lock().await;
-            let s = *guard;
-            *guard += 1;
-            s
-        };
-        let record = EventRecord::new(
-            seq,
-            self.session_id.clone(),
-            PersistedEvent::PermissionModeChanged { from, to },
-        );
-        if let Err(e) = self.event_store.append(&self.session_id, record).await {
-            tracing::warn!(
-                error = %e,
-                session = %self.session_id,
+            let mut seq_guard = self.event_seq.lock().await;
+            let seq = *seq_guard;
+            let record = EventRecord::new(
                 seq,
-                "PermissionModeChanged persist failed (best-effort, continue)"
+                self.session_id.clone(),
+                PersistedEvent::PermissionModeChanged { from, to },
             );
-            return;
-        }
+            if let Err(e) = self.event_store.append(&self.session_id, record).await {
+                tracing::warn!(
+                    error = %e,
+                    session = %self.session_id,
+                    seq,
+                    "PermissionModeChanged persist failed (best-effort, seq unchanged)"
+                );
+                return;
+            }
+            *seq_guard = seq + 1;
+            seq
+        };
         let mut guard = self.durable_seq.lock().await;
         if seq > *guard {
             *guard = seq;

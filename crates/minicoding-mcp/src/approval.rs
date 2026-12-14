@@ -416,35 +416,91 @@ pub fn list_project_choices(
 
 fn transport_summary(cfg: &McpServerConfig) -> String {
     match &cfg.transport {
-        minicoding_core::mcp::McpTransport::Stdio { command, args, .. } => {
-            format!("stdio: {command} {}", args.join(" "))
+        minicoding_core::mcp::McpTransport::Stdio {
+            command,
+            args,
+            env,
+            cwd,
+        } => {
+            let mut parts = vec![format!("stdio: {command} {}", args.join(" "))];
+            if let Some(dir) = cwd {
+                parts.push(format!("cwd={dir}"));
+            }
+            if !env.is_empty() {
+                let mut keys: Vec<&str> = env.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                parts.push(format!("env_keys=[{}]", keys.join(", ")));
+            }
+            parts.join(" | ")
         }
-        minicoding_core::mcp::McpTransport::Http { url, .. } => {
-            format!("http: {url}")
+        minicoding_core::mcp::McpTransport::Http {
+            url,
+            bearer_token_env_var,
+            http_headers,
+        } => {
+            let mut parts = vec![format!("http: {url}")];
+            if let Some(var) = bearer_token_env_var {
+                parts.push(format!("bearer_env={var}"));
+            }
+            if !http_headers.is_empty() {
+                let mut keys: Vec<&str> = http_headers.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                parts.push(format!("headers=[{}]", keys.join(", ")));
+            }
+            parts.join(" | ")
         }
     }
 }
 
-///  server 命令指纹（批准记录校验用）。
-///
-/// stdio → `command + args` 的 SHA-256（`mcp.json` 变更命令/参数即失配）；
-/// http → `url` 的 SHA-256。`mcp approve` 手工批准写 `None`（显式信任不校验），
-/// 自动批准路径写此指纹。
+/// server 传输配置指纹（批准记录校验用，覆盖 command/args/cwd/env 与 url/bearer/headers）。
 fn transport_fingerprint(cfg: &McpServerConfig) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     match &cfg.transport {
-        minicoding_core::mcp::McpTransport::Stdio { command, args, .. } => {
+        minicoding_core::mcp::McpTransport::Stdio {
+            command,
+            args,
+            env,
+            cwd,
+        } => {
             hasher.update(b"stdio:");
             hasher.update(command.as_bytes());
             for a in args {
                 hasher.update(b"\x00");
                 hasher.update(a.as_bytes());
             }
+            if let Some(dir) = cwd {
+                hasher.update(b"\x01cwd:");
+                hasher.update(dir.as_str().as_bytes());
+            }
+            let mut env_pairs: Vec<(&String, &String)> = env.iter().collect();
+            env_pairs.sort_unstable_by(|(ka, _), (kb, _)| ka.cmp(kb));
+            for (k, v) in env_pairs {
+                hasher.update(b"\x01env:");
+                hasher.update(k.as_bytes());
+                hasher.update(b"=");
+                hasher.update(v.as_bytes());
+            }
         }
-        minicoding_core::mcp::McpTransport::Http { url, .. } => {
+        minicoding_core::mcp::McpTransport::Http {
+            url,
+            bearer_token_env_var,
+            http_headers,
+        } => {
             hasher.update(b"http:");
             hasher.update(url.as_bytes());
+            if let Some(var) = bearer_token_env_var {
+                hasher.update(b"\x01bearer:");
+                hasher.update(var.as_bytes());
+            }
+            let mut header_pairs: Vec<(&String, &String)> = http_headers.iter().collect();
+            header_pairs.sort_unstable_by(|(ka, _), (kb, _)| ka.cmp(kb));
+            for (k, v) in header_pairs {
+                hasher.update(b"\x01hdr:");
+                hasher.update(k.as_bytes());
+                hasher.update(b"=");
+                hasher.update(v.as_bytes());
+            }
         }
     }
     format!("{:x}", hasher.finalize())

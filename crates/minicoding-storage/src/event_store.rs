@@ -9,7 +9,6 @@ use camino::Utf8PathBuf;
 use minicoding_core::model::SessionId;
 use minicoding_core::provider::BoxFuture;
 use minicoding_core::storage::{EventRecord, EventStore, StorageError};
-use tokio::io::AsyncWriteExt;
 
 /// JSONL 事件存储。
 ///
@@ -248,63 +247,62 @@ impl EventStore for JsonlEventStore {
         record: EventRecord,
     ) -> BoxFuture<'_, Result<(), StorageError>> {
         let path = self.session_path(session);
-        //  同款串行化：同会话事件流此前无锁，
-        // 且行与换行分两次 write——跨进程并发 append 可交错出半行损坏。
-        // 复用消息流的 `{session}.lock` 排他锁（顺带与消息 append 互斥）。
         let lock_path = self.base_dir.join(format!("{session}.lock"));
         Box::pin(async move {
             let line = serde_json::to_string(&record)
                 .map_err(|e| StorageError::Serialize(e.to_string()))?;
+            let record_seq = record.seq;
 
-            let _lock = tokio::task::spawn_blocking(move || {
-                crate::lock::SessionLock::acquire_blocking(lock_path)
-            })
-            .await
-            .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))??;
+            // Run lock acquisition, crash-tail repair, seq monotonicity check, and fsync
+            // inside a single blocking task to avoid stalling Tokio worker threads.
+            tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
+                use std::io::Write;
+                let _lock = crate::lock::SessionLock::acquire_blocking(lock_path)?;
 
-            // seq 单调性校验。seq 由调用方（core
-            // Runtime 的内存计数器）在**本进程**锁内分配，但两个独立进程同时
-            // resume 同一会话时各自从文件尾播种计数器，会产出重复 seq——
-            // load_after/SSE cursor 去重随之失效。锁内校验"新 seq 必须 > 文件
-            // 尾 seq"，冲突 fail-closed 报错。
-            // 尾部读取改 seek 8 KiB 窗口（O(1) 内存），
-            // 替代全文 read_to_string——长会话事件文件 append 每次全读为平方级 IO。
-            //   自愈：append 前检测尾部半行（崩溃残留，不以 \n 结尾），
-            // 截断到最后一个完整行——否则新行接在半行后形成更长坏行，事件流
-            // 永久冻结且 `--resume` 硬失败。截断后从完整行续写。
-            truncate_partial_tail(path.as_std_path())
-                .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?;
-            {
-                let tail = read_tail_line(path.as_std_path())
+                truncate_partial_tail(path.as_std_path())
                     .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?;
-                if let Some(last) = tail {
+                if let Some(last) = read_tail_line(path.as_std_path())
+                    .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?
+                {
                     let last_record: EventRecord = serde_json::from_str(&last)
                         .map_err(|e| StorageError::Corrupted(format!("last event line: {e}")))?;
-                    if record.seq <= last_record.seq {
+                    if record_seq <= last_record.seq {
                         return Err(StorageError::Corrupted(format!(
                             "event seq {} is not greater than persisted tail seq {} \
                              (concurrent writer on the same session?)",
-                            record.seq, last_record.seq
+                            record_seq, last_record.seq
                         )));
                     }
                 }
-            }
 
-            // C-04：事件流同样可能含敏感输出，0600 创建
-            let mut opts = tokio::fs::OpenOptions::new();
-            opts.append(true).create(true);
-            #[cfg(unix)]
-            opts.mode(0o600); // C-04（tokio 自带该方法）
-            let mut file = opts.open(&path).await?;
-            #[cfg(unix)]
-            crate::jsonl::tighten_existing(&file, &path).await;
-            // 单次 write_all（行 + 换行）：原子追加，消除两 syscall 间交错窗口
-            let mut buf = line.into_bytes();
-            buf.push(b'\n');
-            file.write_all(&buf).await?;
-            file.flush().await?;
-            file.sync_all().await?;
-            Ok(())
+                let mut opts = std::fs::OpenOptions::new();
+                opts.append(true).create(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let mut file = opts.open(path.as_std_path())?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(meta) = file.metadata()
+                        && meta.permissions().mode() & 0o777 != 0o600
+                    {
+                        let mut perm = meta.permissions();
+                        perm.set_mode(0o600);
+                        let _ = file.set_permissions(perm);
+                    }
+                }
+                let mut buf = line.into_bytes();
+                buf.push(b'\n');
+                file.write_all(&buf)?;
+                file.flush()?;
+                file.sync_all()?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?
         })
     }
 
@@ -340,42 +338,44 @@ impl EventStore for JsonlEventStore {
             let (records, _skipped) = parse_events(&content);
             let records: Vec<EventRecord> =
                 records.into_iter().filter(|r| r.seq > after_seq).collect();
-            // 按 seq 升序（文件本身已是升序，无需排序）
             Ok(records)
         })
     }
 
     fn next_seq(&self, session: &SessionId) -> BoxFuture<'_, Result<u64, StorageError>> {
-        let session = session.clone();
+        let path = self.session_path(session);
         let lock_path = self.base_dir.join(format!("{session}.lock"));
         Box::pin(async move {
-            // 方法内自行持会话锁——此前仅注释要求
-            // 调用方持锁，实际全部调用方（Runtime 启动播种 seq）均未持锁，两个
-            // 进程同时 resume 同一会话可各自读到同一尾 seq、分配重复 seq。锁内
-            // 读尾，跨进程 next_seq 串行化。
-            let _lock = tokio::task::spawn_blocking(move || {
-                crate::lock::SessionLock::acquire_blocking(lock_path)
+            tokio::task::spawn_blocking(move || -> Result<u64, StorageError> {
+                let _lock = crate::lock::SessionLock::acquire_blocking(lock_path)?;
+                let tail = read_tail_line(path.as_std_path())
+                    .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?;
+                let Some(line) = tail else {
+                    return Ok(1);
+                };
+                let record: EventRecord = serde_json::from_str(&line)
+                    .map_err(|e| StorageError::Corrupted(format!("last event line: {e}")))?;
+                Ok(record.seq + 1)
             })
             .await
-            .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))??;
-            self.next_seq_sync(&session)
+            .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?
         })
     }
 
     fn delete(&self, session: &SessionId) -> BoxFuture<'_, Result<(), StorageError>> {
-        //   事件删除此前全程无锁（对照 jsonl 会话删除
-        //  补过两轮锁、事件删除一次都没补）——并发 append 在删除窗口
-        // 内重建事件文件会漏删（孤儿事件文件残留）。与 append 同用
-        // `{session}.lock` 排他锁，锁内删文件。
+        let path = self.session_path(session);
         let lock_path = self.base_dir.join(format!("{session}.lock"));
-        let session = session.clone();
         Box::pin(async move {
-            let _guard = tokio::task::spawn_blocking(move || {
-                crate::lock::SessionLock::acquire_blocking(lock_path)
+            tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
+                let _guard = crate::lock::SessionLock::acquire_blocking(lock_path)?;
+                match std::fs::remove_file(path.as_std_path()) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e.into()),
+                }
             })
             .await
-            .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))??;
-            self.delete_events_sync(&session)
+            .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?
         })
     }
 }

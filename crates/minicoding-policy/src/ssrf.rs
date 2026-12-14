@@ -180,30 +180,68 @@ fn check_ipv4(ip: std::net::Ipv4Addr, opts: SsrfOptions) -> Result<(), SsrfError
         return Err(SsrfError::NonPublic(ip.to_string()));
     }
 
+    // 198.18/15：运营商基准测试保留段
+    if octets[0] == 198 && (octets[1] & 0xfe) == 18 {
+        return Err(SsrfError::NonPublic(ip.to_string()));
+    }
+
+    // 192.0.0/24：IETF 协议分配段
+    if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 {
+        return Err(SsrfError::NonPublic(ip.to_string()));
+    }
+
+    // 240/4：保留段（含 255.255.255.255 广播）
+    if (octets[0] & 0xf0) == 0xf0 {
+        return Err(SsrfError::NonPublic(ip.to_string()));
+    }
+
     Ok(())
 }
 
 fn check_ipv6(ip: std::net::Ipv6Addr, opts: SsrfOptions) -> Result<(), SsrfError> {
-    // IPv4-mapped IPv6 地址（ffff:a.b.c.d）
-    // 的 `to_ipv4_mapped()` 返回 `Some(Ipv4Addr)`——解析为 `url::Host::Ipv6`
-    // 的 `[::ffff:169.254.169.254]` 此前不触发 check_ipv4 的私网/回环/元数据
-    // 检查，可直接到达云元数据接口、内网服务、回环端口。已实测复现。
     if let Some(v4) = ip.to_ipv4_mapped() {
         return check_ipv4(v4, opts);
     }
 
-    // 1 回环
+    let segs = ip.segments();
+    // NAT64 (64:ff9b::/96) & local-use NAT64 (64:ff9b:1::/96)
+    if segs[0] == 0x0064 && segs[1] == 0xff9b {
+        if segs[2..6] == [0, 0, 0, 0] {
+            let v4 = std::net::Ipv4Addr::new(
+                (segs[6] >> 8) as u8,
+                (segs[6] & 0xff) as u8,
+                (segs[7] >> 8) as u8,
+                (segs[7] & 0xff) as u8,
+            );
+            return check_ipv4(v4, opts);
+        }
+        if segs[2] == 0x0001 && segs[3] == 0x0000 {
+            return Err(SsrfError::NonPublic(ip.to_string()));
+        }
+    }
+    // 6to4 (2002::/16)
+    if segs[0] == 0x2002 {
+        let v4 = std::net::Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            (segs[1] & 0xff) as u8,
+            (segs[2] >> 8) as u8,
+            (segs[2] & 0xff) as u8,
+        );
+        return check_ipv4(v4, opts);
+    }
+
+    // ::1 回环
     if ip.is_loopback() && !opts.allow_loopback {
         return Err(SsrfError::Loopback(ip.to_string()));
     }
 
     // fe80::/10 链路本地
-    if (ip.segments()[0] & 0xffc0) == 0xfe80 {
+    if (segs[0] & 0xffc0) == 0xfe80 {
         return Err(SsrfError::LinkLocal(ip.to_string()));
     }
 
     // fc00::/7 唯一本地地址（ULA，IPv6 私网）
-    if (ip.segments()[0] & 0xfe00) == 0xfc00 && !opts.allow_private {
+    if (segs[0] & 0xfe00) == 0xfc00 && !opts.allow_private {
         return Err(SsrfError::PrivateIp(ip.to_string()));
     }
 

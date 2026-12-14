@@ -354,55 +354,53 @@ impl Default for AutoMemory {
     }
 }
 
-/// 渲染条目为 Markdown 正文（自由函数，供 `render` 与 `exceeds_limits` 共用）。
-fn render_entries(entries: &[AutoEntry]) -> String {
+/// 渲染单条条目为 Markdown 片段。
+fn render_single_entry(e: &AutoEntry, now: OffsetDateTime) -> String {
     use std::fmt::Write as _;
+    let updated = e
+        .updated
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| "unknown".to_string());
+    let stale = now - e.updated > STALE_AFTER;
+    let source_changed = e
+        .source
+        .as_ref()
+        .is_some_and(|src| source_mtime_changed(src, e.updated));
+    let stale_note = if source_changed {
+        "（来源文件已变更，可能陈旧）"
+    } else if stale {
+        "（可能陈旧，仅供参考）"
+    } else {
+        ""
+    };
+    let mut seg = String::new();
+    let _ = writeln!(
+        seg,
+        "## [{}] {}{}\n\n{}\n\n- confidence: {:.2}\n- updated: {}\n",
+        e.category.as_str(),
+        e.topic,
+        stale_note,
+        e.content.trim(),
+        e.confidence,
+        updated,
+    );
+    seg
+}
+
+/// 渲染条目为 Markdown 正文。
+fn render_entries(entries: &[AutoEntry]) -> String {
     if entries.is_empty() {
         return String::new();
     }
     let now = OffsetDateTime::now_utc();
     let mut out = String::new();
     for e in entries {
-        let updated = e
-            .updated
-            .format(&time::format_description::well_known::Rfc3339)
-            .unwrap_or_else(|_| "unknown".to_string());
-        //   陈旧治理（基础版：超时标注；完整版：来源文件 mtime 变更）。
-        // - 超过 [`STALE_AFTER`] 未更新 → `[可能陈旧]`（代码重构后旧偏好持续误导）；
-        // - 来源文件 mtime 晚于条目更新时间 → `[来源已变更]`（记忆基于的文件
-        //   内容已变化，知识可能失效）。
-        // 注入侧 LLM 据此降权；容量淘汰按 `updated asc` 优先淘汰旧条目。
-        let stale = now - e.updated > STALE_AFTER;
-        let source_changed = e
-            .source
-            .as_ref()
-            .is_some_and(|src| source_mtime_changed(src, e.updated));
-        let stale_note = if source_changed {
-            "（来源文件已变更，可能陈旧）"
-        } else if stale {
-            "（可能陈旧，仅供参考）"
-        } else {
-            ""
-        };
-        let _ = writeln!(
-            out,
-            "## [{}] {}{}\n\n{}\n\n- confidence: {:.2}\n- updated: {}\n",
-            e.category.as_str(),
-            e.topic,
-            stale_note,
-            e.content.trim(),
-            e.confidence,
-            updated,
-        );
+        out.push_str(&render_single_entry(e, now));
     }
     out
 }
 
-/// 来源文件 mtime 是否晚于条目更新时间（完整版）。
-///
-/// 文件不存在/stat 失败时视为未变更（best-effort，不误标陈旧——记忆本身
-/// 有效，仅来源无法验证时不降权）。`std::fs::metadata` 同步 stat 开销极小，
-/// 渲染频率低（保存/注入时各一次），不值得引入异步改造。
+/// 检查来源文件 mtime 是否晚于条目更新时间（best-effort）。
 fn source_mtime_changed(source: &str, entry_updated: OffsetDateTime) -> bool {
     let Ok(meta) = std::fs::metadata(source) else {
         return false;
@@ -413,22 +411,29 @@ fn source_mtime_changed(source: &str, entry_updated: OffsetDateTime) -> bool {
     OffsetDateTime::from(mtime) > entry_updated
 }
 
-///  条目被视为"可能陈旧"的未更新时间阈值（90 天）。
+/// 条目被视为可能陈旧的未更新时间阈值（90 天）。
 const STALE_AFTER: time::Duration = time::Duration::days(90);
 
 /// 容量淘汰：按 `confidence asc, updated asc` 移除条目，直至行数与字节均在限内。
 ///
-/// 淘汰顺序：低置信度优先；同置信度下旧条目优先（`updated asc`）。
-/// 排序后从头部逐条移除，直至满足 `MAX_LINES` 与 `MAX_BYTES`。
+/// 预先一次性计算各条目渲染行数与字节数，避免每淘汰一条重复执行全量渲染与磁盘 `stat`，
+/// 同时保留剩余条目的原始插入顺序。
 fn evict_until_fit(entries: &mut Vec<AutoEntry>) {
-    if entries.is_empty() {
+    if entries.len() <= 1 {
         return;
     }
-    // 淘汰序：confidence asc, updated asc（低置信度旧条目优先；同序取先插入）。
-    // §8-P2：此前对 `entries` 本身 sort——淘汰后残留条目的渲染
-    // 顺序被永久变为"置信度升序"，auto.md 的语义分组被打乱。改为每轮在当前
-    // 条目中选"最差者"移除，`entries` 始终保持原插入序。
-    while entries.len() > 1 && exceeds_limits(entries) {
+    let now = OffsetDateTime::now_utc();
+    let mut stats: Vec<(usize, usize)> = entries
+        .iter()
+        .map(|e| {
+            let rendered = render_single_entry(e, now);
+            (rendered.lines().count(), rendered.len())
+        })
+        .collect();
+    let mut total_lines: usize = stats.iter().map(|(l, _)| *l).sum();
+    let mut total_bytes: usize = stats.iter().map(|(_, b)| *b).sum();
+
+    while entries.len() > 1 && (total_lines > MAX_LINES || total_bytes > MAX_BYTES) {
         let worst = entries
             .iter()
             .enumerate()
@@ -440,19 +445,14 @@ fn evict_until_fit(entries: &mut Vec<AutoEntry>) {
                     .then_with(|| ia.cmp(ib))
             })
             .map(|(i, _)| i);
-        match worst {
-            Some(i) => {
-                entries.remove(i);
-            }
-            None => break,
-        }
+        let Some(idx) = worst else {
+            break;
+        };
+        entries.remove(idx);
+        let (lines, bytes) = stats.remove(idx);
+        total_lines = total_lines.saturating_sub(lines);
+        total_bytes = total_bytes.saturating_sub(bytes);
     }
-}
-
-/// 判断渲染后的条目是否超过行数或字节上限（与 `render` 使用同一渲染函数）。
-fn exceeds_limits(entries: &[AutoEntry]) -> bool {
-    let rendered = render_entries(entries);
-    rendered.lines().count() > MAX_LINES || rendered.len() > MAX_BYTES
 }
 
 /// 锁定 `Mutex`，忽略 poison（与 `LongTermMemory::guard` 同语义）。

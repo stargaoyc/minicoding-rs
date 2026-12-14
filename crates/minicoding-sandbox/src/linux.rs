@@ -329,7 +329,16 @@ fn build_ruleset(policy: &SandboxPolicy) -> Result<landlock::RulesetCreated, San
             ))
             .map_err(|e| SandboxError::Sandbox(e.to_string()))?;
     }
-    let tmpdir = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+    // Restrict TMPDIR write allowance to known temporary roots; reject broad paths like "/".
+    let tmpdir = std::env::var("TMPDIR")
+        .ok()
+        .filter(|d| {
+            let p = std::path::Path::new(d);
+            p.is_absolute()
+                && (p.starts_with("/tmp") || p.starts_with("/var/tmp"))
+                && p.exists()
+        })
+        .unwrap_or_else(|| "/tmp".to_string());
     ruleset = ruleset
         .add_rules(path_beneath_rules([tmpdir.as_str()], write_access))
         .map_err(|e| SandboxError::Sandbox(e.to_string()))?;

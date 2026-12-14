@@ -152,16 +152,14 @@ impl SandboxDriver for WindowsJobDriver {
 
         let policy = handle.take_policy();
         let Some(policy) = policy else {
-            // 无策略（ExternalSandbox/DangerFullAccess 或 apply 未调用）：仅恢复线程
-            resume_thread(pid)?;
+            // ExternalSandbox/DangerFullAccess 未设置 CREATE_SUSPENDED，无需恢复线程
             return Ok(());
         };
 
-        // 创建 Job Object，分配子进程，恢复线程
         let job = create_restricted_job(&policy)?;
         if let Err(e) = assign_process_to_job(&job, pid) {
-            // 分配失败也要恢复线程：挂起进程若不 resume 将永久泄漏
-            let _ = resume_thread(pid);
+            // 绑定沙箱失败必须终止挂起子进程（fail-closed），绝不恢复其运行
+            terminate_process(pid);
             return Err(e);
         }
         self.active_jobs
@@ -302,6 +300,18 @@ fn assign_process_to_job(job: &JobHandle, pid: u32) -> Result<(), SandboxError> 
         return Err(SandboxError::Io(io::Error::last_os_error()));
     }
     Ok(())
+}
+
+/// 强杀指定 PID 的子进程（fail-closed 兜底，防止绑定 Job 失败时挂起进程逃逸或泄漏）。
+fn terminate_process(pid: u32) {
+    use windows_sys::Win32::System::Threading::TerminateProcess;
+    if let Ok(handle) = open_process_handle(pid) {
+        // SAFETY: handle 来自 OpenProcess(PROCESS_TERMINATE)，调用后立即关闭。
+        unsafe {
+            let _ = TerminateProcess(handle, 1);
+            CloseHandle(handle);
+        }
+    }
 }
 
 /// 通过 PID 打开进程句柄。

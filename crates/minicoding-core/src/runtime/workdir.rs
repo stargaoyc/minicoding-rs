@@ -69,7 +69,10 @@ impl Runtime {
             tool: "workspace.switch".to_string(),
             summary: format!("切换工作区到 {target_display}"),
             risk: crate::policy::Risk::Medium,
-            options: vec![crate::policy::PromptOption::AllowOnce],
+            options: vec![
+                crate::policy::PromptOption::AllowOnce,
+                crate::policy::PromptOption::DenyOnce,
+            ],
         };
 
         self.events.emit(Event::PermissionRequested {
@@ -91,11 +94,27 @@ impl Runtime {
 
         match decision {
             Decision::Allow | Decision::AllowAlways => {
+                // Synchronize all workspace-scoped anchors atomically.
                 *self.workdir.write().await = canonical.clone();
+                {
+                    let mut policy = self
+                        .sandbox_policy
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *policy = policy.with_workdir(&canonical);
+                }
+                if let Some(persist) = &self.policy_persist {
+                    persist.set_workdir(canonical.clone());
+                }
+                if let Some(journal) = &self.journal {
+                    journal.set_workdir(canonical.clone());
+                }
+                self.ctx.set_workdir_hint(&canonical);
+                self.skill_store.set_workdir(&canonical);
                 tracing::info!(
                     session = %self.session.id,
                     workdir = %canonical,
-                    "workspace switched"
+                    "workspace switched (all anchors synchronized)"
                 );
                 Ok(true)
             }

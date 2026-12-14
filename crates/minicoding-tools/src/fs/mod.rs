@@ -29,7 +29,7 @@ use std::sync::Arc;
 /// 完整内容可绕过密钥脱敏）。供 `fs.read`/`fs.grep`/`git.diff` 等输出进入
 /// 模型上下文的工具统一调用。
 #[must_use]
-pub(crate) fn is_sensitive_path(path: &camino::Utf8Path) -> bool {
+pub fn is_sensitive_path(path: &camino::Utf8Path) -> bool {
     // 常量前置，避免 `items_after_statements` 警告。
     const EXACT: &[&str] = &["credentials", "creds"];
     const SENSITIVE_EXT: &[&str] = &["pem", "key", "pfx", "p12"];

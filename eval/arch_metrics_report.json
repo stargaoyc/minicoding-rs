@@ -1,0 +1,173 @@
+{
+  "schema_version": 1,
+  "hygiene": {
+    "rust_file_count": 303,
+    "total_rust_loc": 93177,
+    "god_files_gt_1000_loc": 20,
+    "large_files_501_1000_loc": 25,
+    "max_file": {
+      "path": "crates/minicoding-policy/src/builtin.rs",
+      "loc": 2865
+    },
+    "ai_diary_comment_lines": 124,
+    "top_ai_diary_files": [
+      {
+        "path": "crates/minicoding-server/src/http.rs",
+        "lines": 9
+      },
+      {
+        "path": "crates/minicoding-policy/src/builtin.rs",
+        "lines": 8
+      },
+      {
+        "path": "crates/minicoding-core/src/runtime/rt.rs",
+        "lines": 6
+      },
+      {
+        "path": "crates/minicoding-desktop/src/main.rs",
+        "lines": 4
+      },
+      {
+        "path": "crates/minicoding-providers/src/openai.rs",
+        "lines": 4
+      },
+      {
+        "path": "crates/minicoding-server/src/ndjson.rs",
+        "lines": 4
+      },
+      {
+        "path": "crates/minicoding-server/src/session_mgr.rs",
+        "lines": 4
+      },
+      {
+        "path": "crates/minicoding-tools/src/shell/background.rs",
+        "lines": 4
+      },
+      {
+        "path": "crates/minicoding-cli/src/commands/exec.rs",
+        "lines": 3
+      },
+      {
+        "path": "crates/minicoding-context/src/manager.rs",
+        "lines": 3
+      }
+    ],
+    "non_test_unwrap_expect_calls": 34,
+    "emoji_occurrences": 12
+  },
+  "invariants": {
+    "passed": 27,
+    "total": 27,
+    "pass_rate_pct": 100.0,
+    "checks": {
+      "policy_blacklist_multiedit_and_git_apply": {
+        "passed": true,
+        "detail": "builtin.rs must blacklist fs.multiedit VCS writes and git.apply VCS/symlink patches"
+      },
+      "policy_harmless_git_blocks_write_flags": {
+        "passed": true,
+        "detail": "is_harmless_command must reject git --output/--ext-diff flags"
+      },
+      "policy_strip_wrappers_handles_args": {
+        "passed": true,
+        "detail": "strip_wrappers must skip wrapper flags/durations/env assignments"
+      },
+      "redact_pipeline_no_early_return_and_lazylock": {
+        "passed": true,
+        "detail": "redact.rs must precompile regexes with LazyLock and apply all stages without early return"
+      },
+      "workspace_read_redacts_sensitive": {
+        "passed": true,
+        "detail": "workspace_read must redact sensitive files before returning to Web/Desktop clients"
+      },
+      "shell_run_unified_redact_and_cancel": {
+        "passed": true,
+        "detail": "shell.run must route output through minicoding_policy::redact and honor ctx.canceller"
+      },
+      "git_apply_mounts_sandbox": {
+        "passed": true,
+        "detail": "git.apply must apply ctx.sandbox_driver and post_spawn"
+      },
+      "exec_mcp_fail_closed_default": {
+        "passed": true,
+        "detail": "exec subcommand must use NonInteractivePrompter for MCP unless --auto-approve is set"
+      },
+      "backup_private_mode_and_excludes_credentials": {
+        "passed": true,
+        "detail": "backup create must use 0600 permissions and exclude plaintext credentials"
+      },
+      "server_session_no_arc_cycle_leak": {
+        "passed": true,
+        "detail": "ServerSession background tasks must hold Weak<ServerSession> and cancel on close/delete"
+      },
+      "http_web_static_assets_not_blocked_by_auth": {
+        "passed": true,
+        "detail": "auth middleware must wrap api_routes only so --web index.html/JS loads in browser"
+      },
+      "tui_cancel_turn_non_blocking": {
+        "passed": true,
+        "detail": "TUI Submit must run in a spawned task so CancelTurn is processed immediately"
+      },
+      "journal_reconciles_total_bytes": {
+        "passed": true,
+        "detail": "FileChangeJournal must use unified state lock, reclaim total_bytes on undo/reset, and preserve retry order"
+      },
+      "windows_sandbox_terminates_on_assign_failure": {
+        "passed": true,
+        "detail": "WindowsJobDriver must terminate suspended child if AssignProcessToJobObject fails"
+      },
+      "anthropic_merges_same_role_and_is_error": {
+        "passed": true,
+        "detail": "Anthropic provider must coalesce consecutive user/tool_result messages and pass is_error"
+      },
+      "credential_resolver_static_key_isolated": {
+        "passed": true,
+        "detail": "CredentialResolver must support static_key so custom api_base never leaks OPENAI_API_KEY after TTL"
+      },
+      "skills_peek_splits_frontmatter_and_crlf": {
+        "passed": true,
+        "detail": "DiskSkillStore peek_* must call split_frontmatter and normalize CRLF"
+      },
+      "runtime_repairs_emergency_compress_and_backfills": {
+        "passed": true,
+        "detail": "Runtime must repair messages after force_compress and backfill dangling calls on repeat/error exits"
+      },
+      "context_manager_aligns_pipeline_threshold": {
+        "passed": true,
+        "detail": "ContextManagerImpl must pass effective threshold budget to compress_pipeline"
+      },
+      "serve_default_openai_base_has_v1": {
+        "passed": true,
+        "detail": "serve.rs default OpenAI api_base must include /v1 suffix"
+      },
+      "policy_persist_windows_safe_and_no_wipe": {
+        "passed": true,
+        "detail": "PolicyPersist must strip workdir scope safely on Windows drive letters and fail closed on corrupt TOML"
+      },
+      "safe_env_whitelist_cross_platform": {
+        "passed": true,
+        "detail": "SAFE_ENV_WHITELIST must include Windows system variables (SYSTEMROOT, COMSPEC, USERPROFILE)"
+      },
+      "task_spawn_no_enter_across_await": {
+        "passed": true,
+        "detail": "task.spawn must use .instrument(span) instead of holding Entered guard across .await"
+      },
+      "async_rewake_panic_safe_inflight_guard": {
+        "passed": true,
+        "detail": "AsyncRewakeManager must use RAII Drop guard to decrement inflight count on task panic"
+      },
+      "ssrf_ipv6_host_parsed": {
+        "passed": true,
+        "detail": "tools/web/ssrf.rs must match parsed.host() so bracketed IPv6 literals are validated directly"
+      },
+      "project_doc_windows_drive_preserved": {
+        "passed": true,
+        "detail": "resolve_lexical must preserve Windows drive Prefix independently from RootDir"
+      },
+      "hook_audit_real_session_id": {
+        "passed": true,
+        "detail": "HookRegistryImpl must record HookInput.session_id in hook protocol error audit entries"
+      }
+    }
+  }
+}

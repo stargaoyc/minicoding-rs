@@ -234,7 +234,7 @@ fn resolve_provider_config(cmd: &ServeCommand) -> ResolvedServeConfig {
             match provider_kind.as_str() {
                 "ollama" => "http://localhost:11434".to_string(),
                 "anthropic" => "https://api.anthropic.com".to_string(),
-                _ => "https://api.openai.com".to_string(),
+                _ => "https://api.openai.com/v1".to_string(),
             }
         } else {
             file_provider.api_base.clone()

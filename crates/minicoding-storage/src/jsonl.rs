@@ -23,7 +23,7 @@ use minicoding_core::model::{Message, Role, SessionId};
 use minicoding_core::otel::span_name;
 use minicoding_core::provider::BoxFuture;
 use minicoding_core::storage::{SessionListItem, Storage, StorageError};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use time::OffsetDateTime;
 use tokio::io::AsyncWriteExt;
 
@@ -46,20 +46,18 @@ const HEADER_PREFIX: &str = "{\"_header\"";
 /// 会话索引 `{base_dir}/index.json` 缓存元数据，`list_sessions` 优先读索引。
 pub struct JsonlStorage {
     base_dir: Utf8PathBuf,
-    /// 进程内索引缓存（首次 `list_sessions`/`append` 时加载）。`std::sync::Mutex`
-    /// 临界区不跨 await（索引文件小，sync I/O 短暂），符合 AGENTS.md §2.4。
-    index_cache: Mutex<Option<SessionIndex>>,
+    /// In-process session index cache shared with blocking index maintenance tasks.
+    index_cache: Arc<Mutex<Option<SessionIndex>>>,
 }
 
 impl JsonlStorage {
     /// 创建存储实例，若 `base_dir` 不存在则创建。
     #[must_use]
     pub fn new(base_dir: Utf8PathBuf) -> Self {
-        // 一次性目录创建；失败时由后续 append 报错暴露
         let _ = std::fs::create_dir_all(base_dir.as_std_path());
         Self {
             base_dir,
-            index_cache: Mutex::new(None),
+            index_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -211,10 +209,8 @@ impl JsonlStorage {
     pub fn delete_session_sync(&self, session: &SessionId) -> Result<(), StorageError> {
         let path = self.session_path(session);
         let lock_path = self.base_dir.join(format!("{session}.lock"));
-        // 同步删除与 async `delete` 对齐取会话
-        // 排他锁——此前无锁删除：并发 append 进程仍持旧锁文件 fd 写已 unlink
-        // 的 inode，随后 `update_index_on_append` 把会话写回索引，产生幽灵索引
-        // 项（索引/文件不一致）。持锁删文件 + 移除索引 + 清理锁文件。
+        // Hold exclusive session lock while removing the transcript and index entry.
+        // Do not unlink the lock file while held to avoid flock inode split-brain.
         let _guard = crate::lock::SessionLock::acquire_blocking(&lock_path)?;
         match std::fs::remove_file(path.as_std_path()) {
             Ok(()) => {}
@@ -222,7 +218,6 @@ impl JsonlStorage {
             Err(e) => return Err(e.into()),
         }
         self.remove_from_index(session);
-        let _ = std::fs::remove_file(lock_path.as_std_path());
         Ok(())
     }
 
@@ -344,109 +339,25 @@ impl JsonlStorage {
         })
     }
 
-    /// 跨进程安全的 index 修改（2026-08-28收尾）。
-    ///
-    /// 此前 `update_index_on_append`/`remove_from_index`/`update_summary_sync`
-    /// 都是"缓存内修改 → `save`（tmp+rename）"，无跨进程锁——双进程不同会话
-    /// 同时写 `index.json` 时 last-rename-wins 静默丢条目。本方法在
-    /// `{base_dir}/index.lock`（阻塞式排他锁）内执行：**重新从磁盘加载**（拿到
-    /// 其他进程最新写入）→ 应用修改 → 落盘 → 更新内存缓存。`index.lock` 与
-    /// 会话锁同目录，随 `delete` 清理。
-    ///
-    /// `f` 接收可变的 `SessionIndex`，返回 `T`。锁经 `SessionLock` RAII 释放。
+    /// 跨进程安全的 index 修改：在 `{base_dir}/index.lock` 排他锁内执行 load → modify → save。
     ///
     /// # Errors
     /// 加锁失败 / 磁盘加载 / 落盘失败时返回 `StorageError`。
     fn mutate_index<T>(&self, f: impl FnOnce(&mut SessionIndex) -> T) -> Result<T, StorageError> {
-        use crate::lock::SessionLock;
-        // 阻塞式跨进程锁（热路径低竞争：index 更新仅在消息追加/删除/摘要变更时）。
-        let lock = SessionLock::acquire_blocking(self.base_dir.join("index.lock"))?;
-        // 锁内重新从磁盘加载——合并其他进程的最新写入，避免 last-rename-wins。
-        //   损坏索引此前 `unwrap_or_default()` 静默清空，只写入
-        // 本次 f() 触及的条目后覆盖落盘（其余会话元数据永久丢失）。改为损坏时
-        // warn + 从空索引起步（`f` 只 upsert 本次条目，不丢历史——历史本已
-        // 不可读，覆盖不损失更多；且后续读路径扫描兜底会重建）。
-        let mut index = match SessionIndex::load(&self.index_path()) {
-            Ok(idx) => idx,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "session index 损坏，本次更新从空索引起步（读路径将扫描重建）"
-                );
-                SessionIndex::new()
-            }
-        };
-        let out = f(&mut index);
-        index.save(&self.index_path())?;
-        // 更新内存缓存（读路径走缓存，保持一致性）。
-        let mut guard = self.lock_index();
-        *guard = Some(index);
-        drop(guard);
-        drop(lock);
-        Ok(out)
+        mutate_index_with(&self.base_dir, &self.index_cache, f)
     }
 
     /// 追加消息后更新索引（best effort）。失败仅记日志，不影响主路径。
     fn update_index_on_append(&self, session_id: &str, msg: &Message) {
-        let result = self.mutate_index(|idx| {
-            let now = OffsetDateTime::now_utc();
-            let summary = if matches!(msg.role, Role::User) {
-                let text = msg.text();
-                if text.is_empty() {
-                    None
-                } else {
-                    Some(text.chars().take(80).collect())
-                }
-            } else {
-                None
-            };
-            idx.upsert_on_append(session_id, summary, now);
-        });
-        //   加锁失败（如锁文件被并发清理）多为瞬时——
-        // 短退避重试一次再降级。仍失败记 error（索引不一致影响会话可见性），
-        // 但**不阻塞主路径**（append 已落盘成功）。
-        if let Err(e) = result {
-            let retried = self.mutate_index(|idx| {
-                let now = OffsetDateTime::now_utc();
-                let summary = if matches!(msg.role, Role::User) {
-                    let text = msg.text();
-                    if text.is_empty() {
-                        None
-                    } else {
-                        Some(text.chars().take(80).collect())
-                    }
-                } else {
-                    None
-                };
-                idx.upsert_on_append(session_id, summary, now);
-            });
-            match retried {
-                Ok(()) => {
-                    tracing::warn!("index lock transient failure on append, retried ok: {e}");
-                }
-                Err(re) => {
-                    tracing::error!(
-                        "failed to update session index on append (retried): {e}; {re}"
-                    );
-                }
-            }
-        }
+        update_index_on_append_with(&self.base_dir, &self.index_cache, session_id, msg);
     }
 
     /// 删除会话后从索引移除（best effort）。
     fn remove_from_index(&self, session_id: &str) {
-        let result = self.mutate_index(|idx| {
-            idx.remove(session_id);
-        });
-        if let Err(e) = result {
-            tracing::warn!("failed to remove session from index: {e}");
-        }
+        remove_from_index_with(&self.base_dir, &self.index_cache, session_id);
     }
 
     /// 同步更新会话索引中的摘要字段。
-    ///
-    /// 调用 `SessionIndex::update_summary` 落盘。会话不存在于索引时静默忽略
-    /// （best effort，与 `update_index_on_append` 一致）。
     ///
     /// # Errors
     /// 索引文件读取或写入失败时返回 `StorageError`。
@@ -455,18 +366,7 @@ impl JsonlStorage {
         session_id: &SessionId,
         summary: &str,
     ) -> Result<(), StorageError> {
-        // 跨进程锁内 load-modify-save（复用 mutate_index）。
-        self.mutate_index(|idx| {
-            // 会话不在索引中：静默忽略（best effort）
-            if idx.get(session_id.as_str()).is_none() {
-                tracing::warn!(
-                    session = %session_id,
-                    "update_summary: session not in index, skipping (call append first)"
-                );
-                return;
-            }
-            idx.update_summary(session_id.as_str(), summary.to_string());
-        })
+        update_summary_with(&self.base_dir, &self.index_cache, session_id, summary)
     }
 
     /// 从目录扫描构建索引（索引文件不存在时的回退路径）。
@@ -709,9 +609,13 @@ impl Storage for JsonlStorage {
             file.sync_all().await?;
             drop(file);
 
-            // 索引更新在会话锁临界区内：同会话并发 append 的索引一致。
-            self.update_index_on_append(&session_id, &msg);
-            // `lock` 在此 drop → 释放排他锁
+            // Update session index on the blocking pool while still holding the session lock.
+            let base_dir = self.base_dir.clone();
+            let index_cache = Arc::clone(&self.index_cache);
+            let _ = tokio::task::spawn_blocking(move || {
+                update_index_on_append_with(&base_dir, &index_cache, &session_id, &msg);
+            })
+            .await;
             Ok(())
         })
     }
@@ -732,7 +636,6 @@ impl Storage for JsonlStorage {
 
     fn list_sessions(&self) -> BoxFuture<'_, Result<Vec<SessionListItem>, StorageError>> {
         Box::pin(async move {
-            // 1. 尝试缓存（短锁，不跨 await）
             {
                 let guard = self.lock_index();
                 if let Some(idx) = guard.as_ref()
@@ -741,16 +644,17 @@ impl Storage for JsonlStorage {
                     return Ok(idx.to_metas());
                 }
             }
-            // 2. 尝试加载索引文件
-            //   损坏（JSON 解析失败）不再硬失败——与坏消息行的
-            // 跳过策略对齐，warn 后走扫描兜底重建（此前损坏直接上抛，列表
-            // 整体不可用且无自愈；"空"能自愈、"坏"不能的读写不对称）。
-            let index = match SessionIndex::load(&self.index_path()) {
+            let index_path = self.index_path();
+            let loaded = tokio::task::spawn_blocking(move || SessionIndex::load(&index_path))
+                .await
+                .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?;
+
+            let index = match loaded {
                 Ok(idx) => idx,
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
-                        "session index 损坏，回退目录扫描重建（会话正文 jsonl 不受影响）"
+                        "session index corrupted, rebuilding from directory scan"
                     );
                     let index = self.build_index_from_scan().await?;
                     let metas = index.to_metas();
@@ -758,9 +662,13 @@ impl Storage for JsonlStorage {
                         let mut guard = self.lock_index();
                         *guard = Some(index.clone());
                     }
-                    //  落盘走 mutate_index（持 index.lock，防共用
-                    // tmp 并发截断），best effort
-                    if let Err(e) = self.mutate_index(|idx| *idx = index) {
+                    let base_dir = self.base_dir.clone();
+                    let index_cache = Arc::clone(&self.index_cache);
+                    let persist_res = tokio::task::spawn_blocking(move || {
+                        mutate_index_with(&base_dir, &index_cache, |idx| *idx = index)
+                    })
+                    .await;
+                    if let Ok(Err(e)) = persist_res {
                         tracing::warn!("failed to persist rebuilt session index: {e}");
                     }
                     return Ok(metas);
@@ -772,16 +680,19 @@ impl Storage for JsonlStorage {
                 *guard = Some(index);
                 return Ok(metas);
             }
-            // 3. 回退：扫描目录构建索引
             let index = self.build_index_from_scan().await?;
             let metas = index.to_metas();
-            // 缓存 + 落盘（best effort；修复：走 mutate_index 持
-            // index.lock，避免与 mutate_index 共用固定 tmp 并发截断）。
             {
                 let mut guard = self.lock_index();
                 *guard = Some(index.clone());
             }
-            if let Err(e) = self.mutate_index(|idx| *idx = index) {
+            let base_dir = self.base_dir.clone();
+            let index_cache = Arc::clone(&self.index_cache);
+            let persist_res = tokio::task::spawn_blocking(move || {
+                mutate_index_with(&base_dir, &index_cache, |idx| *idx = index)
+            })
+            .await;
+            if let Ok(Err(e)) = persist_res {
                 tracing::warn!("failed to persist rebuilt session index: {e}");
             }
             Ok(metas)
@@ -791,25 +702,24 @@ impl Storage for JsonlStorage {
     fn delete(&self, session: &SessionId) -> BoxFuture<'_, Result<(), StorageError>> {
         let path = self.session_path(session);
         let lock_path = self.base_dir.join(format!("{session}.lock"));
+        let base_dir = self.base_dir.clone();
+        let index_cache = Arc::clone(&self.index_cache);
         let session_id = session.clone();
         Box::pin(async move {
-            // 删除前取会话排他锁（阻塞式）——并发
-            // append 若在删除窗口内重建文件会产生孤儿会话。持锁删文件 + 移除
-            // 索引后释放。
-            //   加锁结果此前被 `let _guard = ...` 丢弃（无 `?`），
-            // 加锁失败时删除在无锁状态下继续（与同步版 `:212` 的 `?` 写法
-            // 不一致，且注释明说取锁是为防并发重建——没取到就该中止）。
-            let _guard = crate::lock::SessionLock::acquire_blocking(&lock_path)?;
-            match tokio::fs::remove_file(&path).await {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-            // 从索引移除（best effort）
-            self.remove_from_index(&session_id);
-            // 清理可能残留的锁文件（best effort）
-            let _ = tokio::fs::remove_file(&lock_path).await;
-            Ok(())
+            // Acquire flock, delete transcript, and remove index entry on the blocking pool.
+            // Keep the lock file in place to prevent POSIX flock unlink split-brain.
+            tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
+                let _guard = crate::lock::SessionLock::acquire_blocking(lock_path)?;
+                match std::fs::remove_file(path.as_std_path()) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                remove_from_index_with(&base_dir, &index_cache, &session_id);
+                Ok(())
+            })
+            .await
+            .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?
         })
     }
 
@@ -818,10 +728,111 @@ impl Storage for JsonlStorage {
         session: &SessionId,
         summary: &str,
     ) -> BoxFuture<'_, Result<(), StorageError>> {
+        let base_dir = self.base_dir.clone();
+        let index_cache = Arc::clone(&self.index_cache);
         let session_id = session.clone();
         let summary = summary.to_string();
-        Box::pin(async move { self.update_summary_sync(&session_id, &summary) })
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                update_summary_with(&base_dir, &index_cache, &session_id, &summary)
+            })
+            .await
+            .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?
+        })
     }
+}
+
+/// Cross-process locked index read-modify-write helper.
+fn mutate_index_with<T>(
+    base_dir: &camino::Utf8Path,
+    index_cache: &Mutex<Option<SessionIndex>>,
+    f: impl FnOnce(&mut SessionIndex) -> T,
+) -> Result<T, StorageError> {
+    let lock = SessionLock::acquire_blocking(base_dir.join("index.lock"))?;
+    let index_path = base_dir.join("index.json");
+    let mut index = match SessionIndex::load(&index_path) {
+        Ok(idx) => idx,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "session index corrupted, starting mutation from empty index"
+            );
+            SessionIndex::new()
+        }
+    };
+    let out = f(&mut index);
+    index.save(&index_path)?;
+    let mut guard = index_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some(index);
+    drop(guard);
+    drop(lock);
+    Ok(out)
+}
+
+fn update_index_on_append_with(
+    base_dir: &camino::Utf8Path,
+    index_cache: &Mutex<Option<SessionIndex>>,
+    session_id: &str,
+    msg: &Message,
+) {
+    let make_summary = || {
+        if matches!(msg.role, Role::User) {
+            let text = msg.text();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.chars().take(80).collect())
+            }
+        } else {
+            None
+        }
+    };
+    let result = mutate_index_with(base_dir, index_cache, |idx| {
+        idx.upsert_on_append(session_id, make_summary(), OffsetDateTime::now_utc());
+    });
+    if let Err(e) = result {
+        let retried = mutate_index_with(base_dir, index_cache, |idx| {
+            idx.upsert_on_append(session_id, make_summary(), OffsetDateTime::now_utc());
+        });
+        match retried {
+            Ok(()) => tracing::warn!("index lock transient failure on append, retried ok: {e}"),
+            Err(re) => tracing::error!(
+                "failed to update session index on append (retried): {e}; {re}"
+            ),
+        }
+    }
+}
+
+fn remove_from_index_with(
+    base_dir: &camino::Utf8Path,
+    index_cache: &Mutex<Option<SessionIndex>>,
+    session_id: &str,
+) {
+    if let Err(e) = mutate_index_with(base_dir, index_cache, |idx| {
+        idx.remove(session_id);
+    }) {
+        tracing::warn!("failed to remove session from index: {e}");
+    }
+}
+
+fn update_summary_with(
+    base_dir: &camino::Utf8Path,
+    index_cache: &Mutex<Option<SessionIndex>>,
+    session_id: &SessionId,
+    summary: &str,
+) -> Result<(), StorageError> {
+    mutate_index_with(base_dir, index_cache, |idx| {
+        if idx.get(session_id.as_str()).is_none() {
+            tracing::warn!(
+                session = %session_id,
+                "update_summary: session not in index, skipping"
+            );
+            return;
+        }
+        idx.update_summary(session_id.as_str(), summary.to_string());
+    })
 }
 
 /// 已存在文件的权限兜底收紧到 0600（历史文件可能是宽权限创建）。

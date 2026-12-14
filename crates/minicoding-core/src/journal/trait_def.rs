@@ -136,4 +136,7 @@ pub trait Journal: Send + Sync {
     /// # Errors
     /// 仅在实现内部锁中毒时返回 `Err`。
     fn reset_to_initial(&self) -> BoxFuture<'_, Result<(), super::JournalError>>;
+
+    /// 更新工作目录锚点（供 `Runtime::switch_workdir` 同步恢复路径边界校验）。
+    fn set_workdir(&self, _workdir: Utf8PathBuf) {}
 }

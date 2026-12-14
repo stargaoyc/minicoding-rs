@@ -31,13 +31,8 @@ const SECRET_KEYWORDS: &[&str] = &[
 /// AWS access key id 前缀（用于兜底匹配无明显字段名的密钥）。
 const AWS_AKIA_PATTERN: &str = r"AKIA[0-9A-Z]{16}";
 
-/// 已知凭证前缀：OpenAI 密钥（`sk-` 开头）、
-/// GitHub 令牌（`ghp_` / `github_pat_` 开头）、Slack 令牌（`xoxb-` 开头）。
-/// `shell.background` 与 `shell.output` 走 `minicoding_policy::redact`，此前
-/// 不含这些前缀——后台命令输出 GitHub 令牌等原样回灌 LLM/前端（前台
-/// `shell.run` 的本地 `redact_secrets` 已覆盖，两套规则不同步）。补前缀脱敏：
-/// 命中即整体替换为 `***`。
-const CREDENTIAL_PREFIX_PATTERN: &str = r"(?i)(sk-[A-Za-z0-9]{8,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xoxb-[A-Za-z0-9-]{8,})";
+/// 已知凭证前缀：OpenAI (`sk-`)、GitHub (`ghp_`/`github_pat_`)、Slack (`xoxb-`)。
+const CREDENTIAL_PREFIX_PATTERN: &str = r"(?i)(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xoxb-[A-Za-z0-9-]{8,})";
 
 /// `Authorization: Bearer xxx` / `Bearer xxx` 头部脱敏。
 const BEARER_PATTERN: &str = r"(?i)(Bearer\s+)([A-Za-z0-9_\-.=:/+]+)";
@@ -56,85 +51,78 @@ const BEARER_PATTERN: &str = r"(?i)(Bearer\s+)([A-Za-z0-9_\-.=:/+]+)";
 /// 吞入 host:port）与空白（避免跨 token）。
 const URL_USERINFO_PATTERN: &str = r"(?i)([a-z][a-z0-9+.-]*://)([^/@:\s]+):([^:\s]+)(@)";
 
-/// 把敏感字段值替换为 `***`。
+/// 将敏感字段值替换为 `***`。
 ///
-/// 处理顺序：先整块脱敏 PEM 私钥（多行），再逐行脱敏字段赋值
-/// （`KEY=value`/`KEY: value`）、Bearer token、URL userinfo、AWS AKIA 模式。
-/// 多轮匹配避免相互干扰。
+/// 处理顺序：先整块脱敏 PEM 私钥，再逐行依次应用赋值、Bearer、URL userinfo、
+/// AWS AKIA 与已知前缀脱敏（不早退，避免混合凭证漏泄）。
 #[must_use]
 pub fn redact(input: &str) -> String {
-    //   PEM 私钥块是多行凭证（`-----BEGIN X PRIVATE KEY-----` 起
-    // 至 `-----END X PRIVATE KEY-----`），逐行脱敏无法命中——base64 载荷行无
-    // KEY=value/Bearer/AKIA 形态。整块脱敏：保留头尾 marker（可辨识），
-    // 载荷 base64 全部替换为 `***`。
-    if PEM_BLOCK.is_match(input) {
-        return PEM_BLOCK
-            .replace_all(input, "${marker}\n***\n${marker_end}")
-            .into_owned();
-    }
-    let mut out = String::with_capacity(input.len());
+    let stage1 = if PEM_BLOCK.is_match(input) {
+        PEM_BLOCK.replace_all(input, "${marker}\n***\n${marker_end}")
+    } else {
+        std::borrow::Cow::Borrowed(input)
+    };
+    let mut out = String::with_capacity(stage1.len());
 
-    for line in input.lines() {
+    for line in stage1.lines() {
         out.push_str(&redact_line(line));
         out.push('\n');
     }
-    // 末尾换行处理：原输入若无尾换行，去掉追加的换行
-    if !input.ends_with('\n') {
+    if !stage1.ends_with('\n') {
         out.pop();
     }
     out
 }
 
-/// PEM 私钥块（多行凭证）：`-----BEGIN [A-Z ]*PRIVATE KEY-----` 起
-/// 至 `-----END [A-Z ]*PRIVATE KEY-----`（RSA/EC/OPENSSH 等变体）。`(?s)` 跨行
-/// 匹配；marker 命名捕获供替换保留头尾。
+/// PEM 私钥块（跨行匹配，保留头尾 marker）。
 static PEM_BLOCK: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-    // `(?s).*?` 跨行非贪心匹配载荷（`[^]` 语法在 regex crate 不合法）
     Regex::new(
         r"(?s)(?P<marker>-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----).*?(?P<marker_end>-----END [A-Z0-9 ]*PRIVATE KEY-----)",
     )
     .expect("PEM block regex is valid")
 });
 
-/// 脱敏单行：识别 `KEY=value`/`KEY: value` 模式后整体替换值。
+static BEARER_RE: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(BEARER_PATTERN).expect("bearer regex is valid"));
+
+static URL_USERINFO_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(URL_USERINFO_PATTERN).expect("url userinfo regex is valid")
+});
+
+static AWS_AKIA_RE: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(AWS_AKIA_PATTERN).expect("aws akia regex is valid"));
+
+static CREDENTIAL_PREFIX_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(CREDENTIAL_PREFIX_PATTERN).expect("credential prefix regex is valid")
+});
+
+/// 脱敏单行：依次应用所有规则，不早退。
 fn redact_line(line: &str) -> String {
-    // 1. 字段赋值模式：扫描行内**全部** `KEY=value` / `KEY: value` 赋值对
-    //    （§6.2-S9：此前每行只看第一个分隔符，
-    //    `PORT=8080 API_KEY=sk-x` 这类首个字段非敏感的多赋值行整行漏检）
     let assignments = find_secret_assignments(line);
-    if !assignments.is_empty() {
-        return redact_assignments(line, &assignments);
+    let mut current = if assignments.is_empty() {
+        line.to_string()
+    } else {
+        redact_assignments(line, &assignments)
+    };
+
+    if BEARER_RE.is_match(&current) {
+        current = BEARER_RE.replace_all(&current, "${1}***").into_owned();
+    }
+    if URL_USERINFO_RE.is_match(&current) {
+        current = URL_USERINFO_RE
+            .replace_all(&current, "${1}${2}:***${4}")
+            .into_owned();
+    }
+    if AWS_AKIA_RE.is_match(&current) {
+        current = AWS_AKIA_RE.replace_all(&current, "***").into_owned();
+    }
+    if CREDENTIAL_PREFIX_RE.is_match(&current) {
+        current = CREDENTIAL_PREFIX_RE
+            .replace_all(&current, "***")
+            .into_owned();
     }
 
-    // 2. Bearer token
-    if let Ok(re) = Regex::new(BEARER_PATTERN)
-        && re.is_match(line)
-    {
-        return re.replace_all(line, "${1}***").into_owned();
-    }
-
-    // 3. URL userinfo
-    if let Ok(re) = Regex::new(URL_USERINFO_PATTERN)
-        && re.is_match(line)
-    {
-        return re.replace_all(line, "${1}${2}:***${4}").into_owned();
-    }
-
-    // 4. AWS AKIA 模式
-    if let Ok(re) = Regex::new(AWS_AKIA_PATTERN)
-        && re.is_match(line)
-    {
-        return re.replace_all(line, "***").into_owned();
-    }
-
-    // 5. 已知凭证前缀：sk-/ghp_/github_pat_/xoxb-
-    if let Ok(re) = Regex::new(CREDENTIAL_PREFIX_PATTERN)
-        && re.is_match(line)
-    {
-        return re.replace_all(line, "***").into_owned();
-    }
-
-    line.to_string()
+    current
 }
 
 /// 在 `line` 中查找**所有**敏感字段的赋值分隔符位置（`=` 或 `:`）。
@@ -410,8 +398,25 @@ mod tests {
             let out = redact(input);
             assert!(!out.contains(secret), "前缀凭证不得保留: {out}");
         }
-        // 前后文保留：普通日志行不被误伤
         let ctx = redact("build ok at /tmp/x\n");
         assert_eq!(ctx, "build ok at /tmp/x\n");
+    }
+
+    #[test]
+    fn redact_mixed_pem_and_inline_secrets_no_early_return() {
+        let input = "\
+-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEA7D+Y
+-----END RSA PRIVATE KEY-----
+API_KEY=sk-proj-abc123456789
+Authorization: Bearer tok123 postgres://u:p4ss@db.local/app AKIAIOSFODNN7EXAMPLE sk-ant-api03-xyz98765
+";
+        let out = redact(input);
+        assert!(!out.contains("MIIEowIBAAKCAQEA7D+Y"));
+        assert!(!out.contains("sk-proj-abc123456789"));
+        assert!(!out.contains("tok123"));
+        assert!(!out.contains("p4ss"));
+        assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!out.contains("sk-ant-api03-xyz98765"));
     }
 }

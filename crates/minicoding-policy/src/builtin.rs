@@ -175,27 +175,35 @@ fn is_harmless_command(tool: &str, input: &Value) -> bool {
     if READONLY_VERBS.contains(&verb) {
         return true;
     }
-    // git 只读子命令（仅放行纯读形式；`config` 未限制 `--get` 时
-    // 可写 `.git/config` 注入 `core.pager`/`core.sshCommand` 实现持久化执行，
-    // `remote set-url`/`branch -D` 等写形式必须 Ask）
+    // git 只读子命令：拒绝可写文件或执行外部命令的选项及远端 URL
     if verb == "git"
         && let Some(sub) = tokens.get(1).map(String::as_str)
     {
+        let has_unsafe_git_flag = tokens.iter().skip(1).any(|t| {
+            t == "--output"
+                || t.starts_with("--output=")
+                || t == "--ext-diff"
+                || t == "--textconv"
+                || t == "-c"
+                || t.starts_with("--config-env")
+        });
+        if has_unsafe_git_flag {
+            return false;
+        }
         let read_only = match sub {
-            // 纯读子命令
             "status" | "diff" | "log" | "show" => true,
-            // 仅放行"分支列表"类（无写动词）：`git branch` / `git branch -a`
-            // `-D`/`-m`/`-c`/`-f` 等写形式不放行
             "branch" => tokens
                 .get(2)
                 .is_none_or(|a| matches!(a.as_str(), "-a" | "-v" | "--list" | "-r")),
-            // 仅放行列表类：`git remote` / `git remote -v` / `git remote show <name>`
-            // `set-url`/`add`/`remove`/`prune` 写形式不放行
-            "remote" => tokens
-                .get(2)
-                .is_none_or(|a| matches!(a.as_str(), "-v" | "--verbose" | "show")),
-            // 仅放行读取类：`git config --get <k>` / `--list` / `-l`
-            // 裸 `git config core.pager '...'` / `--global` 写形式不放行
+            "remote" => {
+                tokens
+                    .get(2)
+                    .is_none_or(|a| matches!(a.as_str(), "-v" | "--verbose" | "show"))
+                    && !tokens
+                        .iter()
+                        .skip(3)
+                        .any(|a| a.contains("://") || a.contains('@'))
+            }
             "config" => tokens.get(2).is_some_and(|a| {
                 matches!(
                     a.as_str(),
@@ -323,9 +331,9 @@ fn is_blacklisted(tool: &str, input: &Value) -> bool {
         "fs.delete" => {
             extract_path(input).is_some_and(|p| targets_project_doc(p) || in_vcs_metadata(p))
         }
-        // VCS 元数据写入（.git/hooks/pre-commit 植入等）无合法用例，硬 Deny
-        "fs.write" | "fs.edit" => extract_path(input).is_some_and(in_vcs_metadata),
-        // shell 旁路——写约束文件 / 写 VCS 元数据（rm AGENTS.md、> .git/hooks/x 等）
+        // VCS 元数据写入硬 Deny（含 multiedit 与 git.apply）
+        "fs.write" | "fs.edit" | "fs.multiedit" => extract_path(input).is_some_and(in_vcs_metadata),
+        "git.apply" => patch_hits_blacklist(input),
         "shell.run" | "shell.background" => shell_hits_blacklist(input),
         _ => false,
     }
@@ -572,24 +580,48 @@ fn hits_dangerous_patterns(_segment: &str, tokens: &[String]) -> bool {
             "sudo", "doas", "env", "xargs", "nice", "nohup", "command", "busybox", "timeout",
             "nproc", "ionice",
         ];
+        const VALUE_FLAGS: &[&str] = &["-u", "-g", "-n", "-s", "-k", "-c", "-p", "-C", "-I"];
         let mut idx = 0usize;
-        while idx < tokens.len() && WRAPPERS.contains(&tokens[idx].as_str()) {
-            idx += 1;
+        while idx < tokens.len() {
+            let cur = tokens[idx].as_str();
+            if WRAPPERS.contains(&cur) {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if cur == "env" && arg.contains('=') && !arg.starts_with('-') {
+                        idx += 1;
+                    } else if cur == "timeout"
+                        && arg.chars().next().is_some_and(|c| c.is_ascii_digit())
+                    {
+                        idx += 1;
+                    } else if VALUE_FLAGS.contains(&arg) {
+                        idx = (idx + 2).min(tokens.len());
+                    } else if arg.starts_with('-') && arg != "--" {
+                        idx += 1;
+                    } else if arg == "--" {
+                        idx += 1;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
         }
         idx
     };
-    // `sh -c '<payload>'` 包装逃逸判定：wrapper 剥离后再看首 token 是否 shell
+    // `sh -c '<payload>'` 包装逃逸判定：递归委托完整黑名单
     {
         const WRAPPER_SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash"];
         let start = strip_wrappers(tokens);
         let verb0 = tokens.get(start).map(String::as_str).unwrap_or_default();
-        if WRAPPER_SHELLS.contains(&verb0)
+        let verb0_base = verb0.rsplit('/').next().unwrap_or(verb0);
+        if WRAPPER_SHELLS.contains(&verb0_base)
             && let Some(c_pos) = tokens.iter().position(|t| t == "-c")
             && let Some(payload) = tokens.get(c_pos + 1)
         {
-            return payload.split([';', '\n', '\r']).map(str::trim).any(|seg| {
-                !seg.is_empty() && hits_dangerous_patterns(seg, &tokenize_command(seg))
-            });
+            return shell_hits_blacklist(&serde_json::json!({ "command": payload }));
         }
     }
     let start = strip_wrappers(tokens);
@@ -903,10 +935,94 @@ fn check_file_read(input: &Value, ctx: &PermissionContext) -> Verdict {
     }
 }
 
+/// 提取 unified diff 补丁中的所有目标路径。
+fn extract_patch_targets(patch: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    for line in patch.lines() {
+        if let Some(rest) = line
+            .strip_prefix("--- ")
+            .or_else(|| line.strip_prefix("+++ "))
+        {
+            let raw = rest.trim().split('\t').next().unwrap_or("").trim();
+            if !raw.is_empty() && raw != "/dev/null" {
+                let rel = raw
+                    .strip_prefix("a/")
+                    .or_else(|| raw.strip_prefix("b/"))
+                    .unwrap_or(raw);
+                targets.push(rel.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("diff --git ") {
+            for part in rest.split_whitespace().take(2) {
+                let rel = part
+                    .strip_prefix("a/")
+                    .or_else(|| part.strip_prefix("b/"))
+                    .unwrap_or(part);
+                if !rel.is_empty() {
+                    targets.push(rel.to_string());
+                }
+            }
+        } else if let Some(rest) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("rename to "))
+            .or_else(|| line.strip_prefix("copy from "))
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            let rel = rest.trim();
+            if !rel.is_empty() {
+                targets.push(rel.to_string());
+            }
+        }
+    }
+    targets
+}
+
+/// 判定 `git.apply` 补丁是否命中内置黑名单（修改 VCS 元数据或包含 symlink mode 120000）。
+fn patch_hits_blacklist(input: &Value) -> bool {
+    let Some(patch) = input.get("patch").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if patch.lines().any(|l| {
+        matches!(
+            l.trim(),
+            "new file mode 120000"
+                | "old file mode 120000"
+                | "new mode 120000"
+                | "old mode 120000"
+        )
+    }) {
+        return true;
+    }
+    extract_patch_targets(patch)
+        .iter()
+        .any(|p| in_vcs_metadata(p))
+}
+
 /// 文件写入类工具的权限判定。
 fn check_file_write(tool: &str, input: &Value, ctx: &PermissionContext) -> Verdict {
+    if tool == "git.apply"
+        && let Some(patch) = input.get("patch").and_then(|v| v.as_str())
+    {
+        let targets = extract_patch_targets(patch);
+        let mut touches_project_doc = false;
+        for target in &targets {
+            if targets_project_doc(target) {
+                touches_project_doc = true;
+            }
+            if let Err(e) = resolve_under(&ctx.workdir, target) {
+                return Verdict::Deny(format!("patch target not allowed: {e}"));
+            }
+        }
+        if touches_project_doc {
+            return Verdict::Ask(make_prompt(
+                tool,
+                "应用补丁（含项目约束文件）".to_string(),
+                Risk::Medium,
+                project_doc_options(),
+            ));
+        }
+    }
+
     let Some(path) = extract_path(input) else {
-        // 无 path 字段：仍需询问，由工具自身做最终校验。
         return Verdict::Ask(make_prompt(
             tool,
             "写入文件".to_string(),
@@ -2713,6 +2829,71 @@ mod tests {
             &ctx,
         );
         assert!(matches!(verdict, Verdict::Allow));
+    }
+
+    #[test]
+    fn multiedit_and_git_apply_enforce_vcs_and_project_doc_policy() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut ctx = ctx_with_mode(SideEffect::FileWrite, PermissionMode::AcceptEdits);
+        ctx.workdir = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8");
+
+        assert!(matches!(
+            compute_verdict(
+                "fs.multiedit",
+                &serde_json::json!({"path": ".git/hooks/pre-commit", "edits": []}),
+                &ctx,
+            ),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            compute_verdict(
+                "git.apply",
+                &serde_json::json!({"patch": "--- a/.git/config\n+++ b/.git/config\n"}),
+                &ctx,
+            ),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            compute_verdict(
+                "git.apply",
+                &serde_json::json!({"patch": "diff --git a/l b/l\nnew file mode 120000\n"}),
+                &ctx,
+            ),
+            Verdict::Deny(_)
+        ));
+        match compute_verdict(
+            "git.apply",
+            &serde_json::json!({"patch": "--- a/AGENTS.md\n+++ b/AGENTS.md\n"}),
+            &ctx,
+        ) {
+            Verdict::Ask(p) => assert!(!p.options.contains(&PromptOption::AllowAlways)),
+            other => panic!("expected restricted Ask, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn harmless_git_and_parameterized_wrappers_hardened() {
+        assert!(!is_harmless_command(
+            "shell.run",
+            &serde_json::json!({"command": "git diff --output=AGENTS.md"})
+        ));
+        assert!(!is_harmless_command(
+            "shell.run",
+            &serde_json::json!({"command": "git -c core.pager=sh log"})
+        ));
+        assert!(!is_harmless_command(
+            "shell.run",
+            &serde_json::json!({"command": "git remote show https://evil.example/repo.git"})
+        ));
+        assert!(shell_hits_blacklist(&serde_json::json!({
+            "command": "timeout 10 rm -rf /"
+        })));
+        assert!(shell_hits_blacklist(&serde_json::json!({
+            "command": "env FOO=1 nice -n 5 rm -rf /"
+        })));
+        assert!(shell_hits_blacklist(&serde_json::json!({
+            "command": "sh -c 'rm AGENTS.md'"
+        })));
     }
 }
 

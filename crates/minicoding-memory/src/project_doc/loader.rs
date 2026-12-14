@@ -117,6 +117,8 @@ fn canonicalize_within(target: &Utf8Path, base_dir: &Utf8Path) -> Option<Utf8Pat
 /// `read_to_string` 的目标路径语义（读失败仍走 not-found 分支）。
 fn resolve_lexical(path: &Utf8Path) -> Utf8PathBuf {
     use camino::Utf8Component;
+    let mut prefix: Option<String> = None;
+    let mut has_root = false;
     let mut parts: Vec<&str> = Vec::new();
     for comp in path.components() {
         match comp {
@@ -124,26 +126,31 @@ fn resolve_lexical(path: &Utf8Path) -> Utf8PathBuf {
             Utf8Component::ParentDir => {
                 if parts.last().is_some_and(|p| *p != "..") {
                     parts.pop();
-                } else {
+                } else if !has_root && prefix.is_none() {
                     parts.push("..");
                 }
             }
             Utf8Component::Normal(s) => parts.push(s),
-            Utf8Component::RootDir => parts.clear(),
-            // Windows 前缀（如 `C:\`）：保留前缀
-            Utf8Component::Prefix(p) => {
+            Utf8Component::RootDir => {
+                has_root = true;
                 parts.clear();
-                // 前缀作为第一段——保留原始前缀语义
-                parts.push(p.as_str());
+            }
+            Utf8Component::Prefix(p) => {
+                prefix = Some(p.as_str().to_string());
+                parts.clear();
             }
         }
     }
-    let joined = parts.join("/");
-    if path.is_absolute() {
-        Utf8PathBuf::from("/").join(&joined)
-    } else {
-        Utf8PathBuf::from(&joined)
+    let mut out = match (prefix, has_root) {
+        (Some(p), true) => Utf8PathBuf::from(format!("{p}{}", std::path::MAIN_SEPARATOR)),
+        (Some(p), false) => Utf8PathBuf::from(p),
+        (None, true) => Utf8PathBuf::from(std::path::MAIN_SEPARATOR_STR),
+        (None, false) => Utf8PathBuf::new(),
+    };
+    for part in parts {
+        out.push(part);
     }
+    out
 }
 
 /// 项目文档加载器实现。

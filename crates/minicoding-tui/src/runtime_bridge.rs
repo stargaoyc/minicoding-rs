@@ -166,15 +166,18 @@ async fn handle_ui_command(
 ) -> bool {
     match cmd {
         UiCommand::Submit(text) => {
-            let result = rt.run_turn(UserInput::from_text(text)).await;
-            let mapped = result.map_err(|e| e.to_string());
-            rt_tx.send(AppEvent::TurnResult(mapped)).await.is_ok()
+            // 在独立 local task 中驱动 turn，避免阻塞 command 循环导致 CancelTurn 无法及时送达
+            let rt_turn = Arc::clone(rt);
+            let tx_turn = rt_tx.clone();
+            tokio::task::spawn_local(async move {
+                let result = rt_turn.run_turn(UserInput::from_text(text)).await;
+                let mapped = result.map_err(|e| e.to_string());
+                let _ = tx_turn.send(AppEvent::TurnResult(mapped)).await;
+            });
+            true
         }
         UiCommand::SwitchSession(id) => {
-            // 取消当前 turn（如运行中），通知 main 重建 Runtime。
-            // 不在此处切换——Runtime `session` 字段非 interior mutable，
-            // 重建是更简洁的路径（避免给 Runtime 加锁 + reset API）。
-            rt.cancel_token().cancel();
+            rt.cancel();
             rt_tx.send(AppEvent::SwitchSession(id)).await.is_ok()
         }
         UiCommand::Summary => match rt.summarize_session().await {
@@ -260,11 +263,12 @@ async fn handle_ui_command(
             };
             rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()
         }
-        UiCommand::Exit => false,
+        UiCommand::Exit => {
+            rt.cancel();
+            false
+        }
         UiCommand::CancelTurn => {
-            //  实时取当前 token 取消（Runtime 每轮重建 token，UI 持有的
-            // 构建时克隆在首轮取消后失效——此前二次 Ctrl-C 无法中断新 turn）。
-            rt.cancel_token().cancel();
+            rt.cancel();
             true
         }
     }

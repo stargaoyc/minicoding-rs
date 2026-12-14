@@ -333,13 +333,8 @@ impl BackgroundShellStore for InMemoryBackgroundShellStore {
 
 /// 淘汰最旧条目使 store 不超过 [`MAX_TRACKED_SHELLS`]。
 ///
-/// 优先淘汰最旧的**已完成**条目（`exit_code` 已记录、缓冲不再增长）；若无已完成
-/// 条目则退化为淘汰全局最旧——保证硬上限成立。
-///
-/// 淘汰**运行中**条目时必须主动终止进程——此前
-/// 仅 `shells.remove`，而 wait task 持有 `Child` 的 Arc 克隆，`kill_on_drop`
-/// 永不触发，被淘汰条目退化为无人跟踪的孤儿进程（与模块文档承诺相反）。
-/// 终止路径与 `kill` 一致：unix 先 killpg 整树再 `start_kill` 兜底。
+/// 优先淘汰最旧的已完成条目；若全部仍在运行则淘汰全局最旧条目并主动终止其进程组，
+/// 防止被淘汰条目演变为孤儿进程。
 fn evict_oldest(shells: &mut HashMap<String, ShellEntry>) {
     if shells.len() < MAX_TRACKED_SHELLS {
         return;
@@ -375,10 +370,8 @@ fn evict_oldest(shells: &mut HashMap<String, ShellEntry>) {
     }
 }
 
-/// 持续读取 `AsyncRead` 到共享缓冲区，累计超过 `cap` 字节后**丢弃**后续数据
-/// （追加一次性截断标记）但保持读取直到 EOF——不能停止读：管道写端阻塞会让
-/// 长驻进程（如 dev server）被 SIGPIPE 杀死或卡住（§6-P1：
-/// 此前无上限累积可 OOM）。
+/// 持续读取 `AsyncRead` 到共享缓冲区，超过 `cap` 字节后追加一次性截断标记，
+/// 并继续排空管道至 EOF 以避免长驻子进程因管道写端阻塞或 SIGPIPE 异常退出。
 async fn read_capped_to_buffer<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     buf: Arc<Mutex<String>>,

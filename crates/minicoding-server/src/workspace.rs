@@ -195,7 +195,12 @@ pub async fn workspace_read(
         read_total += n;
     }
     let truncated = size > MAX_READ_BYTES as u64;
-    let content = String::from_utf8_lossy(&buf[..read_total.min(MAX_READ_BYTES)]).to_string();
+    let raw_content = String::from_utf8_lossy(&buf[..read_total.min(MAX_READ_BYTES)]).to_string();
+    let content = if minicoding_tools::is_sensitive_path(&path) {
+        minicoding_policy::redact(&raw_content)
+    } else {
+        raw_content
+    };
 
     record_audit(&session.runtime, "workspace.read", path.as_ref()).await;
     Ok(Json(WorkspaceReadResponse {

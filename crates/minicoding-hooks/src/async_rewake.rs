@@ -21,6 +21,27 @@ use tokio::sync::Mutex as TokioMutex;
 /// 默认并发上限（C-32，见 `hooks.md` §11.3 "同一 session 最多 3 个并发"）。
 pub const DEFAULT_MAX_CONCURRENT: usize = 3;
 
+/// Maximum allowed asyncRewake timeout (1 hour) to bound resource retention.
+const MAX_REWAKE_TIMEOUT_SECS: u64 = 3600;
+
+/// RAII guard that releases an inflight slot and active-task entry even on panic or cancellation.
+struct InflightGuard {
+    inflight: Arc<AtomicUsize>,
+    active: Arc<Mutex<HashMap<u64, String>>>,
+    task_id: u64,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.inflight.fetch_sub(1, Ordering::Release);
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active.remove(&self.task_id);
+    }
+}
+
 /// asyncRewake 结果状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RewakeStatus {
@@ -186,7 +207,10 @@ impl AsyncRewakeManager {
 
         let task_id = self.next_task_id.fetch_add(1, Ordering::Relaxed) as u64;
         {
-            let mut active = self.active.lock().expect("active map mutex poisoned");
+            let mut active = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             active.insert(task_id, hook_name.to_string());
         }
 
@@ -196,27 +220,26 @@ impl AsyncRewakeManager {
         let hook_name_clone = hook_name.to_string();
         let description = spec.description.clone();
 
-        // 超时 = estimated_duration × 2（见 hooks.md §11.3）。
-        let timeout = Duration::from_secs(u64::from(spec.estimated_duration_sec) * 2);
+        // Timeout = estimated_duration * 2, capped at MAX_REWAKE_TIMEOUT_SECS.
+        let timeout_secs = u64::from(spec.estimated_duration_sec)
+            .saturating_mul(2)
+            .min(MAX_REWAKE_TIMEOUT_SECS);
+        let timeout = Duration::from_secs(timeout_secs);
 
         tokio::spawn(async move {
+            let _guard = InflightGuard {
+                inflight,
+                active,
+                task_id,
+            };
             let result = match tokio::time::timeout(timeout, future).await {
                 Ok(Ok(ctx)) => RewakeResult::success(hook_name_clone, description, ctx, task_id),
                 Ok(Err(e)) => RewakeResult::error(hook_name_clone, description, &e, task_id),
                 Err(_) => RewakeResult::timeout(hook_name_clone, description, task_id),
             };
 
-            // 推入完成队列。
-            {
-                let mut guard = completed.lock().await;
-                guard.push(result);
-            }
-            // 递减飞行计数 + 移除活跃映射。
-            inflight.fetch_sub(1, Ordering::Release);
-            {
-                let mut active = active.lock().expect("active map mutex poisoned");
-                active.remove(&task_id);
-            }
+            let mut guard = completed.lock().await;
+            guard.push(result);
         });
 
         Some(task_id)
@@ -238,7 +261,10 @@ impl AsyncRewakeManager {
     /// 内部 `Mutex` 被 poison 时 panic（仅在持有锁的线程 panic 时发生，本 crate 不在此处 panic）。
     #[must_use]
     pub fn active_tasks(&self) -> Vec<(u64, String)> {
-        let active = self.active.lock().expect("active map mutex poisoned");
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         active
             .iter()
             .map(|(id, name)| (*id, name.clone()))

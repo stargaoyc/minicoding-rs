@@ -91,11 +91,12 @@ impl AnthropicProvider {
             .read_timeout(std::time::Duration::from_secs(300))
             .build()
             .map_err(|e| LlmError::Network(e.to_string()))?;
-        let resolver = crate::common::CredentialResolver::from_env();
         let key = api_key.into();
-        if !key.is_empty() {
-            resolver.seed(PROVIDER_ID, key);
-        }
+        let resolver = if key.is_empty() {
+            crate::common::CredentialResolver::from_env()
+        } else {
+            crate::common::CredentialResolver::static_key(PROVIDER_ID, key)
+        };
         Ok(Self {
             display_name,
             api_base: api_base.into(),
@@ -112,7 +113,9 @@ impl AnthropicProvider {
     // 改为关联函数会波及多处测试调用点。
     #[allow(clippy::unused_self)]
     fn build_request_body(&self, req: &ChatRequest) -> Value {
-        let mut messages: Vec<Value> = req.messages.iter().map(message_to_anthropic).collect();
+        let mut messages = coalesce_anthropic_messages(
+            req.messages.iter().map(message_to_anthropic).collect(),
+        );
         // 对话历史侧增量缓存断点——每 turn 增长的
         // messages 是长会话输入费用大头，仅在 system/tools 打断点时历史每轮
         // 全价重算。在最后一条消息的 content 尾块打第三个断点（上限 4 个内），
@@ -331,13 +334,23 @@ fn message_to_anthropic(m: &Message) -> Value {
     // tool 结果消息：user + tool_result content block
     // C-05：工具结果回灌 LLM 时包裹 `<tool_output>` 边界，防 LLM 把输出当指令执行。
     if m.role == Role::Tool {
-        // tool_use_id 优先取消息字段；运行时构造的 tool 消息只填在
-        // `ContentBlock::ToolResult.call_id`，缺失时回退（仍取不到则空串兜底）。
         let call_id = crate::common::tool_call_id_of(m).unwrap_or_default();
         let text = extract_text(&m.content);
+        let is_error = m
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolResult { is_error: true, .. }));
+        let mut block = json!({
+            "type": "tool_result",
+            "tool_use_id": call_id,
+            "content": crate::common::wrap_tool_output(&text),
+        });
+        if is_error {
+            block["is_error"] = json!(true);
+        }
         return json!({
             "role": role,
-            "content": [{"type": "tool_result", "tool_use_id": call_id, "content": crate::common::wrap_tool_output(&text)}],
+            "content": [block],
         });
     }
 
@@ -362,6 +375,29 @@ fn message_to_anthropic(m: &Message) -> Value {
     // 默认 user/assistant：content blocks（含 image，Vision ）
     let blocks = content_to_blocks(&m.content);
     json!({"role": role, "content": blocks})
+}
+
+/// 归并相邻同角色消息的 `content` block 数组。
+///
+/// Anthropic Messages API 要求 `user` / `assistant` 严格交替；并行工具调用产生的
+/// 多条 `Role::Tool` 消息均映射为 `role: "user"`，必须合并为单条 user 消息。
+fn coalesce_anthropic_messages(raw: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(raw.len());
+    for msg in raw {
+        let same_role = out.last().is_some_and(|prev| {
+            prev.get("role").and_then(Value::as_str) == msg.get("role").and_then(Value::as_str)
+        });
+        if same_role
+            && let Some(prev) = out.last_mut()
+            && let Some(prev_arr) = prev.get_mut("content").and_then(Value::as_array_mut)
+            && let Some(cur_arr) = msg.get("content").and_then(Value::as_array)
+        {
+            prev_arr.extend(cur_arr.iter().cloned());
+        } else {
+            out.push(msg);
+        }
+    }
+    out
 }
 
 /// 将 [`ContentBlock`] 列表转为 Anthropic content blocks（含 image，Vision ）。

@@ -28,7 +28,7 @@ struct CachedSkill {
 /// 磁盘技能存储：扫描全局 + 项目两级 `skills/` 目录。
 pub struct DiskSkillStore {
     global_dir: Utf8PathBuf,
-    project_dir: Utf8PathBuf,
+    project_dir: Mutex<Utf8PathBuf>,
     /// 进程内缓存（技能名 → 内容），`std::sync::Mutex` 临界区不跨 await。
     cache: Mutex<std::collections::HashMap<String, CachedSkill>>,
     /// 目录扫描结果缓存（mtime 变化时失效）。
@@ -44,7 +44,7 @@ impl DiskSkillStore {
         let global_dir = minicoding_core::paths::minicoding_home()?.join(SKILL_DIR);
         Ok(Self {
             global_dir,
-            project_dir: project_dir.join(".minicoding").join(SKILL_DIR),
+            project_dir: Mutex::new(project_dir.join(".minicoding").join(SKILL_DIR)),
             cache: Mutex::new(std::collections::HashMap::new()),
             listing: Mutex::new(None),
         })
@@ -52,7 +52,12 @@ impl DiskSkillStore {
 
     /// 返回两个技能根目录（全局 + 项目）。
     fn root_dirs(&self) -> Vec<Utf8PathBuf> {
-        vec![self.global_dir.clone(), self.project_dir.clone()]
+        let project_dir = self
+            .project_dir
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        vec![self.global_dir.clone(), project_dir]
     }
 
     /// 扫描目录收集技能名（项目级覆盖全局）。
@@ -104,21 +109,27 @@ impl DiskSkillStore {
     }
 }
 
-/// 读 frontmatter 中的 `description`（不重读正文）。
+/// 读 frontmatter 中的 `description`（仅解析 frontmatter 块）。
 fn peek_description(dir: &Utf8PathBuf) -> String {
     let Ok(raw) = std::fs::read_to_string(dir.join(SKILL_FILE)) else {
         return String::new();
     };
-    parse_frontmatter(&raw)
+    let raw = raw.replace("\r\n", "\n");
+    let Some((front, _)) = split_frontmatter(&raw) else {
+        return String::new();
+    };
+    parse_frontmatter(front)
         .ok()
         .and_then(|fm| fm.get("description").cloned())
         .unwrap_or_default()
 }
 
-/// 读 frontmatter 中的 `when_to_use`。
+/// 读 frontmatter 中的 `when_to_use`（仅解析 frontmatter 块）。
 fn peek_when_to_use(dir: &Utf8PathBuf) -> Option<String> {
     let raw = std::fs::read_to_string(dir.join(SKILL_FILE)).ok()?;
-    parse_frontmatter(&raw)
+    let raw = raw.replace("\r\n", "\n");
+    let (front, _) = split_frontmatter(&raw)?;
+    parse_frontmatter(front)
         .ok()
         .and_then(|fm| fm.get("when_to_use").cloned())
 }
@@ -195,6 +206,22 @@ impl SkillStore for DiskSkillStore {
         }
         Ok(skill)
     }
+
+    fn set_workdir(&self, workdir: &camino::Utf8Path) {
+        *self
+            .project_dir
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            workdir.join(".minicoding").join(SKILL_DIR);
+        *self
+            .listing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
 }
 
 /// 解析 SKILL.md：返回 `(name, description, when_to_use, instructions)`。
@@ -202,7 +229,8 @@ impl SkillStore for DiskSkillStore {
 /// frontmatter 为文件开头的 `---\n...\n---` 块，`key: value` 行。缺 name 时报错
 /// （技能名是唯一标识）；缺 description 时用空串（提示 LLM 不可用）。
 fn parse_skill_file(raw: &str) -> Result<(String, String, Option<String>, String), SkillError> {
-    let Some((front, body)) = split_frontmatter(raw) else {
+    let normalized = raw.replace("\r\n", "\n");
+    let Some((front, body)) = split_frontmatter(&normalized) else {
         return Err(SkillError::Parse(
             "SKILL.md 缺少 --- frontmatter 块".to_string(),
         ));
@@ -289,16 +317,19 @@ mod tests {
         );
         let store = DiskSkillStore {
             global_dir: Utf8PathBuf::from_path_buf(tmp.path().join("skills")).unwrap(),
-            project_dir: Utf8PathBuf::from_path_buf(
-                tmp.path().join("proj").join(".minicoding").join("skills"),
-            )
-            .unwrap(),
+            project_dir: Mutex::new(
+                Utf8PathBuf::from_path_buf(
+                    tmp.path().join("proj").join(".minicoding").join("skills"),
+                )
+                .unwrap(),
+            ),
             cache: Mutex::new(std::collections::HashMap::new()),
             listing: Mutex::new(None),
         };
         let list = store.list_skills();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].name, "book");
+        assert_eq!(list[0].description, "写书");
         let skill = store.get_skill("book").unwrap().unwrap();
         assert_eq!(skill.name, "book");
         assert_eq!(skill.description, "写书");
@@ -325,7 +356,9 @@ mod tests {
         .unwrap();
         let store = DiskSkillStore {
             global_dir: Utf8PathBuf::from_path_buf(tmp.path().join("skills")).unwrap(),
-            project_dir: Utf8PathBuf::from_path_buf(proj.join(".minicoding/skills")).unwrap(),
+            project_dir: Mutex::new(
+                Utf8PathBuf::from_path_buf(proj.join(".minicoding/skills")).unwrap(),
+            ),
             cache: Mutex::new(std::collections::HashMap::new()),
             listing: Mutex::new(None),
         };
@@ -337,11 +370,34 @@ mod tests {
     fn get_missing_dir_returns_none() {
         let store = DiskSkillStore {
             global_dir: Utf8PathBuf::from("/nonexistent-global"),
-            project_dir: Utf8PathBuf::from("/nonexistent-project"),
+            project_dir: Mutex::new(Utf8PathBuf::from("/nonexistent-project")),
             cache: Mutex::new(std::collections::HashMap::new()),
             listing: Mutex::new(None),
         };
         assert!(store.list_skills().is_empty());
         assert!(store.get_skill("x").unwrap().is_none());
+    }
+
+    #[test]
+    fn parses_crlf_frontmatter_in_list_and_get() {
+        let tmp = tempdir().unwrap();
+        write_skill(
+            tmp.path(),
+            "win-skill",
+            "---\r\nname: win-skill\r\ndescription: crlf desc\r\nwhen_to_use: always\r\n---\r\nbody\r\n",
+        );
+        let store = DiskSkillStore {
+            global_dir: Utf8PathBuf::from_path_buf(tmp.path().join("skills")).unwrap(),
+            project_dir: Utf8PathBuf::from_path_buf(tmp.path().join("proj/.minicoding/skills"))
+                .unwrap(),
+            cache: Mutex::new(std::collections::HashMap::new()),
+            listing: Mutex::new(None),
+        };
+        let list = store.list_skills();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].description, "crlf desc");
+        assert_eq!(list[0].when_to_use.as_deref(), Some("always"));
+        let skill = store.get_skill("win-skill").unwrap().unwrap();
+        assert_eq!(skill.instructions, "body");
     }
 }

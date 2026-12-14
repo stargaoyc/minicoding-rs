@@ -8,29 +8,38 @@ use minicoding_core::provider::BoxFuture;
 use minicoding_core::tool::{RenderIntent, Tool};
 use tokio::process::Command;
 
-/// 解析 unified diff 的目标路径并校验全部落在 workdir 内（
-/// §6-P2：patch 内容 LLM 可控，`../` 相对路径/绝对路径不应直接交给
-/// `git apply`——此前仅靠 git 自身行为约束，是路径沙箱的第二道防线缺口）。
+/// Validate all target paths and file modes in a unified diff patch.
 ///
-/// 规则（保守词法校验）：`--- `/`+++ `/`diff --git ` 行提取目标；`/dev/null`
-/// （新增/删除文件的空端）放行；其余目标剥 `a/`、`b/` 前缀后必须为相对路径
-/// 且不含 `..` 组件与引号包裹。
-///
-/// `diff --git a/x b/y` 行此前未校验——git
-/// 以该行为准，攻击者可把 `---`/`+++` 行放合法路径、`diff --git` 行放 `../`
-/// 越界路径绕过防线。现在对 `diff --git` 行的 `a/` 与 `b/` 两侧目标同样校验。
+/// Rejects absolute paths, parent traversal (`..`), Windows drive prefixes,
+/// VCS metadata directories (`.git`/`.hg`/`.svn`), and symlink mode `120000`.
 fn validate_patch_paths(patch: &str) -> Result<(), ToolError> {
     let mut bad: Option<String> = None;
     'outer: for line in patch.lines() {
+        let trimmed = line.trim();
+        if matches!(
+            trimmed,
+            "new file mode 120000"
+                | "old file mode 120000"
+                | "new mode 120000"
+                | "old mode 120000"
+        ) {
+            bad = Some(trimmed.to_string());
+            break 'outer;
+        }
         let target = if let Some(rest) = line.strip_prefix("--- ") {
             Some(rest.trim())
         } else if let Some(rest) = line.strip_prefix("+++ ") {
             Some(rest.trim())
+        } else if let Some(rest) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("rename to "))
+            .or_else(|| line.strip_prefix("copy from "))
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            Some(rest.trim())
         } else if let Some(rest) = line.strip_prefix("diff --git ") {
-            // diff --git a/x b/y：两侧都须在校验内
             let mut parts = rest.split_whitespace().take(2).map(str::trim);
             let (a, b) = (parts.next(), parts.next());
-            // 递归复用单侧校验（a/ 与 b/ 前缀各自剥离）
             let a_ok = a.is_some_and(patch_side_target_valid);
             let b_ok = b.is_some_and(patch_side_target_valid);
             if !a_ok || !b_ok {
@@ -42,7 +51,6 @@ fn validate_patch_paths(patch: &str) -> Result<(), ToolError> {
             continue;
         };
         let Some(raw) = target else { continue };
-        // 时间戳后缀（"--- a/x\t2024-01-01"）截断
         let raw = raw.split('\t').next().unwrap_or(raw);
         if !patch_side_target_valid(raw) {
             bad = Some(raw.to_string());
@@ -51,16 +59,13 @@ fn validate_patch_paths(patch: &str) -> Result<(), ToolError> {
     }
     match bad {
         Some(p) => Err(ToolError::InvalidInput(format!(
-            "patch 目标路径越界（拒绝应用）: `{p}`——patch 仅允许修改工作目录内的相对路径"
+            "patch target rejected: `{p}` (only relative non-VCS files inside workdir are allowed)"
         ))),
         None => Ok(()),
     }
 }
 
-/// 单侧 patch 目标路径合法性：`/dev/null` 放行；引号包裹、绝对路径、`..`、
-/// 反斜杠、空串一律拒绝。
 fn patch_side_target_valid(raw: &str) -> bool {
-    // 引号包裹路径（含特殊字符时 git 会加引号）一律拒绝——保守处理
     if raw.starts_with('"') {
         return false;
     }
@@ -71,7 +76,15 @@ fn patch_side_target_valid(raw: &str) -> bool {
         .strip_prefix("a/")
         .or_else(|| raw.strip_prefix("b/"))
         .unwrap_or(raw);
+    let has_drive_prefix = rel.as_bytes().get(1) == Some(&b':');
+    let touches_vcs = rel.split('/').any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        let trimmed = lower.trim_end_matches(['.', ' ']);
+        matches!(trimmed, ".git" | ".hg" | ".svn")
+    });
     !(rel.starts_with('/')
+        || has_drive_prefix
+        || touches_vcs
         || rel.split('/').any(|seg| seg == "..")
         || rel.contains('\\')
         || rel.is_empty())
@@ -129,6 +142,8 @@ impl Tool for GitApply {
         let workdir = ctx.workdir.clone();
         let env = ctx.env.clone();
         let timeout = ctx.timeout;
+        let sandbox_driver = ctx.sandbox_driver.clone();
+        let sandbox_policy = ctx.sandbox_policy.clone();
         Box::pin(async move {
             let patch: String = params
                 .get("patch")
@@ -144,14 +159,31 @@ impl Tool for GitApply {
             cmd.stdin(std::process::Stdio::piped());
             cmd.stdout(std::process::Stdio::piped());
             cmd.stderr(std::process::Stdio::piped());
-            // git apply 此前无超时——仓库钩子挂起会永久
-            // 占用 turn。kill_on_drop 保证超时取消 future 时内部 Child 被终止
-            // （C-07 不留孤儿进程）。
             cmd.kill_on_drop(true);
+
+            let has_sandbox = sandbox_driver.is_some() && sandbox_policy.is_some();
+            let mut spawn_handle = None;
+            if let (Some(driver), Some(policy)) = (sandbox_driver.as_ref(), sandbox_policy.as_ref())
+            {
+                spawn_handle = Some(driver.apply(policy, cmd.as_std_mut()).map_err(|e| {
+                    ToolError::Exec(format!("sandbox apply failed: {e}"))
+                })?);
+            }
 
             let mut child = cmd
                 .spawn()
                 .map_err(|e| ToolError::Exec(format!("git apply spawn 失败: {e}")))?;
+
+            if has_sandbox
+                && let Some(driver) = sandbox_driver.as_ref()
+                && let Some(pid) = child.id()
+            {
+                let mut handle = spawn_handle.take().unwrap_or_default();
+                driver.post_spawn(&mut handle, pid).map_err(|e| {
+                    let _ = child.start_kill();
+                    ToolError::Exec(format!("sandbox post_spawn failed: {e}"))
+                })?;
+            }
 
             // stdin 写入 + 等待退出统一纳入超时窗口（大 patch 写满管道同样可能卡住）
             let run = async {
@@ -409,5 +441,12 @@ diff --git a/src/main.rs b/src/main.rs
     fn apply_schema_has_correct_name() {
         let tool = GitApply::new();
         assert_eq!(tool.name(), "git.apply");
+    }
+
+    #[test]
+    fn patch_rejects_symlink_vcs_rename_and_windows_drive() {
+        assert!(validate_patch_paths("diff --git a/l b/l\nnew file mode 120000\n").is_err());
+        assert!(validate_patch_paths("rename from src/a.rs\nrename to .git/hooks/pre-commit\n").is_err());
+        assert!(validate_patch_paths("--- a/C:/Windows/win.ini\n+++ b/C:/Windows/win.ini\n").is_err());
     }
 }

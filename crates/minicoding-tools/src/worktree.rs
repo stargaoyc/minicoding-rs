@@ -155,15 +155,16 @@ impl WorktreeSubagentRunner {
         match strategy {
             MergeStrategy::None => Ok(()),
             MergeStrategy::CherryPick => {
+                // Apply the full commit range `HEAD..<branch>` so multi-commit subagent work is preserved.
+                let range = format!("HEAD..{branch}");
                 let output = git_cmd(&self.workdir)
                     .arg("cherry-pick")
-                    .arg(branch)
+                    .arg(&range)
                     .current_dir(&self.workdir)
                     .output()
                     .await?;
                 if !output.status.success() {
                     let stderr = String::from_utf8_lossy(&output.stderr);
-                    // cherry-pick 冲突时 abort，返回错误让父 Agent 处理
                     let _ = git_cmd(&self.workdir)
                         .arg("cherry-pick")
                         .arg("--abort")

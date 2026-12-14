@@ -50,40 +50,38 @@ fn entry_bytes(entry: &ChangeEntry) -> usize {
 /// 32 MiB 足够覆盖交互式 `/undo` 回溯窗口，且防大文件改动撑爆内存。
 const MAX_JOURNAL_BYTES: usize = 32 * 1024 * 1024;
 
+/// 账本内部状态：条目列表、字节预算与工作目录锚点在同一互斥锁下原子维护。
+struct JournalState {
+    entries: Vec<ChangeEntry>,
+    total_bytes: usize,
+    workdir: Option<camino::Utf8PathBuf>,
+}
+
 /// 文件改动 journal（纯内存，不落盘，C-28）。
 ///
-/// 持有按操作顺序追加的 `ChangeEntry` 列表。`Mutex<Vec<ChangeEntry>>` 保护并发
-/// 访问（Runtime 内 `Arc<dyn Journal>` 共享）。`undo` 从尾部反向遍历。
-///
-/// 容量双约束：列表长度 ≤ [`MAX_JOURNAL_ENTRIES`] 且累计字节
-/// ≤ [`MAX_JOURNAL_BYTES`]，超限丢最旧（尾部 LIFO 撤销序不受影响）。
-///
-/// `workdir` 用于恢复路径校验（拒绝越界恢复，C-03/C-28）。若 `None`，路径校验
-/// 仅拒绝绝对路径外的 `..` 逃逸（保守）。
+/// 容量双约束：列表长度 <= [`MAX_JOURNAL_ENTRIES`] 且累计字节 <= [`MAX_JOURNAL_BYTES`]，
+/// 超限时从头部淘汰最旧条目。`workdir` 用于恢复路径越界校验。
 pub struct FileChangeJournal {
-    entries: Mutex<Vec<ChangeEntry>>,
-    total_bytes: Mutex<usize>,
-    workdir: Option<camino::Utf8PathBuf>,
+    state: Mutex<JournalState>,
 }
 
 impl FileChangeJournal {
     /// 创建空 journal。
-    ///
-    /// `workdir` 为恢复路径校验基准（应与 `Runtime::workdir` 一致）。`None` 时
-    /// 仅做基本 `..` 逃逸检查。
     #[must_use]
     pub fn new(workdir: Option<camino::Utf8PathBuf>) -> Self {
         Self {
-            entries: Mutex::new(Vec::new()),
-            total_bytes: Mutex::new(0),
-            workdir,
+            state: Mutex::new(JournalState {
+                entries: Vec::new(),
+                total_bytes: 0,
+                workdir,
+            }),
         }
     }
 
     /// 当前已记录的 entry 数（供测试与诊断用）。
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.lock().map_or(0, |g| g.len())
+        self.state.lock().map_or(0, |g| g.entries.len())
     }
 
     /// 是否为空。
@@ -104,32 +102,27 @@ impl Journal for FileChangeJournal {
     fn record(&self, entry: ChangeEntry) -> BoxFuture<'_, Result<(), JournalError>> {
         Box::pin(async move {
             let new_entry_bytes = entry_bytes(&entry);
-            let mut guard = self
-                .entries
+            let mut state = self
+                .state
                 .lock()
                 .map_err(|e| JournalError::Conflict(format!("journal lock poisoned: {e}")))?;
-            guard.push(entry);
-            // 累计字节预算追踪（含本条）——超限从头部丢弃最旧条目，
-            // 尾部 LIFO 撤销序与失败回推尾部原位的语义均不受影响。
-            let mut budget = self
-                .total_bytes
-                .lock()
-                .map_err(|e| JournalError::Conflict(format!("journal bytes lock poisoned: {e}")))?;
-            *budget += new_entry_bytes;
+            state.entries.push(entry);
+            state.total_bytes = state.total_bytes.saturating_add(new_entry_bytes);
             let mut dropped = 0usize;
-            while guard.len() > MAX_JOURNAL_ENTRIES || *budget > MAX_JOURNAL_BYTES {
-                if guard.is_empty() {
+            while state.entries.len() > MAX_JOURNAL_ENTRIES || state.total_bytes > MAX_JOURNAL_BYTES
+            {
+                if state.entries.is_empty() {
                     break;
                 }
-                let removed = guard.remove(0);
-                *budget = budget.saturating_sub(entry_bytes(&removed));
+                let removed = state.entries.remove(0);
+                state.total_bytes = state.total_bytes.saturating_sub(entry_bytes(&removed));
                 dropped += 1;
             }
             if dropped > 0 {
                 tracing::debug!(
                     journal.dropped = dropped,
-                    journal.bytes = *budget,
-                    "journal 超容量约束（条数/字节），已丢弃最旧条目"
+                    journal.bytes = state.total_bytes,
+                    "journal exceeded capacity; dropped oldest entries"
                 );
             }
             Ok(())
@@ -139,22 +132,22 @@ impl Journal for FileChangeJournal {
     #[tracing::instrument(skip(self), fields(otel.name = span_name::JOURNAL_UNDO, journal.op = "undo"))]
     fn undo(&self, steps: usize) -> BoxFuture<'_, Result<UndoReport, JournalError>> {
         Box::pin(async move {
-            // steps = 0 视为 1（撤销最近一次，符合 /undo 默认语义）
             let steps = steps.max(1);
-            // 取出待撤销的 entry（从尾部反向）
-            let to_undo: Vec<ChangeEntry> = {
-                let mut guard = self
-                    .entries
+            let (to_undo, workdir): (Vec<ChangeEntry>, Option<camino::Utf8PathBuf>) = {
+                let mut state = self
+                    .state
                     .lock()
                     .map_err(|e| JournalError::Conflict(format!("journal lock poisoned: {e}")))?;
-                let available = guard.len();
+                let available = state.entries.len();
                 let take = steps.min(available);
                 if take == 0 {
                     return Err(JournalError::NoEntries);
                 }
-                // 从尾部取出 take 个（保留前面 entry）
                 let split_at = available - take;
-                guard.split_off(split_at)
+                let taken = state.entries.split_off(split_at);
+                let reclaimed: usize = taken.iter().map(entry_bytes).sum();
+                state.total_bytes = state.total_bytes.saturating_sub(reclaimed);
+                (taken, state.workdir.clone())
             };
 
             let mut report = UndoReport {
@@ -162,45 +155,38 @@ impl Journal for FileChangeJournal {
                 ..Default::default()
             };
 
-            // 反向遍历：先撤销最近的 entry，再撤销更早的（LIFO）。
-            // 失败的 entry 回推账本头部：此前
-            // split_off 已把条目移出账本，用户解决外部冲突后无法再次 /undo。
             let mut failed_entries: Vec<ChangeEntry> = Vec::new();
             for mut entry in to_undo.into_iter().rev() {
-                // entry 内文件也反向（恢复到该 entry 执行前的状态）
-                // 全量尝试（保持原"单文件失败不中断整批撤销"语义，C-28）；
-                // 失败的 change 收集回 entry——该 entry 整体回推账本，可重试
                 let mut retry_changes: Vec<FileChange> = Vec::new();
                 for change in entry.files.drain(..).rev() {
-                    match restore_file(&change, self.workdir.as_ref()).await {
+                    match restore_file(&change, workdir.as_ref()).await {
                         Ok(path) => report.restored_files.push(path),
                         Err(e) => {
                             let path = change.path().clone();
-                            // 冲突错误记入 failed_files 不强行覆盖（C-28）
                             report.failed_files.push((path, e.to_string()));
                             retry_changes.push(change);
                         }
                     }
                 }
                 if !retry_changes.is_empty() {
+                    // drain().rev() 逆序收集的失败项需反转为原始写入序，确保重试时仍按 LIFO 恢复
+                    retry_changes.reverse();
                     entry.files = retry_changes;
                     failed_entries.push(entry);
                 }
             }
 
             if !failed_entries.is_empty() {
-                let mut guard = self
-                    .entries
+                let mut state = self
+                    .state
                     .lock()
                     .map_err(|e| JournalError::Conflict(format!("journal lock poisoned: {e}")))?;
-                // 失败 entry 回推**尾部**原位：此前
-                // 拼到头部，下次 /undo 从尾弹出的是最老 entry 而非失败的新
-                // entry——撤销时序错乱。failed_entries 当前最新在前，反转恢复
-                // 账本时间序后 append 到尾部。
                 let mut restored: Vec<ChangeEntry> = failed_entries.into_iter().rev().collect();
+                let readded: usize = restored.iter().map(entry_bytes).sum();
                 let undone = report.undone_entries - restored.len();
                 report.undone_entries = undone;
-                guard.append(&mut restored);
+                state.entries.append(&mut restored);
+                state.total_bytes = state.total_bytes.saturating_add(readded);
             }
 
             Ok(report)
@@ -209,11 +195,12 @@ impl Journal for FileChangeJournal {
 
     fn diff(&self) -> BoxFuture<'_, Result<Vec<DiffEntry>, JournalError>> {
         Box::pin(async move {
-            let guard = self
-                .entries
+            let state = self
+                .state
                 .lock()
                 .map_err(|e| JournalError::Conflict(format!("journal lock poisoned: {e}")))?;
-            Ok(guard
+            Ok(state
+                .entries
                 .iter()
                 .map(|e| DiffEntry {
                     op_id: e.op_id.clone(),
@@ -226,13 +213,22 @@ impl Journal for FileChangeJournal {
 
     fn reset_to_initial(&self) -> BoxFuture<'_, Result<(), JournalError>> {
         Box::pin(async move {
-            let mut guard = self
-                .entries
+            let mut state = self
+                .state
                 .lock()
                 .map_err(|e| JournalError::Conflict(format!("journal lock poisoned: {e}")))?;
-            guard.clear();
+            state.entries.clear();
+            state.total_bytes = 0;
             Ok(())
         })
+    }
+
+    fn set_workdir(&self, workdir: camino::Utf8PathBuf) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.workdir = Some(workdir);
     }
 }
 

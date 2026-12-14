@@ -47,10 +47,13 @@ pub fn save_provider_config(
     provider: ProviderConfig,
     expected_revision: Option<u64>,
 ) -> Result<()> {
-    // 读取现有配置（保留其他段）
-    let mut config = load_config()
-        .map_err(|e| anyhow::anyhow!("加载配置失败: {e}"))
-        .unwrap_or_default();
+    // Fail closed if an existing config.toml cannot be parsed, avoiding silent wipe of other sections.
+    let config_path = paths::config_path().context("无法确定配置文件路径")?;
+    let mut config = if config_path.exists() {
+        load_config().map_err(|e| anyhow::anyhow!("加载配置失败（拒绝覆盖损坏文件）: {e}"))?
+    } else {
+        minicoding_core::config::RuntimeConfig::default()
+    };
     if let Some(expected) = expected_revision
         && config.revision != expected
     {
@@ -61,15 +64,10 @@ pub fn save_provider_config(
         ));
     }
     config.revision = config.revision.saturating_add(1);
-    // 前端传入即剥离 api_key——doc comment 声称
-    // "不写入 api_key 明文"但此前直接 `config.provider = provider`，前端若传
-    // key 则明文落 config.toml（C-04 相悖；http.rs 侧已有剥离，desktop 无）。
-    // 真实凭证经 `store_api_key` 写 OS keyring。
     let mut provider = provider;
     provider.api_key.clear();
     config.provider = provider;
 
-    let config_path = paths::config_path().context("无法确定配置文件路径")?;
     if let Some(parent) = config_path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("创建配置目录失败: {parent}"))?;
     }
@@ -196,9 +194,12 @@ pub fn save_context_config(
     context: minicoding_core::config::ContextConfig,
     expected_revision: Option<u64>,
 ) -> Result<()> {
-    let mut config = load_config()
-        .map_err(|e| anyhow::anyhow!("加载配置失败: {e}"))
-        .unwrap_or_default();
+    let config_path = paths::config_path().context("无法确定配置文件路径")?;
+    let mut config = if config_path.exists() {
+        load_config().map_err(|e| anyhow::anyhow!("加载配置失败（拒绝覆盖损坏文件）: {e}"))?
+    } else {
+        minicoding_core::config::RuntimeConfig::default()
+    };
     if let Some(expected) = expected_revision
         && config.revision != expected
     {
@@ -211,7 +212,6 @@ pub fn save_context_config(
     config.revision = config.revision.saturating_add(1);
     config.context = context;
 
-    let config_path = paths::config_path().context("无法确定配置文件路径")?;
     if let Some(parent) = config_path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("创建配置目录失败: {parent}"))?;
     }

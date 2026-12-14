@@ -114,24 +114,17 @@ pub struct Runtime {
     /// `None` 时 `summarize_session` 为 no-op；`Some` 时由 CLI 在会话退出前
     /// 显式调用 `summarize_session`，将摘要落盘到 `index.json` 供跨会话恢复。
     pub(crate) session_summarizer: Option<Arc<dyn SessionSummarizer>>,
-    /// OS 沙箱驱动（M4，`shell.run` 在 spawn 子进程前 `apply`，C-22）。
+    /// OS 沙箱驱动（`shell.run` / `git.apply` 在 spawn 子进程前 `apply`，C-22）。
     pub(crate) sandbox_driver: Arc<dyn SandboxDriver>,
-    /// OS 沙箱策略（M4，与 `sandbox_driver` 配套）。
-    pub(crate) sandbox_policy: SandboxPolicy,
-    /// 沙箱不可用/初始化失败时 fail-closed（`true` → 拒绝执行而非询问
-    /// 沙箱外运行）。CI/exec 场景注入，默认 `false` 向后兼容。
+    /// OS 沙箱策略（与 `sandbox_driver` 配套；工作区切换时同步重锚定 workdir）。
+    pub(crate) sandbox_policy: std::sync::RwLock<SandboxPolicy>,
+    /// 沙箱不可用/初始化失败时 fail-closed（`true` → 拒绝执行而非询问沙箱外运行）。
     pub(crate) sandbox_fail_closed: bool,
-    /// 文件改动 journal（M4，可选，`fs.write/edit/delete` 成功后 `record`，C-28）。
+    /// 文件改动 journal（可选，`fs.write/edit/delete` 成功后 `record`，C-28）。
     pub(crate) journal: Option<Arc<dyn Journal>>,
     /// 沙箱拒绝检测器（抽象注入，默认 `NoopDenialDetector` 兜底）。
     pub(crate) denial_detector: Arc<dyn crate::sandbox::SandboxDenialDetector>,
-    /// 当前 turn 内 LLM 迭代下标（0-based，每次循环迭代覆写）。
-    ///
-    /// 字段文档此前声称 "`run_turn` 入口自增的会话
-    /// 轮次号"与实现相反——实际存的是 `for iter in 0..max_iters` 的迭代值，
-    /// `HookInput.turn` / `PermissionContext.turn` 拿到的是**本 turn 第几次工具
-    /// 循环**而非第几个用户轮次。按实现如实修正语义描述；跨 turn 轮次号无
-    /// 消费方，如未来需要应另立 `session_turn` 计数器而非复用此字段。
+    /// 当前 turn 内 LLM 迭代下标（0-based，每次工具循环迭代覆写）。
     pub(crate) current_turn: std::sync::atomic::AtomicU32,
     /// 沙箱拒绝熔断器（单 turn 内有效，C-30 不可被 LLM 绕过；抽象注入）。
     pub(crate) sandbox_breaker: Arc<dyn crate::sandbox::SandboxDenialTracker>,
@@ -221,9 +214,7 @@ pub struct Runtime {
     pub(crate) denial_nonce: String,
     /// `SessionStart` Hook 是否已派发（每会话恰一次）。
     pub(crate) session_start_done: std::sync::atomic::AtomicBool,
-    /// 单 turn 门闩：`run_turn` 入口 `try_lock`，
-    /// 并发第二个 turn 返回 `RuntimeError::TurnInProgress`。tokio Mutex（无锁
-    /// 争用时零开销）；guard 持有至 turn 结束（含取消/超时路径，随 future drop 释放）。
+    /// 单 turn 门闩：同一 Runtime 任意时刻至多允许一个 turn 执行，并发调用返回 `TurnInProgress`。
     pub(crate) turn_gate: TokioMutex<()>,
 }
 
@@ -536,11 +527,7 @@ impl Runtime {
         // 使用 `.instrument(span)` 而非 `span.enter()`——`Entered` guard 是 `!Send`，
         // 跨 await 持有会导致 future 非 `Send`（axum / `tokio::spawn` 需要 `Send`）。
         async move {
-            // 单 turn 不变量：同一 Runtime 任意时刻至多
-            // 一个 turn 在执行——event_seq/durable_seq/turn_active 等状态均非并发
-            // 安全设计。此前安全性完全依赖 server 的 session 级 turn_lock 或 REPL
-            // 串行调用，SDK 直连两次 spawn 即可交错破坏。`try_lock` 失败立即报错
-            // 而非排队：并发发起第二个 turn 是编程错误，静默等待会掩盖竞态。
+            // Single-turn invariant: reject concurrent turns on the same Runtime immediately.
             let _turn_gate = self
                 .turn_gate
                 .try_lock()
@@ -696,9 +683,6 @@ impl Runtime {
                                         return Ok(TurnOutcome::Failed(ce));
                                     }
                                 }
-                                // 与正常路径一致：Hook 注入上下文并入 system 头部
-                                //   二次 drain 捕获压缩期间 Hook 新推的
-                                // 上下文（首次 drain 后已空，非双消费）。
                                 {
                                     let drained: Vec<String> = self
                                         .pending_hook_contexts
@@ -713,6 +697,8 @@ impl Runtime {
                                         );
                                     }
                                 }
+                                // 紧急压缩可能切断配对或产生 assistant 首消息，重试前必须执行配对修复
+                                req.messages = super::repair::repair_request_messages(req.messages);
                             }
                             Err(e) => {
                                 metrics::record_error("llm");
@@ -788,17 +774,8 @@ impl Runtime {
                             }
                         }
                         if let Some((fp, lvl)) = reminder_ctx {
-                            // 此前以 System 消息直接
-                            // `ctx.append`——插入 `assistant(tool_calls)` 与
-                            // `tool_result` **之间**，破坏严格 provider 配对：
-                            // OpenAI 要求 role=tool 紧跟 tool_calls；Anthropic
-                            // 要求 tool_result 位于紧随 tool_use 的 user 消息内
-                            // ——两家均持续 400。且压缩管道永不丢弃 System 消息
-                            // （rolling/hard_truncate/summarize 均跳过），污染
-                            // 不可自愈、resume 后仍在。改走 `pending_hook_contexts`
-                            // 同款缓冲（与上方注释的 hook_context 机制一致）：
-                            // 下一请求构建时包裹边界并入 system 头部，不进消息
-                            // 历史。
+                            // Buffer repeat warning into next request system header rather than inserting
+                            // an inline System message between assistant(tool_calls) and tool_result.
                             self.pending_hook_contexts
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -817,7 +794,8 @@ impl Runtime {
                     call_signatures.push(sig);
                     if repeat_guard::is_repeating(&call_signatures, hard_stop_count) {
                         tracing::warn!("turn terminated: repeated tool calls detected");
-                        // 终态消息先落盘再广播（A-P2，见 append_terminal_notice）
+                        // 回填已落盘 assistant tool_calls 的合成错误结果，防止后续 resume 400
+                        self.backfill_missing_tool_results().await;
                         self.append_terminal_notice("[检测到重复工具调用，已终止以避免死循环]")
                             .await;
                         let event = Event::TurnEnd {
@@ -849,6 +827,7 @@ impl Runtime {
                         Ok(r) => r,
                         Err(e) => {
                             metrics::record_error("tool");
+                            self.backfill_missing_tool_results().await;
                             return Ok(TurnOutcome::Failed(e));
                         }
                     };
@@ -872,12 +851,7 @@ impl Runtime {
                     self.persist_event(&event).await;
                     self.events.emit(event);
 
-                    // 7.2 C-30 硬熔断强制 TurnEnd：
-                    //     沙箱拒绝熔断器进入 HardTripped 后本轮立即终止——此前仅
-                    //     回灌劝阻文案，循环照常继续，LLM 可无视劝阻重试到
-                    //     max_iters（"显示器没接刹车"）。拒绝结果仍可见于模型/用户
-                    //     （上方已落盘），但不再发起下一轮 LLM 调用。副作用串行与
-                    //     只读并行桶在此汇合，单点检查覆盖两条路径。
+                    // C-30: force turn termination once sandbox denial breaker hard-trips.
                     if matches!(
                         self.sandbox_breaker.state(),
                         crate::sandbox::BreakerState::HardTripped
@@ -957,11 +931,7 @@ impl Runtime {
                 }
                 outcome = turn_fut => outcome,
             };
-            // Failed/Err 路径补发 TurnEnd——此前仅
-            // Finished/Interrupted 发终结事件，事件流消费者无从感知终结（CLI 被
-            // 迫加 500ms 兜底超时、LSP 进度条悬挂在 Begin 态）。run_turn 入口的
-            // 早退 Err（如用户消息落盘失败）不经过此处：彼时尚未广播任何流开始
-            // 事件，补发反而产生孤儿 TurnEnd。
+            // Emit TurnEnd on Failed/Err paths so stream consumers always observe turn completion.
             if matches!(&result, Ok(TurnOutcome::Failed(_)) | Err(_)) {
                 let event = Event::TurnEnd {
                     stop_reason: StopReason::Stopped,
@@ -1082,10 +1052,7 @@ impl Runtime {
         }
     }
 
-    /// 终态合成消息落盘（A-P2）：取消/超时/上限/重复终止的
-    /// `[...]` 提示此前只返回给前端、不入 transcript——违反"先落盘再广播"
-    /// 自定不变量（design.md §2.1），resume 后 UI 所见与会话历史永久分歧。
-    /// 落盘失败仅告警不阻断（中断路径不应因存储故障而失败）。
+    /// 持久化并广播终态提示消息（失败仅告警不阻断中断路径）。
     async fn append_terminal_notice(&self, text: &str) {
         let msg = Message::assistant_text(text.to_string());
         if let Err(e) = self.storage.append(&self.session.id, &msg).await {
@@ -1253,10 +1220,15 @@ impl Runtime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let sandbox_policy = self
+            .sandbox_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let ctx = ToolContext::new(self.workdir.read().await.clone(), self.session.id.clone())
             .with_limits(timeout_sec, max_out, max_read)
             .with_canceller(cancel_token)
-            .with_sandbox(self.sandbox_driver.clone(), self.sandbox_policy.clone())
+            .with_sandbox(self.sandbox_driver.clone(), sandbox_policy)
             .with_journal_opt(self.journal.clone())
             .with_prompter_opt(Some(self.prompter.clone()))
             .with_events_opt(Some(self.events.clone()))

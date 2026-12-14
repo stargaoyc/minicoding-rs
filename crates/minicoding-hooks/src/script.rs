@@ -23,8 +23,8 @@ use tokio::process::Command;
 /// Hook stdout 字节上限（1 MiB，见 `hooks.md` §7 "输出上限"）。
 const MAX_STDOUT_BYTES: usize = 1024 * 1024;
 
-/// 子进程 env 白名单（C-04 凭证不下传子进程，与 `shell.run` 一致）。
-pub(crate) const ENV_WHITELIST: &[&str] = &["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM"];
+/// 子进程环境变量白名单（复用 core 单一事实来源，跨平台包含 Windows 必备系统变量）。
+pub(crate) use minicoding_core::tool::SAFE_ENV_WHITELIST as ENV_WHITELIST;
 
 /// 把外部可执行命令包装为 `Hook`（见 `hooks.md` §3、§5）。
 ///
@@ -257,28 +257,41 @@ async fn run_script_hook(
         }
     });
 
-    // 6. 等待子进程退出（带超时）。`wait_with_output` 并发读 stdout/stderr 到 EOF。
-    //    先取 PID：超时分支需 `killpg(-pid)` 杀整个进程组。
+    // 6. 有界流式读取 stdout/stderr（上限 MAX_STDOUT_BYTES，超限后继续 drain 防 SIGPIPE），
+    //    并在统一 timeout 窗口内等待子进程退出。
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| HookError::Internal(format!("hook `{name}` stdout pipe missing")))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| HookError::Internal(format!("hook `{name}` stderr pipe missing")))?;
+    let stdout_task =
+        tokio::spawn(async move { read_pipe_capped(&mut stdout_pipe, MAX_STDOUT_BYTES).await });
+    let stderr_task =
+        tokio::spawn(async move { read_pipe_capped(&mut stderr_pipe, MAX_STDOUT_BYTES).await });
+
     #[cfg(unix)]
     let child_pid = child.id();
-    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(o)) => o,
+    let wait_status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(s)) => s,
         Ok(Err(e)) => {
-            // 子进程 IO 错误；等待 stdin task 完成。
+            stdout_task.abort();
+            stderr_task.abort();
             let _ = stdin_task.await;
             return Err(HookError::Internal(format!(
                 "hook `{name}` wait failed: {e}"
             )));
         }
         Err(_) => {
-            // 超时：`child` 被 drop（`wait_with_output` future drop）→ `kill_on_drop`
-            // 杀直接子进程；孙进程（进程组内）由 `kill_process_group` 一并清理
-            // （此前仅 kill_on_drop 杀直接子进程，`make` 等派生的孙进程
-            // 成孤儿）。
             #[cfg(unix)]
             if let Some(pid) = child_pid {
                 kill_process_group(pid, name);
             }
+            let _ = child.start_kill();
+            stdout_task.abort();
+            stderr_task.abort();
             let _ = stdin_task.await;
             return Err(HookError::Timeout {
                 name: name.to_string(),
@@ -287,36 +300,68 @@ async fn run_script_hook(
         }
     };
 
-    // 等待 stdin task 完成（确保 stdin 管道关闭）。
     let _ = stdin_task.await;
 
-    // 7. 截断 stdout（C-07 防 OOM，见 `hooks.md` §7 "输出上限"）。
-    let stdout = if output.stdout.len() > MAX_STDOUT_BYTES {
-        tracing::warn!(
-            hook = name,
-            bytes = output.stdout.len(),
-            max = MAX_STDOUT_BYTES,
-            "hook stdout 超过 1 MiB 上限，截断"
-        );
-        String::from_utf8_lossy(&output.stdout[..MAX_STDOUT_BYTES]).into_owned()
-    } else {
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    };
-    let stderr = if output.stderr.len() > MAX_STDOUT_BYTES {
-        tracing::warn!(
-            hook = name,
-            bytes = output.stderr.len(),
-            max = MAX_STDOUT_BYTES,
-            "hook stderr 超过 1 MiB 上限，截断"
-        );
-        String::from_utf8_lossy(&output.stderr[..MAX_STDOUT_BYTES]).into_owned()
-    } else {
-        String::from_utf8_lossy(&output.stderr).into_owned()
-    };
+    let (stdout_bytes, stdout_truncated) =
+        match tokio::time::timeout(Duration::from_secs(2), stdout_task).await {
+            Ok(Ok(res)) => res,
+            _ => (Vec::new(), false),
+        };
+    let (stderr_bytes, stderr_truncated) =
+        match tokio::time::timeout(Duration::from_secs(2), stderr_task).await {
+            Ok(Ok(res)) => res,
+            _ => (Vec::new(), false),
+        };
 
-    // 8. 退出码映射（0=正常解析、2=deny、其他=错误）。
-    let code = output.status.code().unwrap_or(-1);
+    if stdout_truncated {
+        tracing::warn!(
+            hook = name,
+            max = MAX_STDOUT_BYTES,
+            "hook stdout exceeded cap and was truncated"
+        );
+    }
+    if stderr_truncated {
+        tracing::warn!(
+            hook = name,
+            max = MAX_STDOUT_BYTES,
+            "hook stderr exceeded cap and was truncated"
+        );
+    }
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+
+    // 7. 退出码映射（0=正常解析、2=deny、其他=错误）。
+    let code = wait_status.code().unwrap_or(-1);
     protocol::map_exit_code(code, &stdout, &stderr, name)
+}
+
+/// Read up to `cap` bytes from an async pipe, draining any remainder to avoid SIGPIPE.
+async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    cap: usize,
+) -> (Vec<u8>, bool) {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = n.min(cap - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    (buf, truncated)
 }
 
 /// 展开 `${TOOL_INPUT_<KEY>}` 占位符（经 shell 转义防注入）。

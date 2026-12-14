@@ -43,8 +43,8 @@ use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig
 use tokio::process::Command;
 use tokio::sync::RwLock;
 
-/// 子进程 env 白名单（C-04 凭证不下传子进程，同 `shell.run`）。
-const ENV_WHITELIST: &[&str] = &["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM"];
+/// 子进程 env 白名单（复用 core 单一事实来源，跨平台包含 Windows 必备系统变量）。
+use minicoding_core::tool::SAFE_ENV_WHITELIST as ENV_WHITELIST;
 
 /// Inflight 调用合并的输出（error 转 String 以满足 `Shared` 的 Clone 要求）。
 type CallOutput = Result<ToolResult, String>;

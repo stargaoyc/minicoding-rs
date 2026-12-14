@@ -210,10 +210,23 @@ pub fn credential_dir_deny_paths() -> Vec<PathBuf> {
         home.join(".config/uv"),
         home.join(".config/pypoetry"),
         home.join(".config/aws"),
-        // `~/.cargo` 子树内的 crates.io 令牌
+        // `~/.cargo` and `$CARGO_HOME` registry tokens
         home.join(".cargo/credentials"),
+        home.join(".cargo/credentials.toml"),
     ];
-    candidates.into_iter().filter(|p| p.exists()).collect()
+    let mut denied: Vec<PathBuf> = candidates.into_iter().filter(|p| p.exists()).collect();
+    if let Ok(cargo_home) = std::env::var("CARGO_HOME")
+        && !cargo_home.is_empty()
+    {
+        let ch = PathBuf::from(cargo_home);
+        for name in ["credentials", "credentials.toml"] {
+            let p = ch.join(name);
+            if p.exists() && !denied.contains(&p) {
+                denied.push(p);
+            }
+        }
+    }
+    denied
 }
 
 /// Linux landlock 侧的 HOME 读白名单。

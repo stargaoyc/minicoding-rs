@@ -77,14 +77,14 @@ fn create_backup(home: &Utf8Path, output: Option<Utf8PathBuf>) -> Result<()> {
         backups_dir.join(format!("minicoding-{timestamp}.tar.gz"))
     };
 
-    // 创建 tar.gz：GzEncoder 包裹 File，tar::Builder 写入归档条目
-    let file =
-        File::create(&output_path).with_context(|| format!("创建备份文件失败: {output_path}"))?;
+    // 以 0600 权限创建备份归档，防止多用户主机上同机其他用户读取会话与审计数据
+    let file = create_private_archive(&output_path)
+        .with_context(|| format!("创建备份文件失败: {output_path}"))?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = tar::Builder::new(encoder);
 
-    // 遍历 home 目录打包所有文件，排除 backups/ 避免递归
-    add_dir_to_tar(&mut builder, home, home, &["backups"])?;
+    // 排除 backups/（避免递归）与 credentials（明文凭证文件不得打包）
+    add_dir_to_tar(&mut builder, home, home, &["backups", "credentials"])?;
 
     builder.finish()?;
     builder.into_inner()?.finish()?;
@@ -112,10 +112,11 @@ fn add_dir_to_tar(
         let path_ref: &Utf8Path = &path;
         let name = path_ref.strip_prefix(base).unwrap_or(path_ref);
 
-        // 排除项：按相对路径组件匹配（"backups" 排除 backups/ 及其子内容）
+        // 排除项与临时锁文件不入归档
         if exclude
             .iter()
             .any(|&ex| name.as_str() == ex || name.starts_with(ex))
+            || path.extension().is_some_and(|ext| ext == "lock")
         {
             continue;
         }
@@ -165,6 +166,18 @@ fn list_backups(home: &Utf8Path) -> Result<()> {
         println!("{:<40} {:>12}", name, format_size(size));
     }
     Ok(())
+}
+
+/// 创建私有权限归档文件（Unix 0600）。
+fn create_private_archive(path: &Utf8Path) -> std::io::Result<File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path.as_std_path())
 }
 
 /// 格式化文件大小为人类可读字符串。

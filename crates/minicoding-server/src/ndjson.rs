@@ -74,8 +74,7 @@ pub enum NdjsonError {
 ///
 /// 使用 `Box<dyn AsyncWrite + Send + Unpin>` 让生产代码（`Stdout`）与测试代码
 /// （`tokio::io::sink()`）共用同一类型，避免为测试单独抽象。
-/// 单行 NDJSON 上限（2026-08-28收尾）：恶意/异常客户端可发无限长
-/// 单行使 server OOM。256 KiB 覆盖真实请求（含大工具调用参数）。
+/// Maximum bytes accepted per NDJSON input line (bounds memory against malformed streams).
 const MAX_LINE_BYTES: usize = 256 * 1024;
 type SharedStdout = Arc<Mutex<tokio::io::BufWriter<Box<dyn AsyncWrite + Send + Unpin>>>>;
 
@@ -106,23 +105,15 @@ pub async fn serve_ndjson(mgr: Arc<SessionManager>) -> Result<(), NdjsonError> {
     let stdout: Box<dyn AsyncWrite + Send + Unpin> = Box::new(tokio::io::stdout());
     let stdout: SharedStdout = Arc::new(Mutex::new(tokio::io::BufWriter::new(stdout)));
 
-    //  turn 互斥门（与 LSP `turn_gate` 同款）——并发 SendUserMessage
-    // 若各自订阅全会话事件并转发，会双份推送 token/工具事件。串行化后
-    // 单订阅者单转发（锁在 turn 全程持有，含事件转发循环）。
+    // Serialize turns so only one active forwarder streams events per turn.
     let turn_gate: std::sync::Arc<tokio::sync::Mutex<()>> =
         std::sync::Arc::new(tokio::sync::Mutex::new(()));
 
-    // 读 stdin 的 task 与命令消费循环分离：`SendUserMessage` 在 turn 期间阻塞，
-    // 但仍须消费后续 `ResolvePermission`/`Cancel` 命令，否则权限交互死锁
-    // （turn 等待决策而决策命令躺在 stdin 缓冲区无人读）。
+    // Separate stdin reader from command dispatcher so Cancel / ResolvePermission
+    // remain responsive while a turn is running.
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<Command>(16);
     let reader_stdout = stdout.clone();
     let reader_task = tokio::spawn(async move {
-        // （2026-08-28收尾）+ ：NDJSON 行
-        // 读取无上限——恶意/异常本地客户端可发无限长单行使 server 无限缓冲 OOM。
-        //  注释声称"用 take(MAX+1) 截断读"，但实现是 `read_line` 先全量缓冲
-        // 再判断长度，防护实际未生效。改用 [`read_line_bounded`]：逐块累积，
-        // 超过上限即丢弃该行（含残余）并报 FrameTooLarge（fail-closed）。
         let mut reader = BufReader::new(tokio::io::stdin());
         loop {
             let line = match read_line_bounded(&mut reader, MAX_LINE_BYTES).await {
@@ -252,18 +243,8 @@ async fn handle_turn_command(
 ) -> Result<(), NdjsonError> {
     match cmd {
         Command::ResolvePermission { id, decision } => {
-            // NDJSON 通常单会话，遍历所有会话查找 pending permission
-            let mut resolved = false;
-            for meta in mgr.list_sessions() {
-                if mgr
-                    .resolve_permission(&meta.id, &id, decision.clone())
-                    .await
-                    .is_ok()
-                {
-                    resolved = true;
-                    break;
-                }
-            }
+            // Only scan in-memory active sessions; unloaded disk sessions have no pending prompts.
+            let resolved = mgr.resolve_permission_loaded_only(&id, decision).await;
             if !resolved {
                 write_command(
                     stdout,

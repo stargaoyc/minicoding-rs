@@ -11,17 +11,14 @@
 //! 同时初始化系统托盘 + 全局快捷键。
 //! 需要系统 webview 运行时（`webkit2gtk` Linux / `WebKit` macOS / `WebView2` Windows）。
 
-// Windows 下以 GUI 子系统编译（2026-08-23 用户反馈）：否则启动时除应用窗外
-// 还会弹出一个承载 stdout/stderr 日志的控制台窗口。日志统一改写
-// `<安装目录>/logs/`（见下方 log dir 与 plugin targets），开发调试读文件即可。
+// Compile under the Windows GUI subsystem so launching the app does not open an extra console window.
 #![windows_subsystem = "windows"]
 
 use minicoding_core::config::ProviderConfig;
 use minicoding_desktop::{config, sidecar, tray};
 use tauri::Manager;
 
-/// 日志目录：`<安装目录>/logs/`（exe 同级，2026-08-23 用户反馈——日志不再
-/// 弹控制台窗口/散落 temp）。取 exe 所在目录；获取失败回退系统 temp。
+/// Resolve log directory next to the executable, falling back to system temp dir.
 fn resolve_log_dir() -> std::path::PathBuf {
     std::env::current_exe()
         .ok()
@@ -102,10 +99,7 @@ fn main() {
                 // 内部调试日志）；业务日志从 INFO 起
                 .level(log::LevelFilter::Info)
                 .targets([
-                    // Webview 目标仅转发到前端 devtools（不产生窗口），保留
                     tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Webview),
-                    // 日志写安装目录 logs/（2026-08-23 用户反馈：不再弹控制台/
-                    // 不散落系统 LogDir；GUI 子系统下 Stdout 无处输出，移除）
                     tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Folder {
                         path: resolve_log_dir(),
                         file_name: Some("minicoding".to_string()),
@@ -145,14 +139,7 @@ fn main() {
             log::info!("minicoding-desktop 启动完成");
             Ok(())
         });
-    // 关闭窗口 = 退出应用（2026-08-24 用户反馈：原"隐藏到托盘、sidecar 常驻"
-    // 行为让用户误以为已退出，sidecar 进程残留）。不再 prevent_close：最后一个
-    // 窗口关闭 → 事件循环结束 → `RunEvent::Exit` → [`sidecar::kill_sidecar`]
-    // 终止 sidecar。托盘"显示窗口/退出"与 Ctrl+Alt+M 隐藏/恢复在运行期仍可用。
-
-    // 用 `build` + `App::run(callback)` 而非 `Builder::run` 的简写形式：
-    // 需要在 `RunEvent::Exit` 时终止 sidecar 进程（tauri-plugin-shell 的
-    // `CommandChild` 无 Drop 清理，退出不 kill 则 sidecar 变孤儿进程）。
+    // Closing the last window ends the event loop and triggers RunEvent::Exit to stop the sidecar.
     let app_result = app_builder.build(tauri::generate_context!());
     let app = match app_result {
         Ok(app) => app,
@@ -160,18 +147,12 @@ fn main() {
             let msg = format!("Tauri 应用启动失败: {e}");
             eprintln!("{msg}");
             log::error!("{msg}");
-            // 写入 panic 日志文件（确保 stderr 不可见时也能诊断）
             write_panic_to_file("tauri::Builder::build", &msg);
-            // 尝试弹出 native 错误对话框（Windows 下用户双击启动时 stderr 不可）
             show_error_dialog("minicoding 启动失败", &msg);
             return;
         }
     };
     app.run(|handle, event| {
-        // 应用退出（托盘"退出"、关窗、`restart_app` 重启）时清理 sidecar 进程。
-        // 注释与上方 setup 段自相矛盾——关窗即
-        // 退出（无 prevent_close）会触发 Exit，sidecar 一并终止；原"窗口关闭
-        // 只是隐藏到托盘"为陈旧描述，已删除。
         if let tauri::RunEvent::Exit = event {
             sidecar::kill_sidecar(handle);
         }
@@ -280,9 +261,7 @@ fn get_context_config() -> Result<minicoding_core::config::ContextConfig, String
 
 /// `save_context_config`：保存上下文配置到 `config.toml`（原子写入，保留其他段）。
 ///
-/// `expected_revision` 与 `save_provider_config`
-/// 同语义——不匹配返回 `StaleWrite` 错误，防桌面"设置-上下文"与 Web/CLI 并发
-/// 保存互相覆盖（此前只覆盖 provider 段）。`None` 无条件写（兼容旧前端）。
+/// `expected_revision` 不匹配时返回 `StaleWrite` 错误，`None` 表示无条件写入。
 #[tauri::command]
 fn save_context_config(
     context: minicoding_core::config::ContextConfig,

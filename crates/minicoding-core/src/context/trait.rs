@@ -28,11 +28,11 @@ pub trait ContextManager: Send + Sync {
     fn restore(&self, snap: ContextSnapshot) -> BoxFuture<'_, ()>;
     fn token_count(&self) -> usize;
     fn message_count(&self) -> usize;
-    /// 会话 id 提示：Runtime 构造时调用，供实现记录当前会话，
-    /// 用于压缩审计（`AuditKind::Compress`）等需要会话标识的内部记录。
-    ///
-    /// 默认 no-op——不要求所有实现支持（如测试用 `ContextManager` 无需记录）。
+    /// 会话 id 提示：Runtime 构造时调用，供压缩审计等内部记录使用。
     fn set_session_hint(&self, _id: &str) {}
+
+    /// 工作目录提示：供 `Runtime::switch_workdir` 同步动态 system prompt 与 Hook cwd。
+    fn set_workdir_hint(&self, _workdir: &camino::Utf8Path) {}
 
     /// 用 provider 返回的真实 `Usage.input_tokens` 校准本地 token 估算
     /// 本地 BPE/近似分词与 provider 实际计费口径

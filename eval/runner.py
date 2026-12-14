@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MiniCode 四层评估 runner（调研见 interview/coding-agent-benchmarks.md）。
+MiniCode 四层评估 runner。
 
 逐任务：
 1. 在隔离临时目录（workspace）中准备任务环境（fixtures/setup.sh 或按需生成）
@@ -145,9 +145,9 @@ def run_tasks(tasks: list[dict], args) -> list[dict]:
                 # exec 成功 → 跑判定
                 passed, check_out = run_check(task, ws)
                 if passed:
-                    print(f"  ✅ PASS（{exec_result['elapsed_s']}s）")
+                    print(f"  [PASS] ({exec_result['elapsed_s']}s)")
                     break
-                print(f"  ❌ check 失败（attempt {attempt}）")
+                print(f"  [FAIL] check 失败（attempt {attempt}）")
                 if args.verbose:
                     print("  check:", check_out[-600:])
             results.append({

@@ -346,54 +346,14 @@ fn inner_build_runtime(
             Err(_) => Arc::new(minicoding_core::skill::NoopSkillStore),
         };
 
-    // 4c. (`extensions` feature) 构造 PromptPipeline + PromptContext 模板。
-    //     9 个内置 contributor 由 `minicoding-extension-sdk::builtin_contributors` 提供，
-    //     CLI 注入 user_rules（long_term.md）+ project_rules（AGENTS.md）+ git_info。
-    //     B2：额外注入 `auto_memory` contributor（stable 区，cacheable=true）——此前
-    //     AutoMemory 已在 builder 构建但 `inject_auto_memory` 零生产调用。
-    //     B3：@memory 检索契约经 contributor 的 query slot 生效（无调用方设置时
-    //     退化为全量渲染/超长截断），见 `AutoMemoryContributor` 文档。
-    //     `enabled_tools` 字段在 `build_chat_request` 时由 `tools.schemas()` 动态填充。
     #[cfg(feature = "extensions")]
-    let prompt_pipeline: Option<(
-        Arc<minicoding_core::prompt::PromptPipeline>,
-        minicoding_core::prompt::PromptContext,
-    )> = {
-        let user_rules = load_long_term_content_sync();
-        let project_rules = load_project_doc_sync(&workdir_path);
-        let identity = load_identity_content_sync();
-        let ctx_template =
-            minicoding_core::prompt::PromptContext::new(SessionId::new(), workdir_path.clone())
-                .with_user_rules(minicoding_core::prompt::MemoryBlock {
-                    content: user_rules,
-                    source_path: Some(
-                        minicoding_core::paths::memory_dir()
-                            .map(|d| d.join("long_term.md").to_string())
-                            .unwrap_or_default(),
-                    ),
-                })
-                .with_project_rules(minicoding_core::prompt::ProjectDoc {
-                    content: project_rules.content,
-                    layers: project_rules.layers,
-                })
-                // 技能清单渐进披露（SkillContributor 用，`Skills` 段顺序 10）
-                .with_skills(skill_store.list_skills());
-        let mut contributors = minicoding_extension_sdk::builtin_contributors(&identity);
-        // B2/B3：auto memory 注入 stable 区（order=Environment，cacheable=true，
-        // 排在 environment 段之前——同 order 内按 contributor_name 稳定排序）。
-        contributors.push(Arc::new(
-            minicoding_memory::auto_contributor::AutoMemoryContributor::with_query_slot(
-                auto_memory.clone(),
-                minicoding_memory::auto_contributor::DEFAULT_MAX_CHARS,
-                memory_query_slot.clone(),
-            )
-            .with_long_term_store(long_term_store.clone()),
-        ));
-        let pipeline = Arc::new(minicoding_core::prompt::PromptPipeline::with_contributors(
-            contributors,
-        ));
-        Some((pipeline, ctx_template))
-    };
+    let prompt_pipeline = build_prompt_pipeline(
+        &workdir_path,
+        auto_memory.clone(),
+        long_term_store.clone(),
+        memory_query_slot.clone(),
+        &skill_store,
+    );
 
     // 4b. 构造审计 sink（AGENTS.md §5.5：权限决策必须落 audit.log，0600 权限）。
     //     压缩审计（AuditKind::Compress）同走此 sink，须在 ctx 构造前就绪。
@@ -443,15 +403,8 @@ fn inner_build_runtime(
             None
         }
     };
-    // 注入 audit——Hook 协议违规记 audit.log。
-    // 统一为 `Option<Arc<dyn HookRegistry>>`：hooks feature 关闭时为 None
-    // （RuntimeBuilder 默认 NoopHookRegistry，ctx 侧零开销）。
-    #[cfg(feature = "hooks")]
-    let hook_registry: Option<Arc<dyn HookRegistry>> = Some(Arc::new(
-        build_hook_registry(&config.hooks, sandbox_pair.as_ref()).with_audit(audit.clone()),
-    ) as Arc<dyn HookRegistry>);
-    #[cfg(not(feature = "hooks"))]
-    let hook_registry: Option<Arc<dyn HookRegistry>> = None;
+    let hook_registry: Option<Arc<dyn HookRegistry>> =
+        build_hook_registry_with_audit(&config.hooks, sandbox_pair.as_ref(), audit.clone());
 
     // 5. 构造 context manager（2/3：ContextManagerImpl + 4 级压缩 + 熔断）
     //    注入 TiktokenTokenizer 做精确 token 计数；L2 摘要 provider 用 small（如有）
@@ -690,19 +643,7 @@ fn inner_build_runtime(
         .with_config_watcher(config_watcher)
         .with_config_path(config_path)
         .skill_store(skill_store.clone())
-        // AllowAlways/DenyAlways 持久化（~/.minicoding/policy.toml）
-        .with_async_rewake_scheduler({
-            #[cfg(feature = "hooks")]
-            {
-                std::sync::Arc::new(minicoding_hooks::ManagedRewakeScheduler::new())
-                    as std::sync::Arc<dyn minicoding_core::hooks::AsyncRewakeScheduler>
-            }
-            #[cfg(not(feature = "hooks"))]
-            {
-                std::sync::Arc::new(minicoding_core::hooks::NoopAsyncRewakeScheduler)
-                    as std::sync::Arc<dyn minicoding_core::hooks::AsyncRewakeScheduler>
-            }
-        })
+        .with_async_rewake_scheduler(build_rewake_scheduler())
         .with_policy_persist(minicoding_core::paths::policy_path().ok().map(|p| {
             std::sync::Arc::new(minicoding_core::policy::PolicyPersist::with_workdir(
                 p,
@@ -903,90 +844,103 @@ pub fn build_runtime_fail_closed(
     .map(|(rt, _)| rt)
 }
 
-/// 从 `HooksConfig` 构造 `HookRegistryImpl`。
-///
-/// 把每个 `HookEntry` 转为 `ScriptHook`（外部脚本 Hook）并注册。`matcher` 字段
-/// 解析为 `HookMatcher::for_tools`（工具相关事件）或 `HookMatcher::for_events`
-/// （非工具事件）。`timeout_sec` 缺省时用 `default_timeout_sec`。
-///
-/// `sandbox_pair` 为 `Some` 时（`sandbox` feature +
-/// 配置预设）注入 `ScriptHook::with_sandbox`——hook 子进程受 OS 沙箱约束
-/// （C-26 后台 Hook 同等待遇）。
-#[cfg(feature = "hooks")]
-fn build_hook_registry(
+/// 构造带审计与 OS 沙箱的 `HookRegistry`（供 CLI/SDK/Server 单一装配根复用）。
+#[must_use]
+pub fn build_hook_registry_with_audit(
     cfg: &minicoding_core::config::HooksConfig,
     sandbox_pair: Option<&(Arc<dyn SandboxDriver>, SandboxPolicy)>,
-) -> minicoding_hooks::HookRegistryImpl {
-    use minicoding_core::hooks::{HookEvent, HookMatcher, HookRegistry};
-    use minicoding_hooks::ScriptHook;
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    let registry = minicoding_hooks::HookRegistryImpl::new();
-    let default_timeout = Duration::from_secs(cfg.default_timeout_sec);
-
-    // 事件 → 对应配置段的映射。非工具事件忽略 `matcher`；工具事件解析 `matcher`。
-    // 元组：(events, entries, is_tool_event)
-    let groups: [(&[HookEvent], &[minicoding_core::config::HookEntry], bool); 10] = [
-        (&[HookEvent::SessionStart], &cfg.session_start, false),
-        (
-            &[HookEvent::UserPromptSubmit],
-            &cfg.user_prompt_submit,
-            false,
-        ),
-        (&[HookEvent::PreToolUse], &cfg.pre_tool_use, true),
-        (&[HookEvent::PostToolUse], &cfg.post_tool_use, true),
-        (
-            &[HookEvent::PostToolUseFailure],
-            &cfg.post_tool_use_failure,
-            true,
-        ),
-        (&[HookEvent::PreCompact], &cfg.pre_compact, false),
-        (&[HookEvent::PostCompact], &cfg.post_compact, false),
-        (&[HookEvent::Stop], &cfg.stop, false),
-        (&[HookEvent::SubagentStop], &cfg.subagent_stop, false),
-        (
-            &[HookEvent::PermissionRequest],
-            &cfg.permission_request,
-            true,
-        ),
-    ];
-
-    for (events, entries, is_tool_event) in groups {
-        for (idx, entry) in entries.iter().enumerate() {
-            let matcher = if is_tool_event {
-                match &entry.matcher {
-                    Some(patterns) => HookMatcher::for_tools(
-                        events.to_vec(),
-                        patterns
-                            .split('|')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(String::from)
-                            .collect(),
-                    ),
-                    None => HookMatcher::for_events(events.to_vec()),
-                }
-            } else {
-                HookMatcher::for_events(events.to_vec())
-            };
-            let timeout = entry
-                .timeout_sec
-                .map_or(default_timeout, Duration::from_secs);
-            let name = format!("{}[{idx}]", events[0].as_str());
-            let mut hook = ScriptHook::new(name, matcher, entry.command.clone(), timeout);
-            // hook 子进程注入 OS 沙箱（C-26）
-            if let Some((driver, policy)) = sandbox_pair {
-                hook = hook.with_sandbox(driver.clone(), policy.clone());
-            }
-            registry.register(Arc::new(hook));
-        }
+    audit: Arc<dyn AuditSink>,
+) -> Option<Arc<dyn HookRegistry>> {
+    #[cfg(feature = "hooks")]
+    {
+        Some(Arc::new(
+            minicoding_hooks::build_registry_from_config(
+                cfg,
+                sandbox_pair.map(|(d, p)| (d, p)),
+            )
+            .with_audit(audit),
+        ) as Arc<dyn HookRegistry>)
     }
-
-    registry
+    #[cfg(not(feature = "hooks"))]
+    {
+        let _ = (cfg, sandbox_pair, audit);
+        None
+    }
 }
 
-/// 按 `SessionLoadMode` 加载会话（b）。
+/// 构造 `AsyncRewakeScheduler`（`hooks` feature 开启时返回受控调度器，否则返回 Noop）。
+#[must_use]
+pub fn build_rewake_scheduler() -> Arc<dyn minicoding_core::hooks::AsyncRewakeScheduler> {
+    #[cfg(feature = "hooks")]
+    {
+        Arc::new(minicoding_hooks::ManagedRewakeScheduler::new())
+    }
+    #[cfg(not(feature = "hooks"))]
+    {
+        Arc::new(minicoding_core::hooks::NoopAsyncRewakeScheduler)
+    }
+}
+
+/// 构造标准 `PromptPipeline` 与 `PromptContext` 模板（供 CLI/SDK/Server 复用）。
+#[must_use]
+pub fn build_prompt_pipeline(
+    workdir: &Utf8PathBuf,
+    auto_memory: Arc<AutoMemory>,
+    long_term_store: Arc<dyn MemoryStore>,
+    memory_query_slot: MemoryQuerySlot,
+    skill_store: &Arc<dyn minicoding_core::skill::SkillStore>,
+) -> Option<(
+    Arc<minicoding_core::prompt::PromptPipeline>,
+    minicoding_core::prompt::PromptContext,
+)> {
+    #[cfg(feature = "extensions")]
+    {
+        let user_rules = load_long_term_content_sync();
+        let project_rules = load_project_doc_sync(workdir);
+        let identity = load_identity_content_sync();
+        let ctx_template =
+            minicoding_core::prompt::PromptContext::new(SessionId::new(), workdir.clone())
+                .with_user_rules(minicoding_core::prompt::MemoryBlock {
+                    content: user_rules,
+                    source_path: Some(
+                        minicoding_core::paths::memory_dir()
+                            .map(|d| d.join("long_term.md").to_string())
+                            .unwrap_or_default(),
+                    ),
+                })
+                .with_project_rules(minicoding_core::prompt::ProjectDoc {
+                    content: project_rules.content,
+                    layers: project_rules.layers,
+                })
+                .with_skills(skill_store.list_skills());
+        let mut contributors = minicoding_extension_sdk::builtin_contributors(&identity);
+        contributors.push(Arc::new(
+            minicoding_memory::auto_contributor::AutoMemoryContributor::with_query_slot(
+                auto_memory,
+                minicoding_memory::auto_contributor::DEFAULT_MAX_CHARS,
+                memory_query_slot,
+            )
+            .with_long_term_store(long_term_store),
+        ));
+        let pipeline = Arc::new(minicoding_core::prompt::PromptPipeline::with_contributors(
+            contributors,
+        ));
+        Some((pipeline, ctx_template))
+    }
+    #[cfg(not(feature = "extensions"))]
+    {
+        let _ = (
+            workdir,
+            auto_memory,
+            long_term_store,
+            memory_query_slot,
+            skill_store,
+        );
+        None
+    }
+}
+
+/// 按 `SessionLoadMode` 加载会话。
 ///
 /// - `None` → `None`（新建空会话）；
 /// - `Resume(id)` / `Replay{id}` → 原会话（原 id，不复制）；

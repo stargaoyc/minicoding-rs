@@ -20,13 +20,8 @@
 //! POST   /sessions/{id}/workspace           → WorkspaceSwitch（Ask 审批）
 //! ```
 //!
-//! Workspace 端点见 `design.md` §26.9：只读浏览等价 `fs.read` 不经权限（C-01），
-//! 路径经 `resolve_path` 校验（C-03）；切换工作区走 Ask 审批 + 审计（复用
-//!  权限弹窗与 `Event::PermissionRequested`）。
-//!
-//! Undo/SetPermissionMode 于 F-routes 补齐（NDJSON 适配器此前
-//! 已实现同名命令，HTTP 路由表缺位）：Undo 入口与 CLI `/undo` 相同——`Runtime`
-//! 注入的 `Journal::undo`；`SetPermissionMode` 入口为 `PlanModeController::set_mode`。
+//! Workspace 端点见 `design.md` §26.9：只读浏览经 `resolve_path` 校验路径边界
+//! 并对敏感文件应用脱敏；切换工作区经 `Runtime::switch_workdir` 审批并同步所有锚点。
 
 use crate::runtime_builder::ServerRuntimeParams;
 use crate::session_mgr::{SessionManager, SessionManagerError};
@@ -247,11 +242,6 @@ struct SendMessageBody {
     text: String,
 }
 
-// `SendMessageResponse` 已移除（POST /messages 改 202 Accepted，
-// 响应用 json! 宏内联 `{accepted}`）。F-202residue：响应体中
-// 残留的空 `stop_reason:""`/`final_text":""` 已删除——前端（useChat.ts）从不
-// 读取这两个字段（结果经 SSE 推送），协议瘦身为 `{accepted: true}`。
-
 /// `ResolvePermission` 请求 body。
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -366,6 +356,11 @@ fn build_cors_layer(cors_origins: &[String]) -> CorsLayer {
             .collect();
         if origins.is_empty() {
             tracing::warn!("所有自定义 CORS 来源均解析失败，回退本机来源策略");
+            return CorsLayer::new()
+                .allow_origin(AllowOrigin::predicate(is_local_origin))
+                .allow_methods(methods)
+                .allow_headers(headers)
+                .vary([ORIGIN]);
         }
         CorsLayer::new()
             .allow_origin(AllowOrigin::list(origins))
@@ -397,7 +392,6 @@ fn build_router(
         .route("/sessions/{id}", get(get_session).delete(delete_session))
         .route("/sessions/{id}/messages", post(send_message))
         .route("/sessions/{id}/cancel", post(cancel_turn))
-        // F-routes：补齐 Undo 与 SetPermissionMode（对齐 NDJSON 命令）
         .route("/sessions/{id}/undo", post(undo_session))
         .route("/sessions/{id}/permission-mode", post(set_permission_mode))
         .route("/sessions/{id}/events", get(sse_events))
@@ -427,26 +421,10 @@ fn build_router(
         .route("/metrics", get(prometheus_metrics))
         .route("/health", get(health));
 
-    let app = if let Some(dir) = web_dir {
-        // M9：静态资源托管（SPA）。API 路由优先匹配，未命中的路径走 `fallback_service`
-        // 到 `ServeDir`，再由 ServeDir 的 `fallback` 回退到 `ServeFile(index.html)`（SPA
-        // history 路由）。axum 0.8 不再支持 `nest_service("/")`，改用 `fallback_service`。
-        let serve_dir = ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html")));
-        Router::new().merge(api_routes).fallback_service(serve_dir)
-    } else {
-        Router::new().merge(api_routes)
-    };
-
-    //  HTTP 请求体上限——此前无 DefaultBodyLimit，配合 `--no-auth` +
-    // `--bind 0.0.0.0` 可被远程内存耗尽（NDJSON 有 256 KiB 有界读取，HTTP 漏了）。
-    // 8 MiB 覆盖大工具输入/附件，防无限 body 累积。
-    let app = app.layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024));
-
-    // 鉴权中间件（除 /health 外强制 Bearer token 或 ?token=，OPTIONS 预检放行由
-    // CORS 层应答——auth 在内层、CORS 在外层，预检请求不触达 auth）
-    let app = if let Some(token) = auth_token {
+    // 鉴权中间件仅包裹 API 路由，不拦截 `--web` 静态资源（SPA 入口与 JS/CSS）
+    let api_routes = if let Some(token) = auth_token {
         let expected = token.to_string();
-        app.layer(axum::middleware::from_fn(
+        api_routes.layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
                 let expected = expected.clone();
                 async move {
@@ -455,8 +433,6 @@ fn build_router(
                         || req.method() == axum::http::Method::OPTIONS
                         || request_authorized(&req, &expected);
                     if !authorized {
-                        // 401 返回可操作 body——此前裸状态码前端显示
-                        // "HTTP 401: "（冒号后空白），用户无从知道要配置 token。
                         return (
                             axum::http::StatusCode::UNAUTHORIZED,
                             axum::Json(serde_json::json!({
@@ -471,9 +447,19 @@ fn build_router(
             },
         ))
     } else {
-        app
+        api_routes
     };
-    app.layer(cors).with_state(state)
+
+    let app = if let Some(dir) = web_dir {
+        let serve_dir = ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html")));
+        Router::new().merge(api_routes).fallback_service(serve_dir)
+    } else {
+        Router::new().merge(api_routes)
+    };
+
+    app.layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
+        .layer(cors)
+        .with_state(state)
 }
 
 /// 常量时间字符串比较（防时序侧信道逐字节猜 token）。
@@ -563,12 +549,13 @@ async fn health() -> &'static str {
 }
 
 /// `GET /config` — 返回 server 当前默认配置（不含 API key，C-04）。
-///
-/// 供前端设置面板加载真实默认值（Web 模式编辑设置时兜底，Tauri 模式
-/// 与 `config.toml` 交叉核对）。新会话可通过 `CreateSessionBody` 会话级覆盖。
 async fn server_config(State(state): State<AppState>) -> Json<ServerConfigResponse> {
     let c = &state.cfg;
-    let config_revision = minicoding_core::config::load_config().map_or(0, |cfg| cfg.revision);
+    let config_revision = tokio::task::spawn_blocking(|| {
+        minicoding_core::config::load_config().map_or(0, |cfg| cfg.revision)
+    })
+    .await
+    .unwrap_or(0);
     Json(ServerConfigResponse {
         provider_kind: c.provider_kind.clone(),
         provider_name: c.provider_name.clone(),
@@ -590,12 +577,7 @@ async fn create_session(
     State(state): State<AppState>,
     Json(body): Json<CreateSessionBody>,
 ) -> Result<Json<CreateSessionResponse>, HttpError> {
-    // 工作目录预校验（2026-08-24 用户反馈）：目录不存在时立即 400 并给出可读
-    // 错误，而非照常建会话、首个 turn 才在沙箱路径层报错（用户感知为
-    // "创建成功但一发消息就坏"）。
-    //   canonicalize 后**回写**规范化路径（与 NDJSON 对齐）——
-    // 相对路径/符号链接下 OS 沙箱锚点（landlock/Seatbelt 可写根）与应用层
-    // C-03 判定必须基于同一规范化值，否则锚点不一致。
+    // Canonicalize workdir up front so OS sandbox anchors match application-level C-03 checks.
     let canonical_workdir: Option<camino::Utf8PathBuf> = body
         .workdir
         .as_deref()
@@ -661,10 +643,7 @@ async fn create_session(
     if body.plan_mode && params.permission_mode == PermissionMode::Default {
         params.permission_mode = PermissionMode::Plan;
     }
-    // C-22 二次确认补口——此前 confirm_danger 只
-    // 门控 preset 路径，请求体直携 `permission_mode: "bypass_permissions"` 可
-    // 无确认创建全自动会话。最终解析出的模式为 BypassPermissions 时一律要求
-    // 显式确认（preset full-access 已确认的路径天然满足，不受影响）。
+    // C-22: BypassPermissions requires explicit confirmation regardless of how it was requested.
     if params.permission_mode == PermissionMode::BypassPermissions
         && body.confirm_danger != Some(true)
     {
@@ -772,15 +751,13 @@ async fn list_sessions(State(state): State<AppState>) -> Json<ListSessionsRespon
     Json(ListSessionsResponse { sessions })
 }
 
-/// `GET /sessions/{id}` — 获取会话详情（含消息快照）。
+/// `GET /sessions/{id}` — 获取会话详情（含消息与任务快照）。
 async fn get_session(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> Result<Json<GetSessionResponse>, HttpError> {
     let messages = state.mgr.get_messages(&session_id).await?;
     let session = state.mgr.get_or_load(&session_id).await?;
-    // F-expect：与同文件其他锁访问一致，poisoned 时取内部值续行
-    //（task_state 只是任务快照镜像，锁中毒不值得让 GET /sessions/{id} 整体 500）
     let tasks = session
         .task_state
         .lock()
@@ -794,12 +771,7 @@ async fn get_session(
     }))
 }
 
-/// `POST /sessions/{id}/messages` — 发送用户消息（202 Accepted，turn 异步执行）。
-///
-/// 此前阻塞至 turn 完成——长 turn 占死 HTTP 连接，
-/// 客户端超时风险高。改为立即返回 202 + `{ accepted: true }`；结果经 SSE
-/// `MessageAppended`/`TurnEnd` 事件推送（前端已订阅）。
-/// F-202residue：删除响应体残留的空 `stop_reason`/`final_text` 字段（无消费方）。
+/// `POST /sessions/{id}/messages` — 发送用户消息（202 Accepted，turn 异步执行，结果走 SSE）。
 #[allow(clippy::too_many_lines)]
 async fn send_message(
     State(state): State<AppState>,

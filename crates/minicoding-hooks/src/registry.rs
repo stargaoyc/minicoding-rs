@@ -152,14 +152,16 @@ async fn dispatch_hooks(
                     tracing::warn!(hook = %hook_name, error = %e, "hook error, continuing");
                     metrics::record_hook(&hook_name, event_str, "err");
                     metrics::record_error("hook");
-                    record_hook_audit(audit.as_deref(), &hook_name, event_str, &e).await;
+                    record_hook_audit(audit.as_deref(), &input.session_id, &hook_name, event_str, &e)
+                        .await;
                     result.errors.push((hook_name, e));
                 }
                 HookErrorAction::Deny(reason, e) => {
                     tracing::warn!(hook = %hook_name, error = %e, "hook error -> deny");
                     metrics::record_hook(&hook_name, event_str, "deny");
                     metrics::record_error("hook");
-                    record_hook_audit(audit.as_deref(), &hook_name, event_str, &e).await;
+                    record_hook_audit(audit.as_deref(), &input.session_id, &hook_name, event_str, &e)
+                        .await;
                     result.decision = HookDecision::Deny;
                     result.reason = Some(reason);
                     result.errors.push((hook_name, e));
@@ -169,7 +171,8 @@ async fn dispatch_hooks(
                     tracing::error!(hook = %hook_name, error = %e, "hook error -> fail");
                     metrics::record_hook(&hook_name, event_str, "fatal");
                     metrics::record_error("hook");
-                    record_hook_audit(audit.as_deref(), &hook_name, event_str, &e).await;
+                    record_hook_audit(audit.as_deref(), &input.session_id, &hook_name, event_str, &e)
+                        .await;
                     result.fatal_error = Some(e);
                     return result;
                 }
@@ -180,22 +183,23 @@ async fn dispatch_hooks(
     result
 }
 
-/// Hook 协议违规记审计（`AuditKind::HookRun`，best-effort）。
-///
-/// 触发场景：Hook 子进程 ExitCode/Timeout/JSON 解析失败等 `HookError`——这些
-/// 是"协议违规"信号（AGENTS.md §5.5 要求记录）。审计失败仅 warn 不阻断分发
-/// （审计是记录性保障，与 MCP 审批审计同策略）。`session` 字段用 `HookInput` 的
-/// session id（如可用）否则占位。
+/// Record hook protocol errors to the audit sink (best-effort).
 async fn record_hook_audit(
     audit: Option<&dyn minicoding_core::storage::AuditSink>,
+    session_id: &str,
     hook_name: &str,
     event: &str,
     e: &HookError,
 ) {
     let Some(audit) = audit else { return };
+    let session = if session_id.is_empty() {
+        "hook".to_string()
+    } else {
+        session_id.to_string()
+    };
     let rec = minicoding_core::storage::AuditRecord {
         ts: time::OffsetDateTime::now_utc(),
-        session: "hook".to_string(),
+        session,
         kind: minicoding_core::storage::AuditKind::HookRun,
         tool: Some(format!("hook__{hook_name}")),
         decision: Some("error".to_string()),
@@ -208,12 +212,18 @@ async fn record_hook_audit(
 
 impl HookRegistry for HookRegistryImpl {
     fn register(&self, hook: Arc<dyn Hook>) {
-        let mut guard = self.hooks.lock().expect("hooks mutex poisoned");
+        let mut guard = self
+            .hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.push(hook);
     }
 
     fn for_event(&self, event: HookEvent) -> Vec<Arc<dyn Hook>> {
-        let guard = self.hooks.lock().expect("hooks mutex poisoned");
+        let guard = self
+            .hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
             .iter()
             .filter(|h| h.matcher().matches_event(event))
@@ -222,7 +232,10 @@ impl HookRegistry for HookRegistryImpl {
     }
 
     fn count(&self) -> usize {
-        self.hooks.lock().expect("hooks mutex poisoned").len()
+        self.hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
     fn dispatch(&self, input: HookInput, config: DispatchConfig) -> BoxFuture<'_, DispatchResult> {
         let hooks =
@@ -230,6 +243,80 @@ impl HookRegistry for HookRegistryImpl {
         let audit = self.audit.clone();
         Box::pin(dispatch_hooks(hooks, input, config, audit))
     }
+}
+
+/// Build a [`HookRegistryImpl`] from `HooksConfig`, registering each configured
+/// `ScriptHook` with optional OS sandbox enforcement (C-26).
+#[must_use]
+pub fn build_registry_from_config(
+    cfg: &minicoding_core::config::HooksConfig,
+    sandbox_pair: Option<(
+        &Arc<dyn minicoding_core::sandbox::SandboxDriver>,
+        &minicoding_core::sandbox::SandboxPolicy,
+    )>,
+) -> HookRegistryImpl {
+    use minicoding_core::hooks::HookMatcher;
+    use std::time::Duration;
+
+    let registry = HookRegistryImpl::new();
+    let default_timeout = Duration::from_secs(cfg.default_timeout_sec);
+
+    let groups: [(&[HookEvent], &[minicoding_core::config::HookEntry], bool); 10] = [
+        (&[HookEvent::SessionStart], &cfg.session_start, false),
+        (
+            &[HookEvent::UserPromptSubmit],
+            &cfg.user_prompt_submit,
+            false,
+        ),
+        (&[HookEvent::PreToolUse], &cfg.pre_tool_use, true),
+        (&[HookEvent::PostToolUse], &cfg.post_tool_use, true),
+        (
+            &[HookEvent::PostToolUseFailure],
+            &cfg.post_tool_use_failure,
+            true,
+        ),
+        (&[HookEvent::PreCompact], &cfg.pre_compact, false),
+        (&[HookEvent::PostCompact], &cfg.post_compact, false),
+        (&[HookEvent::Stop], &cfg.stop, false),
+        (&[HookEvent::SubagentStop], &cfg.subagent_stop, false),
+        (
+            &[HookEvent::PermissionRequest],
+            &cfg.permission_request,
+            true,
+        ),
+    ];
+
+    for (events, entries, is_tool_event) in groups {
+        for (idx, entry) in entries.iter().enumerate() {
+            let matcher = if is_tool_event {
+                match &entry.matcher {
+                    Some(patterns) => HookMatcher::for_tools(
+                        events.to_vec(),
+                        patterns
+                            .split('|')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .collect(),
+                    ),
+                    None => HookMatcher::for_events(events.to_vec()),
+                }
+            } else {
+                HookMatcher::for_events(events.to_vec())
+            };
+            let timeout = entry
+                .timeout_sec
+                .map_or(default_timeout, Duration::from_secs);
+            let name = format!("{}[{idx}]", events[0].as_str());
+            let mut hook = crate::ScriptHook::new(name, matcher, entry.command.clone(), timeout);
+            if let Some((driver, policy)) = sandbox_pair {
+                hook = hook.with_sandbox(Arc::clone(driver), policy.clone());
+            }
+            registry.register(Arc::new(hook));
+        }
+    }
+
+    registry
 }
 
 impl std::fmt::Debug for HookRegistryImpl {

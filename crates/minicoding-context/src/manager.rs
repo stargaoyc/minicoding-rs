@@ -68,48 +68,22 @@ pub struct ContextManagerImpl {
     /// `ContextManagerImpl` 直接持有，无需引入 `extension-sdk` 依赖。
     /// 9 个内置 contributor 由 CLI 组装后注入（`minicoding-extension-sdk::builtin_contributors`）。
     pipeline: Option<Arc<PromptPipeline>>,
-    /// `PromptContext` 模板（pipeline 启用时使用）。
-    ///
-    /// `enabled_tools` 字段在 `build_chat_request` 时由 `tools.schemas()` 填充，
-    /// 其余字段（`session_id`/`workdir`/`platform`/`git_info`/`user_rules`/`project_rules`）
-    /// 在构造时由 CLI 注入（来自 `~/.minicoding/long_term.md` + AGENTS.md 加载结果）。
-    prompt_ctx_template: Option<PromptContext>,
+    /// `PromptContext` 模板（pipeline 启用时使用；支持 `set_workdir_hint` 动态更新）。
+    prompt_ctx_template: std::sync::Mutex<Option<PromptContext>>,
     tokenizer: Arc<dyn Tokenizer>,
     budget: TokenBudget,
-    // L2 摘要所需的 LLM provider；None 时跳过 L2。
     provider: Option<Arc<dyn LlmProvider>>,
-    // 同步计数器：`message_count`/`token_count` 是 sync 方法，无法获取 tokio async 锁，
-    // 故用 AtomicUsize 在 `append`/`restore` 时同步维护。
     count: AtomicUsize,
-    // token 缓存：`append` 增量更新，`restore`/`snapshot` 全量重算。
     token_cache: AtomicUsize,
-    // 压缩熔断状态机（C-29：状态机在 Runtime 层，非 LLM 控制，见 §3.6）。
     circuit_breaker: Mutex<CircuitBreaker>,
-    // C-08：预测性压缩追踪器（记录每 turn token 历史）。
     predictive_tracker: Mutex<PredictiveTracker>,
-    //  连续低估计数器（`calibrate` 检测到 provider 实际用量持续高于
-    // 本地估算时递增，累积到阈值后收紧压缩触发比例——防"低估 → 压缩触发晚
-    // → 真实 400 → force_compress → 熔断"的静默降级路径）。
     underestimate_streak: AtomicUsize,
-    // 消息序号锚点——append 计数，供压缩追溯区间推算
-    // （每条 append 的消息占一个连续序号，与事件流 seq 的关系见
-    // `CompressedRange` 文档；Step 事件不占消息序号）。
     append_seq: AtomicU64,
-    // 压缩审计 sink（可选注入；未注入时压缩不打审计）。
     audit: Option<Arc<dyn AuditSink>>,
-    // 会话 id（`set_session_hint` 由 Runtime 构造时注入）。
-    // std Mutex：`set_session_hint` 是 sync trait 方法，不能 await tokio 锁。
     session_id: std::sync::Mutex<Option<String>>,
-    // L2 摘要配置——此前 compress/mod.rs 硬编码
-    // `SummarizeConfig::default()`，llm_timeout_secs 端到端不可配。
     summarize_config: SummarizeConfig,
-    // system prompt + tool schemas 固定开销（token）——build_chat_request
-    // 触发判定时计算并缓存，compress 的成功/超窗判据复用。压缩目标此前只看
-    // messages-only，fixed_overhead 大时压缩"成功"后有效用量仍超阈值（且熔断被
-    // record_success 重置、每轮白烧一次 L2 摘要）。
+    /// system prompt 与 tool schemas 的固定 token 开销缓存。
     fixed_overhead: AtomicUsize,
-    // Hook 注册表（PreCompact/PostCompact 事件派发用，见 `hooks.md` §2）。
-    // 可选注入——未注入时压缩管道内无 Hook 触发点（与旧行为一致）。
     hook_registry: Option<Arc<dyn HookRegistry>>,
 }
 
@@ -124,10 +98,6 @@ impl ContextManagerImpl {
         context_window: usize,
         provider: Option<Arc<dyn LlmProvider>>,
     ) -> Self {
-        // 预留输出由 provider 声明的 `max_output` 驱动（取 min(声明值,
-        // 窗口 25%)，`with_reserved_output` 内部 clamp）——此前硬编码 4096，
-        // 与 Anthropic 64K max_output 脱钩：可用预算被低估/高估都可能触发真实
-        // 400（输入超阈值但输出预留不足）。
         let mut budget = TokenBudget::new(context_window);
         if let Some(p) = &provider {
             budget = budget.with_reserved_output(p.capabilities().max_output);
@@ -136,7 +106,7 @@ impl ContextManagerImpl {
             messages: tokio::sync::RwLock::new(Vec::new()),
             system_prompt,
             pipeline: None,
-            prompt_ctx_template: None,
+            prompt_ctx_template: std::sync::Mutex::new(None),
             tokenizer,
             budget,
             provider,
@@ -231,35 +201,31 @@ impl ContextManagerImpl {
         let Some(registry) = &self.hook_registry else {
             return;
         };
-        let session = self.session_id.lock().expect("session_id poisoned").clone();
-        //   Hook 子进程 cwd 应取会话 workdir（`prompt_ctx_template`
-        // 携带），而非进程级 `std::env::current_dir()`——server 多会话模式下进程
-        // cwd 与当前会话 workdir 可能不一致（此前压缩 Hook 的 cwd 字段失真）。
-        let cwd = self.prompt_ctx_template.as_ref().map_or_else(
-            || {
-                std::env::current_dir()
-                    .ok()
-                    .and_then(|p| Utf8PathBuf::from_path_buf(p).ok())
-                    .unwrap_or_else(|| Utf8PathBuf::from("."))
-            },
-            |t| t.workdir.clone(),
-        );
+        let session = self
+            .session_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let cwd = self
+            .prompt_ctx_template
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or_else(
+                || {
+                    std::env::current_dir()
+                        .ok()
+                        .and_then(|p| Utf8PathBuf::from_path_buf(p).ok())
+                        .unwrap_or_else(|| Utf8PathBuf::from("."))
+                },
+                |t| t.workdir.clone(),
+            );
         let input = HookInput::new(event, session.unwrap_or_default(), 0, cwd);
-        // extras 手动填充（HookInput::new 的 extras 为 Null）
         let input = HookInput { extras, ..input };
-        // 忽略 Hook 输出：PreCompact/PostCompact 的 inject_context 由 Runtime 的
-        // pending_hook_contexts 缓冲消费，此处仅派发通知（C-21 不可影响压缩决策）。
         let _ = registry.dispatch(input, DispatchConfig::default()).await;
     }
 
     /// 链式注入 Prompt 管道与 context 模板（启用动态 system prompt 构建）。
-    ///
-    /// 注入后 `build_chat_request` 优先调 `pipeline.build(&ctx)` 生成 system prompt，
-    /// 跳过静态 `system_prompt` 字段。`enabled_tools` 字段在每次 `build_chat_request`
-    /// 时由 `tools.schemas()` 动态填充（template 中的值被覆盖）。
-    ///
-    /// `system_prompt` 仍保留作为 pipeline 失败时的兜底（理论不可达，contributor
-    /// 内部应自兜底；保留以防 contributor 实现异常导致启动失败）。
     #[must_use]
     pub fn with_prompt_pipeline(
         mut self,
@@ -267,15 +233,11 @@ impl ContextManagerImpl {
         prompt_ctx_template: PromptContext,
     ) -> Self {
         self.pipeline = Some(pipeline);
-        self.prompt_ctx_template = Some(prompt_ctx_template);
+        self.prompt_ctx_template = std::sync::Mutex::new(Some(prompt_ctx_template));
         self
     }
 
     /// 构建基础 system prompt（pipeline 启用时动态构建，否则回退静态字段）。
-    ///
-    /// `enabled_tools` 由调用方传入（来自 `tools.schemas()`），覆盖 template 中的值。
-    /// pipeline 启用但 template 缺失时，回退到静态 `system_prompt`（防御性兜底，
-    /// 理论不可达——`with_prompt_pipeline` 同时设置两者）。
     ///
     /// # Errors
     /// pipeline `build` 失败时返回 `RuntimeError::Prompt`。
@@ -283,9 +245,13 @@ impl ContextManagerImpl {
         &self,
         enabled_tools: &[minicoding_core::model::ToolSchema],
     ) -> Result<String, RuntimeError> {
-        match (&self.pipeline, &self.prompt_ctx_template) {
-            (Some(pipeline), Some(template)) => {
-                let mut ctx = template.clone();
+        let template_opt = self
+            .prompt_ctx_template
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match (&self.pipeline, template_opt) {
+            (Some(pipeline), Some(mut ctx)) => {
                 ctx.enabled_tools = enabled_tools.to_vec();
                 let built = pipeline.build(&ctx).await?;
                 Ok(built.text)
@@ -327,7 +293,7 @@ impl ContextManagerImpl {
             session: self
                 .session_id
                 .lock()
-                .expect("session_id poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
                 .unwrap_or_default(),
             kind: AuditKind::Compress,
@@ -376,13 +342,22 @@ impl ContextManagerImpl {
         )
         .await;
 
-        // 持写锁运行压缩管道，释放后再获取熔断器锁（避免锁序倒置：messages → breaker）。
-        //
-        // 写锁跨整个管道含 L2 的 LLM 摘要调用。曾评估
-        // "读快照→放锁→调用→回写"的收窄方案，不可行：放锁窗口内并发 append
-        // （尾插）/restore（整表换血）与回写竞态会丢失增量，正确合并需引入消息
-        // 版本号协议，超出缺陷修复范围。现以 fallback.rs 的 30s 超时兜底封顶
-        // 锁的最长持有时长（主/备 provider 各一次）。
+        let threshold = self.effective_compact_threshold();
+        let fixed_overhead = self.fixed_overhead.load(Ordering::SeqCst);
+        let effective_threshold = threshold.saturating_sub(fixed_overhead);
+        // 对齐管道内各层压缩目标与外层 oversize 判据，避免固定开销或低估收紧触发假 Thrash
+        let effective_budget =
+            if effective_threshold > 0 && effective_threshold < self.budget.compact_threshold() {
+                TokenBudget {
+                    context_window: effective_threshold,
+                    reserved_output: 0,
+                    safety_margin: 0,
+                    ratio: 1.0,
+                }
+            } else {
+                self.budget
+            };
+
         let (outcome, new_tokens, tokens_before) = {
             let mut guard = self.messages.write().await;
             let tokens_before = self.tokenizer.count_messages(&guard);
@@ -390,18 +365,17 @@ impl ContextManagerImpl {
             let outcome = compress_pipeline(
                 &mut guard,
                 self.tokenizer.as_ref(),
-                &self.budget,
+                &effective_budget,
                 provider_ref,
                 anchor_seq,
                 &self.summarize_config,
             )
             .await;
-            // 压缩后重算 token 缓存（messages 可能已变更）
             let tokens = self.tokenizer.count_messages(&guard);
             self.token_cache.store(tokens, Ordering::SeqCst);
             self.count.store(guard.len(), Ordering::SeqCst);
             (outcome, tokens, tokens_before)
-        }; // 写锁释放
+        };
 
         // Span 属性：动态记录压缩前后 token 数
         let span = tracing::Span::current();
@@ -430,12 +404,6 @@ impl ContextManagerImpl {
             .await;
         }
 
-        //  触发阈值改用 `effective_compact_threshold()`——检测到持续
-        // 低估（calibrate 累计 streak）时提前触发压缩，防"触发晚 → 真实 400 →
-        // force_compress → 熔断"静默降级路径。
-        let threshold = self.effective_compact_threshold();
-        let fixed_overhead = self.fixed_overhead.load(Ordering::SeqCst);
-        let effective_threshold = threshold.saturating_sub(fixed_overhead);
         let mut breaker = self.circuit_breaker.lock().await;
 
         match outcome {
@@ -573,7 +541,21 @@ impl fmt::Debug for ContextManagerImpl {
 
 impl ContextManager for ContextManagerImpl {
     fn set_session_hint(&self, id: &str) {
-        *self.session_id.lock().expect("session_id poisoned") = Some(id.to_string());
+        *self
+            .session_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id.to_string());
+    }
+
+    fn set_workdir_hint(&self, workdir: &camino::Utf8Path) {
+        if let Some(template) = self
+            .prompt_ctx_template
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            template.workdir = workdir.to_owned();
+        }
     }
 
     /// 校准：`actual` 反映刚发送请求的真实 prompt 规模，直接覆盖缓存

@@ -34,5 +34,5 @@ pub use builtin::{
     builtin_hooks,
 };
 pub use protocol::{decode_output, encode_input, map_exit_code};
-pub use registry::HookRegistryImpl;
+pub use registry::{HookRegistryImpl, build_registry_from_config};
 pub use script::ScriptHook;

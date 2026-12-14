@@ -67,33 +67,46 @@ impl CredentialResolver {
         )
     }
 
+    /// Construct a static-key resolver that never falls back to environment variables.
+    ///
+    /// Used when an explicit key is passed for a provider/endpoint so TTL expiry
+    /// cannot accidentally substitute an unrelated `OPENAI_API_KEY` from the host environment.
+    #[must_use]
+    pub fn static_key(provider: &str, key: String) -> Self {
+        let resolver = Self::new(DEFAULT_TTL, Arc::new(|_| Ok(None)));
+        resolver.seed(provider, key);
+        resolver
+    }
+
     /// 构造期预填充缓存（已知 key 直接生效，如 CLI `--api-key`/server keyring 读取）。
     ///
     /// # Panics
     /// 内部缓存锁被污染时 panic（构造期单线程使用，正常不会发生）。
     pub fn seed(&self, provider: &str, key: String) {
-        self.cache.lock().expect("cache poisoned").insert(
-            provider.to_string(),
-            CachedCred {
-                key,
-                fetched_at: Instant::now(),
-            },
-        );
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                provider.to_string(),
+                CachedCred {
+                    key,
+                    fetched_at: Instant::now(),
+                },
+            );
     }
 
     /// 解析凭证：缓存命中且未过期直接返回；否则 `loader` 重读。
     ///
-    /// `loader` 返回 `None` 且缓存有旧值时保留旧值（见模块注释语义），
-    /// 缓存与 loader 均无值时返回 `Ok(None)`。
+    /// `loader` 返回 `None` 且缓存有旧值时保留旧值，缓存与 loader 均无值时返回 `Ok(None)`。
     ///
     /// # Errors
     /// `loader` 读取失败（keyring 不可用等）时返回 `LlmError`。
-    ///
-    /// # Panics
-    /// 内部缓存锁被污染时 panic（正常不会发生）。
     pub fn resolve(&self, provider: &str) -> Result<Option<String>, LlmError> {
         {
-            let cache = self.cache.lock().expect("cache poisoned");
+            let cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(c) = cache
                 .get(provider)
                 .filter(|c| c.fetched_at.elapsed() <= self.ttl)
@@ -102,7 +115,10 @@ impl CredentialResolver {
             }
         }
         let fresh = (self.loader)(provider)?;
-        let mut cache = self.cache.lock().expect("cache poisoned");
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(key) = fresh {
             cache.insert(
                 provider.to_string(),
@@ -113,7 +129,6 @@ impl CredentialResolver {
             );
             Ok(Some(key))
         } else if let Some(c) = cache.get(provider) {
-            // loader 无来源（一次性 seed 场景）：保留旧缓存继续用
             Ok(Some(c.key.clone()))
         } else {
             Ok(None)
@@ -121,11 +136,11 @@ impl CredentialResolver {
     }
 
     /// 失效某 provider 的缓存（保存配置/换 key 后调用，下次 `resolve` 立即重读）。
-    ///
-    /// # Panics
-    /// 内部缓存锁被污染时 panic（正常不会发生）。
     pub fn invalidate(&self, provider: &str) {
-        self.cache.lock().expect("cache poisoned").remove(provider);
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(provider);
     }
 }
 
@@ -170,5 +185,14 @@ mod tests {
         let r = CredentialResolver::new(Duration::from_secs(0), loader);
         r.seed("openai", "seed-key".into());
         assert_eq!(r.resolve("openai").unwrap().as_deref(), Some("seed-key"));
+    }
+
+    #[test]
+    fn static_key_never_falls_back_to_env() {
+        let r = CredentialResolver::static_key("openai", "custom-endpoint-key".into());
+        assert_eq!(
+            r.resolve("openai").unwrap().as_deref(),
+            Some("custom-endpoint-key")
+        );
     }
 }

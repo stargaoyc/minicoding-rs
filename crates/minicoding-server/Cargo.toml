@@ -56,8 +56,16 @@ clap = { workspace = true }
 # OS keyring 凭证 fallback（C-04：sidecar 模式下 API key 从 keyring 读取，不通过参数/env 传递）
 keyring = { workspace = true }
 
-# 沙箱驱动（默认启用，与 CLI 对齐；minicoding-server 直接构造 Runtime）
+# 沙箱驱动与统一 Runtime 装配根（复用 minicoding-sdk 的工具/Hook/PromptPipeline/Subagent/凭证装配）
 minicoding-sandbox = { workspace = true }
+minicoding-sdk = { path = "../minicoding-sdk", default-features = false, features = [
+    "sandbox",
+    "hooks",
+    "file-undo",
+    "web",
+    "extensions",
+    "cred-keyring",
+] }
 
 [features]
 ts = ["dep:ts-rs", "minicoding-core/ts"]
@@ -76,10 +84,7 @@ optional = true
 
 [dev-dependencies]
 minicoding-core = { workspace = true, features = ["test-util"] }
-# 能力矩阵守卫测试调用真实装配函数——server 测试需引用 SDK 侧
-# `assemble_sdk_tool_registry` 比对（仅测试期依赖，不影响生产依赖图）。
-minicoding-sdk = { workspace = true }
-# F1（测试时钟改造）：`start_paused = true` 虚拟时钟需要 test-util
+# 虚拟时钟测试支持
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 tempfile = { workspace = true }
 # E2E 框架（tests/e2e.rs）：spawn 真实 server 进程 + reqwest 驱动 HTTP/SSE +

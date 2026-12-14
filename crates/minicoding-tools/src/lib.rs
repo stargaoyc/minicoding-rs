@@ -43,7 +43,7 @@ mod worktree;
 mod web;
 
 pub use fs::{
-    FsDelete, FsEdit, FsGlob, FsGrep, FsList, FsMultiEdit, FsRead, FsWrite,
+    FsDelete, FsEdit, FsGlob, FsGrep, FsList, FsMultiEdit, FsRead, FsWrite, is_sensitive_path,
     register_readonly_tools, register_write_tools,
 };
 pub use git::{GitApply, GitDiff, register_git_tools};

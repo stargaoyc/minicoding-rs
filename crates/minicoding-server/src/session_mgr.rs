@@ -30,6 +30,7 @@ use std::time::Duration;
 use thiserror::Error;
 use time::OffsetDateTime;
 use tokio::sync::Mutex as TokioMutex;
+use tokio_util::sync::CancellationToken;
 
 /// Server 端会话错误。
 #[derive(Debug, Error)]
@@ -67,10 +68,7 @@ pub struct ServerSession {
     /// 事件 seq 分配器（SSE cursor 恢复用）。`TokioMutex` 因 `push_event`/`replay_after`
     /// 在 async 上下文中调用，且 lock 持续时间短。
     pub cursor: TokioMutex<EventCursor>,
-    /// 已分配 seq 的事件转发通道（SSE/ACP/LSP 订阅端从这里读取**已带 seq** 的
-    /// 事件，不再自行分配 seq——F-seq：seq 必须单一写者，
-    /// 否则同一事件被多个订阅端重复 push 进 ring buffer，多客户端 seq 漂移、
-    /// 断线重放重复）。
+    /// 已分配 seq 的事件转发通道（单一写者由会话常驻 sequencer 独占分配）。
     sequenced_tx: tokio::sync::broadcast::Sender<(u64, EventKind)>,
     /// pending 权限请求表（`ServerPrompter` 共享）。`TokioMutex` 因 `prompt` 在
     /// `timeout().await` 上下文中持有锁。
@@ -87,21 +85,17 @@ pub struct ServerSession {
     /// `StdMutex` 因仅做 `Vec` 查/改（无 async 上下文）。任务权威源是
     /// `TaskStore`（tools crate），此字段只用于 HTTP 查询返回。
     pub task_state: StdMutex<Vec<Task>>,
-    /// SSE 活动订阅者计数（2026-08-28收尾）：空闲驱逐跳过
-    /// 有订阅者的会话（开着 Web 标签页的会话不应被驱逐）。
+    /// SSE 活动订阅者计数：空闲驱逐跳过有活跃订阅者的会话。
     pub sse_subscribers: std::sync::atomic::AtomicUsize,
-    /// 会话已删除标志：`delete` 置位——已排队/已获取 `turn_lock`
-    /// 的 task 在真正执行前检查此标志，删除后不再跑 turn（此前 `cancel`
-    /// 只置 Runtime 取消 token，排队的 task 仍会执行并写存储）。
+    /// 会话已删除标志：置位后已排队的 turn 不再执行。
     closed: std::sync::atomic::AtomicBool,
+    /// 会话关闭信号：取消后台任务（TaskUpdated 镜像与 sequencer），打破强引用环。
+    shutdown: CancellationToken,
 }
 
 impl ServerSession {
     /// 创建新会话状态。
     fn new(runtime: Arc<Runtime>, pending: PendingPermissions) -> Self {
-        // 容量与 ring buffer 对齐（1024）：订阅端消费慢时 Lagged → RehydrateRequired，
-        // 与 EventBus 默认容量（1024，见 core::runtime::event）同量级，降低慢客户端
-        // 误触发重同步的概率
         let (sequenced_tx, _) = tokio::sync::broadcast::channel(1024);
         Self {
             runtime,
@@ -113,6 +107,7 @@ impl ServerSession {
             task_state: StdMutex::new(Vec::new()),
             sse_subscribers: std::sync::atomic::AtomicUsize::new(0),
             closed: std::sync::atomic::AtomicBool::new(false),
+            shutdown: CancellationToken::new(),
         }
     }
 
@@ -138,16 +133,8 @@ impl ServerSession {
             let mut cursor = self.cursor.lock().await;
             cursor.push(json)
         };
-        // durable recovery 激活——`durable_seq`
-        // 此前仅在 `seed_cursor_from_runtime`（恢复时）设置一次，新会话为 0、
-        // 运行中不随持久化推进，`classify_replay` 对 evict 后的事件一律判
-        // `Unrecoverable` → 长会话断线重连退化为全量 RehydrateRequired
-        // （design.md §25.5 的 EventStore 重放路径实际不可达）。这里随 push
-        // 同步推进：`Runtime::durable_seq` 是最近一次成功持久化的 seq，订阅端
-        // 的 `after_seq ≤ durable_seq` 即可走 `EventStore::load_after` 恢复。
         let durable = self.runtime.durable_seq().await;
         self.cursor.lock().await.set_durable(durable);
-        // 先入 buffer 后广播：订阅端收到 (seq, kind) 时重放路径必已可见该 seq
         let _ = self.sequenced_tx.send((seq, kind));
         seq
     }
@@ -304,13 +291,7 @@ impl SessionManager {
         }
     }
 
-    /// 机会式空闲会话驱逐。
-    ///
-    /// 长驻 server 的 sessions 表此前只增不减——每会话常驻 task/broadcast/ring
-    /// buffer，内存单调上涨。磁盘侧已有懒恢复能力（`get_or_load`），逐出后仍
-    /// 可按需恢复。在 `create_session`/`list_sessions` 入口顺带清扫（避免后台
-    /// 任务生命周期管理）。跳过 turn 进行中的会话（`turn_lock` 被持有即覆盖
-    /// "挂起权限等待中"场景——等待权限的 turn 同样持有该锁）。
+    /// 机会式空闲会话驱逐：回收长时间空闲且无活跃 turn/SSE 订阅者的内存会话（磁盘可按需懒恢复）。
     fn evict_idle_sessions(&self) {
         const MAX_IDLE: std::time::Duration = std::time::Duration::from_secs(21_600);
         let candidates: Vec<SessionId> = {
@@ -500,53 +481,64 @@ impl SessionManager {
         session
     }
 
-    /// 为已确认注册的会话 spawn 常驻 task（`TaskUpdated` 订阅镜像 + seq sequencer）。
+    /// 为已确认注册的会话启动后台任务（`TaskUpdated` 镜像与单一写者 sequencer）。
     ///
-    /// 仅在会话进入会话表之后调用（保证失败方不遗留孤儿 task）。
+    /// 后台任务仅持有 `Weak<ServerSession>` 并监听 `shutdown` 令牌，避免强引用循环
+    /// 导致已删除或空闲驱逐的会话永不释放。
     fn spawn_session_tasks(session: &Arc<ServerSession>) {
-        let subscriber = session.clone();
+        let weak_sub = Arc::downgrade(session);
+        let shutdown_sub = session.shutdown.clone();
+        let mut rx_sub = session.runtime.events().subscribe();
         tokio::spawn(async move {
-            let mut rx = subscriber.runtime.events().subscribe();
             loop {
-                // 总线被 `Token` 事件冲满时丢历史事件，续跑即可（任务事件量少，不会丢关键快照）
-                let event = match rx.recv().await {
-                    Ok(event) => event,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                };
-                if let Event::TaskUpdated { task } = event {
-                    let mut state = subscriber
-                        .task_state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(existing) = state.iter_mut().find(|t| t.id == task.id) {
-                        *existing = task;
-                    } else {
-                        state.push(task);
+                tokio::select! {
+                    () = shutdown_sub.cancelled() => break,
+                    recv = rx_sub.recv() => {
+                        let event = match recv {
+                            Ok(event) => event,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        };
+                        let Some(subscriber) = weak_sub.upgrade() else {
+                            break;
+                        };
+                        if let Event::TaskUpdated { task } = event {
+                            let mut state = subscriber
+                                .task_state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if let Some(existing) = state.iter_mut().find(|t| t.id == task.id) {
+                                *existing = task;
+                            } else {
+                                state.push(task);
+                            }
+                        }
                     }
                 }
             }
         });
 
-        // 常驻 sequencer：唯一调用 `push_event` 的地方。
-        // 此前 seq 分配分散在每个 turn 的消费 task + 各 SSE/ACP/LSP 连接——同一事件
-        // 被多次 push 进 ring buffer（seq 重复、多客户端漂移、断线重放重复）。
-        // 收敛到单写者后，订阅端经 `subscribe_sequenced` 拿到已带 seq 的事件。
-        // turn 外发出的事件（如 HTTP set_permission_mode 触发的 PermissionModeChanged）
-        // 也能获得 seq 并可重放。
-        let sequencer = session.clone();
+        let weak_seq = Arc::downgrade(session);
+        let shutdown_seq = session.shutdown.clone();
+        let mut rx_seq = session.runtime.events().subscribe();
         tokio::spawn(async move {
-            let mut rx = sequencer.runtime.events().subscribe();
             loop {
-                match rx.recv().await {
-                    Ok(event) => {
-                        sequencer.push_event(&event).await;
+                tokio::select! {
+                    () = shutdown_seq.cancelled() => break,
+                    recv = rx_seq.recv() => {
+                        match recv {
+                            Ok(event) => {
+                                let Some(sequencer) = weak_seq.upgrade() else {
+                                    break;
+                                };
+                                sequencer.push_event(&event).await;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                tracing::warn!(skipped = n, "SessionManager sequencer lagged");
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
                     }
-                    // Lagged 必须续跑：seq 分配停摆会导致所有订阅端永久失联
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!(skipped = n, "SessionManager sequencer lagged");
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -834,6 +826,7 @@ impl SessionManager {
             session
                 .closed
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            session.shutdown.cancel();
         }
         let removed = guard.remove(session_id).is_some();
         if removed {
@@ -1227,6 +1220,14 @@ mod tests {
         assert!(
             arc.closed.load(std::sync::atomic::Ordering::SeqCst),
             "delete 后 closed 应置位"
+        );
+        let weak = Arc::downgrade(&arc);
+        drop(arc);
+        drop(session);
+        tokio::task::yield_now().await;
+        assert!(
+            weak.upgrade().is_none(),
+            "delete 后后台任务应退出并释放 ServerSession Arc"
         );
     }
 }

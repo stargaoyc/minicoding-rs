@@ -1,7 +1,5 @@
-//! 架构守卫：server 是多前端接入层，可依赖
-//! core/protocol/实现 crate 与 tools 组合层；不依赖 cli/tui/sdk/desktop。
-//! `minicoding-sdk` 仅出现在 dev-dependencies（能力矩阵测试调用真实
-//! 装配函数比对），不构成生产依赖。
+//! 架构守卫：server 是多前端接入层，依赖 core/protocol/sdk（统一装配根）及必要实现 crate，
+//! 不依赖 cli/tui/desktop。
 #[test]
 fn architecture_deps_whitelist() {
     minicoding_core::testing::manifest_guard::assert_workspace_deps(&[
@@ -15,21 +13,11 @@ fn architecture_deps_whitelist() {
         "minicoding-memory",
         "minicoding-journal",
         "minicoding-sandbox",
-        // dev-only（测试调用 SDK 真实装配函数比对；生产依赖图不含）
         "minicoding-sdk",
     ]);
 }
 
-///  / + ：双轨 builder 能力矩阵一致性测试。
-///
-/// server `runtime_builder.rs` 与 SDK `builder.rs` 是两套独立工具装配——
-/// 任何一侧新增/遗漏工具注册都会产生 Web/Desktop 与 CLI/TUI 的能力漂移
-/// （已发生：git/web/memory/ui.ask 在 server 侧缺失补回）。
-///
-/// ** 修复**：此前测试把两侧 `register_*` 序列各自硬编码在测试体内、
-/// 与生产代码无关（恒真）——从生产代码删除任何注册测试仍绿。现改为调用
-/// 真实装配函数 `assemble_server_tool_registry` / `assemble_sdk_tool_registry`
-/// （两者与生产 `build_runtime` 共用），任何一侧增删注册立即红灯。
+/// 能力矩阵守卫：确保 server 工具装配与 SDK 装配完全一致。
 #[test]
 fn capability_matrix_server_matches_sdk_assembly() {
     // SDK 装配（真实生产函数）：readonly + ui + write + shell + git + web + task + memory + skill

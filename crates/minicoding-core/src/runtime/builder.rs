@@ -533,7 +533,7 @@ impl RuntimeBuilder {
             turn_active: std::sync::atomic::AtomicBool::new(false),
             session_summarizer: self.session_summarizer,
             sandbox_driver: self.sandbox_driver.unwrap_or_else(|| Arc::new(NoopDriver)),
-            sandbox_policy,
+            sandbox_policy: std::sync::RwLock::new(sandbox_policy),
             sandbox_fail_closed: self.sandbox_fail_closed,
             journal: self.journal,
             current_turn: std::sync::atomic::AtomicU32::new(0),

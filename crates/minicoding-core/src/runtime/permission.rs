@@ -902,86 +902,135 @@ impl Runtime {
         }
     }
 
-    /// 运行 `PostToolUse` Hook（工具执行成功后，见 `hooks.md` §4）。
-    ///
-    /// Hook 可跑 formatter/linter（副作用在 Hook 内部完成），`exit_message` 记日志。
-    /// `async_rewake` 暂不处理（AsyncRewakeManager 集成在后续任务）。
+    /// 运行 `PostToolUse` Hook（工具执行成功后）。
     async fn run_post_success_hook(
         &self,
         call: &ToolCall,
         side_effect: SideEffect,
-        _result: &ToolResult,
+        result: &ToolResult,
     ) {
-        // 短临界区读取（guard 在首个 await 前释放）+ 快速跳过
-        let (on_error, default_timeout_sec, has_post_tool_use) = {
+        if self
+            .hook_registry
+            .for_event_with_tool(HookEvent::PostToolUse, Some(&call.name))
+            .is_empty()
+        {
+            return;
+        }
+        let (on_error, default_timeout_sec) = {
             let cfg = self
                 .config
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (
-                cfg.hooks.on_hook_error,
-                cfg.hooks.default_timeout_sec,
-                !cfg.hooks.post_tool_use.is_empty(),
-            )
+            (cfg.hooks.on_hook_error, cfg.hooks.default_timeout_sec)
         };
-        if !has_post_tool_use {
-            return; // 无 PostToolUse Hook，快速跳过
-        }
         let dispatch_cfg = DispatchConfig {
             on_error,
             timeout: Duration::from_secs(default_timeout_sec),
             builtin_deny: None,
         };
-        let hook_input = self
+        let mut hook_input = self
             .build_hook_input(HookEvent::PostToolUse, call, side_effect, None)
             .await;
-        let result = self.hook_registry.dispatch(hook_input, dispatch_cfg).await;
-        if let Some(fatal) = result.fatal_error {
-            tracing::error!(hook_error = %fatal, "PostToolUse hook fatal error");
-        }
-        for msg in &result.exit_messages {
-            tracing::info!(tool = %call.name, hook_msg = %msg, "PostToolUse hook exit message");
-        }
+        hook_input.extras = serde_json::json!({
+            "is_error": result.is_error,
+            "output_bytes": result.metadata.bytes,
+            "truncated": result.metadata.truncated,
+        });
+        let out = self
+            .hook_registry
+            .dispatch(hook_input.clone(), dispatch_cfg.clone())
+            .await;
+        self.consume_post_hook_result(HookEvent::PostToolUse, call, hook_input, dispatch_cfg, out);
     }
 
-    /// 运行 `PostToolUseFailure` Hook（工具执行失败后，见 `hooks.md` §4）。
-    ///
-    /// Hook 可诊断失败原因、记录错误模式。`exit_message` 记日志。
+    /// 运行 `PostToolUseFailure` Hook（工具执行失败后）。
     async fn run_post_failure_hook(
         &self,
         call: &ToolCall,
         side_effect: SideEffect,
-        _error: &crate::model::ToolError,
+        error: &crate::model::ToolError,
     ) {
-        // 短临界区读取（guard 在首个 await 前释放）+ 快速跳过
-        let (on_error, default_timeout_sec, has_post_failure_hook) = {
+        if self
+            .hook_registry
+            .for_event_with_tool(HookEvent::PostToolUseFailure, Some(&call.name))
+            .is_empty()
+        {
+            return;
+        }
+        let (on_error, default_timeout_sec) = {
             let cfg = self
                 .config
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (
-                cfg.hooks.on_hook_error,
-                cfg.hooks.default_timeout_sec,
-                !cfg.hooks.post_tool_use_failure.is_empty(),
-            )
+            (cfg.hooks.on_hook_error, cfg.hooks.default_timeout_sec)
         };
-        if !has_post_failure_hook {
-            return; // 无 PostToolUseFailure Hook，快速跳过
-        }
         let dispatch_cfg = DispatchConfig {
             on_error,
             timeout: Duration::from_secs(default_timeout_sec),
             builtin_deny: None,
         };
-        let hook_input = self
+        let mut hook_input = self
             .build_hook_input(HookEvent::PostToolUseFailure, call, side_effect, None)
             .await;
-        let result = self.hook_registry.dispatch(hook_input, dispatch_cfg).await;
+        hook_input.extras = serde_json::json!({
+            "error": error.to_string(),
+        });
+        let out = self
+            .hook_registry
+            .dispatch(hook_input.clone(), dispatch_cfg.clone())
+            .await;
+        self.consume_post_hook_result(
+            HookEvent::PostToolUseFailure,
+            call,
+            hook_input,
+            dispatch_cfg,
+            out,
+        );
+    }
+
+    /// 消费 PostToolUse / PostToolUseFailure Hook 输出：记录错误/消息、缓冲注入上下文并调度 asyncRewake。
+    fn consume_post_hook_result(
+        &self,
+        event: HookEvent,
+        call: &ToolCall,
+        hook_input: HookInput,
+        dispatch_cfg: DispatchConfig,
+        result: crate::hooks::DispatchResult,
+    ) {
         if let Some(fatal) = result.fatal_error {
-            tracing::error!(hook_error = %fatal, "PostToolUseFailure hook fatal error");
+            tracing::error!(?event, hook_error = %fatal, "post tool hook fatal error");
         }
         for msg in &result.exit_messages {
-            tracing::info!(tool = %call.name, hook_msg = %msg, "PostToolUseFailure hook exit message");
+            tracing::info!(?event, tool = %call.name, hook_msg = %msg, "post tool hook exit message");
+        }
+        for ctx_text in &result.inject_contexts {
+            self.pending_hook_contexts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(ctx_text.clone());
+        }
+        if let Some(spec) = result.async_rewake
+            && event.supports_async_rewake()
+        {
+            let registry = std::sync::Arc::clone(&self.hook_registry);
+            let fut: crate::provider::BoxFuture<'static, Result<String, String>> =
+                Box::pin(async move {
+                    let out = registry.dispatch(hook_input, dispatch_cfg).await;
+                    if let Some(fatal) = out.fatal_error {
+                        Err(fatal.to_string())
+                    } else {
+                        Ok(out.exit_messages.join("\n"))
+                    }
+                });
+            let accepted = self.rewake.try_spawn(
+                &call.name,
+                spec.estimated_duration_sec,
+                spec.description,
+                fut,
+            );
+            if !accepted {
+                tracing::debug!(?event, tool = %call.name, "asyncRewake rejected by scheduler");
+            }
         }
     }
 

@@ -112,7 +112,7 @@ fn seatbelt_escape(path: &str) -> std::io::Result<String> {
             )));
         }
     }
-    Ok(path.replace('"', "\\\""))
+    Ok(path.replace('\\', "\\\\").replace('"', "\\\""))
 }
 fn apply_seatbelt(
     policy: &SandboxPolicy,
@@ -207,7 +207,7 @@ fn apply_seatbelt(
 /// **最后匹配者优先**——`deny $HOME` 必须置于系统路径 allow 之后，
 /// workdir 允许必须置于 `deny $HOME` 之后（workdir 常见于 HOME 内）。
 fn build_profile(policy: &SandboxPolicy) -> std::io::Result<String> {
-    let mut p = String::new();
+    let mut p = String::from("(version 1)\n");
 
     // 基础：允许 exec 系统路径、允许必要系统操作。
     p.push_str("(allow process-exec (subpath \"/usr/bin\") (subpath \"/bin\") (subpath \"/usr/sbin\") (subpath \"/sbin\") (subpath \"/usr/libexec\") (subpath \"/usr/local/bin\") (subpath \"/opt/homebrew/bin\"))\n");
@@ -236,12 +236,10 @@ fn build_profile(policy: &SandboxPolicy) -> std::io::Result<String> {
             "(deny file-read* (subpath \"{}\"))\n",
             seatbelt_escape(&home)?
         ));
-        // 工具链/缓存白名单（与 Linux A3 同语义；存在性过滤）
         for w in crate::hardening::home_read_allow_paths() {
-            p.push_str(&format!(
-                "(allow file-read* (subpath \"{}\"))\n",
-                seatbelt_escape(&w.to_string_lossy())?
-            ));
+            let escaped = seatbelt_escape(&w.to_string_lossy())?;
+            p.push_str(&format!("(allow file-read* (subpath \"{escaped}\"))\n"));
+            p.push_str(&format!("(allow process-exec (subpath \"{escaped}\"))\n"));
         }
         // 白名单内凭证高危落点尾部 deny（最后匹配优先，覆盖白名单 allow）
         for cred in crate::hardening::credential_dir_deny_paths() {
@@ -254,15 +252,18 @@ fn build_profile(policy: &SandboxPolicy) -> std::io::Result<String> {
 
     match policy {
         SandboxPolicy::ReadOnly => {
-            // ReadOnly：仅 workdir 可读（在 deny $HOME 之后放行，workdir 常见于 HOME 内）
-            // 注意：ReadOnly 策略无 workdir 字段，全盘系统路径 + 白名单已覆盖可读面
+            if let Ok(cwd) = std::env::current_dir() {
+                p.push_str(&format!(
+                    "(allow file-read* (subpath \"{}\"))\n",
+                    seatbelt_escape(&cwd.to_string_lossy())?
+                ));
+            }
         }
         SandboxPolicy::WorkspaceWrite { workdir, writable } => {
-            // workdir 可读（在 deny $HOME 之后——workdir 常位于 HOME 内，
-            // 最后匹配优先保证 workdir 读不被 HOME deny 覆盖）
+            let escaped_wd = seatbelt_escape(workdir.as_str())?;
+            p.push_str(&format!("(allow file-read* (subpath \"{escaped_wd}\"))\n"));
             p.push_str(&format!(
-                "(allow file-read* (subpath \"{}\"))\n",
-                seatbelt_escape(workdir.as_str())?
+                "(allow process-exec (subpath \"{escaped_wd}\"))\n"
             ));
             // 额外 writable 目录可读写
             for w in writable {

@@ -29,6 +29,7 @@ use minicoding_core::tool::{RenderIntent, Tool, ToolContext, ToolOutputSchema};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
+use tracing::Instrument;
 
 /// 派发子 Agent 的工具（`SideEffect::Spawn`）。
 ///
@@ -266,24 +267,20 @@ impl Tool for TaskSpawn {
                 spec.max_iters = iters;
             }
 
-            // OTel span：subagent 派发挂在父 turn span 下（design.md §15.2）。
-            // 字段不含 prompt 原文（C-04：避免任务描述中可能含的凭证外泄）。
+            // Attach subagent span via Instrument so span context follows the future across awaits.
             let span = tracing::info_span!(
                 "subagent",
                 ty = %spec.ty.as_str(),
                 max_iters = spec.max_iters,
                 otel.name = "subagent",
             );
-            let _enter = span.enter();
 
             let result = runner
                 .spawn(spec, args.prompt)
+                .instrument(span)
                 .await
                 .map_err(|e| ToolError::Exec(format!("subagent spawn failed: {e}")))?;
 
-            // 子代理摘要直入父 Agent 上下文——
-            // 此前无截断，子代理可产出任意长度摘要挤占父代理全部上下文预算
-            //（C-07 资源上限）。与 `fs.read`/`shell.run` 等读工具同口径截断。
             let (summary, truncated) = crate::util::truncate_output(result.summary, max_out);
             let mut json = json!({
                 "summary": summary,

@@ -1,37 +1,25 @@
-//! Server 端 Runtime 构造。
+//! Server 端 Runtime 构造（复用 `minicoding-sdk` 单一装配根）。
 //!
-//! 与 `minicoding-cli::builder::build_runtime` 类似但简化——server 端无 TTY，
-//! 恒用 `ServerPrompter`（HTTP 权限交互）；不依赖 `minicoding-cli`（依赖方向：
-//! cli → server，不可反向）。
-//!
-//! 与 CLI builder 的差异（2026-08-28更新：能力矩阵已收拢——
-//! AGENTS.md 注入与 git/web/memory/ui.ask 工具已接线，与 CLI 对齐）：
-//! - 无 `SessionLoadMode`（server 端每个 session 新建或由客户端指定 id 恢复）；
-//! - 无 `ReplayPolicy`（server 端不处理 `--replay`）；
-//! - **无 Hook registry / asyncRewake**（Hook 未接线；Web/Desktop 会话无 Hooks
-//!   能力——需引入 minicoding-hooks + config 透传，见 roadmap 双轨 builder 合并）；
-//! - **无 `AutoMemory` 记忆注入**（`memory.write` 的 auto 落内存实现，不注入
-//!   system 段）、无配置热更新；
-//! - `task.spawn` 走 `NoopSubagentRunner`（`InProcessSubagentRunner` 在 SDK 层，
-//!   server 依赖方向不可引用；见 roadmap 立项）；
-//! - prompter 恒为 `ServerPrompter`（外部注入，不由 builder 构造）。
+//! 与 CLI/TUI 共享工具注册、Hooks/asyncRewake、AutoMemory、PromptPipeline、
+//! 进程内 Subagent（含 Worktree 隔离）与凭证加载；唯一差异是交互层固定注入
+//! `ServerPrompter`（或 `LspPrompter`）。
 
 use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
 use minicoding_context::ContextManagerImpl;
-use minicoding_core::config::{ProviderConfig, RuntimeConfig, SmallProviderConfig};
+use minicoding_core::config::{ProviderConfig, SmallProviderConfig};
 use minicoding_core::memory::{MemoryStore, SessionSummarizer};
 use minicoding_core::model::Session;
 use minicoding_core::policy::{PermissionMode, PermissionPolicy, PermissionPrompter};
-use minicoding_core::provider::LlmProvider;
+use minicoding_core::provider::{LlmProvider, Tokenizer};
 use minicoding_core::runtime::{Runtime, RuntimeBuilder};
 use minicoding_core::sandbox::{SandboxDriver, SandboxPolicy};
 use minicoding_core::skill::SkillStore;
 use minicoding_core::storage::AuditSink;
 use minicoding_core::tool::ToolRegistry;
 use minicoding_memory::{
-    DiskSkillStore, LongTermMemory, ProjectDocLoaderImpl, SessionSummarizerImpl, find_repo_root,
-    inject_project_doc_sync,
+    AutoMemory, DiskSkillStore, LongTermMemory, ProjectDocLoaderImpl, SessionSummarizerImpl,
+    find_repo_root, inject_project_doc_sync,
 };
 use minicoding_policy::BuiltinPolicy;
 use minicoding_providers::{
@@ -40,11 +28,6 @@ use minicoding_providers::{
     TiktokenTokenizer,
 };
 use minicoding_storage::{FileAuditSink, JsonlStorage};
-use minicoding_tools::{
-    register_git_tools, register_memory_tools, register_readonly_tools, register_shell_tools,
-    register_skill_tools, register_task_tools, register_ui_tools, register_web_tools,
-    register_write_tools,
-};
 use std::sync::Arc;
 
 /// Server 端 Runtime 构造参数。
@@ -83,31 +66,20 @@ pub struct ServerRuntimeParams {
     pub compress: bool,
 }
 
-/// Server 侧真实工具装配（守卫测试与生产共用——此前 `build_runtime`
-/// 内联注册序列，能力矩阵测试把两侧列表硬编码在测试体内、恒真。提取为
-/// `pub` 纯函数，测试直接调用比对）。
-///
-/// 注册集：readonly + write + shell + task + git + web + ui + memory.write + skill.*
-/// （server 始终启用 tools 的 `web` feature，故 web 工具无条件注册）。
+/// Server 侧工具装配：直接委托 `minicoding_sdk::builder::assemble_sdk_tool_registry` 保证与 CLI/TUI 零漂移。
 #[must_use]
 pub fn assemble_server_tool_registry(
     event_bus: &minicoding_core::runtime::EventBus,
     skill_store: Arc<dyn SkillStore>,
 ) -> ToolRegistry {
-    let mut tools = ToolRegistry::new();
-    register_readonly_tools(&mut tools);
-    register_write_tools(&mut tools);
-    register_shell_tools(&mut tools);
-    register_task_tools(&mut tools, Some(event_bus.clone()));
-    register_git_tools(&mut tools);
-    register_web_tools(&mut tools);
-    register_ui_tools(&mut tools);
-    // memory.write：long_term 走 MemoryStore（C-23 经 Ask 权限），auto 默认内存实现
     let long_term_store: Arc<dyn MemoryStore> = Arc::new(LongTermMemory::default());
-    register_memory_tools(&mut tools, long_term_store);
-    // skill.list / skill.read（SideEffect::None 只读，渐进披露）
-    register_skill_tools(&mut tools, skill_store);
-    tools
+    let auto_memory: Arc<AutoMemory> = Arc::new(AutoMemory::default());
+    minicoding_sdk::builder::assemble_sdk_tool_registry(
+        event_bus,
+        long_term_store,
+        auto_memory,
+        skill_store,
+    )
 }
 
 /// 构造 server 端 `Runtime`。
@@ -143,8 +115,8 @@ pub fn build_runtime(
         compress,
     } = params.clone();
 
-    // 1. 构造 config
-    let mut config = RuntimeConfig::default();
+    // 1. 构造 config（从用户 config.toml 继承 hooks/tools/context 细节，并应用会话覆盖参数）
+    let mut config = minicoding_core::config::load_config().unwrap_or_default();
     config.provider.default.clone_from(&provider_kind);
     config.provider.name = provider_name;
     config.provider.api_base = api_base;
@@ -152,7 +124,6 @@ pub fn build_runtime(
     config.provider.model = model;
     config.provider.timeout_sec = timeout_sec;
     config.provider.max_retries = max_retries;
-    // 小 LLM（摘要/压缩降本，`design.md` §3.8）：api_base/api_key 继承主 provider
     config.provider.small = small_model.map(|m| SmallProviderConfig {
         model: m,
         api_base: None,
@@ -161,14 +132,12 @@ pub fn build_runtime(
     config.context.turn_timeout_sec = turn_timeout_sec;
     config.context.compress = compress;
 
-    // 2. 校验 API key（Ollama 免鉴权）
-    //    C-04：sidecar 模式下 API key 不通过参数/env 传递，从 OS keyring fallback 读取。
-    //    与 CLI `cred.rs` 共享 `KEYRING_SERVICE = "minicoding"` / `KEYRING_ACCOUNT = "openai_api_key"`。
+    // 2. 校验 API key（Ollama 免鉴权）；缺失时走 SDK 统一凭证加载（OS keyring -> 0600 credentials fallback）
     let is_ollama = provider_kind == OLLAMA_PROVIDER_ID;
     if !is_ollama && config.provider.api_key.is_empty() {
-        match load_api_key_from_keyring() {
+        match minicoding_sdk::cred::load_api_key() {
             Ok(Some(key)) => {
-                tracing::info!("API key 从 OS keyring 加载（sidecar/serve 模式 fallback）");
+                tracing::info!("API key loaded via credential store fallback");
                 config.provider.api_key = key;
             }
             Ok(None) => {
@@ -177,9 +146,9 @@ pub fn build_runtime(
                 );
             }
             Err(e) => {
-                tracing::warn!(error = %e, "OS keyring 不可用，API key fallback 失败");
+                tracing::warn!(error = %e, "credential store unavailable");
                 anyhow::bail!(
-                    "API key 未配置且 keyring 不可用：{e}。请用 `minicoding cred store` 或 `--api-key` 提供"
+                    "API key 未配置且凭证存储不可用：{e}。请用 `minicoding cred store` 或 `--api-key` 提供"
                 );
             }
         }
@@ -223,8 +192,30 @@ pub fn build_runtime(
         .clone()
         .map_or_else(|| main_provider.clone(), |p| p);
 
-    // 4. 构造 system prompt（能力矩阵收拢——AGENTS.md 项目指令层注入，
-    //    与 CLI/TUI 一致，C-05 包裹 `<project_doc>` 边界；best effort 不阻塞启动）
+    // 4. 构造审计、OS 沙箱、Hooks、记忆与技能存储（与 SDK/CLI 保持完全一致的能力矩阵）
+    let audit_path = minicoding_core::paths::audit_log_path().context("无法确定审计日志路径")?;
+    let audit: Arc<dyn AuditSink> = Arc::new(FileAuditSink::new(audit_path));
+
+    let driver: Arc<dyn SandboxDriver> = Arc::from(minicoding_sandbox::detect_driver());
+    let sandbox_pair = (driver.clone(), sandbox_policy.clone());
+    let hook_registry = minicoding_sdk::builder::build_hook_registry_with_audit(
+        &config.hooks,
+        Some(&sandbox_pair),
+        audit.clone(),
+    );
+
+    let event_bus = minicoding_core::runtime::EventBus::new();
+    let long_term_store: Arc<dyn MemoryStore> = Arc::new(LongTermMemory::default());
+    let auto_memory: Arc<AutoMemory> = Arc::new(AutoMemory::default());
+    let memory_query_slot: minicoding_sdk::builder::MemoryQuerySlot =
+        Arc::new(std::sync::Mutex::new(None));
+    let skill_store: Arc<dyn SkillStore> = match DiskSkillStore::new(&workdir) {
+        Ok(s) => Arc::new(s),
+        Err(_) => Arc::new(minicoding_core::skill::NoopSkillStore),
+    };
+
+    // 4b. system prompt（显式 system 覆盖走静态注入；否则启用统一 PromptPipeline 含 AutoMemory/Skills）
+    let has_custom_system = system.is_some();
     let system_prompt =
         system.unwrap_or_else(|| "You are minicoding, a terminal AI coding assistant.".to_string());
     let system_prompt = {
@@ -244,52 +235,65 @@ pub fn build_runtime(
             }
         }
     };
+    let prompt_pipeline = if has_custom_system {
+        None
+    } else {
+        minicoding_sdk::builder::build_prompt_pipeline(
+            &workdir,
+            auto_memory.clone(),
+            long_term_store.clone(),
+            memory_query_slot,
+            &skill_store,
+        )
+    };
 
-    // 5. 构造 context manager（ContextManagerImpl + TiktokenTokenizer + 4 级压缩）
-    //    L2 摘要 provider 用 small（如有）降本，回退到主 provider（与 CLI 一致）。
-    //    熔断与 L2 摘要配置端到端接线。
-    //    context_window 取**主** provider——此前误取 summary_provider
-    //    （small 优先），主 ollama(8192)+small OpenAI(128000) 组合预算虚高 15 倍，
-    //    压缩永不触发→真实超窗 400（SDK 侧已修，server 是同一 bug 第二实例）。
-    let ctx: Arc<dyn minicoding_core::context::ContextManager> =
+    // 5. 构造 context manager（ContextManagerImpl + TiktokenTokenizer + 4 级压缩 + 审计 + Hook + PromptPipeline）
+    let tokenizer: Option<Arc<dyn Tokenizer>> =
         match TiktokenTokenizer::new_for_model(&config.provider.model) {
-            Ok(tokenizer) => {
-                let context_window = main_provider.capabilities().context_window;
-                Arc::new(
-                    ContextManagerImpl::new(
-                        system_prompt,
-                        Arc::new(tokenizer),
-                        context_window,
-                        Some(summary_provider.clone()),
-                    )
-                    .with_circuit_breaker_config(minicoding_context::CircuitBreakerConfig {
-                        fail_threshold: config.context.compress_breaker_fail_threshold,
-                        force_end_threshold: config.context.compress_breaker_force_end_threshold,
-                        thrash_threshold: config.context.compress_breaker_thrash_threshold,
-                        cooldown: std::time::Duration::from_secs(
-                            config.context.compress_breaker_cooldown_sec,
-                        ),
-                    })
-                    .with_summarize_config(minicoding_context::SummarizeConfig {
-                        ratio: config.context.summarize_ratio,
-                        max_summary_tokens: config.context.summarize_max_tokens,
-                        llm_timeout_secs: config.context.summarize_timeout_secs,
-                    })
-                    // 压缩触发比例接线（此前 config.budget_ratio 零消费）
-                    .with_budget_ratio(f64::from(config.context.budget_ratio)),
-                )
-            }
+            Ok(t) => Some(Arc::new(t)),
             Err(e) => {
                 tracing::warn!("Tiktoken 构造失败（{e}），降级为 SimpleContextManager（无压缩）");
-                Arc::new(minicoding_context::SimpleContextManager::new(
-                    "You are minicoding, a terminal AI coding assistant.".to_string(),
-                ))
+                None
             }
         };
+    let ctx: Arc<dyn minicoding_core::context::ContextManager> = match tokenizer.clone() {
+        Some(tok) => {
+            let context_window = main_provider.capabilities().context_window;
+            let mut mgr = ContextManagerImpl::new(
+                system_prompt.clone(),
+                tok,
+                context_window,
+                Some(summary_provider.clone()),
+            )
+            .with_circuit_breaker_config(minicoding_context::CircuitBreakerConfig {
+                fail_threshold: config.context.compress_breaker_fail_threshold,
+                force_end_threshold: config.context.compress_breaker_force_end_threshold,
+                thrash_threshold: config.context.compress_breaker_thrash_threshold,
+                cooldown: std::time::Duration::from_secs(
+                    config.context.compress_breaker_cooldown_sec,
+                ),
+            })
+            .with_summarize_config(minicoding_context::SummarizeConfig {
+                ratio: config.context.summarize_ratio,
+                max_summary_tokens: config.context.summarize_max_tokens,
+                llm_timeout_secs: config.context.summarize_timeout_secs,
+            })
+            .with_budget_ratio(f64::from(config.context.budget_ratio))
+            .with_hook_registry(hook_registry.clone());
+            mgr.set_audit(audit.clone());
+            let mgr = if let Some((pipeline, ctx_template)) = prompt_pipeline {
+                mgr.with_prompt_pipeline(pipeline, ctx_template)
+            } else {
+                mgr
+            };
+            Arc::new(mgr)
+        }
+        None => Arc::new(minicoding_context::SimpleContextManager::new(
+            system_prompt.clone(),
+        )),
+    };
 
-    // 6. 构造 storage（JsonlStorage，崩溃安全）+ EventStore + SnapshotStore（Event Sourcing）
-    //    与 CLI 一致，EventStore/SnapshotStore 与 JsonlStorage 共用 sessions_dir，
-    //    支持 SSE cursor durable recovery（见 `design.md` §25.5）。
+    // 6. 构造 storage（JsonlStorage + EventStore + SnapshotStore）
     let sessions_dir = minicoding_core::paths::sessions_dir().context("无法确定会话存储目录")?;
     let storage = Arc::new(JsonlStorage::new(sessions_dir.clone()));
     let event_store: Arc<dyn minicoding_core::storage::EventStore> = Arc::new(
@@ -298,33 +302,43 @@ pub fn build_runtime(
     let snapshot_store: Arc<dyn minicoding_core::storage::SnapshotStore> =
         Arc::new(minicoding_storage::JsonlSnapshotStore::new(sessions_dir));
 
-    // 7. 构造 tool registry（能力矩阵收拢——补齐 git/web/memory/ui.ask，
-    //    与 CLI 对齐；此前 Web/Desktop 用户无这些工具）
-    let event_bus = minicoding_core::runtime::EventBus::new();
-    let skill_store: Arc<dyn SkillStore> = match DiskSkillStore::new(&workdir) {
-        Ok(s) => Arc::new(s),
-        Err(_) => Arc::new(minicoding_core::skill::NoopSkillStore),
-    };
-    let tools = assemble_server_tool_registry(&event_bus, skill_store.clone());
+    // 7. 构造 tool registry（与 SDK 共用单一装配函数）
+    let tools = minicoding_sdk::builder::assemble_sdk_tool_registry(
+        &event_bus,
+        long_term_store,
+        auto_memory,
+        skill_store.clone(),
+    );
 
-    // 8. 构造权限策略 + 交互器
+    // 8. 构造权限策略
     let policy: Arc<dyn PermissionPolicy> = Arc::new(BuiltinPolicy::new());
 
-    // 9. 构造审计 sink（FileAuditSink，0600 权限，AGENTS.md §5.5）
-    let audit_path = minicoding_core::paths::audit_log_path().context("无法确定审计日志路径")?;
-    let audit: Arc<dyn AuditSink> = Arc::new(FileAuditSink::new(audit_path));
-
-    // 10. 构造 SessionSummarizer（会话结束时生成摘要落盘 index.json）
-    //     primary = small provider（如有，便宜模型降本），secondary = 主 provider
-    //     （降级兜底）。降级链终端为启发式兜底（C-29），永不失败。与 CLI 一致。
+    // 9. 构造 SessionSummarizer 与 SubagentRunner（含 Worktree 隔离）
     let summarizer: Arc<dyn SessionSummarizer> = Arc::new(SessionSummarizerImpl::new(
-        summary_provider.clone(),
+        summary_provider,
         Some(main_provider.clone()),
     ));
+    let child_tokenizer = tokenizer.unwrap_or_else(minicoding_sdk::subagent::fallback_tokenizer);
+    let subagent_inner = minicoding_sdk::InProcessSubagentRunner::new(
+        main_provider.clone(),
+        child_tokenizer,
+        system_prompt,
+        storage.clone(),
+        prompter.clone(),
+        policy.clone(),
+        audit.clone(),
+        Some(sandbox_pair),
+        config.clone(),
+        workdir.clone(),
+        permission_mode,
+    );
+    let subagent_runner: Arc<dyn minicoding_core::agent::SubagentRunner> =
+        Arc::new(minicoding_tools::WorktreeSubagentRunner::new(
+            Arc::new(subagent_inner),
+            workdir.clone(),
+        ));
 
-    // 11. 组装 RuntimeBuilder（移除死代码——本地 `config_hash` 计算
-    //     曾以 `let _` 丢弃，config_hash 已由 core `RuntimeBuilder::config` 内部
-    //     计算并用于 `Session::new`，此处是冗余计算）
+    // 10. 组装 RuntimeBuilder
     let mut builder = RuntimeBuilder::new()
         .provider(main_provider)
         .context(ctx)
@@ -338,12 +352,11 @@ pub fn build_runtime(
         .session_summarizer(summarizer)
         .permission_mode(permission_mode)
         .events(event_bus)
+        .subagent_runner(subagent_runner)
         .event_store(event_store)
         .snapshot_store(snapshot_store)
-        .skill_store(skill_store.clone())
-        //   server 侧接线 PolicyPersist（~/.minicoding/policy.toml），
-        // 与 CLI/SDK 对齐——AllowAlways/DenyAlways 跨会话持久化（此前仅进程内有效，
-        // Web/Desktop 用户点"始终允许"重启后丢失）。
+        .skill_store(skill_store)
+        .with_async_rewake_scheduler(minicoding_sdk::builder::build_rewake_scheduler())
         .with_policy_persist(minicoding_core::paths::policy_path().ok().map(|p| {
             std::sync::Arc::new(minicoding_core::policy::PolicyPersist::with_workdir(
                 p,
@@ -351,28 +364,22 @@ pub fn build_runtime(
             ))
         }));
 
-    // 11b. 注入文件改动 journal（diff 视图，C-28：/undo 语义复用 FileChangeJournal）
-    //      与 CLI `file-undo` feature 对齐：`workspace/diff` 端点展示会话内文件改动历史。
+    if let Some(registry) = hook_registry {
+        builder = builder.hook_registry(registry);
+    }
+
     let journal: Arc<dyn minicoding_core::journal::Journal> = Arc::new(
         minicoding_journal::FileChangeJournal::new(Some(workdir.clone())),
     );
     builder = builder.journal(journal);
 
-    // 11c. 预加载会话（恢复历史会话用，见 `SessionManager::restore_session`）。
-    //      `RuntimeBuilder::session` 设置会话 id 与已落盘消息，后续 `storage.append`
-    //      写入同一会话文件；上下文回填由调用方 `restore_history` 完成。
     if let Some(s) = preloaded {
         builder = builder.session(s);
     }
 
-    // 12. 注入沙箱驱动（与 CLI 一致，Linux Landlock / 降级 NoopDriver）
-    //     策略来自 `--preset`（http.rs `CreateSessionBody.preset` 可会话级覆盖）；
-    //     `ExternalSandbox`/`DangerFullAccess` 需用户显式选定（C-22）。
-    let driver: Arc<dyn SandboxDriver> = Arc::from(minicoding_sandbox::detect_driver());
     builder = builder
         .sandbox_driver(driver)
         .sandbox_policy(sandbox_policy)
-        // 注入领域级 denial 检测与熔断（sandbox 签名库 + C-30 熔断）
         .sandbox_denial_detector(Arc::new(minicoding_sandbox::DenialDetector::new()))
         .sandbox_denial_breaker(Arc::new(
             minicoding_sandbox::SandboxCircuitBreaker::default_thresholds(),
@@ -380,17 +387,12 @@ pub fn build_runtime(
 
     let mut rt = builder.build().map_err(anyhow::Error::msg)?;
 
-    // 13. 补注册 plan.exit / task.spawn（依赖 Runtime 自身引用，chicken-and-egg）
+    // 11. 注册依赖 Runtime 自身引用的动态工具（plan.exit / task.spawn）
     let plan_controller = rt.plan_controller();
     let subagent_runner = rt.subagent_runner();
     rt.register_dynamic_tool(Arc::new(minicoding_tools::PlanExit::new(
         plan_controller.clone(),
     )));
-    // 顶层 Runtime 的 task.spawn 保持 can_spawn=true
-    //（顶层派发合法）。深度防御的 `with_can_spawn_subagent(false)` 属**子 Agent
-    // Runtime 组装点**的义务——当前生产装配不存在进程内嵌套 Runtime
-    // （runner 为 Noop，task.spawn 返回 NotConfigured），该接线随
-    // InProcessSubagentRunner 立项落地（roadmap""）。
     rt.register_dynamic_tool(Arc::new(minicoding_tools::TaskSpawn::new(
         subagent_runner,
         plan_controller,
@@ -458,23 +460,4 @@ fn build_small_provider(
         .clone()
         .unwrap_or_else(|| main_cfg.api_key.clone());
     OpenAiProvider::new(&api_base, &api_key, &small_cfg.model)
-}
-
-/// 从 OS keyring 加载 API key（C-04 fallback）。
-///
-/// 与 CLI `cred.rs` / `minicoding-desktop::config` 共享 `KEYRING_SERVICE`/`KEYRING_ACCOUNT`，
-/// 确保三端（CLI / server / desktop）读写同一 keyring entry。
-///
-/// 返回 `Ok(None)` 表示 keyring 可用但无 entry；`Err` 表示 keyring 不可用。
-fn load_api_key_from_keyring() -> Result<Option<String>, anyhow::Error> {
-    // service/account 常量经 core 单一事实来源引入（文件顶部 use）
-    let entry = keyring::Entry::new(
-        minicoding_core::util::KEYRING_SERVICE,
-        minicoding_core::util::KEYRING_ACCOUNT,
-    )?;
-    match entry.get_password() {
-        Ok(key) => Ok(Some(key)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(anyhow::anyhow!("keyring get 失败: {e}")),
-    }
 }

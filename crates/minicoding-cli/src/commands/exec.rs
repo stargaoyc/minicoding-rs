@@ -153,15 +153,19 @@ pub fn run_exec_command(cmd: &ExecCommand) -> Result<i32> {
 
     let runtime = tokio::runtime::Runtime::new()?;
     let exit_code = runtime.block_on(async {
-        // MCP client 接线（§7-P0）：exec 的 AutoApprovePrompter 使 C-24 首批
-        // 批准自动放行——与 exec"批量执行"定位一致，决策仍落 audit。
+        // MCP client 接线：未指定 --auto-approve 时使用 NonInteractivePrompter（fail-closed）
         #[cfg(feature = "mcp")]
         {
-            let prompter = minicoding_policy::AutoApprovePrompter::new();
+            let prompter: Arc<dyn minicoding_core::policy::PermissionPrompter> = if cmd.auto_approve
+            {
+                Arc::new(AutoApprovePrompter::new())
+            } else {
+                Arc::new(minicoding_policy::NonInteractivePrompter::new())
+            };
             if let Err(e) = minicoding_sdk::mcp_setup::attach_mcp_tools(
                 &mut rt,
                 &cmd.workdir.clone().into(),
-                std::sync::Arc::new(prompter),
+                prompter,
             )
             .await
             {

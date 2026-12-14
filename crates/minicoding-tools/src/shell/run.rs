@@ -91,7 +91,7 @@ impl Tool for ShellRun {
         // 沙箱驱动/策略克隆（Option<Arc<...>> / Option<SandboxPolicy>）
         let sandbox_driver = ctx.sandbox_driver.clone();
         let sandbox_policy = ctx.sandbox_policy.clone();
-        // 输出字节上限（clone 避免 ctx 引用进入 future）
+        let canceller = ctx.canceller.clone();
         let max_output_bytes = ctx.max_output_bytes;
         Box::pin(async move {
             let args: RunInput = serde_json::from_value(input)
@@ -204,18 +204,26 @@ impl Tool for ShellRun {
             // 捕获 pid，供 killpg 清理后台持管孙进程（见 `kill_process_tree`）。
             let child_pid = child.id();
 
-            // C-07/：超时后先 killpg 整树再 start_kill 兜底。
-            // 不用 wait_with_output（消耗所有权）：保留 child 句柄以便取 pid 杀组。
-            let status = if let Ok(r) = tokio::time::timeout(timeout, child.wait()).await {
-                r.map_err(ToolError::Io)?
-            } else {
-                kill_process_tree(child_pid).await;
-                let _ = child.start_kill();
-                // 等 pipe 读任务收尾（SIGKILL 后管道 EOF；setsid 逃逸由
-                // drain_pipes 的宽限+强杀兜底）
-                let _ = drain_pipes(stdout_task, child_pid).await;
-                let _ = drain_pipes(stderr_task, child_pid).await;
-                return Err(ToolError::Timeout(timeout));
+            // 同时监听超时与协作式取消，均先 killpg 整树再 start_kill 兜底。
+            let status = tokio::select! {
+                () = canceller.cancelled() => {
+                    kill_process_tree(child_pid).await;
+                    let _ = child.start_kill();
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    return Err(ToolError::Cancelled);
+                }
+                waited = tokio::time::timeout(timeout, child.wait()) => {
+                    if let Ok(r) = waited {
+                        r.map_err(ToolError::Io)?
+                    } else {
+                        kill_process_tree(child_pid).await;
+                        let _ = child.start_kill();
+                        let _ = drain_pipes(stdout_task, child_pid).await;
+                        let _ = drain_pipes(stderr_task, child_pid).await;
+                        return Err(ToolError::Timeout(timeout));
+                    }
+                }
             };
             //   子进程已退出，但后台孙进程（如 `setsid sleep &`）
             // 可能仍持管道写端致 `read` 永不 EOF（C-07 永久挂起）。宽限排空 +
@@ -233,10 +241,8 @@ impl Tool for ShellRun {
                 combined.push_str(&stderr);
             }
 
-            // C-04：敏感模式脱敏——子进程输出中可能含 `.env` 泄露、
-            // API key 赋值等（fs.read 有文件名级脱敏，shell 是旁路，此处补齐）。
-            // 模式保守：仅匹配明确赋值/声明形态，避免误杀普通输出。
-            let combined = redact_secrets(&combined);
+            // 统一经 minicoding_policy::redact 脱敏，再叠加 JSON 键值边界脱敏。
+            let combined = redact_secrets(&minicoding_policy::redact(&combined));
 
             // 流式上限截断标记（cap 触顶即视为截断）+ 显示层二次截断
             let stream_truncated = out_bytes.len() >= cap || err_bytes.len() >= cap;
@@ -330,7 +336,14 @@ async fn drain_pipes(
         Ok(Err(_)) => Vec::new(),
         Err(_) => {
             kill_process_tree(child_pid).await;
-            task.await.unwrap_or_default()
+            if let Ok(Ok(bytes)) =
+                tokio::time::timeout(Duration::from_secs(2), &mut task).await
+            {
+                bytes
+            } else {
+                task.abort();
+                Vec::new()
+            }
         }
     }
 }

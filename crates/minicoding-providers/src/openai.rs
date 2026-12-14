@@ -81,19 +81,18 @@ impl OpenAiProvider {
     ) -> Result<Self, LlmError> {
         let model_str = model.into();
         let tokenizer = TiktokenTokenizer::new_for_model(&model_str).map_err(LlmError::Parse)?;
-        // 读超时：此前未设任何超时——服务端建立连接
-        // 后停止发送数据会导致消费端永久挂起（RetryProvider 的超时仅覆盖建立
-        // 阶段）。取宽裕值 300s：容忍推理模型静默思考期；空闲超过即判死。
+        // Idle read timeout guards against half-open streams while allowing long reasoning pauses.
         let client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(30))
             .read_timeout(std::time::Duration::from_secs(300))
             .build()
             .map_err(|e| LlmError::Network(e.to_string()))?;
-        let resolver = crate::common::CredentialResolver::from_env();
         let key = api_key.into();
-        if !key.is_empty() {
-            resolver.seed(PROVIDER_ID, key);
-        }
+        let resolver = if key.is_empty() {
+            crate::common::CredentialResolver::from_env()
+        } else {
+            crate::common::CredentialResolver::static_key(PROVIDER_ID, key)
+        };
         Ok(Self {
             display_name,
             api_base: api_base.into(),
@@ -118,9 +117,7 @@ impl OpenAiProvider {
             messages.push(message_to_openai(m));
         }
 
-        // 空 model 回退到 provider 自身配置的默认模型（小 LLM 摘要/
-        // 压缩路径传空 model 导致真实 API 400；注释曾声称"provider 使用自身默认"
-        // 但此前无实现， 后三家 provider 一律取 params.model 无回退）。
+        // Fall back to provider default model when request model is empty (e.g., L2 summary).
         let model = if req.params.model.is_empty() {
             &self.model
         } else {
@@ -157,9 +154,7 @@ impl OpenAiProvider {
             body["tools"] = Value::Array(tools);
         }
 
-        // 推理系模型（o1/o3/o4/gpt-5）拒绝自定义 temperature 与 top_p（发送即
-        // 400），直接省略；其余模型维持原行为（
-        //  补 top_p gate——此前只挡 temperature，gpt-5 带 top_p 仍 400）
+        // Reasoning models (o1/o3/o4/gpt-5) reject custom sampling/stop/seed parameters.
         let reasoning_model = uses_max_completion_tokens(model);
         if !reasoning_model && let Some(t) = req.params.temperature {
             body["temperature"] = json!(t);
@@ -167,9 +162,6 @@ impl OpenAiProvider {
         if !reasoning_model && let Some(t) = req.params.top_p {
             body["top_p"] = json!(t);
         }
-        // o1/o3 等推理模型拒绝 `seed`/`stop` 参数
-        // （发送即 400）——此前仅 gate temperature/top_p，seed/stop 直发导致
-        // 推理模型神秘 400。推理模型下省略并 warn 提示用户配置无效。
         if !reasoning_model && !req.params.stop.is_empty() {
             body["stop"] = json!(req.params.stop);
         } else if reasoning_model && !req.params.stop.is_empty() {
@@ -193,9 +185,6 @@ impl OpenAiProvider {
                 body["max_tokens"] = json!(m);
             }
         }
-        // `thinking_budget_tokens` 是 Anthropic 的
-        // `thinking` 预算概念，OpenAI 无直接对应（推理强度用 reasoning_effort）。
-        // 此前静默丢弃用户配置——显式 warn 提示不生效，避免"配置了却没效果"。
         if req.params.thinking_budget_tokens.is_some() {
             tracing::warn!(
                 model,
@@ -439,13 +428,7 @@ fn parse_chunk(chunk: &Value) -> Vec<Delta> {
         && let Some(choice) = choices.first()
     {
         if let Some(delta) = choice.get("delta") {
-            // `delta.refusal` 非空 = 内容过滤拒绝（拒绝内容含于
-            // `refusal` 字段，`content` 为空）——此前完全不解析，与
-            // `finish_reason="content_filter"` 同呈现为正常结束。
-            // 同一 chunk 可能同时带 `refusal`
-            // 与 `finish_reason="content_filter"`——此前推两个 `Stop(Filtered)`，
-            // 消费端对首个 Stop 终止后可能错过后面的 Usage delta。合并为单次
-            // Stop：refusal 优先（内容更具体），finish_reason 分支跳过。
+            // Non-empty `delta.refusal` maps to `StopReason::Filtered`; prefer it over finish_reason.
             if let Some(refusal) = delta.get("refusal").and_then(Value::as_str)
                 && !refusal.is_empty()
             {

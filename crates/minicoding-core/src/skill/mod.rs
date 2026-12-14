@@ -77,6 +77,8 @@ pub trait SkillStore: Send + Sync {
     fn has_skill(&self, name: &str) -> bool {
         self.get_skill(name).ok().flatten().is_some()
     }
+    /// 更新项目工作目录（供 `Runtime::switch_workdir` 同步 `.minicoding/skills` 根目录）。
+    fn set_workdir(&self, _workdir: &camino::Utf8Path) {}
 }
 
 /// 兜底实现：无技能时的空存储。

@@ -36,12 +36,22 @@ pub(crate) async fn validate_url_resolved(url: &str) -> Result<Vec<IpAddr>, Tool
         }
     }
 
-    // 2. hostname 解析 + IP 黑名单（fail-closed）
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| ToolError::InvalidInput("URL 缺少 hostname".into()))?;
+    // 2. Host resolution + IP blacklist check (use `host()` so bracketed IPv6 literals are parsed directly)
     let port = parsed.port_or_known_default().unwrap_or(80);
-    resolve_and_validate_host(host, port).await
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => {
+            let ip = IpAddr::V4(v4);
+            validate_ip(&ip)?;
+            Ok(vec![ip])
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            let ip = IpAddr::V6(v6);
+            validate_ip(&ip)?;
+            Ok(vec![ip])
+        }
+        Some(url::Host::Domain(domain)) => resolve_and_validate_host(domain, port).await,
+        None => Err(ToolError::InvalidInput("URL 缺少 hostname".into())),
+    }
 }
 
 /// 校验单个 IP（SSRF 黑名单）。

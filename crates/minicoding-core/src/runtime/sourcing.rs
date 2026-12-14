@@ -142,41 +142,32 @@ impl Runtime {
     /// replay 可从最近 snapshot + 剩余事件重建。
     ///
     /// append 失败时**回滚已分配的 seq**——此前
-    /// seq 先递增后落盘失败（如磁盘满），留下持久化缺口；`replay_session_state`
-    /// 要求严格连续 seq，一次瞬时 IO 故障即让该会话 `--replay` 永久报废且无
-    /// 自愈路径。回滚后下一次 `persist_event` 重试同一 seq（单 turn 串行调用，
-    /// 无并发抢号），缺口不再产生。`durable_seq` 仅在成功后更新，语义不变。
+    /// 持久化事件到 `EventStore` 并触发周期 snapshot（best-effort）。
+    ///
+    /// 在 `event_seq` 互斥锁内完成 seq 分配与 `event_store.append`，保证与
+    /// `PlanControllerHandle::persist_mode_changed` 严格串行有序；append 失败时
+    /// 不递增 seq，避免持久化流产生缺口。
     pub(crate) async fn persist_event(&self, event: &Event) {
         let Some(persisted) = try_persist(event) else {
-            return; // 瞬态事件，跳过
-        };
-
-        // 分配 seq（单调递增）
-        let seq = {
-            let mut guard = self.event_seq.lock().await;
-            let s = *guard;
-            *guard += 1;
-            s
-        };
-
-        let record = EventRecord::new(seq, self.session.id.clone(), persisted);
-
-        // 持久化（fsync 后返回，崩溃安全）
-        if let Err(e) = self.event_store.append(&self.session.id, record).await {
-            tracing::warn!(
-                error = %e,
-                session = %self.session.id,
-                seq,
-                "event persist failed (best-effort, rollback seq)"
-            );
-            // 回滚 seq——避免持久化缺口把 `--replay` 永久报废
-            // （append 单次原子写，失败即未落盘；单 turn 串行无并发抢号）。
-            let mut guard = self.event_seq.lock().await;
-            if *guard > seq {
-                *guard = seq;
-            }
             return;
-        }
+        };
+
+        let seq = {
+            let mut seq_guard = self.event_seq.lock().await;
+            let seq = *seq_guard;
+            let record = EventRecord::new(seq, self.session.id.clone(), persisted);
+            if let Err(e) = self.event_store.append(&self.session.id, record).await {
+                tracing::warn!(
+                    error = %e,
+                    session = %self.session.id,
+                    seq,
+                    "event persist failed (best-effort, seq unchanged)"
+                );
+                return;
+            }
+            *seq_guard = seq + 1;
+            seq
+        };
 
         // 更新 durable_seq（供 SSE cursor 协同）
         {
@@ -213,14 +204,21 @@ impl Runtime {
         let permission_mode = serde_json::to_value(mode)
             .ok()
             .and_then(|v| v.as_str().map(str::to_string));
+        let workdir_now = self.workdir.read().await.to_string();
+        let sandbox_preset = self
+            .sandbox_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .preset_tag()
+            .to_string();
         let state = SessionState {
             id: self.session.id.clone(),
             created_at: self.session.created_at,
-            workdir: self.session.workdir.to_string(),
+            workdir: workdir_now,
             config_hash: self.session.config_hash,
             messages: ctx_snap.messages,
             permission_mode,
-            sandbox_preset: Some(self.sandbox_policy.preset_tag().to_string()),
+            sandbox_preset: Some(sandbox_preset),
         };
         let snapshot = SessionSnapshot::new(seq, state);
         if let Err(e) = self.snapshot_store.save(snapshot).await {
