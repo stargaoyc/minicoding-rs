@@ -4,14 +4,14 @@
 //! 把 turn 挂起，验证并发第 5 个 spawn 被信号量拒绝。
 
 use futures::stream;
+use minicoding_app::sdk::subagent::{InProcessSubagentRunner, MAX_CONCURRENT_SUBAGENTS};
 use minicoding_core::agent::SubagentRunner;
 use minicoding_core::model::{LlmError, Message, StopReason, SubagentSpec, SubagentType};
+use minicoding_core::policy::BuiltinPolicy;
 use minicoding_core::policy::PermissionMode;
 use minicoding_core::provider::{
     BoxFuture, BoxStream, Capabilities, ChatRequest, Delta, LlmProvider, Tokenizer,
 };
-use minicoding_app::sdk::subagent::{InProcessSubagentRunner, MAX_CONCURRENT_SUBAGENTS};
-use minicoding_core::policy::BuiltinPolicy;
 use minicoding_store::JsonlStorage;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};

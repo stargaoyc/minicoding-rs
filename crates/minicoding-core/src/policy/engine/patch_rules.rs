@@ -81,10 +81,7 @@ pub(crate) fn patch_hits_blacklist(input: &Value) -> bool {
     if patch.lines().any(|l| {
         matches!(
             l.trim(),
-            "new file mode 120000"
-                | "old file mode 120000"
-                | "new mode 120000"
-                | "old mode 120000"
+            "new file mode 120000" | "old file mode 120000" | "new mode 120000" | "old mode 120000"
         )
     }) {
         return true;

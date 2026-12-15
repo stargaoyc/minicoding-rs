@@ -268,6 +268,7 @@ async fn init_event_stream_and_history(
     true
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() -> Result<()> {
     let cli = Cli::parse();
 

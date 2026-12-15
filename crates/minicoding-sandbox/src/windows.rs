@@ -6,13 +6,12 @@
 //! 能力边界：Job Object 不提供文件系统隔离或网络过滤（`is_hardened()` 返回 `false`），
 //! 文件与网络管控由应用层策略与审批承担。
 //!
-//! ## apply + post_spawn 两阶段
+//! ## `apply` + `post_spawn` 两阶段
 //!
 //! Windows 不支持 `pre_exec`（Linux/macOS 的 fork+exec 模型），进程创建与首条
 //! 指令之间无用户态钩子。故采用两阶段：
 //! - `apply`：设置 `CREATE_SUSPENDED` 标志（进程创建后挂起，不执行任何代码）；
-//! - `post_spawn`：创建 Job Object → 分配子进程 → 恢复线程。
-//! 这样子进程首条指令执行前 Job Object 已生效。
+//! - `post_spawn`：创建 Job Object → 分配子进程 → 恢复线程，确保首条指令执行前 Job Object 已生效。
 //!
 //! **网络隔离**：Job Object 无网络过滤原语（WFP 才
 //! 能做），Windows 平台子进程**不限制网络**——`is_hardened()` 如实返回 false；
@@ -22,29 +21,17 @@ use minicoding_core::sandbox::{SandboxDriver, SandboxError, SandboxPolicy, Spawn
 use std::io;
 
 /// `CREATE_SUSPENDED`：进程创建后挂起主线程，等待 `ResumeThread`。
-const CREATE_SUSPENDED: u32 = 0x00000004;
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
 /// Windows Job Object 沙箱驱动。
 ///
-/// `apply` 设置 `CREATE_SUSPENDED`，`post_spawn` 创建 Job Object 并恢复线程。
-/// 存储策略供 `post_spawn` 使用（Windows 不支持 `pre_exec`，策略无法在闭包中传递）。
+/// `apply` 设置 `CREATE_SUSPENDED` 并返回携带策略的 [`SpawnHandle`]，
+/// `post_spawn` 消费同一句柄创建 Job Object 并恢复线程。
 pub struct WindowsJobDriver {
-    /// 最近 `apply` 的策略快照队列（FIFO，供 `post_spawn` 按序消费）。
-    ///
-    /// 已知限制（文档化）：共享同一 driver 实例**并发** spawn 时（如前台
-    /// shell.run 与后台 shell.background 同时启动），apply/post_spawn 交错可能
-    /// 使策略错配。将单槽改为 FIFO 队列：串行场景
-    /// 语义不变；交错场景下消费顺序确定（先 apply 先消费），残余风险为"A 拿
-    /// 到 B 的策略"而非"拿到 None 裸奔 resume"。彻底消除需扩展
-    /// `SandboxDriver` trait 的 apply↔post_spawn 关联句柄（列入 roadmap）。
-
     /// pid → 活跃 Job Object 句柄表。
     ///
-    /// 此前为单槽 `Option<JobHandle>`——后台 shell
-    /// 运行中下一条前台命令的 post_spawn 会覆盖槽位，旧 JobHandle drop 触发
-    /// `KILL_ON_JOB_CLOSE` **静默杀死整个后台进程树**。改为按 pid 键控；过期
-    /// 条目（ActiveProcesses==0）在每次 post_spawn 时惰性清理（关闭句柄仅释放
-    /// 内核对象，进程已退出无杀灭副作用）。句柄随驱动 drop 时统一关闭兜底。
+    /// 按 pid 独立持有句柄，避免前台命令覆盖后台进程树导致 `KILL_ON_JOB_CLOSE` 误杀；
+    /// 已结束条目（`ActiveProcesses == 0`）在每次 `post_spawn` 时惰性清理。
     active_jobs: std::sync::Mutex<std::collections::HashMap<u32, JobHandle>>,
 }
 
@@ -68,7 +55,7 @@ impl WindowsJobDriver {
     /// 清理已结束（`ActiveProcesses == 0`）的 Job 条目。
     ///
     /// 进程树全部退出后，关闭句柄只是释放内核对象；若仍有活跃进程则保留
-    /// 句柄（维持运行期 kill 整个 Job 的能力与 KILL_ON_JOB_CLOSE 泄漏防护）。
+    /// 句柄（维持运行期 kill 整个 Job 的能力与 `KILL_ON_JOB_CLOSE` 泄漏防护）。
     fn prune_dead_jobs(&self) {
         let mut jobs = self
             .active_jobs
@@ -102,12 +89,14 @@ fn job_active_processes(job: &JobHandle) -> Result<u32, io::Error> {
     let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: handle 有效，info 为栈上 POD 结构体，尺寸匹配查询类别。
     // 注意 lpJobObjectInformation 为 `*mut c_void`（输出参数），需可变转换。
+    #[allow(clippy::cast_possible_truncation)]
+    let info_size = std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32;
     let ret = unsafe {
         QueryInformationJobObject(
             job.0,
             JobObjectBasicAccountingInformation,
-            &mut info as *mut _ as *mut _,
-            std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+            (&raw mut info).cast(),
+            info_size,
             std::ptr::null_mut(),
         )
     };
@@ -235,13 +224,15 @@ fn create_restricted_job(_policy: &SandboxPolicy) -> Result<JobHandle, SandboxEr
         | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
     ext_limit.BasicLimitInformation.ActiveProcessLimit = 64; // 限制 64 个子进程
 
+    #[allow(clippy::cast_possible_truncation)]
+    let ext_size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
     // SAFETY: handle 有效，ext_limit 为栈上 POD 结构体。
     let ret = unsafe {
         SetInformationJobObject(
             handle,
             JobObjectExtendedLimitInformation,
-            &ext_limit as *const _ as *const _,
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            (&raw const ext_limit).cast(),
+            ext_size,
         )
     };
     if ret == 0 {
@@ -257,13 +248,15 @@ fn create_restricted_job(_policy: &SandboxPolicy) -> Result<JobHandle, SandboxEr
         | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
         | JOB_OBJECT_UILIMIT_WRITECLIPBOARD;
 
+    #[allow(clippy::cast_possible_truncation)]
+    let ui_size = std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32;
     // SAFETY: handle 有效，ui_limit 为栈上 POD 结构体。
     let ret = unsafe {
         SetInformationJobObject(
             handle,
             JobObjectBasicUIRestrictions,
-            &ui_limit as *const _ as *const _,
-            std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+            (&raw const ui_limit).cast(),
+            ui_size,
         )
     };
     if ret == 0 {
@@ -322,9 +315,9 @@ fn open_process_handle(pid: u32) -> Result<HANDLE, SandboxError> {
     Ok(handle)
 }
 
-/// 恢复子进程主线程（解除 CREATE_SUSPENDED 挂起）。
+/// 恢复子进程主线程（解除 `CREATE_SUSPENDED` 挂起）。
 ///
-/// toolhelp 线程快照对刚创建（CREATE_SUSPENDED）的进程存在已知竞态：进程创建后
+/// Toolhelp 线程快照对刚创建（`CREATE_SUSPENDED`）的进程存在已知竞态：进程创建后
 /// 立即枚举快照，其线程条目可能尚未出现（表现为 `no suspendable thread found`）。
 /// 故短重试数次（同步路径：`SandboxDriver::apply/post_spawn` 为同步 trait，
 /// spawn 后立即调用，20ms 级等待可接受）。
@@ -360,10 +353,13 @@ fn try_resume_thread(pid: u32) -> Result<bool, SandboxError> {
     }
 
     let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+    }
 
     // SAFETY: snapshot 有效，entry 已初始化 dwSize。
-    let mut found = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    let mut found = unsafe { Thread32First(snapshot, &raw mut entry) } != 0;
     let mut resumed = false;
 
     while found {
@@ -388,7 +384,7 @@ fn try_resume_thread(pid: u32) -> Result<bool, SandboxError> {
             }
         }
         // SAFETY: 继续枚举。
-        found = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+        found = unsafe { Thread32Next(snapshot, &raw mut entry) } != 0;
     }
 
     // SAFETY: 关闭快照句柄。

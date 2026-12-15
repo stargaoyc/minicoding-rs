@@ -20,7 +20,6 @@ camino = { workspace = true }
 globset = { workspace = true }
 regex = { workspace = true }
 ignore = { workspace = true }
-similar = { workspace = true }
 sha2 = { workspace = true }
 htmd = { workspace = true }
 ulid = { workspace = true }

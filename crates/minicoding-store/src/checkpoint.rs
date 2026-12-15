@@ -442,10 +442,7 @@ impl CheckpointStore for ShadowGitCheckpointStore {
             let guard = sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok(guard
-                .get(&sid)
-                .map(|s| s.history.clone())
-                .unwrap_or_default())
+            Ok(guard.get(&sid).map_or_default(|s| s.history.clone()))
         })
     }
 }
@@ -492,7 +489,10 @@ mod tests {
             std::fs::read_to_string(workdir.join("main.rs")).unwrap(),
             "fn main() { println!(\"v1\"); }\n"
         );
-        assert!(!workdir.join(".git").exists(), "must never create .git inside user workdir");
+        assert!(
+            !workdir.join(".git").exists(),
+            "must never create .git inside user workdir"
+        );
 
         // Redo restores v2
         let redo = store.redo_rewind(&sid, &workdir).await.expect("redo ok");

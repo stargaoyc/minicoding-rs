@@ -365,7 +365,9 @@ impl Runtime {
     ///
     /// # Errors
     /// 无可恢复的 redo 快照、分支不匹配或 IO 失败时返回 `RuntimeError`。
-    pub async fn redo_rewind_checkpoint(&self) -> Result<crate::journal::RewindReport, RuntimeError> {
+    pub async fn redo_rewind_checkpoint(
+        &self,
+    ) -> Result<crate::journal::RewindReport, RuntimeError> {
         let workdir = self.workspace_snapshot().workdir;
         let mut report = self
             .checkpoints
@@ -430,9 +432,8 @@ impl Runtime {
     }
 
     /// 返回当前工作目录（工作区切换后返回新值）。
-    #[must_use]
-    pub async fn workdir(&self) -> Utf8PathBuf {
-        self.workspace_snapshot().workdir
+    pub fn workdir(&self) -> std::future::Ready<Utf8PathBuf> {
+        std::future::ready(self.workspace_snapshot().workdir)
     }
 
     /// 返回沙箱拒绝标记 nonce（供 `build_denial_result` 防伪）。
@@ -1225,10 +1226,8 @@ impl Runtime {
 
     /// 将缓冲的 `<hook_context>` / `<repeat_warning>` 追加到 `system` 的瞬态尾段，
     /// 保持稳定前缀字节不变以保护 Prompt Cache 命中率。
-    fn append_pending_hook_contexts(
-        pending: &std::sync::Mutex<Vec<String>>,
-        system: &mut String,
-    ) {
+    fn append_pending_hook_contexts(pending: &std::sync::Mutex<Vec<String>>, system: &mut String) {
+        use std::fmt::Write as _;
         let drained: Vec<String> = pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1237,7 +1236,6 @@ impl Runtime {
         if drained.is_empty() {
             return;
         }
-        use std::fmt::Write as _;
         if !system.contains(crate::prompt::EPHEMERAL_SYSTEM_DELIMITER) {
             system.push_str(crate::prompt::EPHEMERAL_SYSTEM_DELIMITER);
         }
@@ -1301,9 +1299,7 @@ impl Runtime {
             tracing::warn!(command = %verify_cmd, "verification gate command blocked by L0 Shell AST blacklist");
             return None;
         }
-        if self.tools.get("shell.run").is_none() {
-            return None;
-        }
+        self.tools.get("shell.run")?;
         let ws = self.workspace_snapshot();
         let cancel_token = self.cancel_token();
         let ctx = crate::tool::ToolContext::new(ws.workdir, self.session.id.clone())

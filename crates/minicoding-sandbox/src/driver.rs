@@ -56,7 +56,10 @@ pub fn detect_driver() -> Box<dyn SandboxDriver> {
         let has_landlock = crate::linux::landlock_available();
         let has_landlock_net = has_landlock && crate::linux::net_restriction_supported();
         if has_landlock_net {
-            tracing::info!(driver = "landlock", "沙箱驱动已就绪（Landlock FS + Net 硬隔离）");
+            tracing::info!(
+                driver = "landlock",
+                "沙箱驱动已就绪（Landlock FS + Net 硬隔离）"
+            );
             return Box::new(crate::linux::LandlockDriver::new());
         }
         if crate::bwrap::bwrap_available() {

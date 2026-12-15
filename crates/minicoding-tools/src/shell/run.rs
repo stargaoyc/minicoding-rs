@@ -340,9 +340,7 @@ async fn drain_pipes(
         Ok(Err(_)) => Vec::new(),
         Err(_) => {
             kill_process_tree(child_pid).await;
-            if let Ok(Ok(bytes)) =
-                tokio::time::timeout(Duration::from_secs(2), &mut task).await
-            {
+            if let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(2), &mut task).await {
                 bytes
             } else {
                 task.abort();
@@ -369,6 +367,7 @@ async fn kill_process_tree(child_pid: Option<u32>) {
 /// Windows：无 killpg 语义；由 Job Object `KILL_ON_JOB_CLOSE` 与
 /// `kill_on_drop`/`start_kill` 兜底（文档化残余：孙进程清理异步）。
 #[cfg(not(unix))]
+#[allow(clippy::unused_async)]
 async fn kill_process_tree(_child_pid: Option<u32>) {}
 
 /// C-04：shell 输出中的常见凭证形态脱敏（值边界精确替换）。

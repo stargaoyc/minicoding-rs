@@ -209,7 +209,9 @@ pub fn build_runtime_with_storage(
     // 4. 复用共享存储包或按 config.storage.backend 构造统一存储包（JSONL 或 SQLite WAL）
     let storage_bundle = match shared_storage {
         Some(bundle) => bundle,
-        None => StorageBundle::open_default(config.storage.backend).context("初始化存储后端失败")?,
+        None => {
+            StorageBundle::open_default(config.storage.backend).context("初始化存储后端失败")?
+        }
     };
     let audit: Arc<dyn AuditSink> = storage_bundle.audit_sink();
 
@@ -345,11 +347,9 @@ pub fn build_runtime_with_storage(
         workdir.clone(),
         permission_mode,
     );
-    let subagent_runner: Arc<dyn minicoding_core::agent::SubagentRunner> =
-        Arc::new(minicoding_tools::WorktreeSubagentRunner::new(
-            Arc::new(subagent_inner),
-            workdir.clone(),
-        ));
+    let subagent_runner: Arc<dyn minicoding_core::agent::SubagentRunner> = Arc::new(
+        minicoding_tools::WorktreeSubagentRunner::new(Arc::new(subagent_inner), workdir.clone()),
+    );
 
     // 10. 组装 RuntimeBuilder
     let mut builder = RuntimeBuilder::new()

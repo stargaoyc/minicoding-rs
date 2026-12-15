@@ -27,8 +27,11 @@ pub fn build_hook_registry_with_audit(
     #[cfg(feature = "hooks")]
     {
         Some(Arc::new(
-            minicoding_core::hooks::build_registry_from_config(cfg, sandbox_pair.map(|(d, p)| (d, p)))
-                .with_audit(audit),
+            minicoding_core::hooks::build_registry_from_config(
+                cfg,
+                sandbox_pair.map(|(d, p)| (d, p)),
+            )
+            .with_audit(audit),
         ) as Arc<dyn HookRegistry>)
     }
     #[cfg(not(feature = "hooks"))]
@@ -74,8 +77,7 @@ pub fn build_prompt_pipeline(
                     content: user_rules,
                     source_path: Some(
                         minicoding_core::paths::memory_dir()
-                            .map(|d| d.join("long_term.md").to_string())
-                            .unwrap_or_default(),
+                            .map_or_default(|d| d.join("long_term.md").to_string()),
                     ),
                 })
                 .with_project_rules(minicoding_core::prompt::ProjectDoc {

@@ -388,8 +388,9 @@ mod tests {
         );
         let store = DiskSkillStore {
             global_dir: Utf8PathBuf::from_path_buf(tmp.path().join("skills")).unwrap(),
-            project_dir: Utf8PathBuf::from_path_buf(tmp.path().join("proj/.minicoding/skills"))
-                .unwrap(),
+            project_dir: Mutex::new(
+                Utf8PathBuf::from_path_buf(tmp.path().join("proj/.minicoding/skills")).unwrap(),
+            ),
             cache: Mutex::new(std::collections::HashMap::new()),
             listing: Mutex::new(None),
         };

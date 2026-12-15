@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 /// 控制通道默认容量（足以承载并发状态查询、取消与管理命令，防止无界堆积）。
 const ACTOR_CHANNEL_CAPACITY: usize = 64;
 
-/// 排队等待执行的 FollowUp 轮次上限（C-07 防无界内存堆积）。
+/// 排队等待执行的 `FollowUp` 轮次上限（C-07 防无界内存堆积）。
 pub const MAX_FOLLOW_UP_QUEUE: usize = 8;
 
 /// 不可变工作区快照：确保 `workdir` 与 `sandbox_policy` 永远保持原子一致。
@@ -145,7 +145,10 @@ pub struct SessionActor {
     cmd_rx: mpsc::Receiver<SessionCommand>,
     status_tx: watch::Sender<SessionStatus>,
     active_turn: Option<ActiveTurn>,
-    follow_up_queue: VecDeque<(UserInput, oneshot::Sender<Result<TurnOutcome, RuntimeError>>)>,
+    follow_up_queue: VecDeque<(
+        UserInput,
+        oneshot::Sender<Result<TurnOutcome, RuntimeError>>,
+    )>,
 }
 
 impl SessionActor {
@@ -223,6 +226,7 @@ impl SessionActor {
         self.publish_phase(TurnPhase::Preparing);
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handle_command(&mut self, cmd: SessionCommand) -> bool {
         match cmd {
             SessionCommand::InitEventStream { reply } => {
@@ -523,7 +527,7 @@ impl SessionHandle {
         recv_reply(rx).await?
     }
 
-    /// 将后续任务排入有界 FollowUp 队列（最多 [`MAX_FOLLOW_UP_QUEUE`] 条），当前 turn 完成后自动接续执行。
+    /// 将后续任务排入有界 `FollowUp` 队列（最多 [`MAX_FOLLOW_UP_QUEUE`] 条），当前 turn 完成后自动接续执行。
     ///
     /// # Errors
     /// 队列已满、Actor 已关闭或 turn 执行失败时返回 `RuntimeError`。
@@ -538,10 +542,7 @@ impl SessionHandle {
     ///
     /// # Errors
     /// 正在运行 turn 或压缩失败时返回 `RuntimeError`。
-    pub async fn compact(
-        &self,
-        focus: Option<String>,
-    ) -> Result<CompactionSummary, RuntimeError> {
+    pub async fn compact(&self, focus: Option<String>) -> Result<CompactionSummary, RuntimeError> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(SessionCommand::Compact { focus, reply: tx })
             .await?;
@@ -728,7 +729,10 @@ mod tests {
             _req: ChatRequest,
         ) -> BoxFuture<
             '_,
-            Result<BoxStream<'static, Result<Delta, crate::model::LlmError>>, crate::model::LlmError>,
+            Result<
+                BoxStream<'static, Result<Delta, crate::model::LlmError>>,
+                crate::model::LlmError,
+            >,
         > {
             let started = Arc::clone(&self.started);
             let release = Arc::clone(&self.release);
@@ -739,7 +743,11 @@ mod tests {
                     Ok(Delta::Text("done".into())),
                     Ok(Delta::Stop(StopReason::EndTurn)),
                 ]);
-                Ok(Box::pin(s) as BoxStream<'static, Result<Delta, crate::model::LlmError>>)
+                Ok(Box::pin(s)
+                    as BoxStream<
+                        'static,
+                        Result<Delta, crate::model::LlmError>,
+                    >)
             })
         }
         fn count_tokens(&self, _messages: &[Message]) -> BoxFuture<'_, usize> {
@@ -813,7 +821,11 @@ mod tests {
         fn delete(&self, _s: &SessionId) -> BoxFuture<'_, Result<(), StorageError>> {
             Box::pin(async { Ok(()) })
         }
-        fn update_summary(&self, _s: &SessionId, _sum: &str) -> BoxFuture<'_, Result<(), StorageError>> {
+        fn update_summary(
+            &self,
+            _s: &SessionId,
+            _sum: &str,
+        ) -> BoxFuture<'_, Result<(), StorageError>> {
             Box::pin(async { Ok(()) })
         }
     }
@@ -835,7 +847,8 @@ mod tests {
         let handle = SessionHandle::spawn(Arc::new(rt));
 
         let h1 = handle.clone();
-        let turn_task = tokio::spawn(async move { h1.submit_turn(UserInput::from_text("hi")).await });
+        let turn_task =
+            tokio::spawn(async move { h1.submit_turn(UserInput::from_text("hi")).await });
 
         started.notified().await;
 

@@ -1085,7 +1085,8 @@ async fn pending_permissions(
     Path(session_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
     let session = state.mgr.get_or_load(&session_id).await?;
-    let pending = crate::server::prompter::list_pending_permissions(&session.pending_permissions).await;
+    let pending =
+        crate::server::prompter::list_pending_permissions(&session.pending_permissions).await;
     Ok(Json(serde_json::json!({"pending": pending})))
 }
 

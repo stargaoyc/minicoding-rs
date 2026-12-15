@@ -43,12 +43,9 @@ pub fn run_migrate_storage_command(cmd: &MigrateStorageCommand) -> Result<()> {
     {
         let store = minicoding_store::SqliteStore::open(&db_path)
             .with_context(|| format!("打开 SQLite 数据库失败: {db_path}"))?;
-        let report = minicoding_store::migrate_jsonl_to_sqlite(
-            &sessions_dir,
-            Some(&audit_log),
-            &store,
-        )
-        .context("JSONL -> SQLite 迁移失败")?;
+        let report =
+            minicoding_store::migrate_jsonl_to_sqlite(&sessions_dir, Some(&audit_log), &store)
+                .context("JSONL -> SQLite 迁移失败")?;
 
         println!("迁移完成: {db_path}");
         println!("  会话数:     {}", report.sessions_migrated);
@@ -59,7 +56,9 @@ pub fn run_migrate_storage_command(cmd: &MigrateStorageCommand) -> Result<()> {
         if report.skipped_corrupted_lines > 0 {
             println!("  跳过坏行:   {}", report.skipped_corrupted_lines);
         }
-        println!("提示: 在 ~/.minicoding/config.toml 中设置 [storage] backend = \"sqlite\" 即可启用。");
+        println!(
+            "提示: 在 ~/.minicoding/config.toml 中设置 [storage] backend = \"sqlite\" 即可启用。"
+        );
         Ok(())
     }
 

@@ -33,9 +33,9 @@ pub struct EventCursor {
     capacity: usize,
     /// 下一个待分配的 cursor seq。
     next_seq: u64,
-    /// 已持久化的最大 EventStore seq（0 = 无持久化）。
+    /// 已持久化的最大 `EventStore` seq（0 = 无持久化）。
     durable_seq: u64,
-    /// 通过 `seed` 播种的重启前持久化最大 seq（此区间内 cursor_seq == persisted_seq）。
+    /// 通过 `seed` 播种的重启前持久化最大 seq（此区间内 `cursor_seq == persisted_seq`）。
     seeded_durable: u64,
     /// 进程内 `cursor_seq -> persisted_seq` 检查点表。
     cursor_to_durable: BTreeMap<u64, u64>,

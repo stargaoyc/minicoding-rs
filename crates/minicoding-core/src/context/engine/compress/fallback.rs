@@ -138,8 +138,7 @@ If the transcript already contains a previous `[compacted checkpoint]` summary, 
     let focus_line = focus
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|f| format!("\nSpecial focus requested by user: {f}\n"))
-        .unwrap_or_default();
+        .map_or_default(|f| format!("\nSpecial focus requested by user: {f}\n"));
     let user_msg = Message::user_text(format!(
         "Compact the following conversation prefix into a structured handoff checkpoint.{focus_line}\n<transcript_data>\n{escaped_input}\n</transcript_data>"
     ));

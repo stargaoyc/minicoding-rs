@@ -60,8 +60,8 @@ impl PermissionPolicy for ReplayPolicy {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::BuiltinPolicy;
+    use super::*;
     use camino::Utf8PathBuf;
     use minicoding_core::model::SideEffect;
     use minicoding_core::policy::{PermissionContext, PermissionMode};

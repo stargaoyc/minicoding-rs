@@ -16,7 +16,7 @@ use std::sync::Arc;
 /// 分隔稳定系统前缀与每轮动态上下文（Hook 注入 / 重复提醒）的哨兵标记。
 ///
 /// 将瞬态块追加于此分隔符之后，保证前缀字节在多轮对话中保持稳定，避免击穿
-/// Anthropic / OpenAI Prompt Caching；Anthropic Provider 据此拆分为可缓存前缀块
+/// Anthropic / `OpenAI` Prompt Caching；Anthropic Provider 据此拆分为可缓存前缀块
 /// 与不打断点的动态尾块。
 pub const EPHEMERAL_SYSTEM_DELIMITER: &str = "\n\n<!-- minicoding:ephemeral -->\n";
 

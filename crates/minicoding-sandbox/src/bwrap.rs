@@ -81,14 +81,7 @@ mod linux_driver {
     #[must_use]
     pub fn bwrap_available() -> bool {
         Command::new("bwrap")
-            .args([
-                "--unshare-net",
-                "--ro-bind",
-                "/",
-                "/",
-                "--",
-                "/bin/true",
-            ])
+            .args(["--unshare-net", "--ro-bind", "/", "/", "--", "/bin/true"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -193,7 +186,11 @@ mod tests {
             .collect();
         assert!(rendered.contains(&"--unshare-net".to_string()));
         assert!(rendered.contains(&"--die-with-parent".to_string()));
-        assert!(rendered.windows(3).any(|w| w[0] == "--bind" && w[1] == wd.as_str()));
+        assert!(
+            rendered
+                .windows(3)
+                .any(|w| w[0] == "--bind" && w[1] == wd.as_str())
+        );
         let git_str = git_dir.to_string_lossy().into_owned();
         assert!(
             rendered
@@ -205,17 +202,21 @@ mod tests {
 
     #[test]
     fn bwrap_skips_external_and_full_access_policies() {
-        assert!(build_bwrap_args(
-            &SandboxPolicy::ExternalSandbox,
-            std::ffi::OsStr::new("sh"),
-            &[],
-        )
-        .is_none());
-        assert!(build_bwrap_args(
-            &SandboxPolicy::DangerFullAccess,
-            std::ffi::OsStr::new("sh"),
-            &[],
-        )
-        .is_none());
+        assert!(
+            build_bwrap_args(
+                &SandboxPolicy::ExternalSandbox,
+                std::ffi::OsStr::new("sh"),
+                &[],
+            )
+            .is_none()
+        );
+        assert!(
+            build_bwrap_args(
+                &SandboxPolicy::DangerFullAccess,
+                std::ffi::OsStr::new("sh"),
+                &[],
+            )
+            .is_none()
+        );
     }
 }

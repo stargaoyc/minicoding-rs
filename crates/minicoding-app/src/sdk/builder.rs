@@ -487,12 +487,8 @@ fn inner_build_runtime(
     //     Event Sourcing（§25.4）：Resume/Replay 优先走 snapshot + 事件流重放，
     //     旧会话无事件流时回退到消息日志（`session_from_messages`）。
     let config_hash_val = config_hash(&config);
-    let session = load_session_by_mode(
-        &storage_bundle,
-        mode,
-        workdir_path.clone(),
-        config_hash_val,
-    )?;
+    let session =
+        load_session_by_mode(&storage_bundle, mode, workdir_path.clone(), config_hash_val)?;
 
     // 10. 构造 SessionSummarizer（会话结束时生成摘要落盘 index.json）
     //     primary = small provider（如有，便宜模型降本），secondary = 主 provider

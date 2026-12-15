@@ -27,6 +27,7 @@ use tracing::warn;
 ///
 /// # Errors
 /// 仅透传 `register_dynamic_tool` 的错误（理论不失败）；MCP 自身故障均降级为 warn。
+#[allow(clippy::too_many_lines)]
 pub async fn attach_mcp_tools(
     rt: &mut Runtime,
     workdir: &Utf8PathBuf,

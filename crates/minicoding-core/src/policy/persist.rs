@@ -125,10 +125,10 @@ impl PolicyPersist {
     /// 返回 `Some(body)` 表示命中当前作用域或旧式无作用域全局键；否则返回 `None`。
     fn strip_scope_prefix<'a>(&self, key: &'a str) -> Option<&'a str> {
         let scope = self.scope_prefix();
-        if !scope.is_empty() {
-            if let Some(rest) = key.strip_prefix(&scope) {
-                return Some(rest);
-            }
+        if !scope.is_empty()
+            && let Some(rest) = key.strip_prefix(&scope)
+        {
+            return Some(rest);
         }
         if !key.contains(':') {
             return Some(key);
@@ -176,11 +176,15 @@ impl PolicyPersist {
             keys: impl Iterator<Item = &'a String> + Clone,
             tool: &str,
             p: &'a str,
-            strip_scope: &impl Fn(&'a str) -> Option<&'a str>,
-            not_expired: &impl Fn(&str) -> bool,
+            policy: &PolicyPersist,
+            file: &PolicyFile,
         ) -> Option<usize> {
-            keys.filter(|k| not_expired(k))
-                .filter_map(|k| strip_scope(k.as_str())?.strip_prefix(&format!("{tool}@")))
+            keys.filter(|k| !PolicyPersist::expired(file, k))
+                .filter_map(|k| {
+                    policy
+                        .strip_scope_prefix(k.as_str())?
+                        .strip_prefix(&format!("{tool}@"))
+                })
                 .filter(|prefix| {
                     p.starts_with(*prefix)
                         && (prefix.is_empty()
@@ -195,10 +199,8 @@ impl PolicyPersist {
         let file: PolicyFile = toml::from_str(&text).ok()?;
 
         if let Some(p) = path {
-            let strip_scope = |k: &str| self.strip_scope_prefix(k);
-            let not_expired = |k: &str| !Self::expired(&file, k);
-            let deny_hit = longest(file.deny.keys(), tool, p, &strip_scope, &not_expired);
-            let allow_hit = longest(file.allow.keys(), tool, p, &strip_scope, &not_expired);
+            let deny_hit = longest(file.deny.keys(), tool, p, self, &file);
+            let allow_hit = longest(file.allow.keys(), tool, p, self, &file);
             match (deny_hit, allow_hit) {
                 (Some(d), Some(a)) => return Some(d < a),
                 (Some(_), None) => return Some(false),

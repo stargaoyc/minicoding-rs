@@ -26,9 +26,9 @@ use super::patch_rules::{
     extract_patch_targets, in_vcs_metadata, patch_hits_blacklist, targets_project_doc,
 };
 use super::path_sandbox::resolve_under;
-use super::shell_ast::{is_harmless_command, matches_pre_approved, shell_hits_blacklist};
 #[cfg(test)]
-use super::shell_ast::{hits_dangerous_patterns, tokenize_command};
+use super::shell_ast::{extract_command_text, tokenize_command};
+use super::shell_ast::{is_harmless_command, matches_pre_approved, shell_hits_blacklist};
 use minicoding_core::model::{PolicyError, SideEffect};
 #[cfg(test)]
 use minicoding_core::policy::PreApprovedPrompt;

@@ -68,6 +68,7 @@ impl HookRegistryImpl {
 
 /// 分发主算法（自 core 下沉；`HookRegistryImpl` 与测试 `TestRegistry` 共用，
 /// 保证测试覆盖的就是生产路径）。
+#[allow(clippy::too_many_lines)]
 async fn dispatch_hooks(
     hooks: Vec<std::sync::Arc<dyn Hook>>,
     mut input: HookInput,
@@ -152,16 +153,28 @@ async fn dispatch_hooks(
                     tracing::warn!(hook = %hook_name, error = %e, "hook error, continuing");
                     metrics::record_hook(&hook_name, event_str, "err");
                     metrics::record_error("hook");
-                    record_hook_audit(audit.as_deref(), &input.session_id, &hook_name, event_str, &e)
-                        .await;
+                    record_hook_audit(
+                        audit.as_deref(),
+                        &input.session_id,
+                        &hook_name,
+                        event_str,
+                        &e,
+                    )
+                    .await;
                     result.errors.push((hook_name, e));
                 }
                 HookErrorAction::Deny(reason, e) => {
                     tracing::warn!(hook = %hook_name, error = %e, "hook error -> deny");
                     metrics::record_hook(&hook_name, event_str, "deny");
                     metrics::record_error("hook");
-                    record_hook_audit(audit.as_deref(), &input.session_id, &hook_name, event_str, &e)
-                        .await;
+                    record_hook_audit(
+                        audit.as_deref(),
+                        &input.session_id,
+                        &hook_name,
+                        event_str,
+                        &e,
+                    )
+                    .await;
                     result.decision = HookDecision::Deny;
                     result.reason = Some(reason);
                     result.errors.push((hook_name, e));
@@ -171,8 +184,14 @@ async fn dispatch_hooks(
                     tracing::error!(hook = %hook_name, error = %e, "hook error -> fail");
                     metrics::record_hook(&hook_name, event_str, "fatal");
                     metrics::record_error("hook");
-                    record_hook_audit(audit.as_deref(), &input.session_id, &hook_name, event_str, &e)
-                        .await;
+                    record_hook_audit(
+                        audit.as_deref(),
+                        &input.session_id,
+                        &hook_name,
+                        event_str,
+                        &e,
+                    )
+                    .await;
                     result.fatal_error = Some(e);
                     return result;
                 }
@@ -466,8 +485,8 @@ mod tests {
 #[cfg(test)]
 mod dispatch_tests {
     #![allow(clippy::pedantic)]
-    use super::*;
     use super::super::dispatch::HookErrorAction;
+    use super::*;
     use minicoding_core::hooks::{
         AsyncRewakeSpec, DispatchConfig, DispatchResult, HookDecision, HookError, HookEvent,
         HookInput, HookMatcher, HookOutput, NoopHookRegistry, OnHookError,

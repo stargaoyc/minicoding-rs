@@ -177,7 +177,7 @@ def evaluate_invariants() -> dict[str, dict]:
     git_apply = strip_test_module(read_text("crates/minicoding-tools/src/git/apply.rs"))
     record(
         "git_apply_mounts_sandbox",
-        "ctx.sandbox_driver" in git_apply and "driver.apply(" in git_apply,
+        "ctx.sandbox_driver" in git_apply and bool(re.search(r"driver\s*\.\s*apply\(", git_apply)),
         "git.apply must apply ctx.sandbox_driver and post_spawn",
     )
 

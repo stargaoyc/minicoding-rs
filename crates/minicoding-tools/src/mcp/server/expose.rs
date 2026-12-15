@@ -168,14 +168,14 @@ impl ServerHandler for ToolExposer {
                                 tracing::warn!(error = %e, "mcp exposed deny audit failed");
                             }
                         }
-                        return Ok(CallToolResult::error(vec![rmcp::model::ContentBlock::text(
-                            format!("permission denied: {reason}"),
-                        )]));
+                        return Ok(CallToolResult::error(vec![
+                            rmcp::model::ContentBlock::text(format!("permission denied: {reason}")),
+                        ]));
                     }
                     Err(e) => {
-                        return Ok(CallToolResult::error(vec![rmcp::model::ContentBlock::text(
-                            format!("permission check error: {e}"),
-                        )]));
+                        return Ok(CallToolResult::error(vec![
+                            rmcp::model::ContentBlock::text(format!("permission check error: {e}")),
+                        ]));
                     }
                     Ok(
                         minicoding_core::policy::Verdict::Allow

@@ -67,11 +67,8 @@ impl Tool for WebFetch {
 
             // Full fetch pipeline (per-hop SSRF validation + IP pinning + redirects + body read)
             // runs inside `ctx.timeout`.
-            match tokio::time::timeout(
-                timeout,
-                fetch_and_convert_with_ssrf(&url, max_bytes, true),
-            )
-            .await
+            match tokio::time::timeout(timeout, fetch_and_convert_with_ssrf(&url, max_bytes, true))
+                .await
             {
                 Ok(result) => result,
                 Err(elapsed) => Ok(ToolResult::err_text(format!(

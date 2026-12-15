@@ -144,7 +144,7 @@ pub trait LlmProvider: Send + Sync {
     /// token 计数。
     fn count_tokens(&self, messages: &[Message]) -> BoxFuture<'_, usize>;
 
-    /// 是否支持服务端原生 Compaction（如 OpenAI Responses API 远端压缩项）。默认 `false`。
+    /// 是否支持服务端原生 Compaction（如 `OpenAI` Responses API 远端压缩项）。默认 `false`。
     fn supports_remote_compaction(&self) -> bool {
         false
     }

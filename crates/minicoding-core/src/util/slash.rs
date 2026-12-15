@@ -106,11 +106,7 @@ pub fn parse(input: &str) -> Option<SlashCommand> {
         }
         Some("context") => Some(SlashCommand::Context),
         Some("steer") => {
-            let msg = rest
-                .strip_prefix("steer")
-                .map(str::trim)
-                .unwrap_or("")
-                .to_owned();
+            let msg = rest.strip_prefix("steer").map_or("", str::trim).to_owned();
             Some(SlashCommand::Steer(msg))
         }
         Some("rewind") => {

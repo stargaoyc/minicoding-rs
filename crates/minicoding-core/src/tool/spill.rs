@@ -231,7 +231,9 @@ impl Tool for SpillRead {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| ToolError::InvalidInput("missing required field `call_id`".into()))?;
+                .ok_or_else(|| {
+                    ToolError::InvalidInput("missing required field `call_id`".into())
+                })?;
             let safe_call = sanitize_component(raw_call_id);
             let safe_session = sanitize_component(&session_id);
             let offset = input
@@ -276,7 +278,9 @@ impl Tool for SpillRead {
             let raw = tokio::fs::read_to_string(path.as_std_path())
                 .await
                 .map_err(ToolError::Io)?;
-            Ok(format_spilled_page(&raw, &safe_call, offset, limit, byte_cap))
+            Ok(format_spilled_page(
+                &raw, &safe_call, offset, limit, byte_cap,
+            ))
         })
     }
 }
@@ -315,7 +319,11 @@ fn format_spilled_page(
     };
     let final_text = format!(
         "{redacted}[spill.read call_id={safe_call}: lines {displayed_start}-{displayed_end} of {total_lines}{}]",
-        if truncated { " (byte limit reached)" } else { "" }
+        if truncated {
+            " (byte limit reached)"
+        } else {
+            ""
+        }
     );
     let mut res = ToolResult::ok_text(final_text);
     res.metadata.truncated = truncated;
@@ -436,7 +444,10 @@ mod tests {
 
         let reader = SpillRead::new().with_base_dir(base.clone());
         let page = reader
-            .execute(json!({"call_id": "call_page", "offset": 50, "limit": 5}), &ctx)
+            .execute(
+                json!({"call_id": "call_page", "offset": 50, "limit": 5}),
+                &ctx,
+            )
             .await
             .expect("spill.read ok");
         let ToolContent::Text(ref page_text) = page.content else {

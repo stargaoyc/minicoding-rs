@@ -401,8 +401,11 @@ impl SqliteStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = guard.transaction().map_err(sqlite_io_err)?;
-        tx.execute("DELETE FROM messages WHERE session_id = ?1", params![session])
-            .map_err(sqlite_io_err)?;
+        tx.execute(
+            "DELETE FROM messages WHERE session_id = ?1",
+            params![session],
+        )
+        .map_err(sqlite_io_err)?;
         tx.execute("DELETE FROM events WHERE session_id = ?1", params![session])
             .map_err(sqlite_io_err)?;
         tx.execute(
@@ -759,8 +762,8 @@ impl EventStore for SqliteStore {
         let conn = Arc::clone(&self.conn);
         let session_id = session.clone();
         Box::pin(async move {
-            let payload =
-                serde_json::to_string(&record).map_err(|e| StorageError::Serialize(e.to_string()))?;
+            let payload = serde_json::to_string(&record)
+                .map_err(|e| StorageError::Serialize(e.to_string()))?;
             let seq_i64 = i64::try_from(record.seq)
                 .map_err(|_| StorageError::Corrupted("event seq overflow".into()))?;
             let ts_ns = ts_to_ns(record.timestamp);
@@ -994,10 +997,12 @@ impl AuditSink for SqliteStore {
     }
 }
 
+#[allow(clippy::needless_pass_by_value)]
 pub(crate) fn sqlite_io_err(e: rusqlite::Error) -> StorageError {
     StorageError::Io(std::io::Error::other(e.to_string()))
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn join_io_err(e: tokio::task::JoinError) -> StorageError {
     StorageError::Io(std::io::Error::other(e.to_string()))
 }
@@ -1090,10 +1095,20 @@ mod tests {
 
         // FTS5 search
         store
-            .upsert_memory_doc("m1", "preference", "rust", "Always run cargo clippy with pedantic")
+            .upsert_memory_doc(
+                "m1",
+                "preference",
+                "rust",
+                "Always run cargo clippy with pedantic",
+            )
             .unwrap();
         store
-            .upsert_memory_doc("m2", "architecture", "storage", "SQLite WAL replaces JSONL locks")
+            .upsert_memory_doc(
+                "m2",
+                "architecture",
+                "storage",
+                "SQLite WAL replaces JSONL locks",
+            )
             .unwrap();
         let hits = store.search_memory("SQLite WAL", 5).unwrap();
         assert_eq!(hits.len(), 1);

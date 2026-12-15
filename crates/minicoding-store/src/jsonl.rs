@@ -345,11 +345,6 @@ impl JsonlStorage {
         mutate_index_with(&self.base_dir, &self.index_cache, f)
     }
 
-    /// 追加消息后更新索引（best effort）。失败仅记日志，不影响主路径。
-    fn update_index_on_append(&self, session_id: &str, msg: &Message) {
-        update_index_on_append_with(&self.base_dir, &self.index_cache, session_id, msg);
-    }
-
     /// 删除会话后从索引移除（best effort）。
     fn remove_from_index(&self, session_id: &str) {
         remove_from_index_with(&self.base_dir, &self.index_cache, session_id);
@@ -796,9 +791,9 @@ fn update_index_on_append_with(
         });
         match retried {
             Ok(()) => tracing::warn!("index lock transient failure on append, retried ok: {e}"),
-            Err(re) => tracing::error!(
-                "failed to update session index on append (retried): {e}; {re}"
-            ),
+            Err(re) => {
+                tracing::error!("failed to update session index on append (retried): {e}; {re}");
+            }
         }
     }
 }

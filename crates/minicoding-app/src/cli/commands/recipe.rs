@@ -12,6 +12,7 @@ use clap::{Args, Subcommand};
 use minicoding_core::paths;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 
 use crate::cli::commands::exec::{ExecCommand, OutputFormat, SandboxArg, run_exec_command};
 
@@ -123,6 +124,7 @@ fn load_recipes_from_dir(dir: &Utf8Path, out: &mut BTreeMap<String, RecipeSpec>)
 ///
 /// # Errors
 /// 当必填参数缺失时返回错误。
+#[allow(clippy::implicit_hasher)]
 pub fn render_recipe_prompt(
     spec: &RecipeSpec,
     provided: &HashMap<String, String>,
@@ -152,9 +154,10 @@ pub fn render_recipe_prompt(
     if let Some(ref verify_cmd) = spec.verify_command
         && !verify_cmd.trim().is_empty()
     {
-        rendered.push_str(&format!(
+        let _ = write!(
+            rendered,
             "\n\n[Recipe verification expectation: ensure `{verify_cmd}` succeeds before concluding.]"
-        ));
+        );
     }
     Ok(rendered)
 }
@@ -200,10 +203,7 @@ pub fn run_recipe_command(cmd: &RecipeCommand) -> Result<i32> {
                 );
             } else {
                 for r in recipes {
-                    println!(
-                        "{:<24} [sandbox={}] {}",
-                        r.name, r.sandbox, r.description
-                    );
+                    println!("{:<24} [sandbox={}] {}", r.name, r.sandbox, r.description);
                 }
             }
             Ok(0)

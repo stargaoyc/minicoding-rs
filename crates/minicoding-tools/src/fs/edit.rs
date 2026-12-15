@@ -115,9 +115,8 @@ impl Tool for FsEdit {
             let args: EditInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
 
-            let use_hashline = args.checksum.is_some()
-                || args.start_line.is_some()
-                || args.end_line.is_some();
+            let use_hashline =
+                args.checksum.is_some() || args.start_line.is_some() || args.end_line.is_some();
 
             if !use_hashline {
                 let Some(ref old_str) = args.old_string else {

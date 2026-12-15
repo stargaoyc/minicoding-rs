@@ -32,9 +32,8 @@ impl ToolCallRequest {
 }
 
 /// 管道终端执行闭包类型。
-pub type ToolTerminal<'a> = Box<
-    dyn FnOnce(ToolCallRequest) -> BoxFuture<'a, Result<ToolResult, RuntimeError>> + Send + 'a,
->;
+pub type ToolTerminal<'a> =
+    Box<dyn FnOnce(ToolCallRequest) -> BoxFuture<'a, Result<ToolResult, RuntimeError>> + Send + 'a>;
 
 /// 管道中的下一跳执行句柄（剩余中间件切片 + 终端执行函数）。
 pub struct ToolNext<'a> {

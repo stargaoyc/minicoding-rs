@@ -16,10 +16,10 @@ pub(crate) mod stream_runner;
 pub mod transform;
 
 pub use credential::CredentialResolver;
+pub use minicoding_core::config::ModelRole;
 pub use ndjson::NdjsonStream;
 pub use retry::{RetryConfig, RetryProvider};
 pub use router::{FallbackConfig, FallbackProvider, RoleRouter};
-pub use minicoding_core::config::ModelRole;
 pub use transform::{
     TransformConfig, apply_request_transforms, coalesce_adjacent_roles, is_reasoning_model_name,
     sanitize_single_tool_call_id, sanitize_tool_call_ids, strip_unsupported_reasoning_params,

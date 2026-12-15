@@ -20,7 +20,6 @@ use minicoding_core::model::{
 };
 use minicoding_core::policy::{Decision, PermissionMode};
 use minicoding_core::runtime::{Event, Runtime, SessionHandle};
-use minicoding_core::storage::Storage;
 use minicoding_protocol::cursor::EventCursor;
 use minicoding_protocol::event::EventKind;
 use minicoding_store::{StorageBundle, replay_session_state};
@@ -128,8 +127,8 @@ impl ServerSession {
     pub async fn push_event(&self, event: &Event) -> u64 {
         let kind = EventKind::from(event);
         let json = serde_json::to_value(&kind).unwrap_or(serde_json::Value::Null);
-        let is_persisted = !event.is_ephemeral()
-            && minicoding_core::storage::try_persist(event).is_some();
+        let is_persisted =
+            !event.is_ephemeral() && minicoding_core::storage::try_persist(event).is_some();
         let runtime_durable = if is_persisted {
             self.runtime.durable_seq().await
         } else {
@@ -969,6 +968,7 @@ mod tests {
     use super::*;
     use camino::Utf8PathBuf;
     use minicoding_core::sandbox::SandboxPolicy;
+    use minicoding_core::storage::Storage;
     use minicoding_store::{JsonlSnapshotStore, JsonlStorage};
 
     fn test_params() -> ServerRuntimeParams {

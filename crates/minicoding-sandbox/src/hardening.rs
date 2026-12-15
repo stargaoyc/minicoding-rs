@@ -255,8 +255,7 @@ fn subtract_denied(allowed: Vec<PathBuf>, denied: &[PathBuf]) -> Vec<PathBuf> {
             continue;
         }
         let mut children: Vec<PathBuf> = std::fs::read_dir(&a)
-            .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect())
-            .unwrap_or_default();
+            .map_or_default(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect());
         children.sort();
         for c in children {
             if under.iter().any(|d| d.as_path() == c.as_path()) {

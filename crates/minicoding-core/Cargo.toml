@@ -27,10 +27,9 @@ semver = { workspace = true }
 # 文件监听（配置热更新 ConfigWatcher，见 tech-stack.md §8、features.md ）
 # notify 是跨平台文件系统通知库；core 通过其监听 config.toml 变更广播 Event::ConfigChanged。
 notify = { workspace = true }
-# Policy 脱敏/SSRF 与 Journal 内容哈希（原 policy / journal 合并入核心引擎）
+# Policy 脱敏/SSRF（原 policy / journal 合并入核心引擎）
 regex = { workspace = true }
 url = { workspace = true }
-sha2 = { workspace = true }
 
 # TypeScript 类型生成（M9，feature gate `ts`，见 AGENTS.md §8.4）
 # 仅 `cargo test --features ts` 时生效，正常构建不引入。

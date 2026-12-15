@@ -61,10 +61,7 @@ impl FallbackProvider {
     }
 
     fn is_retryable_failover(err: &LlmError) -> bool {
-        matches!(
-            err,
-            LlmError::RateLimited { .. } | LlmError::Network(_) | LlmError::Timeout(_)
-        ) || matches!(err, LlmError::Http { status, .. } if *status >= 500 || *status == 429)
+        err.is_retryable()
     }
 
     fn candidate_order(&self, now: Instant) -> Vec<usize> {
@@ -234,7 +231,9 @@ mod tests {
             let id = self.id;
             Box::pin(async move {
                 if fail {
-                    return Err(LlmError::RateLimited { retry_after: None });
+                    return Err(LlmError::RateLimited {
+                        retry_after_ms: None,
+                    });
                 }
                 let s = futures::stream::iter(vec![
                     Ok(Delta::Text(format!("from-{id}"))),
@@ -271,7 +270,16 @@ mod tests {
             system: String::new(),
             messages: vec![Message::user_text("hi")],
             tools: Vec::new(),
-            params: Default::default(),
+            params: minicoding_core::provider::GenerationParams {
+                model: "test".into(),
+                temperature: None,
+                top_p: None,
+                max_output_tokens: None,
+                stop: Vec::new(),
+                seed: None,
+                thinking_budget_tokens: None,
+                cache_key: None,
+            },
         };
         let mut stream = fb.chat_stream(req).await.expect("failover ok");
         let first = stream.next().await.unwrap().unwrap();

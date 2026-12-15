@@ -25,7 +25,8 @@ impl LspDiagnosticsTool {
             manager,
             schema: ToolSchema {
                 name: "lsp.diagnostics".into(),
-                description: "查询指定源码文件的 LSP 编译与类型诊断（错误/警告及精确行列号）。".into(),
+                description: "查询指定源码文件的 LSP 编译与类型诊断（错误/警告及精确行列号）。"
+                    .into(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {

@@ -335,10 +335,11 @@ impl ContextManagerImpl {
         Ok(())
     }
 
-    /// 带触发阶段与可选聚焦指引的压缩入口（供 `/compact [focus]`、MidTurn 与 ModelSwitch 共用）。
+    /// 带触发阶段与可选聚焦指引的压缩入口（供 `/compact [focus]`、`MidTurn` 与 `ModelSwitch` 共用）。
     ///
     /// # Errors
     /// 熔断触发返回 `BudgetExceeded`；管道致命失败透传 `RuntimeError`。
+    #[allow(clippy::too_many_lines)]
     #[tracing::instrument(
         skip(self, focus),
         fields(
@@ -698,8 +699,7 @@ impl ContextManager for ContextManagerImpl {
                     self.tokenizer.count(&t.name)
                         + self.tokenizer.count(&t.description)
                         + serde_json::to_string(&t.input_schema)
-                            .map(|j| self.tokenizer.count(&j))
-                            .unwrap_or_default()
+                            .map_or_default(|j| self.tokenizer.count(&j))
                 })
                 .sum::<usize>();
             let fixed_overhead = self.tokenizer.count(&base_system) + tools_fixed;
@@ -916,8 +916,7 @@ impl ContextManager for ContextManagerImpl {
                     self.tokenizer.count(&t.name)
                         + self.tokenizer.count(&t.description)
                         + serde_json::to_string(&t.input_schema)
-                            .map(|j| self.tokenizer.count(&j))
-                            .unwrap_or_default()
+                            .map_or_default(|j| self.tokenizer.count(&j))
                 })
                 .sum();
             let history_tokens = self.token_count();

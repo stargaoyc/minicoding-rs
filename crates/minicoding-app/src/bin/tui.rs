@@ -17,11 +17,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use minicoding_core::policy::{PermissionPrompter, TuiPermissionRequest};
-use minicoding_core::storage::SessionListItem;
 use minicoding_app::sdk::builder::{self, SessionLoadMode};
 use minicoding_app::tui::{App, AppEvent, UiCommand, spawn_runtime_bridge};
 use minicoding_core::policy::TuiPrompter;
+use minicoding_core::policy::{PermissionPrompter, TuiPermissionRequest};
+use minicoding_core::storage::SessionListItem;
 use minicoding_store::StorageBundle;
 use std::io::IsTerminal;
 use tokio::sync::mpsc;
@@ -186,8 +186,7 @@ fn build_and_start(
         .ok();
     if let Some(path) = &history_file {
         let persisted = std::fs::read_to_string(path.as_std_path())
-            .map(|s| s.lines().map(ToOwned::to_owned).collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or_default(|s| s.lines().map(ToOwned::to_owned).collect::<Vec<_>>());
         app.set_input_history(persisted);
         app.set_history_file(path.clone());
     }

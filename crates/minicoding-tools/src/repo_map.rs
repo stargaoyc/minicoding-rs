@@ -1,6 +1,6 @@
 //! 纯 Rust 增量代码骨架图工具（`repo.map`，RFC-0003 Stage 5）。
 //!
-//! 借鉴 Aider Repo Map 的符号图 + Personalized PageRank 思路，但完全基于已有纯 Rust 依赖
+//! 借鉴 Aider Repo Map 的符号图 + Personalized `PageRank` 思路，但完全基于已有纯 Rust 依赖
 //! （`ignore` + `regex`），零 C 编译器 / `tree-sitter` 依赖：
 //! - 扫描工作区受 gitignore 约束的源码文件（Rust / TypeScript / JavaScript / Python / Go）；
 //! - 提取顶层函数/结构体/枚举/Trait/类/接口定义与跨文件标识符引用边；
@@ -24,9 +24,9 @@ const DEFAULT_TOKEN_BUDGET: usize = 1500;
 const MAX_SCANNED_FILES: usize = 400;
 /// 单文件最大扫描字节数（256 KiB）。
 const MAX_FILE_BYTES: u64 = 256 * 1024;
-/// PageRank 阻尼系数。
+/// `PageRank` 阻尼系数。
 const PAGERANK_DAMPING: f64 = 0.85;
-/// PageRank 幂迭代轮次。
+/// `PageRank` 幂迭代轮次。
 const PAGERANK_ITERS: usize = 15;
 
 static RUST_DEF_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -121,13 +121,12 @@ impl Tool for RepoMapTool {
             let focus_files: Vec<String> = input
                 .get("focus_files")
                 .and_then(Value::as_array)
-                .map(|arr| {
+                .map_or_default(|arr| {
                     arr.iter()
                         .filter_map(Value::as_str)
                         .map(|s| s.replace('\\', "/"))
                         .collect()
-                })
-                .unwrap_or_default();
+                });
 
             let map_text = tokio::task::spawn_blocking(move || {
                 build_repo_map(&workdir, token_budget, &focus_files)
@@ -140,7 +139,7 @@ impl Tool for RepoMapTool {
     }
 }
 
-/// 扫描工作区、计算 Personalized PageRank 并按预算渲染代码骨架图。
+/// 扫描工作区、计算 Personalized `PageRank` 并按预算渲染代码骨架图。
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
 pub fn build_repo_map(workdir: &Utf8Path, token_budget: usize, focus_files: &[String]) -> String {
@@ -217,9 +216,7 @@ pub fn build_repo_map(workdir: &Utf8Path, token_budget: usize, focus_files: &[St
     });
 
     let char_budget = token_budget.saturating_mul(4);
-    let mut out = format!(
-        "# Repo Map ({n} source files indexed, budget ~{token_budget} tokens)\n"
-    );
+    let mut out = format!("# Repo Map ({n} source files indexed, budget ~{token_budget} tokens)\n");
     let mut included = 0usize;
     for idx in order {
         let entry = &entries[idx];

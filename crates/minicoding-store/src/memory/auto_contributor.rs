@@ -250,7 +250,10 @@ mod tests {
         let ctx = PromptContext::new("s".to_string(), Utf8PathBuf::from("/tmp"));
         let s = c.build(&ctx).await.expect("build");
         assert!(s.is_empty(), "空库应输出空 section");
-        assert!(!c.cacheable(), "动态检索记忆段位于易变尾段，不应标记为静态可缓存前缀");
+        assert!(
+            !c.cacheable(),
+            "动态检索记忆段位于易变尾段，不应标记为静态可缓存前缀"
+        );
         assert_eq!(c.order(), PromptSectionOrder::Extension);
     }
 

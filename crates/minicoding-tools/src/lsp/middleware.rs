@@ -81,9 +81,8 @@ impl ToolMiddleware for LspDiagnosticsMiddleware {
                 return Ok(result);
             }
             let summary = format_diagnostics(&errors_and_warnings, MAX_INLINE_DIAGS);
-            let block = format!(
-                "\n\n<lsp_diagnostics path=\"{path_str}\">\n{summary}</lsp_diagnostics>"
-            );
+            let block =
+                format!("\n\n<lsp_diagnostics path=\"{path_str}\">\n{summary}</lsp_diagnostics>");
             if let ToolContent::Text(ref mut text) = result.content {
                 text.push_str(&block);
             }

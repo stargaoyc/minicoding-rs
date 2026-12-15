@@ -118,6 +118,7 @@ impl RmcpClient {
     }
 
     /// 展开 `${VAR}` / `${VAR:-fallback}` 环境变量引用（用户/本地作用域）。
+    #[cfg(test)]
     fn expand_env(value: &str) -> String {
         Self::expand_env_with_scope(value, minicoding_core::mcp::McpScope::User)
     }
@@ -141,9 +142,7 @@ impl RmcpClient {
             let (var, fallback) = var_expr
                 .split_once(":-")
                 .map_or((var_expr, None), |(v, f)| (v, Some(f)));
-            if scope == minicoding_core::mcp::McpScope::Project
-                && is_sensitive_host_env_var(var)
-            {
+            if scope == minicoding_core::mcp::McpScope::Project && is_sensitive_host_env_var(var) {
                 tracing::warn!(
                     env_var = var,
                     "blocked sensitive host env expansion for project-scoped MCP server (C-04)"
@@ -556,11 +555,7 @@ impl McpClient for RmcpClient {
     }
 
     fn restart(&self) -> BoxFuture<'_, Result<(), McpError>> {
-        let configs = self
-            .last_configs
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let configs = self.last_configs.lock().map_or_default(|g| g.clone());
         self.start(&configs)
     }
 

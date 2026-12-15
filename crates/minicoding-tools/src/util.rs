@@ -309,8 +309,7 @@ pub fn assert_within_workdir(
             tail = Some(
                 candidate
                     .strip_prefix(&prev)
-                    .map(std::string::ToString::to_string)
-                    .unwrap_or_default(),
+                    .map_or_default(std::string::ToString::to_string),
             );
             ancestor = prev;
             if ancestor.canonicalize_utf8().is_ok() {

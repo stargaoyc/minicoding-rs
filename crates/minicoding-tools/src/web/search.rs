@@ -186,9 +186,8 @@ static DDG_TITLE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::ne
     regex::Regex::new(r#"<a[^>]*class="result__a"[^>]*>(.*?)</a>"#).expect("DDG title regex")
 });
 
-static DDG_HREF_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r#"href="([^"]+)""#).expect("DDG href regex")
-});
+static DDG_HREF_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r#"href="([^"]+)""#).expect("DDG href regex"));
 
 static DDG_SNIPPET_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r#"<a[^>]*class="result__snippet"[^>]*>(.*?)</a>"#)
@@ -198,7 +197,7 @@ static DDG_SNIPPET_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::
 static HTML_TAG_RE: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"<[^>]+>").expect("HTML tag regex"));
 
-/// Parse search results from a DuckDuckGo HTML page.
+/// Parse search results from a `DuckDuckGo` HTML page.
 fn parse_ddg_results(html: &str, max: usize) -> Vec<SearchResult> {
     let titles: Vec<&str> = DDG_TITLE_RE.find_iter(html).map(|m| m.as_str()).collect();
     let snippets: Vec<&str> = DDG_SNIPPET_RE.find_iter(html).map(|m| m.as_str()).collect();

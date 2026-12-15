@@ -1,9 +1,9 @@
 //! 纯函数 Provider 请求标准化转换管道（`ProviderTransform`，RFC-0003 Stage 6）。
 //!
-//! 吸收不同上游 API / 兼容网关（OpenAI / Anthropic / Gemini / DeepSeek / OpenRouter / vLLM）
+//! 吸收不同上游 API / 兼容网关（`OpenAI` / Anthropic / Gemini / `DeepSeek` / `OpenRouter` / vLLM）
 //! 的协议差异，避免各 Provider 主文件膨胀：
 //! - [`sanitize_tool_call_ids`]：将任意 `call_id` 规范化为安全 ASCII 字母/数字/`_`/`-` 字符集并限定最大长度
-//!   （默认 40 字节，兼容 OpenAI / Anthropic / Gemini 最严约束），通过映射表保证 `assistant.tool_calls`
+//!   （默认 40 字节，兼容 `OpenAI` / Anthropic / Gemini 最严约束），通过映射表保证 `assistant.tool_calls`
 //!   与 `Role::Tool` 结果的配对 ID 同步重写；
 //! - [`coalesce_adjacent_roles`]：合并相邻同角色非工具消息，满足严格交替对话约束；
 //! - [`strip_unsupported_reasoning_params`]：对推理模型剥离不支持的采样与停止参数；
@@ -170,48 +170,39 @@ pub fn apply_request_transforms(req: &mut ChatRequest, cfg: &TransformConfig) {
 mod tests {
     #![allow(clippy::pedantic)]
     use super::*;
-    use minicoding_core::model::{MessageMeta, ToolCall, ToolContent, ToolResultMeta};
-    use time::OffsetDateTime;
+    use minicoding_core::model::{ToolCall, ToolContent, ToolResultMeta};
 
     #[test]
     fn sanitize_tool_call_ids_keeps_pairs_consistent_and_bounded() {
         let long_id = format!("call:with/slashes/{}", "x".repeat(60));
-        let mut msgs = vec![
-            Message {
-                id: "1".into(),
-                role: Role::Assistant,
-                content: vec![ContentBlock::Text { text: "go".into() }],
-                tool_calls: vec![ToolCall {
-                    id: long_id.clone(),
-                    name: "fs.read".into(),
-                    input: serde_json::json!({}),
-                }],
-                tool_call_id: None,
-                created_at: OffsetDateTime::UNIX_EPOCH,
-                metadata: MessageMeta::default(),
-            },
-            Message {
-                id: "2".into(),
-                role: Role::Tool,
-                content: vec![ContentBlock::ToolResult {
-                    call_id: long_id.clone(),
-                    content: ToolContent::Text("ok".into()),
-                    is_error: false,
-                    metadata: ToolResultMeta::default(),
-                }],
-                tool_calls: Vec::new(),
-                tool_call_id: Some(long_id),
-                created_at: OffsetDateTime::UNIX_EPOCH,
-                metadata: MessageMeta::default(),
-            },
-        ];
+        let mut assistant_msg = Message::assistant_text("go");
+        assistant_msg.id = "1".into();
+        assistant_msg.tool_calls = vec![ToolCall {
+            id: long_id.clone(),
+            name: "fs.read".into(),
+            input: serde_json::json!({}),
+        }];
+        let mut tool_msg = Message::assistant_text("");
+        tool_msg.id = "2".into();
+        tool_msg.role = Role::Tool;
+        tool_msg.content = vec![ContentBlock::ToolResult {
+            call_id: long_id.clone(),
+            content: ToolContent::Text("ok".into()),
+            is_error: false,
+            metadata: ToolResultMeta::default(),
+        }];
+        tool_msg.tool_call_id = Some(long_id);
+        let mut msgs = vec![assistant_msg, tool_msg];
 
         sanitize_tool_call_ids(&mut msgs, 40);
         let a_id = &msgs[0].tool_calls[0].id;
         let t_id = msgs[1].tool_call_id.as_deref().unwrap();
         assert_eq!(a_id, t_id);
         assert!(a_id.len() <= 40);
-        assert!(a_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+        assert!(
+            a_id.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        );
     }
 
     #[test]

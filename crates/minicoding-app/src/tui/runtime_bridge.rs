@@ -173,7 +173,11 @@ async fn handle_ui_command(
             let status = handle.status();
             let msg = format!(
                 "模型: {} | 工作目录: {} | 权限模式: {:?} | 阶段: {:?} | 会话: {}",
-                status.model, status.workdir, status.permission_mode, status.phase, status.session_id
+                status.model,
+                status.workdir,
+                status.permission_mode,
+                status.phase,
+                status.session_id
             );
             rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()
         }

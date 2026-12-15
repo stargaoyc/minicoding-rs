@@ -6,7 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 
 [lib]
@@ -53,7 +52,6 @@ ulid = { workspace = true }
 
 # CLI
 clap = { workspace = true }
-indicatif = { workspace = true }
 anstream = { workspace = true }
 anstyle = { workspace = true }
 rustyline = { workspace = true }

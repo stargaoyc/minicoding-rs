@@ -43,8 +43,7 @@ impl PromptContributor for SkillContributor {
                 let when = s
                     .when_to_use
                     .as_deref()
-                    .map(|w| format!("（适用：{w}）"))
-                    .unwrap_or_default();
+                    .map_or_default(|w| format!("（适用：{w}）"));
                 let _ = writeln!(buf, "- `{name}`: {desc}{when}", name = s.name);
             }
             Ok(PromptSection::plain(

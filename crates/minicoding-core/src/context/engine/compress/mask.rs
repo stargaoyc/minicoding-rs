@@ -62,9 +62,7 @@ pub fn mask_old_observations(
     } else {
         0
     };
-    let maskable_end = non_system_indices
-        .len()
-        .saturating_sub(protect_count);
+    let maskable_end = non_system_indices.len().saturating_sub(protect_count);
     let maskable_indices = &non_system_indices[..maskable_end];
 
     for &mi in maskable_indices {
@@ -148,8 +146,7 @@ fn build_mask_stub(call_id: &str, raw: &str, is_error: bool, config: &MaskConfig
     let total_chars = raw.chars().count();
     let total_lines = raw.lines().count();
     let spill_hint = extract_spill_call_id(raw)
-        .map(|sid| format!("; full log available via spill.read(call_id=\"{sid}\")"))
-        .unwrap_or_default();
+        .map_or_default(|sid| format!("; full log available via spill.read(call_id=\"{sid}\")"));
     let id_tag = if call_id.is_empty() {
         String::new()
     } else {

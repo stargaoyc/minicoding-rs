@@ -43,6 +43,7 @@ impl Default for SummarizeConfig {
 ///
 /// # Errors
 /// 仅当降级链终端发生不可恢复错误时返回错误（LLM 失败由启发式兜底吸收）。
+#[allow(dead_code)]
 pub async fn summarize_old_messages(
     messages: &mut Vec<Message>,
     tokenizer: &dyn Tokenizer,
@@ -51,8 +52,10 @@ pub async fn summarize_old_messages(
     result: &mut CompressResult,
     anchor_seq: Option<u64>,
 ) -> Result<(), RuntimeError> {
-    summarize_old_messages_with_focus(messages, tokenizer, provider, config, result, anchor_seq, None)
-        .await
+    summarize_old_messages_with_focus(
+        messages, tokenizer, provider, config, result, anchor_seq, None,
+    )
+    .await
 }
 
 /// Level 2 连续前缀结构化摘要（支持 `/compact <focus>` 聚焦指令）。
@@ -106,8 +109,7 @@ pub async fn summarize_old_messages_with_focus(
         .filter_map(|&i| messages.get(i))
         .collect();
 
-    let summary =
-        summarize_with_fallback_focus(&selected, provider, None, config, focus).await?;
+    let summary = summarize_with_fallback_focus(&selected, provider, None, config, focus).await?;
 
     if summary.starts_with("[heuristic fallback]") {
         result.fallback_used = true;

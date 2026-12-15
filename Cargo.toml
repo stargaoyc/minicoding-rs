@@ -22,7 +22,6 @@ edition = "2024"
 rust-version = "1.99"
 license = "AGPL-3.0-only"
 repository = "https://github.com/stargaoyc/minicoding-rs"
-homepage = "https://github.com/stargaoyc/minicoding-rs"
 version = "1.0.0"
 authors = ["stargaoyc"]
 
@@ -74,7 +73,7 @@ url = "2.5"
 
 # CLI（仅 cli 引入，见 tech-stack.md §4）
 clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
-indicatif = "0.17"
+# CLI（indicatif 已移除以消除 number_prefix unmaintained 传递依赖）
 anstream = "0.6"
 anstyle = "1.0"
 rustyline = "15.0"
@@ -98,7 +97,7 @@ libc = "0.2"
 globset = "0.4"
 regex = "1.11"
 ignore = "0.4"
-similar = "2.6"
+# 文本 diff（已由 git.diff 与 Hashline 替代）
 sha2 = "0.10"
 htmd = "0.1"
 
@@ -153,7 +152,6 @@ minicoding-sandbox = { path = "crates/minicoding-sandbox" }
 minicoding-providers = { path = "crates/minicoding-providers" }
 minicoding-store = { path = "crates/minicoding-store" }
 minicoding-tools = { path = "crates/minicoding-tools" }
-minicoding-app = { path = "crates/minicoding-app" }
 
 # Workspace 默认 profile
 [profile.release]

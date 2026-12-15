@@ -5,9 +5,9 @@ pub(crate) mod ast;
 pub(crate) mod lexer;
 pub(crate) mod parser;
 
-pub(crate) use analyzer::{is_harmless_command, matches_pre_approved, shell_hits_blacklist};
 #[cfg(test)]
-pub(crate) use analyzer::{hits_dangerous_patterns, tokenize_command};
+pub(crate) use analyzer::{extract_command_text, tokenize_command};
+pub(crate) use analyzer::{is_harmless_command, matches_pre_approved, shell_hits_blacklist};
 #[cfg(test)]
 pub(crate) use parser::parse_program;
 
@@ -40,8 +40,8 @@ mod tests {
             r#"echo "$(echo $(rm AGENTS.md))""#,
             r"echo `rm -rf /`",
             r#"eval "rm -rf /""#,
-            r#"bash -lc 'timeout 5 rm -rf /'"#,
-            r#"env FOO=1 sudo -u root sh -c 'echo x > AGENTS.md'"#,
+            r"bash -lc 'timeout 5 rm -rf /'",
+            r"env FOO=1 sudo -u root sh -c 'echo x > AGENTS.md'",
         ] {
             assert!(
                 shell_hits_blacklist(&json!({ "command": cmd })),
@@ -129,7 +129,10 @@ mod tests {
     fn ast_rejects_excessive_nesting_depth() {
         let deep = format!("{}echo x{}", "(".repeat(40), ")".repeat(40));
         assert!(parse_program(&deep).is_err());
-        assert!(!is_harmless_command("shell.run", &json!({ "command": deep })));
+        assert!(!is_harmless_command(
+            "shell.run",
+            &json!({ "command": deep })
+        ));
     }
 
     #[test]
@@ -153,7 +156,10 @@ mod tests {
         // Oversized input fails closed
         let huge = "a".repeat(70_000);
         assert!(shell_hits_blacklist(&json!({ "command": huge })));
-        assert!(!is_harmless_command("shell.run", &json!({ "command": huge })));
+        assert!(!is_harmless_command(
+            "shell.run",
+            &json!({ "command": huge })
+        ));
     }
 
     #[test]

@@ -24,21 +24,29 @@ pub struct HashlineEdit {
 /// Hashline 校验与应用错误（携带机器可读错误码前缀，便于模型自动纠错）。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HashlineError {
-    #[error("E_STALE_CHECKSUM: file changed on disk (expected `{expected}`, actual `{actual}`); re-read with with_hashes=true")]
+    #[error(
+        "E_STALE_CHECKSUM: file changed on disk (expected `{expected}`, actual `{actual}`); re-read with with_hashes=true"
+    )]
     StaleChecksum { expected: String, actual: String },
-    #[error("E_LINE_OUT_OF_RANGE: invalid range [{start_line}, {end_line}] for file with {total_lines} lines")]
+    #[error(
+        "E_LINE_OUT_OF_RANGE: invalid range [{start_line}, {end_line}] for file with {total_lines} lines"
+    )]
     LineOutOfRange {
         start_line: usize,
         end_line: usize,
         total_lines: usize,
     },
-    #[error("E_LINE_HASH_MISMATCH: line {line} hash mismatch (expected `{expected}`, actual `{actual}`); re-read file")]
+    #[error(
+        "E_LINE_HASH_MISMATCH: line {line} hash mismatch (expected `{expected}`, actual `{actual}`); re-read file"
+    )]
     LineHashMismatch {
         line: usize,
         expected: String,
         actual: String,
     },
-    #[error("E_EDIT_CONFLICT: overlapping line ranges [{first_start}, {first_end}] and [{second_start}, {second_end}]")]
+    #[error(
+        "E_EDIT_CONFLICT: overlapping line ranges [{first_start}, {first_end}] and [{second_start}, {second_end}]"
+    )]
     EditConflict {
         first_start: usize,
         first_end: usize,
@@ -106,7 +114,11 @@ pub fn apply_hashline_edits(
         });
     }
 
-    let line_ending = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let line_ending = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let had_trailing_newline = content.ends_with('\n');
     let mut lines: Vec<String> = content
         .lines()
@@ -250,7 +262,10 @@ mod tests {
             }],
         )
         .unwrap_err();
-        assert!(matches!(err2, HashlineError::LineHashMismatch { line: 2, .. }));
+        assert!(matches!(
+            err2,
+            HashlineError::LineHashMismatch { line: 2, .. }
+        ));
 
         let err3 = apply_hashline_edits(
             content,

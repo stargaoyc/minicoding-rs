@@ -42,10 +42,10 @@ mod ui;
 mod util;
 mod worktree;
 
-#[cfg(feature = "web")]
-mod web;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+#[cfg(feature = "web")]
+mod web;
 
 pub use fs::{
     FsDelete, FsEdit, FsGlob, FsGrep, FsList, FsMultiEdit, FsRead, FsWrite, is_sensitive_path,

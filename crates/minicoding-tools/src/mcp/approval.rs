@@ -474,7 +474,7 @@ fn transport_fingerprint(cfg: &McpServerConfig) -> String {
                 hasher.update(dir.as_str().as_bytes());
             }
             let mut env_pairs: Vec<(&String, &String)> = env.iter().collect();
-            env_pairs.sort_unstable_by(|(ka, _), (kb, _)| ka.cmp(kb));
+            env_pairs.sort_unstable_by_key(|(ka, _)| *ka);
             for (k, v) in env_pairs {
                 hasher.update(b"\x01env:");
                 hasher.update(k.as_bytes());
@@ -494,7 +494,7 @@ fn transport_fingerprint(cfg: &McpServerConfig) -> String {
                 hasher.update(var.as_bytes());
             }
             let mut header_pairs: Vec<(&String, &String)> = http_headers.iter().collect();
-            header_pairs.sort_unstable_by(|(ka, _), (kb, _)| ka.cmp(kb));
+            header_pairs.sort_unstable_by_key(|(ka, _)| *ka);
             for (k, v) in header_pairs {
                 hasher.update(b"\x01hdr:");
                 hasher.update(k.as_bytes());

@@ -292,9 +292,7 @@ fn build_ruleset(policy: &SandboxPolicy) -> Result<landlock::RulesetCreated, San
         .ok()
         .filter(|d| {
             let p = std::path::Path::new(d);
-            p.is_absolute()
-                && (p.starts_with("/tmp") || p.starts_with("/var/tmp"))
-                && p.exists()
+            p.is_absolute() && (p.starts_with("/tmp") || p.starts_with("/var/tmp")) && p.exists()
         })
         .unwrap_or_else(|| "/tmp".to_string());
     ruleset = ruleset

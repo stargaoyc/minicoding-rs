@@ -1,19 +1,19 @@
 //! Security analyzer walking the Shell AST for C-02/C-23 blacklists,
 //! read-only harmless command checks, and `plan.exit` pre-approved prompt matching.
 
+use super::super::patch_rules::{in_vcs_metadata, targets_project_doc};
 use super::ast::{
     AndOrList, CommandNode, ListItem, Pipeline, Program, Redirect, RedirectOp, SimpleCommand, Word,
 };
 use super::lexer::{Token, tokenize};
 use super::parser::parse_program;
-use super::super::patch_rules::{in_vcs_metadata, targets_project_doc};
 use minicoding_core::policy::PreApprovedPrompt;
 use serde_json::Value;
 
 /// Maximum recursive `sh -c` / `eval` / `find -exec` unpacking depth (fail-closed on overflow).
 const MAX_EVAL_DEPTH: usize = 8;
 
-/// Maximum command length accepted by the Shell AST parser (fail-closed against parser DoS).
+/// Maximum command length accepted by the Shell AST parser (fail-closed against parser `DoS`).
 const MAX_COMMAND_LEN: usize = 64 * 1024;
 
 const READONLY_VERBS: &[&str] = &[
@@ -78,13 +78,13 @@ const INTERPRETER_BINARIES: &[&str] = &[
 ];
 
 const ROOT_TARGETS: &[&str] = &[
-    "/", "/*", "/usr", "/etc", "/var", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/sys",
-    "/proc", "/dev", "//", "$home", "${home}", "~", "$pwd", "${pwd}", "..", "/..", ".",
+    "/", "/*", "/usr", "/etc", "/var", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/sys", "/proc",
+    "/dev", "//", "$home", "${home}", "~", "$pwd", "${pwd}", "..", "/..", ".",
 ];
 
 /// Extract command text from tool input (`command` or `cmd`).
 #[must_use]
-fn extract_command_text(input: &Value) -> Option<String> {
+pub(crate) fn extract_command_text(input: &Value) -> Option<String> {
     input
         .get("command")
         .or_else(|| input.get("cmd"))
@@ -127,7 +127,12 @@ pub(crate) fn is_harmless_command(tool: &str, input: &Value) -> bool {
     if verb == "git"
         && let Some(sub) = cmd.words.get(1).map(|w| w.unquoted.as_str())
     {
-        let args: Vec<&str> = cmd.words.iter().skip(1).map(|w| w.unquoted.as_str()).collect();
+        let args: Vec<&str> = cmd
+            .words
+            .iter()
+            .skip(1)
+            .map(|w| w.unquoted.as_str())
+            .collect();
         let has_unsafe_git_flag = args.iter().any(|t| {
             *t == "--output"
                 || t.starts_with("--output=")
@@ -153,10 +158,7 @@ pub(crate) fn is_harmless_command(tool: &str, input: &Value) -> bool {
                         .any(|a| a.contains("://") || a.contains('@'))
             }
             "config" => args.get(1).is_some_and(|a| {
-                matches!(
-                    *a,
-                    "--get" | "--list" | "-l" | "--get-all" | "--get-regexp"
-                )
+                matches!(*a, "--get" | "--list" | "-l" | "--get-all" | "--get-regexp")
             }),
             _ => false,
         };
@@ -210,7 +212,11 @@ pub(crate) fn matches_pre_approved(
         if prompt_cmd.words.is_empty() {
             return false;
         }
-        let prompt_words: Vec<&str> = prompt_cmd.words.iter().map(|w| w.unquoted.as_str()).collect();
+        let prompt_words: Vec<&str> = prompt_cmd
+            .words
+            .iter()
+            .map(|w| w.unquoted.as_str())
+            .collect();
         cmd_words.len() >= prompt_words.len() && cmd_words[..prompt_words.len()] == prompt_words[..]
     })
 }
@@ -262,7 +268,9 @@ fn as_single_pure_simple_command(program: &Program) -> Option<&SimpleCommand> {
 
 fn program_hits_blacklist(program: &Program, eval_depth: usize) -> bool {
     program.statements.iter().any(|item| match item {
-        ListItem::AndOr(list) | ListItem::Background(list) => and_or_hits_blacklist(list, eval_depth),
+        ListItem::AndOr(list) | ListItem::Background(list) => {
+            and_or_hits_blacklist(list, eval_depth)
+        }
     })
 }
 
@@ -299,7 +307,9 @@ fn command_hits_blacklist(node: &CommandNode, eval_depth: usize) -> bool {
         CommandNode::Compound {
             body, redirects, ..
         } => {
-            redirects.iter().any(|r| redirect_hits_blacklist(r, eval_depth))
+            redirects
+                .iter()
+                .any(|r| redirect_hits_blacklist(r, eval_depth))
                 || body.iter().any(|p| program_hits_blacklist(p, eval_depth))
         }
     }
@@ -368,7 +378,7 @@ fn simple_hits_blacklist(cmd: &SimpleCommand, eval_depth: usize) -> bool {
         .skip(start)
         .find(|(_, t)| !t.starts_with('-'))
         .map_or(start, |(i, _)| i);
-    let verb = lowered.get(verb_idx).map(String::as_str).unwrap_or_default();
+    let verb = lowered.get(verb_idx).map_or_default(String::as_str);
     let verb_base = verb.rsplit('/').next().unwrap_or(verb);
 
     if SHELL_BINARIES.contains(&verb_base)
@@ -394,15 +404,17 @@ fn simple_hits_blacklist(cmd: &SimpleCommand, eval_depth: usize) -> bool {
     if here_string_hits_blacklist(verb_base, &cmd.redirects, eval_depth) {
         return true;
     }
-    if verb_base == "find"
-        && find_args_hit_blacklist(&cmd.words[verb_idx + 1..], eval_depth)
-    {
+    if verb_base == "find" && find_args_hit_blacklist(&cmd.words[verb_idx + 1..], eval_depth) {
         return true;
     }
     if dangerous_tokens_match(verb_base, &lowered[verb_idx..]) {
         return true;
     }
-    write_verb_targets_protected(verb_base, &lowered[verb_idx + 1..], &raw_words[verb_idx + 1..])
+    write_verb_targets_protected(
+        verb_base,
+        &lowered[verb_idx + 1..],
+        &raw_words[verb_idx + 1..],
+    )
 }
 
 fn process_sub_fetches_remote(cmd: &SimpleCommand) -> bool {
@@ -485,11 +497,7 @@ fn function_is_fork_bomb(func_name: &str, body: &CommandNode) -> bool {
     visit_node(body, func_name, false)
 }
 
-fn here_string_hits_blacklist(
-    verb_base: &str,
-    redirects: &[Redirect],
-    eval_depth: usize,
-) -> bool {
+fn here_string_hits_blacklist(verb_base: &str, redirects: &[Redirect], eval_depth: usize) -> bool {
     let is_shell = SHELL_BINARIES.contains(&verb_base);
     let is_interpreter = INTERPRETER_BINARIES.contains(&verb_base);
     if !is_shell && !is_interpreter {
@@ -699,16 +707,12 @@ fn strip_wrapper_prefix(tokens: &[String]) -> usize {
             idx += 1;
             while idx < tokens.len() {
                 let arg = tokens[idx].as_str();
-                if base == "env" && arg.contains('=') && !arg.starts_with('-') {
-                    idx += 1;
-                } else if base == "timeout"
-                    && arg.chars().next().is_some_and(|c| c.is_ascii_digit())
-                {
-                    idx += 1;
-                } else if base == "xargs"
-                    && (arg.starts_with("-i")
-                        || arg.starts_with("-j")
-                        || arg.starts_with("--replace"))
+                if (base == "env" && arg.contains('=') && !arg.starts_with('-'))
+                    || (base == "timeout" && arg.chars().next().is_some_and(|c| c.is_ascii_digit()))
+                    || (base == "xargs"
+                        && (arg.starts_with("-i")
+                            || arg.starts_with("-j")
+                            || arg.starts_with("--replace")))
                 {
                     idx += 1;
                 } else if WRAPPER_VALUE_FLAGS.contains(&arg) {
@@ -850,7 +854,9 @@ fn dangerous_tokens_match(verb_base: &str, cmd_tokens: &[String]) -> bool {
 fn malformed_command_fallback_blacklist(cmd: &str) -> bool {
     let lower = cmd.to_ascii_lowercase();
     let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.contains(":(){") || (compact.contains("(){") && compact.contains('|') && compact.contains('&')) {
+    if compact.contains(":(){")
+        || (compact.contains("(){") && compact.contains('|') && compact.contains('&'))
+    {
         return true;
     }
     lower.contains("rm -rf /")
@@ -863,7 +869,7 @@ fn malformed_command_fallback_blacklist(cmd: &str) -> bool {
 }
 
 /// Legacy single-segment helper retained for unit/property test compatibility.
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 #[must_use]
 pub(crate) fn hits_dangerous_patterns(_segment: &str, tokens: &[String]) -> bool {
     let lower: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
@@ -874,7 +880,7 @@ pub(crate) fn hits_dangerous_patterns(_segment: &str, tokens: &[String]) -> bool
         .skip(start)
         .find(|(_, t)| !t.starts_with('-'))
         .map_or(start, |(i, _)| i);
-    let verb = lower.get(verb_idx).map(String::as_str).unwrap_or_default();
+    let verb = lower.get(verb_idx).map_or_default(String::as_str);
     let verb_base = verb.rsplit('/').next().unwrap_or(verb);
     if SHELL_BINARIES.contains(&verb_base)
         && let Some(c_pos) = lower

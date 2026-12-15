@@ -563,9 +563,7 @@ impl RuntimeBuilder {
             audit: self.audit.unwrap_or_else(|| Arc::new(NoopAudit)),
             root_cancel_token,
             cancel_token: std::sync::Mutex::new(turn_cancel_token),
-            turn_phase: std::sync::atomic::AtomicU8::new(
-                crate::runtime::TurnPhase::Idle as u8,
-            ),
+            turn_phase: std::sync::atomic::AtomicU8::new(crate::runtime::TurnPhase::Idle as u8),
             session_summarizer: self.session_summarizer,
             sandbox_driver: self.sandbox_driver.unwrap_or_else(|| Arc::new(NoopDriver)),
             sandbox_fail_closed: self.sandbox_fail_closed,

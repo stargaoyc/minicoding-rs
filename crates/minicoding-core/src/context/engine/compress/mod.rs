@@ -15,9 +15,10 @@ use minicoding_core::model::{Message, RuntimeError};
 use minicoding_core::provider::{LlmProvider, Tokenizer};
 use tracing::Instrument;
 
-use super::super::budget::TokenBudget;
+use super::budget::TokenBudget;
 
 pub mod circuit_breaker;
+#[cfg(test)]
 pub mod clip;
 pub mod fallback;
 pub mod hard_truncate;
@@ -29,14 +30,13 @@ pub mod summarize;
 mod tool_group;
 
 pub use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
-pub use clip::ClipConfig;
 pub use fallback::{summarize_with_fallback, summarize_with_fallback_focus};
 pub use hard_truncate::hard_truncate;
 pub use mask::{MaskConfig, mask_old_observations};
 pub use post_compact::{PostCompactConfig, extract_read_files, inject_post_compact};
 pub use predictive::{PredictiveTracker, should_predict_compact};
 pub use state_keep::StateKeep;
-pub use summarize::{SummarizeConfig, summarize_old_messages, summarize_old_messages_with_focus};
+pub use summarize::{SummarizeConfig, summarize_old_messages_with_focus};
 
 /// 压缩触发阶段（三轴 Compaction 模型：轮前 / 轮中工具循环 / 模型切换 / 手动 `/compact`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -169,8 +169,8 @@ pub async fn compress_pipeline_with_options(
 
 #[cfg(test)]
 mod tests {
+    use super::super::budget::TokenBudget;
     use super::*;
-    use super::super::super::budget::TokenBudget;
     use minicoding_core::model::{
         ContentBlock, LlmError, Message, MessageMeta, Role, StopReason, ToolCallId, ToolContent,
     };
@@ -378,7 +378,10 @@ mod tests {
         .expect("compress_pipeline 应成功");
         assert_eq!(result.clipped_count, 0, "L1 不应遮罩纯文本消息");
         assert_eq!(result.summarized_count, 0, "无 provider 时 L2 应跳过");
-        assert_eq!(result.truncated_count, 5, "L3 应按 token 精确丢弃 5 条最旧消息");
+        assert_eq!(
+            result.truncated_count, 5,
+            "L3 应按 token 精确丢弃 5 条最旧消息"
+        );
         assert_eq!(result.dropped_range, Some((1, 5)));
         assert_eq!(result.dropped_tokens, 1_000);
         assert_eq!(msgs.len(), 25);
@@ -398,9 +401,7 @@ mod tests {
             ratio: 0.85,
         };
         // 30 条 × 10 字符 = 300 > 170；需丢弃 13 条剩 17 条 (170 <= 170)
-        let mut msgs: Vec<Message> = (0..30)
-            .map(|_| Message::user_text("0123456789"))
-            .collect();
+        let mut msgs: Vec<Message> = (0..30).map(|_| Message::user_text("0123456789")).collect();
         let tokens_before = tokenizer.count_messages(&msgs);
         assert!(tokens_before > budget.compact_threshold());
 

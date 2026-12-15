@@ -768,19 +768,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "console"
-version = "0.15.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "054ccb5b10f9f2cbf51eb355ca1d05c2d279ce1804688d0db74b4733a5aeafd8"
-dependencies = [
- "encode_unicode",
- "libc",
- "once_cell",
- "unicode-width",
- "windows-sys 0.59.0",
-]
-
-[[package]]
 name = "convert_case"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1351,12 +1338,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ef6b89e5b37196644d8796de5268852ff179b44e96276cf4290264843743bb7"
 
 [[package]]
-name = "encode_unicode"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
-
-[[package]]
 name = "encoding_rs"
 version = "0.8.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1442,6 +1423,18 @@ checksum = "f1a05365e3b1c6d1650318537c7460c6923f1abdd272ad6842baa2b509957a06"
 dependencies = [
  "num-traits",
 ]
+
+[[package]]
+name = "fallible-iterator"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
+
+[[package]]
+name = "fallible-streaming-iterator"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "fancy-regex"
@@ -2148,6 +2141,9 @@ name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
+dependencies = [
+ "ahash",
+]
 
 [[package]]
 name = "hashbrown"
@@ -2169,6 +2165,15 @@ dependencies = [
  "allocator-api2",
  "equivalent",
  "foldhash",
+]
+
+[[package]]
+name = "hashlink"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ba4ff7128dee98c7dc9794b6a411377e1404dba1c97deb8d1a55297bd25d8af"
+dependencies = [
+ "hashbrown 0.14.5",
 ]
 
 [[package]]
@@ -2530,19 +2535,6 @@ dependencies = [
  "hashbrown 0.17.1",
  "serde",
  "serde_core",
-]
-
-[[package]]
-name = "indicatif"
-version = "0.17.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "183b3088984b400f4cfac3620d5e076c84da5364016b4f49473de574b2586235"
-dependencies = [
- "console",
- "number_prefix",
- "portable-atomic",
- "unicode-width",
- "web-time",
 ]
 
 [[package]]
@@ -3019,6 +3011,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60276e2d41bbb68b323e566047a1bfbf952050b157d8b5cdc74c07c1bf4ca3b6"
 
 [[package]]
+name = "libsqlite3-sys"
+version = "0.30.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "vcpkg",
+]
+
+[[package]]
 name = "line-clipping"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3210,35 +3213,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "minicoding-cli"
+name = "minicoding-app"
 version = "1.0.0"
 dependencies = [
  "anstream 0.6.21",
  "anstyle",
  "anyhow",
+ "axum",
  "camino",
  "clap",
+ "crossterm",
  "flate2",
  "futures",
- "indicatif",
  "keyring",
- "minicoding-context",
  "minicoding-core",
- "minicoding-extension-sdk",
- "minicoding-hooks",
- "minicoding-journal",
- "minicoding-mcp",
- "minicoding-memory",
- "minicoding-policy",
+ "minicoding-protocol",
  "minicoding-providers",
  "minicoding-sandbox",
- "minicoding-sdk",
- "minicoding-server",
- "minicoding-storage",
+ "minicoding-store",
  "minicoding-tools",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "ratatui",
+ "reqwest 0.12.28",
  "rpassword",
  "rustyline",
  "serde",
@@ -3248,29 +3246,19 @@ dependencies = [
  "thiserror 2.0.19",
  "time",
  "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "toml 0.8.2",
+ "tower 0.5.3",
+ "tower-http",
+ "tower-lsp",
  "tracing",
+ "tracing-appender",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "ts-rs",
  "ulid",
-]
-
-[[package]]
-name = "minicoding-context"
-version = "1.0.0"
-dependencies = [
- "camino",
- "criterion",
- "futures",
- "minicoding-core",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.19",
- "tiktoken-rs",
- "time",
- "tokio",
- "tracing",
- "ulid",
+ "wiremock",
 ]
 
 [[package]]
@@ -3278,10 +3266,13 @@ name = "minicoding-core"
 version = "1.0.0"
 dependencies = [
  "camino",
+ "criterion",
  "futures",
  "home",
+ "libc",
  "notify",
  "proptest",
+ "regex",
  "semver",
  "serde",
  "serde_json",
@@ -3294,6 +3285,7 @@ dependencies = [
  "tracing",
  "ts-rs",
  "ulid",
+ "url",
  "uuid",
 ]
 
@@ -3317,112 +3309,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.8.2",
-]
-
-[[package]]
-name = "minicoding-extension-sdk"
-version = "1.0.0"
-dependencies = [
- "camino",
- "futures",
- "minicoding-core",
- "semver",
- "serde",
- "serde_json",
- "thiserror 2.0.19",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "minicoding-hooks"
-version = "1.0.0"
-dependencies = [
- "camino",
- "libc",
- "minicoding-core",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.19",
- "time",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "minicoding-journal"
-version = "1.0.0"
-dependencies = [
- "camino",
- "minicoding-core",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.19",
- "time",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "minicoding-mcp"
-version = "1.0.0"
-dependencies = [
- "base64 0.22.1",
- "camino",
- "futures",
- "http",
- "jsonschema",
- "minicoding-core",
- "rmcp",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.19",
- "time",
- "tokio",
- "tokio-util",
- "toml 0.8.2",
- "tracing",
- "ulid",
-]
-
-[[package]]
-name = "minicoding-memory"
-version = "1.0.0"
-dependencies = [
- "camino",
- "futures",
- "minicoding-core",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.19",
- "time",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "minicoding-policy"
-version = "1.0.0"
-dependencies = [
- "camino",
- "minicoding-core",
- "proptest",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.19",
- "tokio",
- "toml 0.8.2",
- "tracing",
- "url",
 ]
 
 [[package]]
@@ -3472,145 +3358,55 @@ dependencies = [
 ]
 
 [[package]]
-name = "minicoding-sdk"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "camino",
- "futures",
- "keyring",
- "minicoding-context",
- "minicoding-core",
- "minicoding-extension-sdk",
- "minicoding-hooks",
- "minicoding-journal",
- "minicoding-mcp",
- "minicoding-memory",
- "minicoding-policy",
- "minicoding-providers",
- "minicoding-sandbox",
- "minicoding-storage",
- "minicoding-tools",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.19",
- "time",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tracing",
- "ulid",
-]
-
-[[package]]
-name = "minicoding-server"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "axum",
- "camino",
- "clap",
- "futures",
- "keyring",
- "minicoding-context",
- "minicoding-core",
- "minicoding-journal",
- "minicoding-memory",
- "minicoding-policy",
- "minicoding-protocol",
- "minicoding-providers",
- "minicoding-sandbox",
- "minicoding-sdk",
- "minicoding-storage",
- "minicoding-tools",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.19",
- "time",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tower 0.5.3",
- "tower-http",
- "tower-lsp",
- "tracing",
- "tracing-appender",
- "tracing-opentelemetry",
- "tracing-subscriber",
- "ts-rs",
- "ulid",
- "wiremock",
-]
-
-[[package]]
-name = "minicoding-storage"
+name = "minicoding-store"
 version = "1.0.0"
 dependencies = [
  "camino",
  "fs2",
+ "futures",
  "minicoding-core",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.19",
  "time",
  "tokio",
  "tracing",
+ "ulid",
 ]
 
 [[package]]
 name = "minicoding-tools"
 version = "1.0.0"
 dependencies = [
+ "base64 0.22.1",
  "camino",
  "futures",
  "globset",
  "htmd",
+ "http",
  "ignore",
+ "jsonschema",
  "libc",
  "minicoding-core",
- "minicoding-policy",
  "regex",
  "reqwest 0.12.28",
+ "rmcp",
  "serde",
  "serde_json",
  "sha2",
- "similar",
  "tempfile",
  "thiserror 2.0.19",
  "time",
  "tokio",
+ "tokio-util",
+ "toml 0.8.2",
  "tracing",
  "ulid",
  "url",
  "wiremock",
-]
-
-[[package]]
-name = "minicoding-tui"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "camino",
- "crossterm",
- "futures",
- "minicoding-core",
- "minicoding-policy",
- "minicoding-sdk",
- "minicoding-storage",
- "ratatui",
- "time",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -3907,12 +3703,6 @@ checksum = "5c7398b9c8b70908f6371f47ed36737907c87c52af34c268fed0bf0ceb92ead9"
 dependencies = [
  "libc",
 ]
-
-[[package]]
-name = "number_prefix"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "830b246a0e5f20af87141b25c173cd1b609bd7779a4617d6ec582abaf90870f3"
 
 [[package]]
 name = "objc2"
@@ -5318,6 +5108,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusqlite"
+version = "0.32.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7753b721174eb8ff87a9a0e799e2d7bc3749323e773db92e0984debb00019d6e"
+dependencies = [
+ "bitflags 2.13.1",
+ "fallible-iterator",
+ "fallible-streaming-iterator",
+ "hashlink",
+ "libsqlite3-sys",
+ "smallvec",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5919,12 +5723,6 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
-
-[[package]]
-name = "similar"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "siphasher"
@@ -7507,6 +7305,12 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "vcpkg"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version-compare"

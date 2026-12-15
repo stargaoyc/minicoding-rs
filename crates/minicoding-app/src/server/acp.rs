@@ -226,7 +226,8 @@ where
     const MAX_HEADER_LINE: usize = 64 * 1024;
     let mut content_length: Option<usize> = None;
     loop {
-        let line = match crate::server::bounded_io::read_line_bounded(reader, MAX_HEADER_LINE).await {
+        let line = match crate::server::bounded_io::read_line_bounded(reader, MAX_HEADER_LINE).await
+        {
             Ok(Some(Ok(l))) => l,
             Ok(Some(Err(()))) => {
                 return Err(AcpError::Frame(format!(

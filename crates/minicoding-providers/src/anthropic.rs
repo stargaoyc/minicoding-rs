@@ -111,9 +111,8 @@ impl AnthropicProvider {
     // 改为关联函数会波及多处测试调用点。
     #[allow(clippy::unused_self)]
     fn build_request_body(&self, req: &ChatRequest) -> Value {
-        let mut messages = coalesce_anthropic_messages(
-            req.messages.iter().map(message_to_anthropic).collect(),
-        );
+        let mut messages =
+            coalesce_anthropic_messages(req.messages.iter().map(message_to_anthropic).collect());
         // 对话历史侧增量缓存断点——每 turn 增长的
         // messages 是长会话输入费用大头，仅在 system/tools 打断点时历史每轮
         // 全价重算。在最后一条消息的 content 尾块打第三个断点（上限 4 个内），

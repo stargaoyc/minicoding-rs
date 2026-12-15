@@ -309,7 +309,7 @@ impl Lexer {
                     Some(RedirectOp::OutErr)
                 }
             }
-            (Some('>'), Some('('), _) => None, // process substitution `>(...)`
+            (Some('>' | '<'), Some('('), _) => None, // process substitution `>(...)` / `<(...)`
             (Some('>'), _, _) => {
                 self.pos += 1;
                 Some(RedirectOp::Out)
@@ -330,7 +330,6 @@ impl Lexer {
                 self.pos += 2;
                 Some(RedirectOp::InOut)
             }
-            (Some('<'), Some('('), _) => None, // process substitution `<(...)`
             (Some('<'), _, _) => {
                 self.pos += 1;
                 Some(RedirectOp::In)

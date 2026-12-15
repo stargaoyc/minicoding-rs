@@ -20,9 +20,9 @@
 
 use anyhow::{Context, Result};
 // 实现迁 sdk，测试仍引用文件 helper
+pub use crate::sdk::cred::load_api_key_from_file;
 use camino::Utf8PathBuf;
 use minicoding_core::paths;
-pub use crate::sdk::cred::load_api_key_from_file;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;

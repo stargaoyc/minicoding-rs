@@ -18,10 +18,7 @@ fn validate_patch_paths(patch: &str) -> Result<(), ToolError> {
         let trimmed = line.trim();
         if matches!(
             trimmed,
-            "new file mode 120000"
-                | "old file mode 120000"
-                | "new mode 120000"
-                | "old mode 120000"
+            "new file mode 120000" | "old file mode 120000" | "new mode 120000" | "old mode 120000"
         ) {
             bad = Some(trimmed.to_string());
             break 'outer;
@@ -162,9 +159,11 @@ impl Tool for GitApply {
             let mut spawn_handle = None;
             if let (Some(driver), Some(policy)) = (sandbox_driver.as_ref(), sandbox_policy.as_ref())
             {
-                spawn_handle = Some(driver.apply(policy, cmd.as_std_mut()).map_err(|e| {
-                    ToolError::Exec(format!("sandbox apply failed: {e}"))
-                })?);
+                spawn_handle = Some(
+                    driver
+                        .apply(policy, cmd.as_std_mut())
+                        .map_err(|e| ToolError::Exec(format!("sandbox apply failed: {e}")))?,
+                );
             }
 
             cmd.stdin(std::process::Stdio::piped());
@@ -448,7 +447,12 @@ diff --git a/src/main.rs b/src/main.rs
     #[test]
     fn patch_rejects_symlink_vcs_rename_and_windows_drive() {
         assert!(validate_patch_paths("diff --git a/l b/l\nnew file mode 120000\n").is_err());
-        assert!(validate_patch_paths("rename from src/a.rs\nrename to .git/hooks/pre-commit\n").is_err());
-        assert!(validate_patch_paths("--- a/C:/Windows/win.ini\n+++ b/C:/Windows/win.ini\n").is_err());
+        assert!(
+            validate_patch_paths("rename from src/a.rs\nrename to .git/hooks/pre-commit\n")
+                .is_err()
+        );
+        assert!(
+            validate_patch_paths("--- a/C:/Windows/win.ini\n+++ b/C:/Windows/win.ini\n").is_err()
+        );
     }
 }

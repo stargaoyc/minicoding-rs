@@ -129,7 +129,12 @@ impl RedirectOp {
     pub(crate) const fn writes_file(self) -> bool {
         matches!(
             self,
-            Self::Out | Self::Append | Self::Clobber | Self::OutErr | Self::AppendOutErr | Self::InOut
+            Self::Out
+                | Self::Append
+                | Self::Clobber
+                | Self::OutErr
+                | Self::AppendOutErr
+                | Self::InOut
         )
     }
 }

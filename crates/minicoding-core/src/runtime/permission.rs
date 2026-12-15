@@ -775,11 +775,8 @@ impl Runtime {
         });
         let sandbox_denied = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let sandbox_denied_term = std::sync::Arc::clone(&sandbox_denied);
-        let req = crate::tool::ToolCallRequest::new(
-            effective_call.clone(),
-            ctx.clone(),
-            side_effect,
-        );
+        let req =
+            crate::tool::ToolCallRequest::new(effective_call.clone(), ctx.clone(), side_effect);
         let result = self
             .tool_pipeline
             .execute_with(req, move |r| {
@@ -802,8 +799,7 @@ impl Runtime {
                                 match self.tools.dispatch(&r.call, &fallback_ctx).await {
                                     Ok(res) => Ok(res),
                                     Err(e2) => {
-                                        self.run_post_failure_hook(&r.call, side_effect, &e2)
-                                            .await;
+                                        self.run_post_failure_hook(&r.call, side_effect, &e2).await;
                                         Ok(ToolResult::err_text(format!("tool error: {e2}")))
                                     }
                                 }
@@ -834,13 +830,13 @@ impl Runtime {
     }
 
     /// 构造 `HookInput`（工具相关事件通用）。
-    async fn build_hook_input(
+    fn build_hook_input(
         &self,
         event: HookEvent,
         call: &ToolCall,
         side_effect: SideEffect,
         verdict: Option<&Verdict>,
-    ) -> HookInput {
+    ) -> std::future::Ready<HookInput> {
         let verdict_serde = verdict.map(|v| match v {
             Verdict::Allow => VerdictSerde::Allow,
             Verdict::Deny(msg) => VerdictSerde::Deny {
@@ -851,7 +847,7 @@ impl Runtime {
                 summary: prompt.summary.clone(),
             },
         });
-        HookInput {
+        std::future::ready(HookInput {
             event,
             session_id: self.session.id.clone(),
             turn: self.current_turn.load(std::sync::atomic::Ordering::Relaxed),
@@ -860,7 +856,7 @@ impl Runtime {
             verdict: verdict_serde,
             cwd: self.workspace_snapshot().workdir,
             extras: serde_json::Value::Null,
-        }
+        })
     }
 
     /// 运行 `PostToolUse` Hook（工具执行成功后）。
@@ -949,7 +945,7 @@ impl Runtime {
         );
     }
 
-    /// 消费 PostToolUse / PostToolUseFailure Hook 输出：记录错误/消息、缓冲注入上下文并调度 asyncRewake。
+    /// 消费 `PostToolUse` / `PostToolUseFailure` Hook 输出：记录错误/消息、缓冲注入上下文并调度 `asyncRewake`。
     fn consume_post_hook_result(
         &self,
         event: HookEvent,

@@ -89,7 +89,11 @@ impl Tool for McpSearchToolsTool {
         SideEffect::None
     }
 
-    fn execute(&self, input: Value, _ctx: &ToolContext) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
+    fn execute(
+        &self,
+        input: Value,
+        _ctx: &ToolContext,
+    ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
         let query = input
             .get("query")
             .and_then(Value::as_str)
@@ -195,14 +199,23 @@ impl Tool for McpCallTool {
         false
     }
 
-    fn execute(&self, input: Value, ctx: &ToolContext) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
-        let Some(tool_name) = input.get("tool").and_then(Value::as_str).map(str::to_string) else {
-            return Box::pin(async { Err(ToolError::InvalidInput("missing required field `tool`".into())) });
+    fn execute(
+        &self,
+        input: Value,
+        ctx: &ToolContext,
+    ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
+        let Some(tool_name) = input
+            .get("tool")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            return Box::pin(async {
+                Err(ToolError::InvalidInput(
+                    "missing required field `tool`".into(),
+                ))
+            });
         };
-        let args = input
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let args = input.get("arguments").cloned().unwrap_or_else(|| json!({}));
         let Some(wrapper) = self.wrappers.get(&tool_name).cloned() else {
             return Box::pin(async move {
                 Err(ToolError::NotFound(format!(

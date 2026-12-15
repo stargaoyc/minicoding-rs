@@ -165,8 +165,7 @@ fn extract_param_names(schema: &serde_json::Value) -> Vec<String> {
     schema
         .get("properties")
         .and_then(|p| p.as_object())
-        .map(|obj| obj.keys().cloned().collect())
-        .unwrap_or_default()
+        .map_or_default(|obj| obj.keys().cloned().collect())
 }
 
 /// 简易分词（与 `minicoding-memory::vector::tokenize` 同构）。

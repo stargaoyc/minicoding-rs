@@ -572,8 +572,8 @@ fn resolve_stdio_preset(
 )> {
     let workdir = Utf8PathBuf::from(&cmd.workdir);
     let preset = cmd.preset.as_str();
-    let parsed = minicoding_core::policy::Preset::parse(preset)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let parsed =
+        minicoding_core::policy::Preset::parse(preset).map_err(|e| anyhow::anyhow!("{e}"))?;
     if parsed.requires_confirmation() && !cmd.i_understand_full_access {
         anyhow::bail!(
             "--preset full-access 需同时传入 --i-understand-full-access 以确认放弃 OS 级隔离（C-22）。\n\

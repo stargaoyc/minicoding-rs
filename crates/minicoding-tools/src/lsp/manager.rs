@@ -287,10 +287,12 @@ fn parse_diagnostics(raw: Option<&Value>) -> Vec<LspDiagnostic> {
         .collect()
 }
 
+type ServerMap = HashMap<(Utf8PathBuf, &'static str), Arc<RunningServer>>;
+
 /// 跨语言、跨工作区的共享 LSP Client 管理器（`Clone + Send + Sync`）。
 #[derive(Default, Clone)]
 pub struct LspClientManager {
-    servers: Arc<Mutex<HashMap<(Utf8PathBuf, &'static str), Arc<RunningServer>>>>,
+    servers: Arc<Mutex<ServerMap>>,
 }
 
 impl std::fmt::Debug for LspClientManager {
@@ -452,11 +454,7 @@ pub fn format_diagnostics(diags: &[LspDiagnostic], max_items: usize) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     for d in diags.iter().take(max_items) {
-        let src = d
-            .source
-            .as_deref()
-            .map(|s| format!("[{s}] "))
-            .unwrap_or_default();
+        let src = d.source.as_deref().map_or_default(|s| format!("[{s}] "));
         let _ = writeln!(
             out,
             "L{}:{} {}: {src}{}",
@@ -481,19 +479,27 @@ mod tests {
     #[test]
     fn maps_common_extensions_to_language_servers() {
         assert_eq!(
-            server_spec_for_path(Utf8Path::new("src/main.rs")).unwrap().program,
+            server_spec_for_path(Utf8Path::new("src/main.rs"))
+                .unwrap()
+                .program,
             "rust-analyzer"
         );
         assert_eq!(
-            server_spec_for_path(Utf8Path::new("web/app.tsx")).unwrap().program,
+            server_spec_for_path(Utf8Path::new("web/app.tsx"))
+                .unwrap()
+                .program,
             "typescript-language-server"
         );
         assert_eq!(
-            server_spec_for_path(Utf8Path::new("eval/run.py")).unwrap().program,
+            server_spec_for_path(Utf8Path::new("eval/run.py"))
+                .unwrap()
+                .program,
             "pyright-langserver"
         );
         assert_eq!(
-            server_spec_for_path(Utf8Path::new("cmd/main.go")).unwrap().program,
+            server_spec_for_path(Utf8Path::new("cmd/main.go"))
+                .unwrap()
+                .program,
             "gopls"
         );
         assert!(server_spec_for_path(Utf8Path::new("README.md")).is_none());

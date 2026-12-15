@@ -961,8 +961,8 @@ async fn sandbox_denial_authoritative_eperm_records_breaker() {
     };
     use minicoding_core::tool::ToolContext;
 
-    /// 平台正确的 EPERM 编码（Windows raw_os_error 体系不同：1=ERROR_INVALID_FUNCTION，
-    /// 权限拒绝是 5——与 core denial.rs 的 ERRNO_EPERM 平台取值保持一致）
+    /// 平台正确的 EPERM 编码（Windows `raw_os_error` 体系不同：1=`ERROR_INVALID_FUNCTION`，
+    /// 权限拒绝是 5——与 core `denial.rs` 的 `ERRNO_EPERM` 平台取值保持一致）
     #[cfg(windows)]
     const TEST_EPERM: i32 = 5;
     #[cfg(not(windows))]
