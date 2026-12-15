@@ -1,0 +1,154 @@
+[package]
+name = "minicoding-app"
+description = "统一宿主应用层：SDK + HTTP/SSE/NDJSON/ACP/LSP Server + CLI + TUI 多前端二进制"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[lib]
+name = "minicoding_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "minicoding"
+path = "src/bin/cli.rs"
+
+[[bin]]
+name = "minicoding-server"
+path = "src/bin/server.rs"
+required-features = ["serve"]
+
+[[bin]]
+name = "minicoding-tui"
+path = "src/bin/tui.rs"
+required-features = ["tui"]
+
+[dependencies]
+minicoding-core = { workspace = true }
+minicoding-protocol = { workspace = true }
+minicoding-providers = { workspace = true }
+minicoding-store = { workspace = true }
+minicoding-tools = { workspace = true }
+minicoding-sandbox = { workspace = true, optional = true }
+
+tokio = { workspace = true, features = ["io-std"] }
+tokio-util = { workspace = true }
+tokio-stream = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "registry"] }
+tracing-appender = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+camino = { workspace = true }
+time = { workspace = true }
+ulid = { workspace = true }
+
+# CLI
+clap = { workspace = true }
+indicatif = { workspace = true }
+anstream = { workspace = true }
+anstyle = { workspace = true }
+rustyline = { workspace = true }
+rpassword = { workspace = true }
+tar = { workspace = true }
+flate2 = { workspace = true }
+
+# 凭证存储（OS keyring）
+keyring = { workspace = true, optional = true }
+
+# HTTP/SSE Server（feature `serve`）
+axum = { workspace = true, optional = true }
+tower = { workspace = true, optional = true }
+tower-http = { workspace = true, optional = true }
+
+# LSP Server（feature `lsp`）
+tower-lsp = { workspace = true, optional = true }
+
+# TUI（feature `tui`）
+ratatui = { workspace = true, optional = true }
+crossterm = { workspace = true, optional = true }
+
+# OTLP 可观测性（feature `otel`）
+tracing-opentelemetry = { workspace = true, optional = true }
+opentelemetry = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
+
+# TypeScript DTO 导出（feature `ts`，仅 dev/CI 使用）
+ts-rs = { workspace = true, optional = true }
+
+[features]
+default = [
+    "memory",
+    "hooks",
+    "file-undo",
+    "sandbox",
+    "mcp",
+    "web",
+    "extensions",
+    "cred-keyring",
+    "serve",
+    "tui",
+    "sqlite",
+]
+memory = []
+hooks = []
+file-undo = []
+extensions = []
+sandbox = ["dep:minicoding-sandbox"]
+cred-keyring = ["dep:keyring"]
+mcp = ["minicoding-tools/mcp"]
+web = ["minicoding-tools/web"]
+sqlite = ["minicoding-store/sqlite"]
+serve = [
+    "dep:axum",
+    "dep:tower",
+    "dep:tower-http",
+    "sandbox",
+    "hooks",
+    "file-undo",
+    "web",
+    "extensions",
+    "cred-keyring",
+]
+tui = ["dep:ratatui", "dep:crossterm", "sandbox", "hooks", "file-undo", "web", "extensions"]
+lsp = ["serve", "dep:tower-lsp"]
+otel = [
+    "dep:tracing-opentelemetry",
+    "dep:opentelemetry",
+    "dep:opentelemetry_sdk",
+    "dep:opentelemetry-otlp",
+]
+ts = ["dep:ts-rs", "minicoding-core/ts", "minicoding-protocol/ts", "serve"]
+full = [
+    "memory",
+    "hooks",
+    "file-undo",
+    "sandbox",
+    "mcp",
+    "serve",
+    "tui",
+    "web",
+    "lsp",
+    "otel",
+    "extensions",
+    "cred-keyring",
+    "sqlite",
+]
+
+[dev-dependencies]
+minicoding-core = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
+tempfile = { workspace = true }
+reqwest = { workspace = true }
+wiremock = { workspace = true }
+
+[lints]
+workspace = true

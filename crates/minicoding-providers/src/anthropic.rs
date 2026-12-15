@@ -157,16 +157,35 @@ impl AnthropicProvider {
             ),
         });
 
-        // system prompt 顶层分离（Anthropic 不接受 messages 里的 system role）。
-        // prompt caching：system 尾块打 `cache_control`
-        // 断点——长会话 system（含 AGENTS.md/project doc）跨 turn 稳定，缓存命中
-        // 可省 ~90% 输入费用；此前解析了 cache_read 字段却从不发送断点，永远
-        // 打不进缓存。
+        // system prompt 顶层分离：若含瞬态分隔符，将稳定前缀与每轮动态上下文拆分，
+        // 仅对稳定前缀块设置 `cache_control: ephemeral`，防止动态提醒击穿整段系统前缀缓存。
         if !req.system.is_empty() {
-            body["system"] = json!([
-                { "type": "text", "text": req.system,
-                  "cache_control": { "type": "ephemeral" } }
-            ]);
+            let delim = minicoding_core::prompt::EPHEMERAL_SYSTEM_DELIMITER;
+            if let Some((stable, ephemeral)) = req.system.split_once(delim) {
+                let mut blocks = Vec::with_capacity(2);
+                if !stable.is_empty() {
+                    blocks.push(json!({
+                        "type": "text",
+                        "text": stable,
+                        "cache_control": { "type": "ephemeral" }
+                    }));
+                }
+                let eph_trimmed = ephemeral.trim();
+                if !eph_trimmed.is_empty() {
+                    blocks.push(json!({
+                        "type": "text",
+                        "text": eph_trimmed
+                    }));
+                }
+                if !blocks.is_empty() {
+                    body["system"] = Value::Array(blocks);
+                }
+            } else {
+                body["system"] = json!([
+                    { "type": "text", "text": req.system,
+                      "cache_control": { "type": "ephemeral" } }
+                ]);
+            }
         }
 
         if !req.tools.is_empty() {
@@ -967,6 +986,25 @@ mod tests {
         assert_eq!(
             body["tools"][1]["cache_control"]["type"],
             json!("ephemeral")
+        );
+
+        // 带瞬态分隔符时：稳定前缀块打 cache_control，瞬态尾块不打断点
+        let mut split_req = req;
+        split_req.system = format!(
+            "stable rules{}<hook_context>\nper-turn reminder\n</hook_context>",
+            minicoding_core::prompt::EPHEMERAL_SYSTEM_DELIMITER
+        );
+        let split_body = provider.build_request_body(&split_req);
+        let sys_blocks = split_body["system"].as_array().expect("system blocks");
+        assert_eq!(sys_blocks.len(), 2);
+        assert_eq!(sys_blocks[0]["text"], json!("stable rules"));
+        assert_eq!(sys_blocks[0]["cache_control"]["type"], json!("ephemeral"));
+        assert!(sys_blocks[1].get("cache_control").is_none());
+        assert!(
+            sys_blocks[1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("per-turn reminder")
         );
     }
 

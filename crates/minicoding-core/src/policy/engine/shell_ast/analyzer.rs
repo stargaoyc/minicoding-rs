@@ -2,7 +2,7 @@
 //! read-only harmless command checks, and `plan.exit` pre-approved prompt matching.
 
 use super::ast::{
-    AndOrList, CommandNode, ListItem, Pipeline, Program, Redirect, SimpleCommand, Word,
+    AndOrList, CommandNode, ListItem, Pipeline, Program, Redirect, RedirectOp, SimpleCommand, Word,
 };
 use super::lexer::{Token, tokenize};
 use super::parser::parse_program;
@@ -10,8 +10,11 @@ use super::super::patch_rules::{in_vcs_metadata, targets_project_doc};
 use minicoding_core::policy::PreApprovedPrompt;
 use serde_json::Value;
 
-/// Maximum recursive `sh -c` / `eval` unpacking depth (fail-closed on overflow).
+/// Maximum recursive `sh -c` / `eval` / `find -exec` unpacking depth (fail-closed on overflow).
 const MAX_EVAL_DEPTH: usize = 8;
+
+/// Maximum command length accepted by the Shell AST parser (fail-closed against parser DoS).
+const MAX_COMMAND_LEN: usize = 64 * 1024;
 
 const READONLY_VERBS: &[&str] = &[
     "ls", "cat", "head", "tail", "grep", "pwd", "echo", "date", "which", "wc", "uname", "whoami",
@@ -56,7 +59,9 @@ const WRAPPERS: &[&str] = &[
     "ionice",
 ];
 
-const WRAPPER_VALUE_FLAGS: &[&str] = &["-u", "-g", "-n", "-s", "-k", "-c", "-p", "-C", "-I"];
+const WRAPPER_VALUE_FLAGS: &[&str] = &[
+    "-u", "-g", "-n", "-s", "-k", "-c", "-p", "-C", "-I", "-J", "-L", "-P", "-d", "-E", "-a",
+];
 
 const SHELL_BINARIES: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash"];
 
@@ -79,7 +84,7 @@ const ROOT_TARGETS: &[&str] = &[
 
 /// Extract command text from tool input (`command` or `cmd`).
 #[must_use]
-pub(crate) fn extract_command_text(input: &Value) -> Option<String> {
+fn extract_command_text(input: &Value) -> Option<String> {
     input
         .get("command")
         .or_else(|| input.get("cmd"))
@@ -96,6 +101,9 @@ pub(crate) fn is_harmless_command(tool: &str, input: &Value) -> bool {
     let Some(command_text) = extract_command_text(input) else {
         return false;
     };
+    if command_text.len() > MAX_COMMAND_LEN {
+        return false;
+    }
     let Ok(program) = parse_program(&command_text) else {
         return false;
     };
@@ -169,6 +177,9 @@ pub(crate) fn matches_pre_approved(
     let Some(command_text) = extract_command_text(input) else {
         return false;
     };
+    if command_text.len() > MAX_COMMAND_LEN {
+        return false;
+    }
     let Ok(program) = parse_program(&command_text) else {
         return false;
     };
@@ -214,8 +225,8 @@ pub(crate) fn shell_hits_blacklist(input: &Value) -> bool {
 }
 
 fn analyze_command_text(cmd: &str, eval_depth: usize) -> bool {
-    if eval_depth > MAX_EVAL_DEPTH {
-        return true; // fail-closed on deep `sh -c` / `eval` nesting
+    if eval_depth > MAX_EVAL_DEPTH || cmd.len() > MAX_COMMAND_LEN {
+        return true; // fail-closed on deep nesting or oversized input
     }
     // Fast-path signature for classic compact fork-bomb definitions even if malformed.
     let compact: String = cmd.chars().filter(|c| !c.is_whitespace()).collect();
@@ -265,7 +276,9 @@ fn and_or_hits_blacklist(list: &AndOrList, eval_depth: usize) -> bool {
 }
 
 fn pipeline_hits_blacklist(pipeline: &Pipeline, eval_depth: usize) -> bool {
-    if pipeline_is_remote_script_exec(pipeline) {
+    if pipeline_is_remote_script_exec(pipeline)
+        || pipeline_feeds_payload_to_shell(pipeline, eval_depth)
+    {
         return true;
     }
     pipeline
@@ -316,45 +329,28 @@ fn redirect_hits_blacklist(redir: &Redirect, eval_depth: usize) -> bool {
 }
 
 fn simple_hits_blacklist(cmd: &SimpleCommand, eval_depth: usize) -> bool {
-    // 1. Always inspect all nested substitutions, process substitutions, assignments, and redirects.
+    if eval_depth > MAX_EVAL_DEPTH {
+        return true;
+    }
     if cmd
         .assignments
         .iter()
         .any(|(_, w)| word_subtrees_hit_blacklist(w, eval_depth))
-    {
-        return true;
-    }
-    if cmd
-        .redirects
-        .iter()
-        .any(|r| redirect_hits_blacklist(r, eval_depth))
-    {
-        return true;
-    }
-    if cmd
-        .words
-        .iter()
-        .any(|w| word_subtrees_hit_blacklist(w, eval_depth))
+        || cmd
+            .redirects
+            .iter()
+            .any(|r| redirect_hits_blacklist(r, eval_depth))
+        || cmd
+            .words
+            .iter()
+            .any(|w| word_subtrees_hit_blacklist(w, eval_depth))
     {
         return true;
     }
     if cmd.words.is_empty() {
         return false;
     }
-
-    // 2. Process substitution remote fetch: `bash <(curl ...)`, `source <(wget ...)`, `python3 <(curl ...)`.
-    let head_lower = cmd.words[0].unquoted.to_ascii_lowercase();
-    let head_base = head_lower.rsplit('/').next().unwrap_or(&head_lower);
-    if (SHELL_BINARIES.contains(&head_base)
-        || INTERPRETER_BINARIES.contains(&head_base)
-        || matches!(head_base, "source" | "."))
-        && cmd
-            .words
-            .iter()
-            .skip(1)
-            .flat_map(|w| w.process_subs.iter())
-            .any(|(_, sub_prog)| program_invokes_fetcher(sub_prog))
-    {
+    if process_sub_fetches_remote(cmd) {
         return true;
     }
 
@@ -365,19 +361,16 @@ fn simple_hits_blacklist(cmd: &SimpleCommand, eval_depth: usize) -> bool {
         .collect();
     let raw_words: Vec<String> = cmd.words.iter().map(|w| w.unquoted.clone()).collect();
 
-    // 3. Unwrap parameterized wrapper prefixes (`sudo -u root`, `timeout 10`, `env FOO=1`, `nice -n 5`, etc.).
     let start = strip_wrapper_prefix(&lowered);
     let verb_idx = lowered
         .iter()
         .enumerate()
         .skip(start)
         .find(|(_, t)| !t.starts_with('-'))
-        .map(|(i, _)| i)
-        .unwrap_or(start);
+        .map_or(start, |(i, _)| i);
     let verb = lowered.get(verb_idx).map(String::as_str).unwrap_or_default();
     let verb_base = verb.rsplit('/').next().unwrap_or(verb);
 
-    // 4. `sh -c <payload>` / `bash -lc <payload>` / `eval <payload>` recursive AST analysis.
     if SHELL_BINARIES.contains(&verb_base)
         && let Some(c_pos) = lowered
             .iter()
@@ -393,43 +386,63 @@ fn simple_hits_blacklist(cmd: &SimpleCommand, eval_depth: usize) -> bool {
         let joined = raw_words[verb_idx + 1..].join(" ");
         return analyze_command_text(&joined, eval_depth + 1);
     }
-
-    // 5. Inline interpreter dangerous code (`perl -e`, `python3 -c`, `node -e`, etc.).
     if INTERPRETER_BINARIES.contains(&verb_base)
         && inline_interpreter_args_dangerous(&lowered[verb_idx + 1..])
     {
         return true;
     }
-
-    // 6. C-02 dangerous command primitives (`mkfs*`, `dd of=/dev/...`, `rm/chmod/chown -r /`).
+    if here_string_hits_blacklist(verb_base, &cmd.redirects, eval_depth) {
+        return true;
+    }
+    if verb_base == "find"
+        && find_args_hit_blacklist(&cmd.words[verb_idx + 1..], eval_depth)
+    {
+        return true;
+    }
     if dangerous_tokens_match(verb_base, &lowered[verb_idx..]) {
         return true;
     }
+    write_verb_targets_protected(verb_base, &lowered[verb_idx + 1..], &raw_words[verb_idx + 1..])
+}
 
-    // 7. C-23 protected project docs & VCS metadata write verbs.
+fn process_sub_fetches_remote(cmd: &SimpleCommand) -> bool {
+    let head_lower = cmd.words[0].unquoted.to_ascii_lowercase();
+    let head_base = head_lower.rsplit('/').next().unwrap_or(&head_lower);
+    (SHELL_BINARIES.contains(&head_base)
+        || INTERPRETER_BINARIES.contains(&head_base)
+        || matches!(head_base, "source" | "."))
+        && cmd
+            .words
+            .iter()
+            .skip(1)
+            .flat_map(|w| w.process_subs.iter())
+            .any(|(_, sub_prog)| program_invokes_fetcher(sub_prog))
+}
+
+fn write_verb_targets_protected(
+    verb_base: &str,
+    lowered_args: &[String],
+    raw_args: &[String],
+) -> bool {
     let verb_writes = match verb_base {
-        "sed" => lowered[verb_idx + 1..]
+        "sed" => lowered_args
             .iter()
             .any(|t| t == "-i" || t.starts_with("-i") || t == "--in-place"),
         v => WRITE_VERBS.contains(&v),
     };
-    if verb_writes {
-        for raw_arg in &raw_words[verb_idx + 1..] {
-            let param_target = raw_arg
-                .strip_prefix("of==")
-                .or_else(|| raw_arg.strip_prefix("of="))
-                .unwrap_or("");
-            if targets_project_doc(raw_arg)
-                || in_vcs_metadata(raw_arg)
-                || (!param_target.is_empty()
-                    && (targets_project_doc(param_target) || in_vcs_metadata(param_target)))
-            {
-                return true;
-            }
-        }
+    if !verb_writes {
+        return false;
     }
-
-    false
+    raw_args.iter().any(|raw_arg| {
+        let param_target = raw_arg
+            .strip_prefix("of==")
+            .or_else(|| raw_arg.strip_prefix("of="))
+            .unwrap_or("");
+        targets_project_doc(raw_arg)
+            || in_vcs_metadata(raw_arg)
+            || (!param_target.is_empty()
+                && (targets_project_doc(param_target) || in_vcs_metadata(param_target)))
+    })
 }
 
 /// Check if a `FunctionDef` recursively invokes itself in a backgrounded pipeline (fork bomb).
@@ -470,6 +483,104 @@ fn function_is_fork_bomb(func_name: &str, body: &CommandNode) -> bool {
         }
     }
     visit_node(body, func_name, false)
+}
+
+fn here_string_hits_blacklist(
+    verb_base: &str,
+    redirects: &[Redirect],
+    eval_depth: usize,
+) -> bool {
+    let is_shell = SHELL_BINARIES.contains(&verb_base);
+    let is_interpreter = INTERPRETER_BINARIES.contains(&verb_base);
+    if !is_shell && !is_interpreter {
+        return false;
+    }
+    for redir in redirects {
+        if redir.op == RedirectOp::HereStr {
+            let payload = redir.target.unquoted.as_str();
+            if is_shell && analyze_command_text(payload, eval_depth + 1) {
+                return true;
+            }
+            if is_interpreter && code_snippet_is_dangerous(&payload.to_ascii_lowercase()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn pipeline_feeds_payload_to_shell(pipeline: &Pipeline, eval_depth: usize) -> bool {
+    if pipeline.commands.len() < 2 {
+        return false;
+    }
+    let mut payloads: Vec<String> = Vec::new();
+    for node in &pipeline.commands {
+        let CommandNode::Simple(simple) = node else {
+            continue;
+        };
+        let lowered: Vec<String> = simple
+            .words
+            .iter()
+            .map(|w| w.unquoted.to_ascii_lowercase())
+            .collect();
+        let start = strip_wrapper_prefix(&lowered);
+        let Some(verb) = lowered.get(start).map(String::as_str) else {
+            continue;
+        };
+        let base = verb.rsplit('/').next().unwrap_or(verb);
+
+        if matches!(base, "echo" | "printf") {
+            let mut arg_idx = start + 1;
+            if base == "echo" {
+                while arg_idx < lowered.len()
+                    && lowered[arg_idx].starts_with('-')
+                    && lowered[arg_idx].len() > 1
+                    && lowered[arg_idx][1..]
+                        .chars()
+                        .all(|c| matches!(c, 'n' | 'e' | 'E'))
+                {
+                    arg_idx += 1;
+                }
+            }
+            if arg_idx < simple.words.len() {
+                let joined = simple.words[arg_idx..]
+                    .iter()
+                    .map(|w| w.unquoted.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                payloads.push(joined);
+            }
+            continue;
+        }
+        if base == "cat" {
+            for r in &simple.redirects {
+                if r.op == RedirectOp::HereStr {
+                    payloads.push(r.target.unquoted.clone());
+                }
+            }
+            continue;
+        }
+
+        if payloads.is_empty() {
+            continue;
+        }
+        if SHELL_BINARIES.contains(&base) {
+            if payloads
+                .iter()
+                .any(|p| analyze_command_text(p, eval_depth + 1))
+            {
+                return true;
+            }
+        } else if INTERPRETER_BINARIES.contains(&base)
+            && lowered.len() == start + 1
+            && payloads
+                .iter()
+                .any(|p| code_snippet_is_dangerous(&p.to_ascii_lowercase()))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn pipeline_is_remote_script_exec(pipeline: &Pipeline) -> bool {
@@ -550,24 +661,28 @@ fn is_shell_c_flag(token: &str) -> bool {
                 .all(|c| matches!(c, 'c' | 'l' | 'i' | 'e' | 'u' | 'x' | 's')))
 }
 
+fn code_snippet_is_dangerous(code: &str) -> bool {
+    code.contains("rm -rf")
+        || code.contains("rm -fr")
+        || code.contains("shutil.rmtree")
+        || code.contains("os.remove")
+        || code.contains("mkfs")
+        || code.contains("of=/dev/")
+        || code.contains("system(")
+        || code.contains("subprocess.call")
+        || code.contains("subprocess.run")
+        || code.contains("os.system")
+        || code.contains("agents.md")
+        || code.contains("claude.md")
+        || code.contains(".git/")
+}
+
 fn inline_interpreter_args_dangerous(args: &[String]) -> bool {
     const INLINE_FLAGS: &[&str] = &["-e", "-c", "-pe", "-ne"];
     for (idx, arg) in args.iter().enumerate() {
         if INLINE_FLAGS.contains(&arg.as_str())
             && let Some(code) = args.get(idx + 1)
-            && (code.contains("rm -rf")
-                || code.contains("rm -fr")
-                || code.contains("shutil.rmtree")
-                || code.contains("os.remove")
-                || code.contains("mkfs")
-                || code.contains("of=/dev/")
-                || code.contains("system(")
-                || code.contains("subprocess.call")
-                || code.contains("subprocess.run")
-                || code.contains("os.system")
-                || code.contains("agents.md")
-                || code.contains("claude.md")
-                || code.contains(".git/"))
+            && code_snippet_is_dangerous(code)
         {
             return true;
         }
@@ -590,6 +705,12 @@ fn strip_wrapper_prefix(tokens: &[String]) -> usize {
                     && arg.chars().next().is_some_and(|c| c.is_ascii_digit())
                 {
                     idx += 1;
+                } else if base == "xargs"
+                    && (arg.starts_with("-i")
+                        || arg.starts_with("-j")
+                        || arg.starts_with("--replace"))
+                {
+                    idx += 1;
                 } else if WRAPPER_VALUE_FLAGS.contains(&arg) {
                     idx = (idx + 2).min(tokens.len());
                 } else if arg.starts_with('-') && arg != "--" {
@@ -606,6 +727,65 @@ fn strip_wrapper_prefix(tokens: &[String]) -> usize {
         }
     }
     idx
+}
+
+fn find_args_hit_blacklist(arg_words: &[Word], eval_depth: usize) -> bool {
+    let mut i = 0usize;
+    let mut has_delete = false;
+    while i < arg_words.len() {
+        let arg = arg_words[i].unquoted.to_ascii_lowercase();
+        match arg.as_str() {
+            "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                let start = i + 1;
+                let mut end = start;
+                while end < arg_words.len()
+                    && arg_words[end].unquoted != ";"
+                    && arg_words[end].unquoted != "+"
+                {
+                    end += 1;
+                }
+                if start < end {
+                    let sub_cmd = SimpleCommand {
+                        assignments: Vec::new(),
+                        words: arg_words[start..end].to_vec(),
+                        redirects: Vec::new(),
+                    };
+                    if simple_hits_blacklist(&sub_cmd, eval_depth + 1) {
+                        return true;
+                    }
+                }
+                i = end.saturating_add(1);
+            }
+            "-delete" => {
+                has_delete = true;
+                i += 1;
+            }
+            "-fprintf" | "-fprint" | "-fprint0" | "-fls" => {
+                if let Some(target) = arg_words.get(i + 1)
+                    && (targets_project_doc(&target.unquoted) || in_vcs_metadata(&target.unquoted))
+                {
+                    return true;
+                }
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    if has_delete {
+        let touches_root = arg_words
+            .iter()
+            .take_while(|w| !w.unquoted.starts_with('-'))
+            .any(|w| is_root_or_system_target(&w.unquoted.to_ascii_lowercase()));
+        let touches_protected = arg_words
+            .iter()
+            .any(|w| targets_project_doc(&w.unquoted) || in_vcs_metadata(&w.unquoted));
+        if touches_root || touches_protected {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_recursive_flag(t: &str) -> bool {
@@ -693,8 +873,7 @@ pub(crate) fn hits_dangerous_patterns(_segment: &str, tokens: &[String]) -> bool
         .enumerate()
         .skip(start)
         .find(|(_, t)| !t.starts_with('-'))
-        .map(|(i, _)| i)
-        .unwrap_or(start);
+        .map_or(start, |(i, _)| i);
     let verb = lower.get(verb_idx).map(String::as_str).unwrap_or_default();
     let verb_base = verb.rsplit('/').next().unwrap_or(verb);
     if SHELL_BINARIES.contains(&verb_base)
@@ -724,9 +903,10 @@ pub(crate) fn tokenize_command(cmd: &str) -> Vec<String> {
                     super::ast::RedirectOp::Out => ">".to_string(),
                     super::ast::RedirectOp::Append => ">>".to_string(),
                     super::ast::RedirectOp::Clobber => ">|".to_string(),
-                    super::ast::RedirectOp::OutErr => ">&".to_string(),
+                    super::ast::RedirectOp::OutErr | super::ast::RedirectOp::DupOut => {
+                        ">&".to_string()
+                    }
                     super::ast::RedirectOp::AppendOutErr => "&>>".to_string(),
-                    super::ast::RedirectOp::DupOut => ">&".to_string(),
                     super::ast::RedirectOp::In => "<".to_string(),
                     super::ast::RedirectOp::InOut => "<>".to_string(),
                     super::ast::RedirectOp::HereDoc => "<<".to_string(),

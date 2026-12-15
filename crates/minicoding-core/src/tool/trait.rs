@@ -67,8 +67,7 @@ pub struct ToolContext {
     pub env: HashMap<String, String>,
     pub timeout: Duration,
     pub max_output_bytes: usize,
-    /// 单次文件读取上限（`fs.read` 用；接线：此前
-    /// `RuntimeConfig.tools.fs_max_read_bytes` 无消费者，读取上限硬编码）。
+    /// 单次文件读取上限（`fs.read` 用，来自 `RuntimeConfig.tools.fs_max_read_bytes`）。
     pub max_read_bytes: usize,
     /// OS 沙箱驱动（可选，`shell.run` 用）。
     pub sandbox_driver: Option<Arc<dyn SandboxDriver>>,

@@ -765,13 +765,18 @@ impl ContextManager for ContextManagerImpl {
                     // 相对路径基于会话 workdir 解析而非进程
                     // cwd——server/sdk 多会话下两者可能不同；模板未注入时（测试路径）
                     // 退回进程 cwd 兜底。
-                    let workdir = self.prompt_ctx_template.as_ref().map_or_else(
-                        || {
-                            std::env::current_dir()
-                                .unwrap_or_else(|_| std::path::PathBuf::from("."))
-                        },
-                        |t| t.workdir.as_std_path().to_path_buf(),
-                    );
+                    let workdir = self
+                        .prompt_ctx_template
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                        .map_or_else(
+                            || {
+                                std::env::current_dir()
+                                    .unwrap_or_else(|_| std::path::PathBuf::from("."))
+                            },
+                            |t| t.workdir.as_std_path().to_path_buf(),
+                        );
                     // post_compact 注入预算必须服从**剩余窗口**——
                     // 此前独立用配置的 `post_compact_token_budget`（默认 50K token），
                     // 压缩"成功"判据（仅计 base_system+tools）漏计注入内容，

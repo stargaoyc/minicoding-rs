@@ -93,8 +93,8 @@ pub mod prelude {
         SessionState, SnapshotStore, Storage, try_persist,
     };
     pub use crate::tool::{
-        Tool, ToolCallRequest, ToolContext, ToolGroup, ToolMiddleware, ToolNext, ToolPipeline,
-        ToolRegistry,
+        SpillRead, Tool, ToolCallRequest, ToolContext, ToolGroup, ToolMiddleware, ToolNext,
+        ToolOutputSpillMiddleware, ToolPipeline, ToolRegistry,
     };
     pub use crate::util::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
     // 注：`util::slash::SlashCommand` 不入 prelude——与 `extension::SlashCommand`

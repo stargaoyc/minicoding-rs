@@ -57,12 +57,14 @@ pub(crate) enum CommandNode {
         body: Box<CommandNode>,
     },
     Compound {
+        #[allow(dead_code)]
         kind: CompoundKind,
         body: Vec<Program>,
         redirects: Vec<Redirect>,
     },
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompoundKind {
     If,
@@ -83,6 +85,7 @@ pub(crate) struct SimpleCommand {
 /// Single shell word with both raw source and unquoted literal value plus nested ASTs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Word {
+    #[allow(dead_code)]
     pub(crate) raw: String,
     pub(crate) unquoted: String,
     pub(crate) has_dynamic_expansion: bool,
@@ -90,6 +93,7 @@ pub(crate) struct Word {
     pub(crate) process_subs: Vec<(ProcSubDir, Program)>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProcSubDir {
     Input,
@@ -99,6 +103,7 @@ pub(crate) enum ProcSubDir {
 /// I/O redirection attached to a command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Redirect {
+    #[allow(dead_code)]
     pub(crate) fd: Option<u32>,
     pub(crate) op: RedirectOp,
     pub(crate) target: Word,

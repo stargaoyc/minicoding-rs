@@ -156,11 +156,8 @@ impl Tool for GitApply {
             cmd.arg("apply").arg("--whitespace=nowarn");
             cmd.env_clear();
             cmd.envs(&env);
-            cmd.stdin(std::process::Stdio::piped());
-            cmd.stdout(std::process::Stdio::piped());
-            cmd.stderr(std::process::Stdio::piped());
-            cmd.kill_on_drop(true);
 
+            // 在 stdio 配置前应用 OS 沙箱，兼容 bwrap 包装替换 `*cmd`。
             let has_sandbox = sandbox_driver.is_some() && sandbox_policy.is_some();
             let mut spawn_handle = None;
             if let (Some(driver), Some(policy)) = (sandbox_driver.as_ref(), sandbox_policy.as_ref())
@@ -169,6 +166,11 @@ impl Tool for GitApply {
                     ToolError::Exec(format!("sandbox apply failed: {e}"))
                 })?);
             }
+
+            cmd.stdin(std::process::Stdio::piped());
+            cmd.stdout(std::process::Stdio::piped());
+            cmd.stderr(std::process::Stdio::piped());
+            cmd.kill_on_drop(true);
 
             let mut child = cmd
                 .spawn()

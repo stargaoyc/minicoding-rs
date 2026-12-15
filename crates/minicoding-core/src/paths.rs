@@ -82,6 +82,14 @@ pub fn memory_dir() -> Result<Utf8PathBuf, std::io::Error> {
     Ok(minicoding_home()?.join("memory"))
 }
 
+/// 临时输出溢出目录（`~/.minicoding/tmp/`，0700 权限，供 `ToolOutputSpillMiddleware` 落盘超大工具输出）。
+///
+/// # Errors
+/// 当 home 目录无法确定时返回错误。
+pub fn tmp_dir() -> Result<Utf8PathBuf, std::io::Error> {
+    Ok(minicoding_home()?.join("tmp"))
+}
+
 /// MCP project 作用域批准库路径（`~/.minicoding/mcp_choices.toml`，0600 权限）。
 ///
 /// 存储用户对 project 作用域 MCP server 的批准/拒绝决策（C-24）。

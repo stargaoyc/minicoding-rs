@@ -3,7 +3,7 @@
 use crate::model::{ToolCall, ToolError, ToolResult, ToolSchema};
 use crate::tool::{Tool, ToolContext};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// 工具组（用于特性门控与批量启用，也作为子 Agent 工具子集的粗粒度开关）。
@@ -26,12 +26,12 @@ pub enum ToolGroup {
 
 /// 工具注册表。
 ///
-/// `Clone` 实现：内部 `HashMap<String, Arc<dyn Tool>>` 浅拷贝（仅克隆 `Arc`），
-/// 用于在异步并行执行（如 `execute_tool_calls` 的只读桶）中把 `tools` 移入
-/// `'static` async 块，避免捕获 `&Runtime` 导致 future 非 `'static`。
+/// 内部使用 `BTreeMap<String, Arc<dyn Tool>>` 保证 `schemas()` 按工具名字典序确定性输出，
+/// 避免随机哈希遍历顺序破坏 Anthropic/OpenAI 的 prompt cache 前缀命中率。
+/// `Clone` 仅浅拷贝 `Arc`，用于在异步并行只读桶中构造 `'static` future。
 #[derive(Default, Clone)]
 pub struct ToolRegistry {
-    tools: HashMap<String, Arc<dyn Tool>>,
+    tools: BTreeMap<String, Arc<dyn Tool>>,
 }
 
 impl ToolRegistry {
@@ -59,9 +59,7 @@ impl ToolRegistry {
                  schemas() 已统一改写为 Tool::name() 兜底"
             );
         }
-        // 同名覆盖必须告警——MCP warm_up 刷新
-        // 时工具名不变但 schema 变化、或注册顺序依赖冲突，此前 `HashMap::insert`
-        // 静默覆盖，排障困难。
+        // 同名覆盖时记录告警，便于排查 MCP 刷新或扩展注册冲突。
         if self.tools.contains_key(&name) {
             tracing::warn!(
                 tool.name = %name,
@@ -98,12 +96,9 @@ impl ToolRegistry {
     ///
     /// M1 简化：不包含权限检查与沙箱应用（M2 接入 `PermissionPolicy`/`SandboxDriver`）。
     ///
-    /// **C-07 超时兜底**：以 `ctx.timeout` 为单工具调用
-    /// 硬上限统一包装——此前仅靠各工具自律读取 `ctx.timeout`，第三方扩展工具若
-    /// 无视之则只剩 turn 级超时兜底（且会丢弃整个 turn）。自律工具（如 `shell.run`
-    /// 内部 clamp + 进程组终止）自身的超时 ≤ `ctx.timeout`，先行优雅终止不受影响；
-    /// 兜底路径放弃 future 后工具可能仍在后台运行至自然结束（无 kill 句柄可及），
-    /// 这是无进程句柄下的最后防线取舍。`ctx.timeout` 为零视为不限制（测试用）。
+    /// **C-07 超时兜底**：以 `ctx.timeout` 为单工具调用硬上限统一包装。
+    /// 自律工具（如 `shell.run` 内部 clamp + 进程组终止）自身的超时 ≤ `ctx.timeout`，
+    /// 先行优雅终止不受影响；`ctx.timeout` 为零视为不限制（测试用）。
     ///
     /// # Errors
     /// 工具未注册时返回 `ToolError::NotFound`；工具执行失败或超时时返回对应

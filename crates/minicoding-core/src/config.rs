@@ -473,10 +473,92 @@ pub fn provider_from_env() -> ProviderConfig {
     p
 }
 
-// 原 `sanitize_env` 占位（黑名单式三词匹配，
-// api_key/password/authorization 全漏）已删除——零调用且作为 pub API 留存即
-// 一旦接线的 C-04 缺口。子进程 env 白名单的唯一事实源在 `tool::sanitized_env`
-// （tool/trait.rs），Hook/MCP 子进程环境一律经该白名单构造。
+/// 导出 `config.toml` 的 JSON Schema（Draft 2020-12，供编辑器补全与 `minicoding doctor --schema` 使用）。
+#[must_use]
+pub fn config_json_schema() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "urn:minicoding-rs:config-schema:v2",
+        "title": "minicoding-rs RuntimeConfig",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "revision": { "type": "integer", "minimum": 0, "default": 0 },
+            "provider": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "default": { "type": "string", "enum": ["openai", "anthropic", "ollama"], "default": "openai" },
+                    "name": { "type": ["string", "null"] },
+                    "api_base": { "type": "string", "default": "https://api.openai.com/v1" },
+                    "api_key": { "type": "string" },
+                    "model": { "type": "string", "default": "gpt-4o-mini" },
+                    "timeout_sec": { "type": "integer", "minimum": 1, "default": 120 },
+                    "max_retries": { "type": "integer", "minimum": 0, "default": 3 },
+                    "small": {
+                        "type": ["object", "null"],
+                        "additionalProperties": false,
+                        "required": ["model"],
+                        "properties": {
+                            "model": { "type": "string" },
+                            "api_base": { "type": ["string", "null"] },
+                            "api_key": { "type": ["string", "null"] }
+                        }
+                    }
+                }
+            },
+            "context": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "budget_ratio": { "type": "number", "minimum": 0.1, "maximum": 1.0, "default": 0.85 },
+                    "max_tool_iters": { "type": "integer", "minimum": 1, "default": 50 },
+                    "turn_timeout_sec": { "type": "integer", "minimum": 1, "default": 600 },
+                    "compress": { "type": "boolean", "default": true },
+                    "predictive_compact_enabled": { "type": "boolean", "default": false },
+                    "predictive_baseline_growth_tokens": { "type": "integer", "minimum": 0, "default": 15000 },
+                    "post_compact_max_files": { "type": "integer", "minimum": 0, "default": 5 },
+                    "post_compact_token_budget": { "type": "integer", "minimum": 0, "default": 50000 },
+                    "post_compact_max_tokens_per_file": { "type": "integer", "minimum": 0, "default": 5000 },
+                    "compress_breaker_fail_threshold": { "type": "integer", "minimum": 1, "default": 3 },
+                    "compress_breaker_force_end_threshold": { "type": "integer", "minimum": 1, "default": 5 },
+                    "compress_breaker_thrash_threshold": { "type": "integer", "minimum": 1, "default": 2 },
+                    "compress_breaker_cooldown_sec": { "type": "integer", "minimum": 0, "default": 60 },
+                    "summarize_ratio": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
+                    "summarize_max_tokens": { "type": "integer", "minimum": 1, "default": 200 },
+                    "summarize_timeout_secs": { "type": "integer", "minimum": 1, "default": 30 }
+                }
+            },
+            "tools": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "enabled_groups": { "type": "array", "items": { "type": "string" } },
+                    "fs_max_read_bytes": { "type": "integer", "minimum": 1024, "default": 1_048_576 },
+                    "shell_timeout_sec": { "type": "integer", "minimum": 1, "default": 120 },
+                    "shell_max_output_bytes": { "type": "integer", "minimum": 1024, "default": 1_048_576 },
+                    "repeat_guard_thresholds": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "default": [3, 5, 8] },
+                    "parallel_reads": { "type": "integer", "minimum": 0, "default": 8 }
+                }
+            },
+            "storage": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "dir": { "type": "string", "default": "~/.minicoding/sessions" },
+                    "backend": { "type": "string", "enum": ["jsonl", "sqlite"], "default": "jsonl" }
+                }
+            },
+            "hooks": {
+                "type": "object",
+                "properties": {
+                    "on_hook_error": { "type": "string", "enum": ["continue", "deny", "abort"], "default": "continue" },
+                    "default_timeout_sec": { "type": "integer", "minimum": 1, "default": 30 }
+                }
+            }
+        }
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -622,5 +704,20 @@ command = "git status --short"
         // 显式声明 0 保持 0（关闭并行）
         let zero: RuntimeConfig = toml::from_str("[tools]\nparallel_reads = 0").expect("parse");
         assert_eq!(zero.tools.parallel_reads, 0);
+    }
+
+    #[test]
+    fn config_json_schema_covers_all_runtime_config_sections() {
+        let schema = config_json_schema();
+        let props = schema["properties"]
+            .as_object()
+            .expect("schema top-level properties");
+        let default_json = serde_json::to_value(RuntimeConfig::default()).expect("serialize");
+        for key in default_json.as_object().expect("default object").keys() {
+            assert!(
+                props.contains_key(key),
+                "config_json_schema missing top-level RuntimeConfig section `{key}`"
+            );
+        }
     }
 }

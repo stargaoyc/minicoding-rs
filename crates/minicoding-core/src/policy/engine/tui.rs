@@ -29,7 +29,7 @@ use tokio::sync::{mpsc, oneshot};
 ///
 /// ```no_run
 /// use minicoding_core::policy::PermissionPrompter;
-/// use minicoding_policy::TuiPrompter;
+/// use minicoding_core::policy::TuiPrompter;
 /// use tokio::sync::mpsc;
 ///
 /// # async fn docs() {

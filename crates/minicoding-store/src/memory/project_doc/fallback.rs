@@ -22,7 +22,7 @@ const REPO_MARKERS: &[&str] = &[".git", ".hg", ".svn"];
 /// # Examples
 /// ```no_run
 /// use camino::Utf8Path;
-/// use minicoding_memory::project_doc::fallback::find_project_doc;
+/// use minicoding_store::project_doc::fallback::find_project_doc;
 /// let path = find_project_doc(Utf8Path::new("/repo"));
 /// ```
 #[must_use]
@@ -48,7 +48,7 @@ pub fn find_project_doc(dir: &Utf8Path) -> Option<Utf8PathBuf> {
 /// # Examples
 /// ```no_run
 /// use camino::Utf8Path;
-/// use minicoding_memory::project_doc::fallback::find_repo_root;
+/// use minicoding_store::project_doc::fallback::find_repo_root;
 /// let root = find_repo_root(Utf8Path::new("/repo/sub"));
 /// ```
 #[must_use]

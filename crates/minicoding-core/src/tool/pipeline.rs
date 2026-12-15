@@ -158,6 +158,7 @@ impl ToolPipeline {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::pedantic)]
     use super::*;
     use crate::model::{ToolContent, ToolError, ToolSchema};
     use crate::tool::Tool;

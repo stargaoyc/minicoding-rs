@@ -15,8 +15,8 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
-/// 合并后输出字符上限（C-07 资源不可耗尽）。
-const MAX_OUTPUT_CHARS: usize = 10_000;
+/// 合并后输出字符上限（C-07 资源不可耗尽；高于 32 KiB 落盘阈值以便 `ToolOutputSpillMiddleware` 完整落盘大日志）。
+const MAX_OUTPUT_CHARS: usize = 64_000;
 
 // 子进程 env 白名单（C-04）已上移 `minicoding_core::tool::SAFE_ENV_WHITELIST`
 // 单一事实来源。
@@ -118,27 +118,7 @@ impl Tool for ShellRun {
                 c.arg("-c").arg(&args.command);
                 c
             };
-            command
-                .current_dir(&workdir)
-                .env_clear()
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            // C-07（unix）：子进程自成进程组长（pgid == pid），超时后可 killpg
-            // 整树清理后台孤儿。与沙箱驱动的 pre_exec 钩子可共存（按序执行）。
-            #[cfg(unix)]
-            // SAFETY: pre_exec 闭包在 fork 后 exec 前的子进程上下文运行；
-            // setpgid(0,0) 仅设置自身进程组，纯 syscall，async-signal-safe。
-            unsafe {
-                command.pre_exec(|| {
-                    if libc::setpgid(0, 0) == 0 {
-                        Ok(())
-                    } else {
-                        Err(std::io::Error::last_os_error())
-                    }
-                });
-            }
+            command.current_dir(&workdir).env_clear();
             // C-04：仅传递白名单 env，凭证变量绝不下传子进程。
             for name in minicoding_core::tool::SAFE_ENV_WHITELIST {
                 if let Ok(value) = std::env::var(name) {
@@ -146,12 +126,8 @@ impl Tool for ShellRun {
                 }
             }
 
-            // M4：OS 沙箱（第二道防线，C-22）。`apply` 在 spawn 前注入 landlock/
-            // seatbelt 的 pre_exec 钩子（Linux/macOS），或设置 CREATE_SUSPENDED（Windows）。
-            // 未注入驱动/策略时跳过（兼容测试）。
+            // M4：OS 沙箱（第二道防线，C-22）。在 stdio/进程组配置前应用，兼容 bwrap 包装替换 `*cmd`。
             let has_sandbox = sandbox_driver.is_some() && sandbox_policy.is_some();
-            //  apply 返回 SpawnHandle（Windows 携带策略），
-            // 随后的 post_spawn 消费同一句柄——消除并发 spawn 策略错配。
             let mut spawn_handle = None;
             if let (Some(driver), Some(policy)) = (sandbox_driver.as_ref(), sandbox_policy.as_ref())
             {
@@ -166,6 +142,19 @@ impl Tool for ShellRun {
                     // 由 Runtime 的 denial detector 进一步识别是否为 denial。
                     ToolError::Exec(format!("sandbox apply failed: {e}"))
                 })?);
+            }
+
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            // C-07（unix）：通过安全 `process_group(0)` 使子进程自成进程组长（pgid == pid），
+            // 在 stdlib 内早于 `pre_exec` 沙箱钩子执行且在 `bwrap` 包装后生效，超时可 `killpg` 整树清理。
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                command.as_std_mut().process_group(0);
             }
 
             let mut child = command
@@ -281,20 +270,35 @@ impl Tool for ShellRun {
     }
 }
 
-/// 按字符数截断输出，超出则附加截断标记（C-07）。
+/// 按字符数执行头尾保留（Head+Tail）截断，超出则省略中间段并附加截断标记（C-07）。
 ///
-/// 返回 `(截断后的文本, 是否发生了截断)`。
+/// 保留前 40%（命令启动上下文）与后 60%（编译器报错、测试失败摘要与栈回溯），
+/// 避免仅保留头部导致关键诊断尾部被裁掉。返回 `(截断后的文本, 是否发生了截断)`。
 #[must_use]
 fn truncate_chars(text: String, max_chars: usize) -> (String, bool) {
-    if text.chars().count() <= max_chars {
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars {
         return (text, false);
     }
-    let indicator = "\n... [output truncated]";
-    let budget = max_chars.saturating_sub(indicator.chars().count());
-    let truncated: String = text.chars().take(budget).collect();
-    let mut result = String::with_capacity(truncated.len() + indicator.len());
-    result.push_str(&truncated);
+    let indicator = "\n... [output truncated] ...\n";
+    let ind_chars = indicator.chars().count();
+    if max_chars <= ind_chars {
+        let truncated: String = text.chars().take(max_chars).collect();
+        return (truncated, true);
+    }
+    let budget = max_chars - ind_chars;
+    let head_chars = budget * 2 / 5;
+    let tail_chars = budget - head_chars;
+
+    let head: String = text.chars().take(head_chars).collect();
+    let tail: String = text
+        .chars()
+        .skip(total_chars.saturating_sub(tail_chars))
+        .collect();
+    let mut result = String::with_capacity(head.len() + indicator.len() + tail.len());
+    result.push_str(&head);
     result.push_str(indicator);
+    result.push_str(&tail);
     (result, true)
 }
 
@@ -583,7 +587,7 @@ mod tests {
         let (_tmp, workdir) = make_workdir();
         let ctx = ToolContext::new(workdir, "test".to_string());
         let tool = ShellRun::new();
-        // seq 1 20000 产生约 100k 字符，超过 MAX_OUTPUT_CHARS(10000)
+        // seq 1 20000 产生约 108k 字符，超过 MAX_OUTPUT_CHARS(64000)
         let result = tool
             .execute(json!({"command": "seq 1 20000"}), &ctx)
             .await
@@ -779,11 +783,14 @@ mod tests {
 
     #[test]
     fn truncate_chars_long_text_truncated_with_indicator() {
-        // 100 个字符，上限 50
-        let text = "a".repeat(100);
+        // 100 个字符，上限 50：保留头尾并在中间插入截断标记
+        let text = format!("{}{}{}", "H".repeat(20), "m".repeat(60), "T".repeat(20));
         let (result, truncated) = truncate_chars(text, 50);
         assert!(truncated);
-        assert!(result.ends_with("\n... [output truncated]"));
+        assert!(result.starts_with("HHHHHHHH"));
+        assert!(result.contains("[output truncated]"));
+        assert!(result.ends_with("TTTTTTTTTTTT"));
+        assert!(result.chars().count() <= 50);
     }
 
     #[test]
@@ -792,7 +799,8 @@ mod tests {
         let text = "中".repeat(60);
         let (result, truncated) = truncate_chars(text, 50);
         assert!(truncated);
-        assert!(result.ends_with("\n... [output truncated]"));
+        assert!(result.contains("[output truncated]"));
+        assert!(result.chars().count() <= 50);
     }
 
     #[test]

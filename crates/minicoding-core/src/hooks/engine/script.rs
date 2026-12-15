@@ -168,16 +168,8 @@ async fn run_script_hook(
     sandbox_policy: Option<minicoding_core::sandbox::SandboxPolicy>,
 ) -> Result<HookOutput, HookError> {
     // 1. 展开 ${TOOL_INPUT_<KEY>} 占位符（经 shell 转义防注入）。
-    //
-    // Windows 禁用占位符展开：`shell_escape`
-    // 是 POSIX 单引号方案，而 `cmd /C` 对单引号无任何特殊语义——`&`/`|`/`^` 保持
-    // 活动字符，LLM 可控参数（如 `path = "\" & calc & echo \""`）直接拼接执行。
-    // 完整输入已通过 stdin JSON 下发（步骤 5），脚本应从 stdin 取参而非命令行；
-    // 模板中残留的占位符按字面传递（由脚本自行处理）。
-    //
-    // 此前 `#[cfg(windows)]` 块只打 warn，`expand_placeholders`
-    // 无条件执行——占位符仍被替换并拼进 `cmd /C`，注释承诺的"禁用"未实现（命令注入
-    // 实锤）。现改为 Windows 下直接返回字面模板，占位符原样传给脚本自处理。
+    //    Windows 下 cmd.exe 不遵循 POSIX 单引号语义，禁用命令行占位符展开；
+    //    脚本统一从 stdin JSON 读取完整上下文。
     #[cfg(windows)]
     let expanded = {
         if command_template.contains("${TOOL_INPUT_") {
@@ -202,33 +194,29 @@ async fn run_script_hook(
         c
     };
 
-    // 3. cwd / env 隔离（C-04）/ stdio 配置。
-    command
-        .current_dir(&input.cwd)
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    // 新进程组 + 超时 killpg（见 helper）。
-    setup_process_group(&mut command);
+    // 3. cwd 与 env 白名单隔离（C-04）。
+    command.current_dir(&input.cwd).env_clear();
     for env_name in ENV_WHITELIST {
         if let Ok(value) = std::env::var(env_name) {
             command.env(env_name, value);
         }
     }
 
-    // 3b. OS 沙箱（C-26）：与 `shell.run` 同等待遇——landlock/Seatbelt/
-    //     Job Object 约束 hook 子进程。未注入驱动时跳过（兼容既有调用方）。
-    //      apply 返回 SpawnHandle（Windows 携带策略），spawn 后
-    //     post_spawn 消费同一句柄——顺带修复 Windows 上 hook 此前只 apply
-    //     （CREATE_SUSPENDED）不 post_spawn（恢复线程）导致子进程挂起。
+    // 3b. OS 沙箱（C-26）：在 stdio 与进程组配置前应用，兼容 bwrap 包装替换 `*cmd`。
     let mut spawn_handle = None;
     if let (Some(driver), Some(policy)) = (sandbox_driver.as_ref(), sandbox_policy.as_ref()) {
         spawn_handle = Some(driver.apply(policy, command.as_std_mut()).map_err(|e| {
             HookError::Internal(format!("sandbox apply failed for hook `{name}`: {e}"))
         })?);
     }
+
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // 新进程组 + 超时 killpg（见 helper）。
+    setup_process_group(&mut command);
 
     // 4. spawn 子进程。
     let mut child = command

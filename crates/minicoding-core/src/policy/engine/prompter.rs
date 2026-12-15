@@ -171,7 +171,7 @@ fn read_yes_no() -> bool {
 ///
 /// ```
 /// use minicoding_core::policy::{Decision, PermissionPrompter, PermissionPrompt, Risk};
-/// use minicoding_policy::CallbackPrompter;
+/// use minicoding_core::policy::CallbackPrompter;
 ///
 /// let prompter = CallbackPrompter::new(|_req| Decision::Allow);
 /// # // 静态闭包满足 Send + Sync 要求

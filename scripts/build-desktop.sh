@@ -3,7 +3,7 @@
 #
 # 流程：
 #   1. 构建 Web 前端（pnpm install --frozen-lockfile + pnpm run build → crates/minicoding-web/dist/）
-#   2. 构建 minicoding-server 二进制（cargo build --release -p minicoding-server）
+#   2. 构建 minicoding-server 二进制（cargo build --release -p minicoding-app --bin minicoding-server --features serve,otel,sqlite）
 #   3. 将 server 二进制复制到 crates/minicoding-desktop/binaries/minicoding-server-<triple>
 #      （Tauri 2.x externalBin 约定：自动追加 host target triple 后缀）
 #   4. 调用 `cargo tauri build` 产出平台安装包（.dmg / .msi / .AppImage）
@@ -29,13 +29,13 @@ TARGET="${1:-}"
 
 # 探测 cargo-tauri
 if ! command -v cargo-tauri >/dev/null 2>&1; then
-  echo "❌ cargo-tauri 未安装。请运行：cargo install tauri-cli --version '^2'" >&2
+  echo "[error] cargo-tauri 未安装。请运行：cargo install tauri-cli --version '^2'" >&2
   exit 1
 fi
 
 # 探测 pnpm（与 CI 一致：pnpm/action-setup 安装后 PATH 可用）
 if ! command -v pnpm >/dev/null 2>&1; then
-  echo "❌ pnpm 未安装" >&2
+  echo "[error] pnpm 未安装" >&2
   exit 1
 fi
 
@@ -45,10 +45,10 @@ echo "==> [1/4] 构建 Web 前端（crates/minicoding-web）"
   pnpm install --frozen-lockfile
   pnpm run build
 )
-echo "✓ 前端构建完成：crates/minicoding-web/dist/"
+echo "[ok] 前端构建完成：crates/minicoding-web/dist/"
 
 echo "==> [2/4] 构建 minicoding-server 二进制"
-CARGO_BUILD_ARGS=(--release -p minicoding-server)
+CARGO_BUILD_ARGS=(--release -p minicoding-app --bin minicoding-server --features serve,otel,sqlite)
 if [[ -n "$TARGET" ]]; then
   CARGO_BUILD_ARGS+=(--target "$TARGET")
 fi
@@ -58,7 +58,7 @@ cargo build "${CARGO_BUILD_ARGS[@]}"
 if [[ -z "$TARGET" ]]; then
   TARGET="$(rustc -vV | sed -n 's/^host: //p')"
 fi
-echo "✓ server 二进制构建完成（target: $TARGET）"
+echo "[ok] server 二进制构建完成（target: $TARGET）"
 
 echo "==> [3/4] 放置 sidecar 二进制（Tauri externalBin 约定）"
 DESKTOP_DIR="crates/minicoding-desktop"
@@ -85,13 +85,13 @@ if [[ "$TARGET" == *"-windows-"* ]]; then
 fi
 
 if [[ ! -f "$SERVER_BIN" ]]; then
-  echo "❌ server 二进制未找到：$SERVER_BIN" >&2
+  echo "[error] server 二进制未找到：$SERVER_BIN" >&2
   exit 1
 fi
 
 cp "$SERVER_BIN" "$BINARIES_DIR/$SIDECAR_NAME"
 chmod +x "$BINARIES_DIR/$SIDECAR_NAME"
-echo "✓ sidecar 已放置：$BINARIES_DIR/$SIDECAR_NAME"
+echo "[ok] sidecar 已放置：$BINARIES_DIR/$SIDECAR_NAME"
 
 echo "==> [4/4] 调用 cargo tauri build（产出平台安装包）"
 TAURI_ARGS=(build --features desktop)
@@ -104,7 +104,7 @@ fi
 )
 
 echo ""
-echo "🎉 桌面应用构建完成！"
+echo "[ok] 桌面应用构建完成！"
 echo "   安装包位置：target/${TARGET}/release/bundle/（workspace target 目录）"
 echo "   - macOS:  .dmg / .app"
 echo "   - Windows: .msi / .exe"

@@ -5,8 +5,10 @@
 //!
 //! 见 `design.md` §19、`modules.md` §8。
 
+pub mod deferred;
 pub mod rmcp;
 pub mod wrapper;
 
+pub use deferred::{DEFAULT_DEFERRED_THRESHOLD, McpCallTool, McpSearchToolsTool};
 pub use rmcp::RmcpClient;
 pub use wrapper::McpToolWrapper;

@@ -339,6 +339,9 @@ impl std::fmt::Debug for SessionHandle {
 
 impl SessionHandle {
     /// 启动新的 Per-Session Actor 并返回其句柄。
+    ///
+    /// # Panics
+    /// 必须在活跃的 Tokio 运行时上下文中调用。
     #[must_use]
     pub fn spawn(runtime: Arc<Runtime>) -> Self {
         SessionActor::spawn(runtime)
@@ -488,14 +491,33 @@ async fn recv_reply<T>(rx: oneshot::Receiver<T>) -> Result<T, RuntimeError> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::pedantic)]
     use super::*;
+    use crate::config::RuntimeConfig;
     use crate::context::{ContextManager, ContextSnapshot};
     use crate::model::{Message, StopReason};
-    use crate::provider::{BoxFuture, BoxStream, ChatRequest, Delta, LlmProvider, ProviderCapabilities};
+    use crate::provider::{
+        BoxFuture, BoxStream, Capabilities, ChatRequest, Delta, GenerationParams, LlmProvider,
+        Tokenizer,
+    };
     use crate::runtime::RuntimeBuilder;
     use crate::storage::{SessionListItem, Storage, StorageError};
+    use crate::tool::ToolRegistry;
     use std::sync::Mutex;
     use tokio::sync::Notify;
+
+    struct DummyTokenizer;
+    impl Tokenizer for DummyTokenizer {
+        fn count(&self, text: &str) -> usize {
+            text.chars().count()
+        }
+        fn count_messages(&self, msgs: &[Message]) -> usize {
+            msgs.iter().map(|m| self.count(&m.text())).sum()
+        }
+        fn id(&self) -> &'static str {
+            "dummy"
+        }
+    }
 
     struct BlockingProvider {
         started: Arc<Notify>,
@@ -506,14 +528,26 @@ mod tests {
         fn id(&self) -> &'static str {
             "blocking-mock"
         }
-        fn capabilities(&self) -> ProviderCapabilities {
-            ProviderCapabilities::default()
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                supports_tool_call: true,
+                supports_vision: false,
+                supports_streaming: true,
+                supports_json_mode: false,
+                context_window: 32_768,
+                max_output: 4096,
+            }
+        }
+        fn tokenizer(&self) -> Arc<dyn Tokenizer> {
+            Arc::new(DummyTokenizer)
         }
         fn chat_stream(
             &self,
             _req: ChatRequest,
-        ) -> BoxFuture<'_, Result<BoxStream<'static, Result<Delta, crate::model::LlmError>>, crate::model::LlmError>>
-        {
+        ) -> BoxFuture<
+            '_,
+            Result<BoxStream<'static, Result<Delta, crate::model::LlmError>>, crate::model::LlmError>,
+        > {
             let started = Arc::clone(&self.started);
             let release = Arc::clone(&self.release);
             Box::pin(async move {
@@ -539,16 +573,26 @@ mod tests {
         }
         fn build_chat_request(
             &self,
-            _tools: &[crate::model::ToolSchema],
-            params: crate::provider::RequestParams,
+            _tools: &ToolRegistry,
+            config: &RuntimeConfig,
         ) -> BoxFuture<'_, Result<ChatRequest, RuntimeError>> {
             let msgs = self.0.lock().unwrap().clone();
+            let model = config.provider.model.clone();
             Box::pin(async move {
                 Ok(ChatRequest {
                     system: "sys".into(),
                     messages: msgs,
                     tools: Vec::new(),
-                    params,
+                    params: GenerationParams {
+                        model,
+                        temperature: None,
+                        top_p: None,
+                        max_output_tokens: None,
+                        stop: Vec::new(),
+                        seed: None,
+                        thinking_budget_tokens: None,
+                        cache_key: None,
+                    },
                 })
             })
         }
@@ -562,14 +606,13 @@ mod tests {
             let msgs = self.0.lock().unwrap().clone();
             Box::pin(async move {
                 ContextSnapshot {
-                    system: "sys".into(),
                     messages: msgs,
-                    total_tokens: 0,
+                    token_count: 0,
                 }
             })
         }
-        fn replace_messages(&self, msgs: Vec<Message>) -> BoxFuture<'_, ()> {
-            *self.0.lock().unwrap() = msgs;
+        fn restore(&self, snap: ContextSnapshot) -> BoxFuture<'_, ()> {
+            *self.0.lock().unwrap() = snap.messages;
             Box::pin(async {})
         }
     }

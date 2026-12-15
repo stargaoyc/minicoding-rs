@@ -109,12 +109,8 @@ pub(crate) fn prepare_deny_filter() -> Result<PreparedFilter, SandboxError> {
 
     let mut ctx = ScmpFilterContext::new(ScmpAction::Allow)
         .map_err(|e| SandboxError::Sandbox(format!("seccomp filter 创建失败: {e}")))?;
-    // 多架构覆盖——此前仅 Native arch，x86_64 上
-    // 32-bit 兼容 syscall（`int 0x80`，i386 syscall 号体系）不在过滤器内，
-    // 默认 action=Allow 使 deny-list 全部旁路（Docker default profile 同款
-    // 处理是显式 add_arch(x86)+add_arch(x32)）。add_arch 失败（如内核未启用
-    // IA32 emulation）按 warn 跳过而非 fail-closed：该平台上兼容 syscall
-    // 本就不可达。
+    // 多架构覆盖：在 x86_64 上同时添加 x86/x32 架构，防止 32-bit 兼容 syscall 绕过 deny-list；
+    // 若内核未启用 IA32 emulation 则告警跳过。
     ctx.add_arch(ScmpArch::Native)
         .map_err(|e| SandboxError::Sandbox(format!("seccomp add_arch 失败: {e}")))?;
     #[cfg(target_arch = "x86_64")]

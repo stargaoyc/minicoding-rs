@@ -18,5 +18,5 @@ pub mod pipeline;
 pub mod trait_def;
 
 pub use context::{GitInfo, MemoryBlock, Platform, ProjectDoc, PromptContext};
-pub use pipeline::{PromptPipeline, SystemPrompt};
+pub use pipeline::{EPHEMERAL_SYSTEM_DELIMITER, PromptPipeline, SystemPrompt};
 pub use trait_def::{PromptContributor, PromptSection, PromptSectionOrder};

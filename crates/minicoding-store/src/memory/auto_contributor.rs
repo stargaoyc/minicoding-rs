@@ -1,8 +1,7 @@
-//! `AutoMemoryContributor`（B2）：Auto memory 注入 prompt pipeline 的 contributor。
+//! `AutoMemoryContributor`：Auto memory 注入 prompt pipeline 的 contributor。
 //!
-//! 接线点：`minicoding-sdk::builder::build_runtime` 的 pipeline 组装处（stable 区，
-//! `cacheable = true` 利于 prompt cache）。此前 `inject_auto_memory` 零生产调用——
-//! 本模块把注入改为 pipeline contributor 形态，与 9 个内置 contributor 同构。
+//! 接线点：`minicoding-app::sdk::builder::build_runtime` 的 pipeline 组装处（稳定段，
+//! `cacheable = true` 利于 prompt cache），与内置 contributor 同构。
 //!
 //! ## B3 `@memory` 检索契约（实际采用版本）
 //!
@@ -120,13 +119,13 @@ impl PromptContributor for AutoMemoryContributor {
     }
 
     fn order(&self) -> PromptSectionOrder {
-        // stable 区末段（Environment），同段内按 name 排序先于 environment。
-        PromptSectionOrder::Environment
+        // 置于易变尾段（Extension），避免 `@memory` 动态检索击穿前置静态段落的 Prompt Cache。
+        PromptSectionOrder::Extension
     }
 
     fn cacheable(&self) -> bool {
-        // 跨会话稳定内容，cacheable=true 提升 prompt cache 命中率。
-        true
+        // `@memory` 检索结果随每轮查询变化，归属动态尾段而非静态缓存前缀。
+        false
     }
 
     fn build(&self, _ctx: &PromptContext) -> BoxFuture<'_, Result<PromptSection, PromptError>> {
@@ -150,7 +149,7 @@ impl PromptContributor for AutoMemoryContributor {
             if auto_md.trim().is_empty() && long_term_md.trim().is_empty() {
                 return Ok(PromptSection::empty(
                     "auto_memory",
-                    PromptSectionOrder::Environment,
+                    PromptSectionOrder::Extension,
                 ));
             }
 
@@ -202,8 +201,8 @@ impl PromptContributor for AutoMemoryContributor {
             Ok(PromptSection::with_boundary(
                 "auto_memory",
                 body,
-                PromptSectionOrder::Environment,
-                true,
+                PromptSectionOrder::Extension,
+                false,
                 super::inject::AUTO_MEMORY_BOUNDARY,
             ))
         })
@@ -251,7 +250,8 @@ mod tests {
         let ctx = PromptContext::new("s".to_string(), Utf8PathBuf::from("/tmp"));
         let s = c.build(&ctx).await.expect("build");
         assert!(s.is_empty(), "空库应输出空 section");
-        assert!(c.cacheable(), "stable 段应 cacheable");
+        assert!(!c.cacheable(), "动态检索记忆段位于易变尾段，不应标记为静态可缓存前缀");
+        assert_eq!(c.order(), PromptSectionOrder::Extension);
     }
 
     #[tokio::test]

@@ -106,6 +106,10 @@ impl SpawnHandle {
 pub trait SandboxDriver: Send + Sync {
     /// 在子进程 exec 前应用沙箱策略。
     ///
+    /// 调用契约：调用方应在调用 `apply` **之前**设置 `program`、`args`、`current_dir` 与
+    /// `env`，在 `apply` **之后**再配置 `stdin`/`stdout`/`stderr`、`kill_on_drop` 与 Unix
+    /// 进程组（`setpgid`/`process_group`），以兼容包装型驱动（如 `BubblewrapDriver` 替换 `*cmd`）。
+    ///
     /// 返回 [`SpawnHandle`]：Linux/macOS 为空句柄；Windows 携带策略快照
     /// 供随后的 [`Self::post_spawn`] 消费（替代 FIFO 队列，
     /// 消除并发 spawn 策略错配）。

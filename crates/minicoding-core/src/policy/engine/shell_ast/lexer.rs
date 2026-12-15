@@ -204,7 +204,7 @@ impl Lexer {
                     if let Ok(byte) = u8::from_str_radix(&hex, 16)
                         && byte != 0
                     {
-                        unquoted.push(byte as char);
+                        unquoted.push(char::from(byte));
                     }
                 }
                 'u' | 'U' => {

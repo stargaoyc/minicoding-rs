@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master snapshot（@master 浮动引用改为 SHA 钉版）
         with:
-          toolchain: nightly
+          toolchain: stable
           components: rustfmt
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master snapshot（@master 浮动引用改为 SHA 钉版）
         with:
-          toolchain: nightly
+          toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Install libseccomp-dev (A1 seccomp feature 经 --all-features 激活)
@@ -58,7 +58,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master snapshot（@master 浮动引用改为 SHA 钉版）
         with:
-          toolchain: nightly
+          toolchain: stable
       - uses: Swatinem/rust-cache@v2
       - name: Install libseccomp-dev (A1 seccomp feature 经 --all-features 激活)
         run: sudo apt-get update && sudo apt-get install -y libseccomp-dev
@@ -77,7 +77,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master snapshot（@master 浮动引用改为 SHA 钉版）
         with:
-          toolchain: nightly
+          toolchain: stable
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
       - name: Install libseccomp-dev (A1 seccomp feature 经 --all-features 激活)
@@ -86,22 +86,13 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
-      # 排除层（cli/server/tui）覆盖率可见性——逐 crate summary-only，
-      # 不计门禁仅供趋势观察；desktop 需 GUI 系统库，不在 CI 覆盖
-      - name: coverage visibility (excluded crates)
+      - name: coverage visibility (app binary crate)
         run: |
-          for p in minicoding-cli minicoding-server minicoding-tui; do
-            echo "=== $p ==="
-            cargo llvm-cov -p $p --summary-only || true
-          done
+          echo "=== minicoding-app ==="
+          cargo llvm-cov -p minicoding-app --all-features --summary-only || true
       - name: cargo llvm-cov
-        # 排除前端层（与 AGENTS.md §2.8 库 crate 覆盖率目标 ≥80% 对齐）：
-        # - minicoding-tui：终端渲染，需 TTY 仿真
-        # - minicoding-cli：入口 bin，集成测试覆盖
-        # - minicoding-server：HTTP/SSE/ACP/LSP 前端层，集成测试覆盖（HTTP server
-        #   需真实端口+客户端，单测覆盖率低，与 cli/tui 同性质）
-        # - minicoding-desktop：Tauri 桌面壳，需 GUI 运行时，集成测试覆盖
-        run: cargo llvm-cov --workspace --exclude minicoding-desktop --all-features --exclude minicoding-tui --exclude minicoding-cli --exclude minicoding-server --fail-under-lines 80
+        # Core & capability library crates (protocol/core/sandbox/providers/store/tools) enforced >= 80%
+        run: cargo llvm-cov --workspace --exclude minicoding-desktop --exclude minicoding-app --all-features --fail-under-lines 80
         env:
           OPENAI_API_KEY: sk-test-ci-mock-not-real
 
@@ -113,7 +104,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master snapshot（@master 浮动引用改为 SHA 钉版）
         with:
-          toolchain: nightly
+          toolchain: stable
       - name: Install cargo-audit
         uses: taiki-e/install-action@v2
         with:
@@ -133,7 +124,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master snapshot（@master 浮动引用改为 SHA 钉版）
         with:
-          toolchain: nightly
+          toolchain: stable
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-deny
         uses: taiki-e/install-action@v2
@@ -172,57 +163,35 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master snapshot（@master 浮动引用改为 SHA 钉版）
         with:
-          toolchain: nightly
+          toolchain: stable
       - uses: Swatinem/rust-cache@v2
       - name: cargo test
         run: cargo test --workspace --exclude minicoding-desktop --all-features
         env:
           OPENAI_API_KEY: sk-test-ci-mock-not-real
 
-  # Windows 目标交叉编译检查。本轮两次发布 CI 失败根因相同——
-  # windows-sys FFI 分支只在真实 Windows runner 的 cross-platform job 中才被编译，
-  # Linux 本地任何门禁均不可达，问题直到推送后才暴露。 教训：
-  # QueryInformationJobObject FFI 声明错误本可在 ubuntu 上用 `--target` check
-  # 提前拦截。并发取消沿用 workflow 级 concurrency 组，无需 job 级配置。
-  # 不含 minicoding-desktop：其 windows 依赖闭包重且 sidecar 占位二进制按目标
-  # 平台命名，desktop 由 cross-platform(windows-latest) 原生覆盖。
-  #
-  # 2026-08-27 发布修复（回补）：扩到全 workspace 后 reqwest→rustls→
-  # ring/aws-lc-sys 进入 windows 依赖闭包，ubuntu 交叉编译 MSVC target 需 MSVC
-  # 工具链（ring 拒 GNU 编译器、cc crate 找 lib.exe）。装 LLVM（clang-cl 编译 +
-  # llvm-lib 归档替代 lib.exe）+ nasm（aws-lc-sys x86_64 汇编）。
-  #
-  # 2026-08-28 二次修复：ring 已可编译，但 aws-lc-sys 需真实 MSVC Windows SDK
-  # 头文件（windows.h/stdlib.h），clang-cl 在 ubuntu 找不到——引入 cargo-xwin
-  # （下载 MSVC CRT + Windows SDK 头文件，为 clang-cl 交叉编译 MSVC target 配置
-  # INCLUDE/LIB，rust 生态标准方案）。cargo-xwin 自管理 CC/AR，不再手动设环境变量。
+  # Windows MSVC cross-compilation check on Linux runner via cargo-xwin.
   windows-target-check:
     name: cargo check (x86_64-pc-windows-msvc)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master snapshot（@master 浮动引用改为 SHA 钉版）
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
-          toolchain: nightly
+          toolchain: stable
       - name: Add Windows MSVC target
         run: rustup target add x86_64-pc-windows-msvc
       - name: Install LLVM cross-toolchain (clang-cl + llvm-lib + nasm)
         run: |
           sudo apt-get update
           sudo apt-get install -y llvm clang lld nasm
-          # clang-cl/llvm-lib 在 /usr/lib/llvm-*/bin（不在默认 PATH）
           llvm_bin="$(ls -d /usr/lib/llvm-*/bin | head -1)"
           echo "$llvm_bin" >> "$GITHUB_PATH"
       - name: Install cargo-xwin (MSVC CRT/SDK headers for Linux cross-compile)
         run: cargo install cargo-xwin --locked
       - uses: Swatinem/rust-cache@v2
-      - name: cargo xwin check --target x86_64-pc-windows-msvc (--all-targets 含测试)
-        # --all-targets 必须含：cfg(test) 下的平台分支错误（如 ENV_SERIAL_LOCK
-        # 未门控）只有编译测试目标才暴露（v0.3.4 第三次发布失败教训）
-        # 扩到除 desktop/web 外全部 workspace 成员——
-        # 此前仅 6 个 crate，mcp/providers/sdk/server 等的平台分支错误只能等
-        # push 后原生 runner 暴露
+      - name: cargo xwin check --target x86_64-pc-windows-msvc (--all-targets)
         run: cargo xwin check --all-targets --target x86_64-pc-windows-msvc --workspace --exclude minicoding-desktop
 
   # 前端单测基建（Vitest + MSW，AGENTS.md §8.8）。
@@ -277,7 +246,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
-          toolchain: nightly
+          toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Install Tauri system dependencies

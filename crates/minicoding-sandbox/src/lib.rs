@@ -25,6 +25,7 @@
 //!
 //! 详见 `docs/modules.md` §7、`docs/security.md` §8。
 
+pub mod bwrap;
 mod denial;
 mod driver;
 mod external;

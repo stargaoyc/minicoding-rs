@@ -1,5 +1,5 @@
 # Toolchain configuration.
-# Uses nightly for Rust 2024 edition features (let-chains, MSRV 1.99).
-# Switch to `channel = "stable"` once Rust 1.99 reaches stable.
+# Rust 1.99+ (edition 2024 + let-chains) is available on the stable channel.
 [toolchain]
-channel = "nightly"
+channel = "stable"
+components = ["rustfmt", "clippy"]

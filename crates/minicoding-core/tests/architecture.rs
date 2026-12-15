@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-/// core 允许的依赖白名单（与 `docs/modules.md` §1.4 一致：轻量 + 无平台/网络）。
+/// core 核心引擎允许的依赖白名单（轻量、无网络、无平台沙箱/GUI 重依赖）。
 ///
 /// `ts-rs` 是 optional feature（`ts`），仅类型导出用，也在白名单内。
 const ALLOWED_DEPS: &[&str] = &[
@@ -28,6 +28,10 @@ const ALLOWED_DEPS: &[&str] = &[
     "home",
     "semver",
     "notify",
+    "regex",
+    "url",
+    "sha2",
+    "libc",
     "ts-rs",
 ];
 

@@ -6,10 +6,7 @@
 //! 编译期耦合，同样会阻碍未来拆分。只检查 workspace 内部边；平台/外部重依赖由
 //! 各 crate 的 feature gate 治理（见 modules.md §0.4），不在本守卫范围。
 //!
-//! ：扫描**全部** `*dependencies*` 表——含
-//! `[target.'cfg(..)'.dependencies]`/`[build-dependencies]` 及其嵌套变体。
-//! 此前仅查顶层两张表，任何人往 target-specific 表塞一条越界 workspace 边
-//! 守卫即静默通过。
+//! 扫描全部 `*dependencies*` 表（含 `[target.'cfg(..)'.dependencies]` 与 `[build-dependencies]`）。
 
 /// 断言当前 crate（以测试 cwd = crate 根为准）的 manifest 中，所有依赖表
 /// （顶层 + `target.<cfg>.` 嵌套）里的 `minicoding-*` 依赖都在 `allowed`

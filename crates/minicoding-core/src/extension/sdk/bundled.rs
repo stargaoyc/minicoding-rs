@@ -50,7 +50,7 @@ impl LoadedExtension {
 ///
 /// ```no_run
 /// # use minicoding_core::extension::Extension;
-/// # use minicoding_extension_sdk::BundledExtensionHost;
+/// # use minicoding_core::extension::BundledExtensionHost;
 /// # use std::sync::Arc;
 /// # async fn example(host: std::sync::Arc<BundledExtensionHost>, ext: Arc<dyn Extension>) {
 /// let id = host.load_with_extension(ext, serde_json::Value::Null).await.expect("load");

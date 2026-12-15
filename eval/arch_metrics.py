@@ -119,10 +119,10 @@ def evaluate_invariants() -> dict[str, dict]:
         checks[name] = {"passed": passed, "detail": detail}
 
     # 1. Policy blacklist covers fs.multiedit and git.apply
-    builtin = strip_test_module(read_text("crates/minicoding-policy/src/builtin.rs"))
-    patch_rules = strip_test_module(read_text("crates/minicoding-policy/src/patch_rules.rs"))
+    builtin = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/builtin.rs"))
+    patch_rules = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/patch_rules.rs"))
     shell_ast_analyzer = strip_test_module(
-        read_text("crates/minicoding-policy/src/shell_ast/analyzer.rs")
+        read_text("crates/minicoding-core/src/policy/engine/shell_ast/analyzer.rs")
     )
     record(
         "policy_blacklist_multiedit_and_git_apply",
@@ -148,7 +148,7 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 4. Redaction engine has no early returns and uses LazyLock
-    redact = strip_test_module(read_text("crates/minicoding-policy/src/redact.rs"))
+    redact = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/redact.rs"))
     record(
         "redact_pipeline_no_early_return_and_lazylock",
         "static BEARER_RE" in redact
@@ -158,10 +158,10 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 5. workspace_read redacts sensitive files
-    workspace_rs = strip_test_module(read_text("crates/minicoding-server/src/workspace.rs"))
+    workspace_rs = strip_test_module(read_text("crates/minicoding-app/src/server/workspace.rs"))
     record(
         "workspace_read_redacts_sensitive",
-        "minicoding_policy::redact" in workspace_rs and "is_sensitive_path" in workspace_rs,
+        "minicoding_core::policy::redact" in workspace_rs and "is_sensitive_path" in workspace_rs,
         "workspace_read must redact sensitive files before returning to Web/Desktop clients",
     )
 
@@ -169,8 +169,8 @@ def evaluate_invariants() -> dict[str, dict]:
     shell_run = strip_test_module(read_text("crates/minicoding-tools/src/shell/run.rs"))
     record(
         "shell_run_unified_redact_and_cancel",
-        "minicoding_policy::redact" in shell_run and "canceller.cancelled()" in shell_run,
-        "shell.run must route output through minicoding_policy::redact and honor ctx.canceller",
+        "minicoding_core::policy::redact" in shell_run and "canceller.cancelled()" in shell_run,
+        "shell.run must route output through minicoding_core::policy::redact and honor ctx.canceller",
     )
 
     # 7. git.apply mounts OS sandbox
@@ -182,7 +182,7 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 8. exec.rs fails closed for MCP when --auto-approve is not set
-    exec_rs = strip_test_module(read_text("crates/minicoding-cli/src/commands/exec.rs"))
+    exec_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/exec.rs"))
     record(
         "exec_mcp_fail_closed_default",
         "NonInteractivePrompter" in exec_rs and "if cmd.auto_approve" in exec_rs,
@@ -190,7 +190,7 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 9. backup.rs creates 0600 archive and excludes credentials / lock files
-    backup_rs = strip_test_module(read_text("crates/minicoding-cli/src/commands/backup.rs"))
+    backup_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/backup.rs"))
     record(
         "backup_private_mode_and_excludes_credentials",
         "0o600" in backup_rs and '"credentials"' in backup_rs,
@@ -198,7 +198,7 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 10. ServerSession breaks Arc strong reference cycle
-    session_mgr = strip_test_module(read_text("crates/minicoding-server/src/session_mgr.rs"))
+    session_mgr = strip_test_module(read_text("crates/minicoding-app/src/server/session_mgr.rs"))
     record(
         "server_session_no_arc_cycle_leak",
         "Arc::downgrade" in session_mgr and "CancellationToken" in session_mgr,
@@ -206,7 +206,7 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 11. HTTP auth middleware does not block ServeDir static SPA assets
-    http_rs = strip_test_module(read_text("crates/minicoding-server/src/http.rs"))
+    http_rs = strip_test_module(read_text("crates/minicoding-app/src/server/http.rs"))
     record(
         "http_web_static_assets_not_blocked_by_auth",
         "api_routes = api_routes.layer(" in http_rs or "let api_routes = if let Some(token) = auth_token" in http_rs,
@@ -214,7 +214,7 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 12. TUI runtime_bridge drives turns via Send+Sync SessionHandle without LocalSet blocking CancelTurn
-    tui_bridge = strip_test_module(read_text("crates/minicoding-tui/src/runtime_bridge.rs"))
+    tui_bridge = strip_test_module(read_text("crates/minicoding-app/src/tui/runtime_bridge.rs"))
     record(
         "tui_cancel_turn_non_blocking",
         "LocalSet" not in tui_bridge
@@ -226,7 +226,7 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 13. FileChangeJournal reconciles total_bytes on undo and reset
-    journal = strip_test_module(read_text("crates/minicoding-journal/src/journal_impl.rs"))
+    journal = strip_test_module(read_text("crates/minicoding-core/src/journal/journal_impl.rs"))
     record(
         "journal_reconciles_total_bytes",
         "struct JournalState" in journal and "retry_changes.reverse()" in journal,
@@ -258,7 +258,7 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 17. SKILL.md peek functions split frontmatter and support CRLF
-    skills = strip_test_module(read_text("crates/minicoding-memory/src/skills/mod.rs"))
+    skills = strip_test_module(read_text("crates/minicoding-store/src/memory/skills/mod.rs"))
     peek_block = skills.split("fn peek_description", 1)[-1].split("fn load_skill", 1)[0]
     record(
         "skills_peek_splits_frontmatter_and_crlf",
@@ -276,7 +276,7 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 19. ContextManager passes effective threshold into compress_pipeline
-    ctx_mgr = strip_test_module(read_text("crates/minicoding-context/src/manager.rs"))
+    ctx_mgr = strip_test_module(read_text("crates/minicoding-core/src/context/engine/manager.rs"))
     record(
         "context_manager_aligns_pipeline_threshold",
         "effective_budget" in ctx_mgr,
@@ -284,7 +284,7 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 20. serve.rs default OpenAI api_base includes /v1
-    serve_rs = strip_test_module(read_text("crates/minicoding-cli/src/commands/serve.rs"))
+    serve_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/serve.rs"))
     record(
         "serve_default_openai_base_has_v1",
         '"https://api.openai.com/v1"' in serve_rs,
@@ -316,7 +316,7 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 24. async_rewake uses Drop guard so panics never leak inflight slots
-    rewake = strip_test_module(read_text("crates/minicoding-hooks/src/async_rewake.rs"))
+    rewake = strip_test_module(read_text("crates/minicoding-core/src/hooks/engine/async_rewake.rs"))
     record(
         "async_rewake_panic_safe_inflight_guard",
         "struct InflightGuard" in rewake,
@@ -332,7 +332,7 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 26. ProjectDocLoader preserves Windows drive prefix across RootDir
-    doc_loader = strip_test_module(read_text("crates/minicoding-memory/src/project_doc/loader.rs"))
+    doc_loader = strip_test_module(read_text("crates/minicoding-store/src/memory/project_doc/loader.rs"))
     resolve_fn = doc_loader.split("fn resolve_lexical", 1)[-1].split("pub struct ProjectDocLoaderImpl", 1)[0]
     record(
         "project_doc_windows_drive_preserved",
@@ -342,7 +342,7 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 27. Hook audit logs real session_id from HookInput rather than hardcoded placeholder
-    hook_reg = strip_test_module(read_text("crates/minicoding-hooks/src/registry.rs"))
+    hook_reg = strip_test_module(read_text("crates/minicoding-core/src/hooks/engine/registry.rs"))
     record(
         "hook_audit_real_session_id",
         "&input.session_id" in hook_reg and 'session: "hook".to_string(),' not in hook_reg,
@@ -362,7 +362,7 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 29. Subprocess env whitelists in hooks and MCP reuse core SAFE_ENV_WHITELIST
-    hook_script = strip_test_module(read_text("crates/minicoding-hooks/src/script.rs"))
+    hook_script = strip_test_module(read_text("crates/minicoding-core/src/hooks/engine/script.rs"))
     mcp_rmcp = strip_test_module(read_text("crates/minicoding-tools/src/mcp/client/rmcp.rs"))
     record(
         "unified_subprocess_env_whitelist",
@@ -388,7 +388,7 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 32. Subagent re-anchors OS sandbox to effective workdir & worktree cherry-picks full range
-    subagent_rs = strip_test_module(read_text("crates/minicoding-sdk/src/subagent.rs"))
+    subagent_rs = strip_test_module(read_text("crates/minicoding-app/src/sdk/subagent.rs"))
     worktree_rs = strip_test_module(read_text("crates/minicoding-tools/src/worktree.rs"))
     record(
         "subagent_reanchors_sandbox_and_full_cherrypick",
@@ -397,7 +397,7 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 33. Hook script uses bounded pipe reader & JsonlStorage never unlinks held flock files
-    jsonl_rs = strip_test_module(read_text("crates/minicoding-storage/src/jsonl.rs"))
+    jsonl_rs = strip_test_module(read_text("crates/minicoding-store/src/jsonl.rs"))
     record(
         "hook_script_bounded_pipe_and_no_flock_unlink",
         "fn read_pipe_capped" in hook_script
@@ -407,18 +407,18 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 34. Server runtime_builder reuses SDK single assembly root (tools, hooks, pipeline, subagent)
-    server_builder = strip_test_module(read_text("crates/minicoding-server/src/runtime_builder.rs"))
+    server_builder = strip_test_module(read_text("crates/minicoding-app/src/server/runtime_builder.rs"))
     record(
         "server_reuses_sdk_assembly_root",
         "assemble_sdk_tool_registry" in server_builder
         and "build_hook_registry_with_audit" in server_builder
         and "build_prompt_pipeline" in server_builder
         and "InProcessSubagentRunner" in server_builder,
-        "minicoding-server/src/runtime_builder.rs must delegate to minicoding-sdk shared assembly primitives",
+        "minicoding-app/src/server/runtime_builder.rs must delegate to sdk shared assembly primitives",
     )
 
     # 35. AutoMemory eviction precomputes entry metrics in O(N) instead of O(N^2) re-rendering
-    auto_rs = strip_test_module(read_text("crates/minicoding-memory/src/auto.rs"))
+    auto_rs = strip_test_module(read_text("crates/minicoding-store/src/memory/auto.rs"))
     record(
         "auto_memory_linear_eviction",
         "fn render_single_entry(" in auto_rs and "fn exceeds_limits(" not in auto_rs,
@@ -491,7 +491,7 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 43. Phase 3: SQLite WAL + FTS5 single-source-of-truth store implements all 4 storage traits
-    sqlite_mod = strip_test_module(read_text("crates/minicoding-storage/src/sqlite/mod.rs"))
+    sqlite_mod = strip_test_module(read_text("crates/minicoding-store/src/sqlite/mod.rs"))
     record(
         "phase3_sqlite_wal_fts5_unified_store",
         "PRAGMA journal_mode = WAL;" in sqlite_mod
@@ -504,11 +504,11 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 44. Phase 3: Idempotent JSONL -> SQLite migration utility exists
-    sqlite_mig = strip_test_module(read_text("crates/minicoding-storage/src/sqlite/migrate.rs"))
+    sqlite_mig = strip_test_module(read_text("crates/minicoding-store/src/sqlite/migrate.rs"))
     record(
         "phase3_sqlite_idempotent_jsonl_migration",
         "pub fn migrate_jsonl_to_sqlite(" in sqlite_mig and "INSERT OR IGNORE INTO events" in sqlite_mig,
-        "minicoding-storage must provide idempotent migrate_jsonl_to_sqlite utility",
+        "minicoding-store must provide idempotent migrate_jsonl_to_sqlite utility",
     )
 
     # 45. Phase 3: Tower-like ToolPipeline middleware abstraction defined and wired into Runtime
@@ -522,7 +522,7 @@ def evaluate_invariants() -> dict[str, dict]:
         "ToolMiddleware/ToolPipeline must be defined in core and wired into both readonly and side-effect dispatch via execute_with",
     )
 
-    # 46. Phase 3: God-file decomposition of rt.rs -> dispatch.rs and builtin.rs -> shell_rules/patch_rules
+    # 46. Phase 3: God-file decomposition of rt.rs -> dispatch.rs and builtin.rs -> shell_ast/patch_rules
     record(
         "phase3_god_file_decomposition",
         "async fn run_readonly_bucket" not in rt_rs
@@ -533,8 +533,8 @@ def evaluate_invariants() -> dict[str, dict]:
 
     # 47. Phase 3: StorageBackend config + StorageBundle wired across SDK, Server, and CLI
     core_cfg = strip_test_module(read_text("crates/minicoding-core/src/config.rs"))
-    bundle_rs = strip_test_module(read_text("crates/minicoding-storage/src/bundle.rs"))
-    sdk_builder = strip_test_module(read_text("crates/minicoding-sdk/src/builder.rs"))
+    bundle_rs = strip_test_module(read_text("crates/minicoding-store/src/bundle.rs"))
+    sdk_builder = strip_test_module(read_text("crates/minicoding-app/src/sdk/builder.rs"))
     record(
         "phase3_storage_backend_bundle_wired",
         "pub enum StorageBackend" in core_cfg
@@ -546,24 +546,24 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 48. Phase 3: CLI exposes `migrate-storage` subcommand for JSONL -> SQLite migration
-    cli_main = strip_test_module(read_text("crates/minicoding-cli/src/main.rs"))
-    cli_migrate = strip_test_module(read_text("crates/minicoding-cli/src/commands/migrate.rs"))
+    cli_main = strip_test_module(read_text("crates/minicoding-app/src/bin/cli.rs"))
+    cli_migrate = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/migrate.rs"))
     record(
         "phase3_cli_migrate_storage_subcommand",
         '#[command(name = "migrate-storage")]' in cli_main
         and "migrate_jsonl_to_sqlite(" in cli_migrate,
-        "minicoding-cli must expose migrate-storage subcommand calling migrate_jsonl_to_sqlite",
+        "minicoding-app CLI must expose migrate-storage subcommand calling migrate_jsonl_to_sqlite",
     )
 
     # 49. Phase 3: SDK builder.rs decomposed into session_load.rs and provider_setup.rs (<= 850 LOC)
-    sdk_session_load = strip_test_module(read_text("crates/minicoding-sdk/src/session_load.rs"))
-    sdk_provider_setup = strip_test_module(read_text("crates/minicoding-sdk/src/provider_setup.rs"))
+    sdk_session_load = strip_test_module(read_text("crates/minicoding-app/src/sdk/session_load.rs"))
+    sdk_provider_setup = strip_test_module(read_text("crates/minicoding-app/src/sdk/provider_setup.rs"))
     record(
         "phase3_sdk_builder_decomposed",
         "fn load_session_by_mode(" in sdk_session_load
         and "pub fn build_prompt_pipeline(" in sdk_provider_setup
         and len(sdk_builder.splitlines()) <= 850,
-        "minicoding-sdk/src/builder.rs must delegate session_load & provider_setup and stay <= 850 LOC",
+        "minicoding-app/src/sdk/builder.rs must delegate session_load & provider_setup and stay <= 850 LOC",
     )
 
     # 50. Phase 3: SubagentRunner uses trait-object Storage (compatible with both JSONL and SQLite)
@@ -584,8 +584,8 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 52. Phase 3: CLI session_cmd, TUI load_sessions, and Server SessionManager all use shared StorageBundle
-    cli_session_cmd = strip_test_module(read_text("crates/minicoding-cli/src/commands/session_cmd.rs"))
-    tui_main = strip_test_module(read_text("crates/minicoding-tui/src/main.rs"))
+    cli_session_cmd = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/session_cmd.rs"))
+    tui_main = strip_test_module(read_text("crates/minicoding-app/src/bin/tui.rs"))
     record(
         "phase3_storage_bundle_universal_and_shared",
         "StorageBundle::open_default(" in cli_session_cmd
@@ -596,16 +596,16 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 53. RFC-0002 Track A: Zero-dependency pure-Rust recursive-descent Shell AST parser & analyzer
-    shell_ast_parser = strip_test_module(read_text("crates/minicoding-policy/src/shell_ast/parser.rs"))
-    shell_ast_lexer = strip_test_module(read_text("crates/minicoding-policy/src/shell_ast/lexer.rs"))
+    shell_ast_parser = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/parser.rs"))
+    shell_ast_lexer = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/lexer.rs"))
     record(
         "rfc0002_shell_ast_parser_and_analyzer",
         "pub(crate) fn parse_program(" in shell_ast_parser
         and "read_ansi_c_quote(" in shell_ast_lexer
         and "function_is_fork_bomb(" in shell_ast_analyzer
         and "malformed_command_fallback_blacklist(" in shell_ast_analyzer
-        and not (REPO_ROOT / "crates/minicoding-policy/src/shell_rules.rs").exists(),
-        "minicoding-policy must replace lexical shell_rules.rs with pure-Rust recursive-descent shell_ast",
+        and not (REPO_ROOT / "crates/minicoding-policy").exists(),
+        "minicoding-core::policy must use pure-Rust recursive-descent shell_ast instead of legacy lexical rules",
     )
 
     # 54. RFC-0002 Track B: Per-Session Actor model with WorkspaceSnapshot & lock-free watch SessionStatus
@@ -620,6 +620,191 @@ def evaluate_invariants() -> dict[str, dict]:
         and "actor.submit_turn(" in session_mgr
         and "workspace: std::sync::RwLock<WorkspaceSnapshot>" in rt_rs,
         "Runtime must unify workdir+sandbox_policy in WorkspaceSnapshot and run SessionActor across Server/TUI/SDK",
+    )
+
+    # 55. RFC-0002 Track C: 18 -> 7+1 Crate physical workspace consolidation
+    root_cargo = read_text("Cargo.toml")
+    members_block = root_cargo.split("members = [", 1)[-1].split("]", 1)[0]
+    member_crates = re.findall(r'"crates/([^"]+)"', members_block)
+    legacy_dirs = [
+        "minicoding-context",
+        "minicoding-policy",
+        "minicoding-memory",
+        "minicoding-hooks",
+        "minicoding-journal",
+        "minicoding-mcp",
+        "minicoding-storage",
+        "minicoding-server",
+        "minicoding-extension-sdk",
+        "minicoding-cli",
+        "minicoding-tui",
+        "minicoding-sdk",
+    ]
+    no_legacy_dirs = all(not (CRATES_DIR / d).exists() for d in legacy_dirs)
+    record(
+        "rfc0002_workspace_crate_consolidation",
+        len(member_crates) == 8
+        and set(member_crates)
+        == {
+            "minicoding-core",
+            "minicoding-protocol",
+            "minicoding-sandbox",
+            "minicoding-providers",
+            "minicoding-store",
+            "minicoding-tools",
+            "minicoding-app",
+            "minicoding-desktop",
+        }
+        and no_legacy_dirs,
+        "Workspace must be physically consolidated into 7 core crates + minicoding-desktop with no legacy crate directories",
+    )
+
+    # 56. RFC-0002 Shell AST adversarial hardening (find -exec/-delete/-fprintf, xargs flags, MAX_COMMAND_LEN)
+    record(
+        "rfc0002_shell_ast_adversarial_hardening",
+        "const MAX_COMMAND_LEN" in shell_ast_analyzer
+        and "fn find_args_hit_blacklist(" in shell_ast_analyzer
+        and 'base == "xargs"' in shell_ast_analyzer,
+        "Shell AST analyzer must inspect find -exec/-delete/-fprintf, xargs value flags, and bound input length",
+    )
+
+    # 57. MCP health supervisor holds Weak<dyn McpClient> + root_cancel_token (no detached Arc leak)
+    mcp_setup_rs = strip_test_module(read_text("crates/minicoding-app/src/sdk/mcp_setup.rs"))
+    record(
+        "mcp_supervisor_no_arc_leak",
+        "Arc::downgrade(&client)" in mcp_setup_rs
+        and "rt.root_cancel_token()" in mcp_setup_rs
+        and "weak_client.upgrade()" in mcp_setup_rs,
+        "attach_mcp_tools health supervisor must hold Weak<dyn McpClient> and exit on shutdown/drop",
+    )
+
+    # 58. ToolRegistry uses BTreeMap for deterministic tool schema ordering (LLM prompt cache stability)
+    tool_registry_rs = strip_test_module(read_text("crates/minicoding-core/src/tool/registry.rs"))
+    record(
+        "prompt_cache_deterministic_tool_order",
+        "BTreeMap<String, Arc<dyn Tool>>" in tool_registry_rs
+        and "HashMap<" not in tool_registry_rs,
+        "ToolRegistry must use BTreeMap so schemas() emits deterministic ordering for prompt caching",
+    )
+
+    # 59. Shell AST blocks HereStr (sh <<< ...) and literal piped payloads (echo ... | sh)
+    record(
+        "rfc0002_shell_ast_herestring_and_pipe_payload",
+        "fn here_string_hits_blacklist(" in shell_ast_analyzer
+        and "fn pipeline_feeds_payload_to_shell(" in shell_ast_analyzer
+        and "RedirectOp::HereStr" in shell_ast_analyzer,
+        "Shell AST analyzer must inspect HereStr and echo/printf/cat piped payloads into shells/interpreters",
+    )
+
+    # 60. Flagship CLI ergonomics: shell.run head+tail truncation & exec --output json
+    record(
+        "flagship_shell_head_tail_and_exec_json",
+        "let head_chars =" in shell_run
+        and "let tail_chars =" in shell_run
+        and "pub enum OutputFormat" in exec_rs
+        and "OutputFormat::Json" in exec_rs,
+        "shell.run must preserve head+tail on truncation and exec must support --output json",
+    )
+
+    # 61. Prompt Cache zero-invalidation: append ephemeral hook_context after delimiter, split in Anthropic, move AutoMemory to Extension, track hit ratio
+    auto_contrib_rs = strip_test_module(read_text("crates/minicoding-store/src/memory/auto_contributor.rs"))
+    metrics_rs = strip_test_module(read_text("crates/minicoding-core/src/metrics.rs"))
+    record(
+        "prompt_cache_zero_invalidation_and_hit_ratio",
+        "req.system.insert_str(0," not in rt_rs
+        and "EPHEMERAL_SYSTEM_DELIMITER" in rt_rs
+        and "EPHEMERAL_SYSTEM_DELIMITER" in anthropic
+        and "PromptSectionOrder::Extension" in auto_contrib_rs
+        and "minicoding_llm_cache_hit_ratio_pct" in metrics_rs
+        and "record_llm_cache_hit_ratio(" in rt_rs,
+        "Ephemeral hook/memory contexts must not invalidate stable system prompt prefix and cache hit ratio must be recorded",
+    )
+
+    # 62. ToolOutputSpillMiddleware spills large tool outputs to 0600 temp files and wires into SDK + Server pipelines
+    spill_rs = strip_test_module(read_text("crates/minicoding-core/src/tool/spill.rs"))
+    record(
+        "tool_output_spill_middleware_wired",
+        "pub struct ToolOutputSpillMiddleware" in spill_rs
+        and "write_private(" in spill_rs
+        and 'tool_name == "fs.read"' in spill_rs
+        and "ToolOutputSpillMiddleware::default()" in sdk_builder
+        and "ToolOutputSpillMiddleware::default()" in server_builder,
+        "ToolOutputSpillMiddleware must spill oversized outputs privately, skip fs.read/sandbox_denied, and wire into SDK & Server",
+    )
+
+    # 63. MCP Deferred Tool Discovery collapses >15 remote tools into mcp.search_tools + mcp.call_tool
+    mcp_deferred_rs = strip_test_module(read_text("crates/minicoding-tools/src/mcp/client/deferred.rs"))
+    record(
+        "mcp_deferred_tool_discovery_wired",
+        "pub struct McpSearchToolsTool" in mcp_deferred_rs
+        and "pub struct McpCallTool" in mcp_deferred_rs
+        and "DEFAULT_DEFERRED_THRESHOLD" in mcp_setup_rs
+        and "McpSearchToolsTool::new(" in mcp_setup_rs
+        and "McpCallTool::new(" in mcp_setup_rs,
+        "MCP client setup must collapse large tool catalogs behind mcp.search_tools + mcp.call_tool",
+    )
+
+    # 64. Linux Bubblewrap (--unshare-net + read-only VCS overlay) sandbox backend integrated into driver detection
+    bwrap_rs = strip_test_module(read_text("crates/minicoding-sandbox/src/bwrap.rs"))
+    sbx_driver_rs = strip_test_module(read_text("crates/minicoding-sandbox/src/driver.rs"))
+    record(
+        "sandbox_bubblewrap_unshare_net_backend",
+        '"--unshare-net"' in bwrap_rs
+        and "vcs_protected_dirs(" in bwrap_rs
+        and "DriverKind::Bubblewrap" in sbx_driver_rs
+        and "BubblewrapDriver::new()" in sbx_driver_rs,
+        "minicoding-sandbox must provide Bubblewrap (--unshare-net + RO VCS overlay) backend in driver detection",
+    )
+
+    # 65. Config JSON Schema exported & toolchain switched from rolling nightly to stable
+    toolchain_toml = read_text("rust-toolchain.toml")
+    ci_yml = read_text(".github/workflows/ci.yml")
+    doctor_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/doctor.rs"))
+    record(
+        "config_json_schema_and_stable_toolchain",
+        "pub fn config_json_schema(" in core_cfg
+        and (REPO_ROOT / "docs/config.schema.json").exists()
+        and "config_json_schema()" in doctor_rs
+        and 'channel = "stable"' in toolchain_toml
+        and "toolchain: nightly" not in ci_yml,
+        "config_json_schema + docs/config.schema.json + doctor --schema must exist and toolchain/CI must use stable",
+    )
+
+    # 66. ContextManagerImpl locks prompt_ctx_template mutex cleanly during post-compact recovery
+    record(
+        "context_manager_mutex_locked_on_post_compact",
+        "self.prompt_ctx_template.as_ref()" not in ctx_mgr,
+        "ContextManagerImpl must lock prompt_ctx_template Mutex before accessing workdir in post-compact recovery",
+    )
+
+    # 67. All subprocess sandbox callers apply driver BEFORE configuring stdio pipes / process groups (Bubblewrap safe)
+    shell_bg = strip_test_module(read_text("crates/minicoding-tools/src/shell/background.rs"))
+    def apply_before_stdout(src: str) -> bool:
+        i_apply = src.find(".apply(")
+        i_stdout = src.find(".stdout(")
+        return 0 <= i_apply < i_stdout
+
+    record(
+        "sandbox_apply_before_stdio_and_pgid",
+        apply_before_stdout(shell_run)
+        and apply_before_stdout(shell_bg)
+        and apply_before_stdout(git_apply)
+        and apply_before_stdout(hook_script)
+        and "if !envs.is_empty()" in bwrap_rs,
+        "shell.run, shell.background, git.apply, and ScriptHook must invoke driver.apply before setting stdio/pgid so BubblewrapDriver never wipes pipes",
+    )
+
+    # 68. SpillRead provides session-sandboxed paginated read without weakening C-03 fs.read workdir boundary
+    record(
+        "spill_read_session_sandboxed_tool",
+        "pub struct SpillRead" in spill_rs
+        and "symlink_metadata(" in spill_rs
+        and "is_symlink()" in spill_rs
+        and "crate::policy::redact(" in spill_rs
+        and 'tool_name == "spill.read"' in spill_rs
+        and "use spill.read" in spill_rs
+        and "SpillRead::new()" in sdk_builder,
+        "ToolOutputSpillMiddleware must pair with session-sandboxed SpillRead (registered in SDK assembly root) instead of instructing fs.read outside workdir",
     )
 
     return checks

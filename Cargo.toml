@@ -2,21 +2,12 @@
 resolver = "3"
 members = [
     "crates/minicoding-core",
-    "crates/minicoding-context",
-    "crates/minicoding-policy",
-    "crates/minicoding-memory",
-    "crates/minicoding-hooks",
-    "crates/minicoding-journal",
-    "crates/minicoding-sandbox",
-    "crates/minicoding-storage",
-    "crates/minicoding-providers",
-    "crates/minicoding-tools",
     "crates/minicoding-protocol",
-    "crates/minicoding-server",
-    "crates/minicoding-extension-sdk",
-    "crates/minicoding-cli",
-    "crates/minicoding-tui",
-    "crates/minicoding-sdk",
+    "crates/minicoding-sandbox",
+    "crates/minicoding-providers",
+    "crates/minicoding-store",
+    "crates/minicoding-tools",
+    "crates/minicoding-app",
     "crates/minicoding-desktop",
 ]
 
@@ -155,23 +146,14 @@ ts-rs = { version = "10", features = ["no-serde-warnings", "serde-json-impl"] }
 # 凭证存储（OS keychain，见 tech-stack.md §8）
 keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "linux-native"] }
 
-# 内部 crate 互引（path 引用，确保本地开发一致性）
+# 内部 crate 互引（7 核心 Crate + 1 Desktop 壳，严格分层 DAG）
 minicoding-core = { path = "crates/minicoding-core" }
-minicoding-context = { path = "crates/minicoding-context" }
-minicoding-policy = { path = "crates/minicoding-policy" }
-minicoding-memory = { path = "crates/minicoding-memory" }
-minicoding-hooks = { path = "crates/minicoding-hooks" }
-minicoding-journal = { path = "crates/minicoding-journal" }
-minicoding-sandbox = { path = "crates/minicoding-sandbox" }
-minicoding-storage = { path = "crates/minicoding-storage" }
-minicoding-providers = { path = "crates/minicoding-providers" }
-minicoding-tools = { path = "crates/minicoding-tools" }
 minicoding-protocol = { path = "crates/minicoding-protocol" }
-minicoding-server = { path = "crates/minicoding-server" }
-minicoding-extension-sdk = { path = "crates/minicoding-extension-sdk" }
-minicoding-cli = { path = "crates/minicoding-cli" }
-minicoding-tui = { path = "crates/minicoding-tui" }
-minicoding-sdk = { path = "crates/minicoding-sdk" }
+minicoding-sandbox = { path = "crates/minicoding-sandbox" }
+minicoding-providers = { path = "crates/minicoding-providers" }
+minicoding-store = { path = "crates/minicoding-store" }
+minicoding-tools = { path = "crates/minicoding-tools" }
+minicoding-app = { path = "crates/minicoding-app" }
 
 # Workspace 默认 profile
 [profile.release]

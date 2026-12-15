@@ -82,12 +82,8 @@ pub fn save_provider_config(
     Ok(())
 }
 
-/// 从 OS keyring 加载 API key（与 CLI `cred.rs` 共享 entry）。
-///
-/// keyring 不可用时降级到
-/// `~/.minicoding/credentials` 文件 fallback（0600，与 CLI/sdk 同路径同格式）
-/// ——headless Linux（无 secret-service 守护）用户此前直接进入错误屏，
-/// 而 CLI 可用；两形态行为对齐。
+/// 从 OS keyring 加载 API key（与 CLI `cred.rs` 共享 entry），不可用时降级到
+/// `~/.minicoding/credentials` 文件 fallback（0600 权限）。
 ///
 /// 返回 `Ok(None)` 表示 keyring 与文件均无 key；
 /// 返回 `Err` 仅当文件存在但读取失败。

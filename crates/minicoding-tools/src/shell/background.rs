@@ -74,8 +74,7 @@ pub trait BackgroundShellStore: Send + Sync {
 /// 单个后台 shell 条目（缓冲区 + 退出码 + child 句柄）。
 ///
 /// child 句柄经 `Arc<Mutex<Option<Child>>>` 共享：wait task 以 `try_wait` 轮询
-/// （临界区极短，不阻塞 kill）；`kill` 取锁后 `killpg`/`start_kill`——此前 store
-/// 端不保留句柄导致 kill 是空操作。
+/// （临界区极短，不阻塞 kill）；`kill` 取锁后 `killpg`/`start_kill` 终止整棵进程树。
 struct ShellEntry {
     stdout: Arc<Mutex<String>>,
     stderr: Arc<Mutex<String>>,
@@ -137,32 +136,9 @@ impl BackgroundShellStore for InMemoryBackgroundShellStore {
             cmd.current_dir(workdir);
             cmd.env_clear();
             cmd.envs(env);
-            // Detach stdin so interactive commands fail fast instead of hanging or consuming host input.
-            cmd.stdin(std::process::Stdio::null());
-            cmd.stdout(std::process::Stdio::piped());
-            cmd.stderr(std::process::Stdio::piped());
-            cmd.kill_on_drop(true);
 
-            // Place background process in its own process group so killpg terminates the whole tree.
-            #[cfg(unix)]
-            // SAFETY: pre_exec 闭包在 fork 后 exec 前的子进程上下文运行；
-            // setpgid(0,0) 仅设置自身进程组，纯 syscall，async-signal-safe。
-            unsafe {
-                cmd.pre_exec(|| {
-                    if libc::setpgid(0, 0) == 0 {
-                        Ok(())
-                    } else {
-                        Err(std::io::Error::last_os_error())
-                    }
-                });
-            }
-
-            // C-22 对齐：后台 spawn 与 run 同权限等级，
-            // 必须经同一 OS 沙箱第二道防线——apply 失败视为执行错误上交
-            // Runtime 的 denial/fallback 链路处理。
+            // C-22 对齐：在配置 stdio/进程组前应用 OS 沙箱，兼容 bwrap 包装替换 `*cmd`。
             let has_sandbox = sandbox.as_ref().is_some();
-            //  apply 返回 SpawnHandle（Windows 携带策略），
-            // post_spawn 消费同一句柄，消除并发 spawn 策略错配。
             let mut spawn_handle = None;
             if let Some(sb) = sandbox.as_ref() {
                 let span = tracing::debug_span!(
@@ -176,6 +152,19 @@ impl BackgroundShellStore for InMemoryBackgroundShellStore {
                         .apply(&sb.policy, cmd.as_std_mut())
                         .map_err(|e| ToolError::Exec(format!("sandbox apply failed: {e}")))?,
                 );
+            }
+
+            // Detach stdin so interactive commands fail fast instead of hanging or consuming host input.
+            cmd.stdin(std::process::Stdio::null());
+            cmd.stdout(std::process::Stdio::piped());
+            cmd.stderr(std::process::Stdio::piped());
+            cmd.kill_on_drop(true);
+
+            // Place background process in its own process group (runs before pre_exec sandbox hooks, safe).
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.as_std_mut().process_group(0);
             }
 
             // 2. Spawn 子进程

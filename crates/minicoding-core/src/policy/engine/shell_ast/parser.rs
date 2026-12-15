@@ -473,7 +473,7 @@ impl Parser {
                 Some(Token::Word(w)) if !w.was_quoted && w.unquoted == "}" => break,
                 Some(Token::Word(_)) => {
                     let Some(Token::Word(lw)) = self.next() else {
-                        unreachable!()
+                        break;
                     };
                     if words.is_empty()
                         && let Some((name, val_str)) = split_leading_assignment(&lw)

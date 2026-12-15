@@ -341,6 +341,12 @@ impl Runtime {
             .clone()
     }
 
+    /// 返回会话级根取消 token（随会话关闭/Actor shutdown 取消，供后台监督任务监听）。
+    #[must_use]
+    pub fn root_cancel_token(&self) -> CancellationToken {
+        self.root_cancel_token.clone()
+    }
+
     /// 查询当前 turn 状态机阶段。
     #[must_use]
     pub fn turn_phase(&self) -> TurnPhase {
@@ -667,22 +673,9 @@ impl Runtime {
                     };
 
                     // 3. 流式调用 LLM
-                    // Hook 注入上下文消费：包裹 `<hook_context>` 边界
-                    // （声明非指令，C-05 精神）并入 system 头部；不落盘不进历史。
-                    {
-                        let drained: Vec<String> = self
-                            .pending_hook_contexts
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .drain(..)
-                            .collect();
-                        for c in drained.iter().rev() {
-                            req.system.insert_str(
-                                0,
-                                &format!("<hook_context>\n{c}\n</hook_context>\n"),
-                            );
-                        }
-                    }
+                    // Hook 注入上下文消费：包裹 `<hook_context>` 边界并追加到瞬态尾段
+                    // （保持稳定 system 前缀字节不变，避免击穿 Anthropic/OpenAI Prompt Cache）。
+                    Self::append_pending_hook_contexts(&self.pending_hook_contexts, &mut req.system);
 
                     // 配对完整性最后防线：压缩管道丢弃边界可能切断
                     // tool_use/tool_result 配对 → 严格 provider 400 死局。幂等
@@ -721,20 +714,10 @@ impl Runtime {
                                         return Ok(TurnOutcome::Failed(ce));
                                     }
                                 }
-                                {
-                                    let drained: Vec<String> = self
-                                        .pending_hook_contexts
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .drain(..)
-                                        .collect();
-                                    for c in drained.iter().rev() {
-                                        req.system.insert_str(
-                                            0,
-                                            &format!("<hook_context>\n{c}\n</hook_context>\n"),
-                                        );
-                                    }
-                                }
+                                Self::append_pending_hook_contexts(
+                                    &self.pending_hook_contexts,
+                                    &mut req.system,
+                                );
                                 // 紧急压缩可能切断配对或产生 assistant 首消息，重试前必须执行配对修复
                                 req.messages = super::repair::repair_request_messages(req.messages);
                             }
@@ -1080,6 +1063,29 @@ impl Runtime {
         }
     }
 
+    /// 将缓冲的 `<hook_context>` / `<repeat_warning>` 追加到 `system` 的瞬态尾段，
+    /// 保持稳定前缀字节不变以保护 Prompt Cache 命中率。
+    fn append_pending_hook_contexts(
+        pending: &std::sync::Mutex<Vec<String>>,
+        system: &mut String,
+    ) {
+        let drained: Vec<String> = pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        if drained.is_empty() {
+            return;
+        }
+        use std::fmt::Write as _;
+        if !system.contains(crate::prompt::EPHEMERAL_SYSTEM_DELIMITER) {
+            system.push_str(crate::prompt::EPHEMERAL_SYSTEM_DELIMITER);
+        }
+        for c in drained {
+            let _ = writeln!(system, "<hook_context>\n{c}\n</hook_context>");
+        }
+    }
+
     /// 持久化并广播终态提示消息（失败仅告警不阻断中断路径）。
     async fn append_terminal_notice(&self, text: &str) {
         let msg = Message::assistant_text(text.to_string());
@@ -1181,6 +1187,11 @@ impl Runtime {
             metrics::record_llm_tokens(&model_name, "output", usage.output_tokens as u64);
             if let Some(cached) = usage.cache_read {
                 metrics::record_llm_tokens(&model_name, "cached", cached as u64);
+                metrics::record_llm_cache_hit_ratio(
+                    provider_id,
+                    usage.input_tokens as u64,
+                    cached as u64,
+                );
             }
             // 详细日志：响应统计（模型调用过程可观测，见 observability.md §7.2）
             tracing::info!(

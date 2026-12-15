@@ -3,7 +3,7 @@
 use super::{SqliteStore, sqlite_io_err, ts_to_ns};
 use crate::{JsonlEventStore, JsonlSnapshotStore, JsonlStorage};
 use camino::{Utf8Path, Utf8PathBuf};
-use minicoding_core::model::Role;
+use minicoding_core::model::{Role, SessionId};
 use minicoding_core::storage::{AuditRecord, StorageError};
 use rusqlite::{Transaction, params};
 use std::collections::BTreeSet;
@@ -59,7 +59,7 @@ pub fn migrate_jsonl_to_sqlite(
 fn migrate_session_messages(
     tx: &Transaction<'_>,
     jsonl_storage: &JsonlStorage,
-    sid: &String,
+    sid: &SessionId,
     report: &mut MigrationReport,
 ) -> Result<(), StorageError> {
     let existing_msgs: i64 = tx
@@ -120,7 +120,7 @@ fn migrate_session_messages(
 fn migrate_session_events(
     tx: &Transaction<'_>,
     jsonl_events: &JsonlEventStore,
-    sid: &String,
+    sid: &SessionId,
     report: &mut MigrationReport,
 ) -> Result<(), StorageError> {
     let Ok(events) = jsonl_events.load_events_sync(sid) else {
@@ -152,7 +152,7 @@ fn migrate_session_events(
 fn migrate_session_snapshot(
     tx: &Transaction<'_>,
     jsonl_snaps: &JsonlSnapshotStore,
-    sid: &String,
+    sid: &SessionId,
     report: &mut MigrationReport,
 ) -> Result<(), StorageError> {
     let Ok(Some(snap)) = jsonl_snaps.load_sync(sid) else {

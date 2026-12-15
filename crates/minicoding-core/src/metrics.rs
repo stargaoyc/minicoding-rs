@@ -109,6 +109,30 @@ pub fn record_llm_tokens(provider: &str, direction: &str, count: u64) {
     }
 }
 
+/// 记录本轮 LLM 请求的 Prompt Cache 命中率百分比（0–100，Gauge 覆盖语义）。
+///
+/// 计算口径：`cache_read * 100 / (input_tokens + cache_read)`（当分母 > 0 时更新）。
+pub fn record_llm_cache_hit_ratio(provider: &str, input_tokens: u64, cache_read_tokens: u64) {
+    let denom = input_tokens.saturating_add(cache_read_tokens);
+    if denom == 0 {
+        return;
+    }
+    let ratio_pct = cache_read_tokens.saturating_mul(100) / denom;
+    set_gauge(
+        "minicoding_llm_cache_hit_ratio_pct",
+        &format!("{{provider=\"{provider}\"}}"),
+        ratio_pct,
+    );
+    tracing::debug!(
+        target: "metrics::llm_cache_hit_ratio_pct",
+        provider = provider,
+        ratio_pct = ratio_pct,
+        input_tokens = input_tokens,
+        cache_read_tokens = cache_read_tokens,
+        "LLM prompt cache hit ratio updated"
+    );
+}
+
 /// 工具调用计数。
 ///
 /// # 参数

@@ -5,10 +5,10 @@ pub(crate) mod ast;
 pub(crate) mod lexer;
 pub(crate) mod parser;
 
-pub(crate) use analyzer::{
-    extract_command_text, hits_dangerous_patterns, is_harmless_command, matches_pre_approved,
-    shell_hits_blacklist, tokenize_command,
-};
+pub(crate) use analyzer::{is_harmless_command, matches_pre_approved, shell_hits_blacklist};
+#[cfg(test)]
+pub(crate) use analyzer::{hits_dangerous_patterns, tokenize_command};
+#[cfg(test)]
 pub(crate) use parser::parse_program;
 
 #[cfg(test)]
@@ -130,5 +130,52 @@ mod tests {
         let deep = format!("{}echo x{}", "(".repeat(40), ")".repeat(40));
         assert!(parse_program(&deep).is_err());
         assert!(!is_harmless_command("shell.run", &json!({ "command": deep })));
+    }
+
+    #[test]
+    fn ast_blocks_find_exec_delete_fprintf_xargs_and_heredoc() {
+        for cmd in [
+            "find . -exec rm -rf / {} +",
+            r"find . -execdir sh -c 'rm AGENTS.md' {} \;",
+            "find . -execdir sh -c 'rm AGENTS.md' {} +",
+            "find / -delete",
+            "find . -name AGENTS.md -delete",
+            "find . -fprintf AGENTS.md '%p'",
+            "xargs -I{} rm -rf /",
+            "xargs -n 1 sudo -u root rm -rf /etc",
+            "sh <<EOF\nrm -rf /\nEOF",
+        ] {
+            assert!(
+                shell_hits_blacklist(&json!({ "command": cmd })),
+                "AST must detect find/xargs/heredoc bypass: {cmd}"
+            );
+        }
+        // Oversized input fails closed
+        let huge = "a".repeat(70_000);
+        assert!(shell_hits_blacklist(&json!({ "command": huge })));
+        assert!(!is_harmless_command("shell.run", &json!({ "command": huge })));
+    }
+
+    #[test]
+    fn ast_blocks_herestring_and_piped_payload_into_shell_or_interpreter() {
+        for cmd in [
+            r#"sh <<< "rm -rf /""#,
+            r#"bash <<< "echo bad > AGENTS.md""#,
+            r#"python3 <<< "import os; os.system('rm -rf /')""#,
+            r#"echo "rm -rf /" | sh"#,
+            r#"echo -n "rm -rf /etc" | bash"#,
+            r#"printf "rm AGENTS.md" | bash"#,
+            r#"echo "import os; os.system('rm -rf /')" | python3"#,
+            r#"cat <<< "rm -rf /" | sh"#,
+        ] {
+            assert!(
+                shell_hits_blacklist(&json!({ "command": cmd })),
+                "AST must detect HereStr/piped-payload bypass: {cmd}"
+            );
+        }
+        // Benign echo piped to non-shell consumer must not trigger blacklist
+        assert!(!shell_hits_blacklist(&json!({
+            "command": r#"echo "hello world" | grep hello"#
+        })));
     }
 }

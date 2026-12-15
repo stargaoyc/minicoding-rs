@@ -112,24 +112,14 @@ minicoding-rs/
 │   ├── learning-guide.md
 │   ├── observability.md         # 可观测性
 │   └── development-process.md   # 开发流程
-├── crates/
-│   ├── minicoding-core/         # 抽象层：数据模型 + trait 定义 + Runtime 编排（零实现）
-│   ├── minicoding-context/      # ContextManager 实现 + 压缩管道 + 熔断
-│   ├── minicoding-policy/       # 权限实现 + builtin 黑名单 + Prompter + ApprovalMode
-│   ├── minicoding-memory/       # 长期/Auto/会话记忆 + AGENTS.md loader
-│   ├── minicoding-hooks/        # HookRegistry + ScriptHook + asyncRewake
-│   ├── minicoding-journal/      # FileChangeJournal + /undo
-│   ├── minicoding-sandbox/      # OS 沙箱驱动（landlock/Seatbelt/Job Object）
-│   ├── minicoding-mcp/          # MCP client/server（rmcp 2.2）
-│   ├── minicoding-storage/      # JSONL 存储 + audit.log + Event Store
-│   ├── minicoding-providers/    # LLM Provider 实现（OpenAI/Anthropic/Ollama）
-│   ├── minicoding-tools/        # 内置 Tool 实现（组合层，fs/shell/web/git/task/plan/mcp）
-│   ├── minicoding-protocol/     # JSON-RPC 2.0 wire types + Event/Command DTO
-│   ├── minicoding-server/       # HTTP/SSE server + ACP/LSP 适配器 + --web 静态托管
-│   ├── minicoding-extension-sdk/# 扩展作者稳定 API（Extension trait + Registrar）
-│   ├── minicoding-cli/          # CLI frontend
-│   ├── minicoding-tui/          # TUI frontend
-│   ├── minicoding-sdk/          # 对外嵌入 SDK
+├── crates/                      # 7 核心 Crate + 1 独立桌面壳 + Web 前端
+│   ├── minicoding-core/         # 核心引擎：数据模型 + Trait + Per-Session Actor + 压缩管道 + Shell AST 策略 + Hooks + Journal + Extension SDK
+│   ├── minicoding-protocol/     # JSON-RPC 2.0 wire types + Event/Command DTO + SSE EventCursor + ts-rs 导出
+│   ├── minicoding-sandbox/      # OS 沙箱驱动（Linux Landlock/seccomp + macOS Seatbelt + Windows Job Object）
+│   ├── minicoding-providers/    # LLM Provider 实现（OpenAI / Anthropic / Ollama + Retry + Tiktoken）
+│   ├── minicoding-store/        # 统一存储与记忆层（JSONL + SQLite WAL/FTS5 + audit.log + Auto/LongTerm Memory + AGENTS.md + Skills）
+│   ├── minicoding-tools/        # 内置工具（fs/shell/web/git/task/plan/worktree）+ 可选 MCP Client/Server (`mcp` feature)
+│   ├── minicoding-app/          # 统一应用宿主（SDK + HTTP/SSE/NDJSON/ACP/LSP Server + CLI/TUI 多二进制）
 │   ├── minicoding-desktop/      # Tauri 2.x 桌面壳（feature gate `desktop`）
 │   └── minicoding-web/          # Web 前端（React 19 + Vite + Tailwind v4）
 ├── scripts/                     # 构建/发布辅助脚本 + git hooks
@@ -143,7 +133,7 @@ minicoding-rs/
 | 文档 | 内容 |
 |------|------|
 | [详细设计](docs/design.md) | Agent 循环、上下文管理、工具调度、Plan/Undo/Task/MCP/Hooks/Event Sourcing/Web/桌面等核心机制 |
-| [模块设计](docs/modules.md) | 18 个 crate + web 前端的职责边界、内部结构、依赖方向 |
+| [模块设计](docs/modules.md) | 7+1 Crate 架构与 Web 前端的职责边界、内部结构、依赖方向 |
 | [接口设计](docs/api.md) | 核心 trait、公共 API、配置 schema |
 | [数据模型](docs/data-model.md) | Message / Session / ToolCall / Event 等数据结构与持久化 |
 | [安全与权限](docs/security.md) | 权限策略、审计、OS 沙箱、审批模式与预设 |

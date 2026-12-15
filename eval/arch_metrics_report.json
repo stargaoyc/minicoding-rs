@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 319,
-    "total_rust_loc": 97225,
+    "rust_file_count": 312,
+    "total_rust_loc": 98581,
     "god_files_gt_1000_loc": 19,
     "large_files_501_1000_loc": 31,
     "max_file": {
-      "path": "crates/minicoding-policy/src/builtin.rs",
+      "path": "crates/minicoding-core/src/policy/engine/builtin.rs",
       "loc": 2142
     },
     "ai_diary_comment_lines": 0,
@@ -15,8 +15,8 @@
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 54,
-    "total": 54,
+    "passed": 68,
+    "total": 68,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -41,7 +41,7 @@
       },
       "shell_run_unified_redact_and_cancel": {
         "passed": true,
-        "detail": "shell.run must route output through minicoding_policy::redact and honor ctx.canceller"
+        "detail": "shell.run must route output through minicoding_core::policy::redact and honor ctx.canceller"
       },
       "git_apply_mounts_sandbox": {
         "passed": true,
@@ -153,7 +153,7 @@
       },
       "server_reuses_sdk_assembly_root": {
         "passed": true,
-        "detail": "minicoding-server/src/runtime_builder.rs must delegate to minicoding-sdk shared assembly primitives"
+        "detail": "minicoding-app/src/server/runtime_builder.rs must delegate to sdk shared assembly primitives"
       },
       "auto_memory_linear_eviction": {
         "passed": true,
@@ -193,7 +193,7 @@
       },
       "phase3_sqlite_idempotent_jsonl_migration": {
         "passed": true,
-        "detail": "minicoding-storage must provide idempotent migrate_jsonl_to_sqlite utility"
+        "detail": "minicoding-store must provide idempotent migrate_jsonl_to_sqlite utility"
       },
       "phase3_tool_middleware_pipeline": {
         "passed": true,
@@ -209,11 +209,11 @@
       },
       "phase3_cli_migrate_storage_subcommand": {
         "passed": true,
-        "detail": "minicoding-cli must expose migrate-storage subcommand calling migrate_jsonl_to_sqlite"
+        "detail": "minicoding-app CLI must expose migrate-storage subcommand calling migrate_jsonl_to_sqlite"
       },
       "phase3_sdk_builder_decomposed": {
         "passed": true,
-        "detail": "minicoding-sdk/src/builder.rs must delegate session_load & provider_setup and stay <= 850 LOC"
+        "detail": "minicoding-app/src/sdk/builder.rs must delegate session_load & provider_setup and stay <= 850 LOC"
       },
       "phase3_subagent_uses_dyn_storage": {
         "passed": true,
@@ -229,11 +229,67 @@
       },
       "rfc0002_shell_ast_parser_and_analyzer": {
         "passed": true,
-        "detail": "minicoding-policy must replace lexical shell_rules.rs with pure-Rust recursive-descent shell_ast"
+        "detail": "minicoding-core::policy must use pure-Rust recursive-descent shell_ast instead of legacy lexical rules"
       },
       "rfc0002_per_session_actor_and_workspace_snapshot": {
         "passed": true,
         "detail": "Runtime must unify workdir+sandbox_policy in WorkspaceSnapshot and run SessionActor across Server/TUI/SDK"
+      },
+      "rfc0002_workspace_crate_consolidation": {
+        "passed": true,
+        "detail": "Workspace must be physically consolidated into 7 core crates + minicoding-desktop with no legacy crate directories"
+      },
+      "rfc0002_shell_ast_adversarial_hardening": {
+        "passed": true,
+        "detail": "Shell AST analyzer must inspect find -exec/-delete/-fprintf, xargs value flags, and bound input length"
+      },
+      "mcp_supervisor_no_arc_leak": {
+        "passed": true,
+        "detail": "attach_mcp_tools health supervisor must hold Weak<dyn McpClient> and exit on shutdown/drop"
+      },
+      "prompt_cache_deterministic_tool_order": {
+        "passed": true,
+        "detail": "ToolRegistry must use BTreeMap so schemas() emits deterministic ordering for prompt caching"
+      },
+      "rfc0002_shell_ast_herestring_and_pipe_payload": {
+        "passed": true,
+        "detail": "Shell AST analyzer must inspect HereStr and echo/printf/cat piped payloads into shells/interpreters"
+      },
+      "flagship_shell_head_tail_and_exec_json": {
+        "passed": true,
+        "detail": "shell.run must preserve head+tail on truncation and exec must support --output json"
+      },
+      "prompt_cache_zero_invalidation_and_hit_ratio": {
+        "passed": true,
+        "detail": "Ephemeral hook/memory contexts must not invalidate stable system prompt prefix and cache hit ratio must be recorded"
+      },
+      "tool_output_spill_middleware_wired": {
+        "passed": true,
+        "detail": "ToolOutputSpillMiddleware must spill oversized outputs privately, skip fs.read/sandbox_denied, and wire into SDK & Server"
+      },
+      "mcp_deferred_tool_discovery_wired": {
+        "passed": true,
+        "detail": "MCP client setup must collapse large tool catalogs behind mcp.search_tools + mcp.call_tool"
+      },
+      "sandbox_bubblewrap_unshare_net_backend": {
+        "passed": true,
+        "detail": "minicoding-sandbox must provide Bubblewrap (--unshare-net + RO VCS overlay) backend in driver detection"
+      },
+      "config_json_schema_and_stable_toolchain": {
+        "passed": true,
+        "detail": "config_json_schema + docs/config.schema.json + doctor --schema must exist and toolchain/CI must use stable"
+      },
+      "context_manager_mutex_locked_on_post_compact": {
+        "passed": true,
+        "detail": "ContextManagerImpl must lock prompt_ctx_template Mutex before accessing workdir in post-compact recovery"
+      },
+      "sandbox_apply_before_stdio_and_pgid": {
+        "passed": true,
+        "detail": "shell.run, shell.background, git.apply, and ScriptHook must invoke driver.apply before setting stdio/pgid so BubblewrapDriver never wipes pipes"
+      },
+      "spill_read_session_sandboxed_tool": {
+        "passed": true,
+        "detail": "ToolOutputSpillMiddleware must pair with session-sandboxed SpillRead (registered in SDK assembly root) instead of instructing fs.read outside workdir"
       }
     }
   }
