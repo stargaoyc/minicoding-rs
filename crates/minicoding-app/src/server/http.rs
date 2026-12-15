@@ -391,6 +391,7 @@ fn build_router(
         .route("/sessions", post(create_session).get(list_sessions))
         .route("/sessions/{id}", get(get_session).delete(delete_session))
         .route("/sessions/{id}/messages", post(send_message))
+        .route("/sessions/{id}/steer", post(steer_session))
         .route("/sessions/{id}/cancel", post(cancel_turn))
         .route("/sessions/{id}/undo", post(undo_session))
         .route("/sessions/{id}/permission-mode", post(set_permission_mode))
@@ -828,6 +829,33 @@ async fn send_message(
     Ok((
         StatusCode::ACCEPTED,
         Json(serde_json::json!({ "accepted": true })),
+    ))
+}
+
+/// `POST /sessions/{id}/steer` — 向运行中的会话注入 Mid-Turn Steering 纠偏指令（不取消当前工具）。
+async fn steer_session(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(body): Json<SendMessageBody>,
+) -> Result<(StatusCode, Json<serde_json::Value>), HttpError> {
+    if body.text.trim().is_empty() {
+        return Err(HttpError {
+            status: StatusCode::BAD_REQUEST,
+            message: "纠偏消息内容不能为空".to_string(),
+        });
+    }
+    let session = state.mgr.get_or_load(&session_id).await?;
+    session
+        .actor
+        .steer(minicoding_core::model::UserInput::from_text(body.text))
+        .await
+        .map_err(|e| HttpError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: e.to_string(),
+        })?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "steered": true })),
     ))
 }
 

@@ -33,6 +33,12 @@ pub enum UiCommand {
     PlanToggle,
     /// `/undo [steps]`：回滚文件改动。
     Undo { steps: usize },
+    /// `/compact [focus]`：主动触发结构化上下文压缩。
+    Compact(Option<String>),
+    /// `/context`：查询上下文各部分 token 占用。
+    ContextBreakdown,
+    /// `/steer <message>`：向运行中 turn 注入轮中纠偏指令。
+    Steer(String),
     /// 即时取消当前 turn（Ctrl-C），永不阻塞于 turn 执行。
     CancelTurn,
     /// 退出 TUI（优雅关闭 Actor 与后台转发任务）。
@@ -213,6 +219,45 @@ async fn handle_ui_command(
                     msg
                 }
                 Err(e) => format!("/undo 失败: {e}"),
+            };
+            rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()
+        }
+        UiCommand::Compact(focus) => {
+            let msg = match handle.compact(focus).await {
+                Ok(s) => format!(
+                    "压缩完成: {} -> {} tokens (masked={}, summarized={}, truncated={})",
+                    s.tokens_before,
+                    s.tokens_after,
+                    s.masked_count,
+                    s.summarized_count,
+                    s.truncated_count
+                ),
+                Err(e) => format!("/compact 失败: {e}"),
+            };
+            rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()
+        }
+        UiCommand::ContextBreakdown => {
+            let msg = match handle.context_breakdown().await {
+                Ok(b) => format!(
+                    "上下文占用: used={} / window={} (high={} / low={} / free={}) | system={} tools={} history={} ({} msgs)",
+                    b.used_tokens(),
+                    b.context_window,
+                    b.high_watermark,
+                    b.low_watermark,
+                    b.free_until_compact(),
+                    b.system_tokens,
+                    b.tools_tokens,
+                    b.history_tokens,
+                    b.message_count
+                ),
+                Err(e) => format!("/context 失败: {e}"),
+            };
+            rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()
+        }
+        UiCommand::Steer(text) => {
+            let msg = match handle.steer(UserInput::from_text(text)).await {
+                Ok(()) => "已注入轮中纠偏指令（将在当前工具批次后生效）".to_string(),
+                Err(e) => format!("/steer 失败: {e}"),
             };
             rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()
         }

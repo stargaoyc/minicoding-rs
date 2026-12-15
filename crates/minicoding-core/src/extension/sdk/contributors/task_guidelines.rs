@@ -20,7 +20,8 @@ const TASK_GUIDELINES: &str = "\
 - 只读工具（fs.read/fs.list/fs.glob/fs.grep）可并行调用。
 - 副作用工具（fs.write/fs.edit/shell.run）严格串行，每次经权限审批。
 - 工具入参用 JSON 对象；路径参数用绝对路径或相对于工作目录的路径。
-- 工具输出超长会被截断；如需完整内容用行范围参数分段读取。
+- 修改代码前建议用 `fs.read`（`with_hashes: true`）获取文件 `checksum` 与行锚点哈希，再用 `fs.edit`/`fs.multiedit` 的 Hashline 行区间模式精准修改，避免复述长段旧文本。
+- 工具输出超长会被落盘溢出并提示 `call_id`；如需查看中间细节请调用 `spill.read` 分页读取，不要用 `fs.read` 访问工作区外临时路径。
 
 ### 多步任务
 - 复杂任务拆分为子步骤，逐步推进。

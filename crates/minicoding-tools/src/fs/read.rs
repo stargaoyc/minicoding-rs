@@ -22,7 +22,7 @@ impl FsRead {
         let schema = ToolSchema {
             name: "fs.read".to_string(),
             description:
-                "读取文件内容，支持行范围（offset 为起始行索引 0-based，limit 为返回行数）。"
+                "读取文件内容，支持行范围（offset 为起始行索引 0-based，limit 为返回行数）。传入 with_hashes=true 返回文件 checksum 与行锚点哈希视图，供 fs.edit/fs.multiedit 行寻址编辑使用。"
                     .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -40,6 +40,10 @@ impl FsRead {
                         "type": "integer",
                         "minimum": 1,
                         "description": "返回的最大行数，默认全部。"
+                    },
+                    "with_hashes": {
+                        "type": "boolean",
+                        "description": "为 true 时输出 `# checksum:<hash>` 头与 `<line>:<4-hex>| <text>` 视图，用于 Hashline 行寻址编辑（默认 false）。"
                     }
                 },
                 "required": ["path"]
@@ -60,6 +64,8 @@ struct ReadInput {
     path: String,
     offset: Option<usize>,
     limit: Option<usize>,
+    #[serde(default)]
+    with_hashes: bool,
 }
 
 impl Tool for FsRead {
@@ -126,24 +132,27 @@ impl Tool for FsRead {
             let offset = args.offset.unwrap_or(0);
             let limit = args.limit.unwrap_or(lines.len());
 
-            let out: String = lines
-                .iter()
-                .skip(offset)
-                .take(limit)
-                .copied()
-                .collect::<Vec<_>>()
-                .join("\n");
-
-            // 敏感文件脱敏（C-04）：.env / credentials / *.pem 等
-            let out = if is_sensitive_path(&path) {
-                let redacted = minicoding_core::policy::redact(&out);
+            // 敏感文件在格式化与哈希计算前先整体脱敏（C-04），防止明文凭证影响 checksum 或泄露。
+            let safe_content = if is_sensitive_path(&path) {
+                let redacted = minicoding_core::policy::redact(&content);
                 tracing::debug!(
                     path = %path,
                     "fs.read 应用脱敏（敏感文件）"
                 );
                 redacted
             } else {
-                out
+                content
+            };
+
+            let out = if args.with_hashes {
+                crate::fs::hashline::format_hashline_view(&safe_content, offset, limit)
+            } else {
+                safe_content
+                    .lines()
+                    .skip(offset)
+                    .take(limit)
+                    .collect::<Vec<_>>()
+                    .join("\n")
             };
 
             let (text, truncated) = truncate_output(out, max_output_bytes);

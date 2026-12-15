@@ -54,4 +54,4 @@ python3 eval/runner.py --layer L2
 - Rust 文件数、总代码行数、上帝文件分布（`>500 LOC` / `>1000 LOC`）
 - 非测试代码中的 `.unwrap()` / `.expect()` 计数
 - 内联补丁日记注释行数与 Top 10 噪声文件
-- 68 项安全、并发/生命周期、跨平台、装配一致性、Phase 3 存储/管道/拆解、Shell AST、Per-Session Actor、7+1 Crate 收敛、Prompt Cache 零击穿、大输出落盘与 `spill.read`、MCP 延迟发现、Bubblewrap 与配置 Schema 不变量通过率
+- 72 项安全、并发/生命周期、跨平台、装配一致性、Phase 3 存储/管道/拆解、Shell AST、Per-Session Actor、7+1 Crate 收敛、Prompt Cache 零击穿、大输出落盘与 `spill.read`、MCP 延迟发现、Bubblewrap、配置 Schema、V2 压缩管道、Hashline 编辑与 Mid-Turn Steering 不变量通过率

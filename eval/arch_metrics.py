@@ -790,7 +790,8 @@ def evaluate_invariants() -> dict[str, dict]:
         and apply_before_stdout(shell_bg)
         and apply_before_stdout(git_apply)
         and apply_before_stdout(hook_script)
-        and "if !envs.is_empty()" in bwrap_rs,
+        and "wrapped.env_clear()" in bwrap_rs
+        and "sanitized_env()" in bwrap_rs,
         "shell.run, shell.background, git.apply, and ScriptHook must invoke driver.apply before setting stdio/pgid so BubblewrapDriver never wipes pipes",
     )
 
@@ -805,6 +806,75 @@ def evaluate_invariants() -> dict[str, dict]:
         and "use spill.read" in spill_rs
         and "SpillRead::new()" in sdk_builder,
         "ToolOutputSpillMiddleware must pair with session-sandboxed SpillRead (registered in SDK assembly root) instead of instructing fs.read outside workdir",
+    )
+
+    # 69. RFC-0003 Stage 1: Orthogonal V2 Compaction Pipeline (hysteresis low-watermark, prefix observation masking, contiguous structured handoff, no dead rolling.rs)
+    budget_rs = strip_test_module(read_text("crates/minicoding-core/src/context/engine/budget.rs"))
+    mask_rs = strip_test_module(read_text("crates/minicoding-core/src/context/engine/compress/mask.rs"))
+    summarize_rs = strip_test_module(read_text("crates/minicoding-core/src/context/engine/compress/summarize.rs"))
+    fallback_rs = strip_test_module(read_text("crates/minicoding-core/src/context/engine/compress/fallback.rs"))
+    compress_mod = strip_test_module(read_text("crates/minicoding-core/src/context/engine/compress/mod.rs"))
+    post_compact_rs = strip_test_module(read_text("crates/minicoding-core/src/context/engine/compress/post_compact.rs"))
+    record(
+        "compaction_v2_hysteresis_and_orthogonal_tiers",
+        "pub fn target_threshold(" in budget_rs
+        and "pub fn mask_old_observations(" in mask_rs
+        and "protect_tail_messages" in mask_rs
+        and "message_weight(" not in summarize_rs
+        and "<transcript_data>" in fallback_rs
+        and "m.full_text()" in fallback_rs.split("fn heuristic_summary", 1)[-1]
+        and "EPHEMERAL_SYSTEM_DELIMITER" in post_compact_rs
+        and "rolling_window" not in compress_mod
+        and not (REPO_ROOT / "crates/minicoding-core/src/context/engine/compress/rolling.rs").exists(),
+        "V2 compaction must use hysteresis target_threshold, prefix block masking, contiguous structured handoff with prompt-injection fencing, full_text heuristic fallback, and remove dead rolling.rs",
+    )
+
+    # 70. RFC-0003 Stage 1: /compact [focus] & /context breakdown wired across core, Actor, CLI, and TUI
+    slash_rs = strip_test_module(read_text("crates/minicoding-core/src/util/slash.rs"))
+    cli_repl = strip_test_module(read_text("crates/minicoding-app/src/cli/session/interactive.rs"))
+    tui_app = strip_test_module(read_text("crates/minicoding-app/src/tui/app.rs"))
+    record(
+        "slash_compact_and_context_diagnostics",
+        "Compact(Option<String>)" in slash_rs
+        and "Context," in slash_rs
+        and "fn compact_with_focus(" in ctx_mgr
+        and "fn context_breakdown(" in ctx_mgr
+        and "SlashCommand::Compact(" in cli_repl
+        and "SlashCommand::Context" in cli_repl
+        and "SlashCommand::Compact(" in tui_app
+        and "SlashCommand::Context" in tui_app,
+        "/compact [focus] and /context breakdown must be wired across ContextManagerImpl, SlashCommand, CLI REPL, and TUI",
+    )
+
+    # 71. RFC-0003 Stage 2: Hashline / Checksum line-addressed editing across fs.read, fs.edit, fs.multiedit
+    hashline_rs = strip_test_module(read_text("crates/minicoding-tools/src/fs/hashline.rs"))
+    fs_read_rs = strip_test_module(read_text("crates/minicoding-tools/src/fs/read.rs"))
+    fs_edit_rs = strip_test_module(read_text("crates/minicoding-tools/src/fs/edit.rs"))
+    fs_multi_rs = strip_test_module(read_text("crates/minicoding-tools/src/fs/multiedit.rs"))
+    record(
+        "hashline_checksum_editing",
+        "pub fn file_checksum(" in hashline_rs
+        and "pub fn apply_hashline_edits(" in hashline_rs
+        and "E_STALE_CHECKSUM" in hashline_rs
+        and "E_EDIT_CONFLICT" in hashline_rs
+        and "with_hashes" in fs_read_rs
+        and "apply_hashline_edits(" in fs_edit_rs
+        and "apply_hashline_edits(" in fs_multi_rs,
+        "fs.read, fs.edit, and fs.multiedit must support Hashline checksum line-addressed atomic editing with stale/conflict checks",
+    )
+
+    # 72. RFC-0003 Stage 3: SessionActor Mid-Turn Steering & bounded FollowUp queue across Runtime, Actor, TUI, and HTTP
+    record(
+        "session_actor_mid_turn_steering_and_followup",
+        "steering_queue:" in rt_rs
+        and "pub fn push_steering(" in rt_rs
+        and "fn drain_steering_messages(" in rt_rs
+        and "MAX_FOLLOW_UP_QUEUE" in actor_rs
+        and "SessionCommand::Steer" in actor_rs
+        and "SessionCommand::QueueFollowUp" in actor_rs
+        and '"/sessions/{id}/steer"' in http_rs
+        and "SlashCommand::Steer(" in tui_app,
+        "Runtime, SessionActor, TUI, and HTTP server must support Mid-Turn Steering and bounded FollowUp turn queueing",
     )
 
     return checks

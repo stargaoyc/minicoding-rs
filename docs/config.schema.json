@@ -53,7 +53,7 @@
         "compress_breaker_thrash_threshold": { "type": "integer", "minimum": 1, "default": 2 },
         "compress_breaker_cooldown_sec": { "type": "integer", "minimum": 0, "default": 60 },
         "summarize_ratio": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
-        "summarize_max_tokens": { "type": "integer", "minimum": 1, "default": 200 },
+        "summarize_max_tokens": { "type": "integer", "minimum": 1, "default": 1024 },
         "summarize_timeout_secs": { "type": "integer", "minimum": 1, "default": 30 }
       }
     },

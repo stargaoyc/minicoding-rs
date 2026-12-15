@@ -26,6 +26,12 @@ pub enum SlashCommand {
     PlanToggle,
     /// `/summary`：生成并展示会话摘要（TUI/CLI 支持，走 `Runtime::summarize_session`）。
     Summary,
+    /// `/compact [focus]`：手动触发正交 V2 结构化压缩，可选指定保留重点。
+    Compact(Option<String>),
+    /// `/context`：展示 System / Tools / History / Watermark 空间占用透视。
+    Context,
+    /// `/steer <message>`：轮中实时纠偏，向正在执行的 turn 注入补充用户指令。
+    Steer(String),
     /// 未识别的斜杠命令，携带命令名（`"/"` 单独输入时为空串）。
     Unknown(String),
 }
@@ -44,6 +50,10 @@ impl fmt::Display for SlashCommand {
             Self::Undo { steps } => write!(f, "/undo {steps}"),
             Self::PlanToggle => f.write_str("/plan"),
             Self::Summary => f.write_str("/summary"),
+            Self::Compact(Some(focus)) => write!(f, "/compact {focus}"),
+            Self::Compact(None) => f.write_str("/compact"),
+            Self::Context => f.write_str("/context"),
+            Self::Steer(msg) => write!(f, "/steer {msg}"),
             Self::Unknown(name) => write!(f, "/{name}"),
         }
     }
@@ -80,6 +90,23 @@ pub fn parse(input: &str) -> Option<SlashCommand> {
         }
         Some("plan") => Some(SlashCommand::PlanToggle),
         Some("summary") => Some(SlashCommand::Summary),
+        Some("compact") => {
+            let focus = rest
+                .strip_prefix("compact")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            Some(SlashCommand::Compact(focus))
+        }
+        Some("context") => Some(SlashCommand::Context),
+        Some("steer") => {
+            let msg = rest
+                .strip_prefix("steer")
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
+            Some(SlashCommand::Steer(msg))
+        }
         Some(name) => Some(SlashCommand::Unknown(name.to_owned())),
     }
 }
@@ -187,5 +214,31 @@ mod tests {
         assert_eq!(SlashCommand::Model(None).to_string(), "/model");
         assert_eq!(SlashCommand::Undo { steps: 2 }.to_string(), "/undo 2");
         assert_eq!(SlashCommand::Unknown("x".to_string()).to_string(), "/x");
+        assert_eq!(SlashCommand::Compact(None).to_string(), "/compact");
+        assert_eq!(
+            SlashCommand::Compact(Some("keep api".to_string())).to_string(),
+            "/compact keep api"
+        );
+        assert_eq!(SlashCommand::Context.to_string(), "/context");
+        assert_eq!(
+            SlashCommand::Steer("fix types".to_string()).to_string(),
+            "/steer fix types"
+        );
+    }
+
+    #[test]
+    fn compact_context_and_steer_commands_parse() {
+        assert_eq!(parse("/compact"), Some(SlashCommand::Compact(None)));
+        assert_eq!(
+            parse("/compact preserve failing tests"),
+            Some(SlashCommand::Compact(Some(
+                "preserve failing tests".to_string()
+            )))
+        );
+        assert_eq!(parse("/context"), Some(SlashCommand::Context));
+        assert_eq!(
+            parse("/steer focus on parser only"),
+            Some(SlashCommand::Steer("focus on parser only".to_string()))
+        );
     }
 }

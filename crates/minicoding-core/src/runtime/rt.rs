@@ -35,7 +35,7 @@ use crate::storage::{AuditSink, EventStore, SnapshotStore, Storage};
 use crate::tool::ToolRegistry;
 use camino::Utf8PathBuf;
 use futures::StreamExt;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -240,6 +240,9 @@ pub struct Runtime {
     pub(crate) session_start_done: std::sync::atomic::AtomicBool,
     /// 单 turn 门闩：同一 Runtime 任意时刻至多允许一个 turn 执行，并发调用返回 `TurnInProgress`。
     pub(crate) turn_gate: TokioMutex<()>,
+    /// Mid-Turn Steering 队列（RFC-0003 Stage 3）：轮中接收的补充纠偏指令，在工具批次结束后
+    /// 原子追加为正式 `Role::User` 消息，绝不破坏 `assistant(tool_calls)` / `tool_result` 配对。
+    pub(crate) steering_queue: std::sync::Mutex<VecDeque<UserInput>>,
 }
 
 impl Runtime {
@@ -279,6 +282,40 @@ impl Runtime {
             o.insert("provider.model");
         }
         tracing::info!(model, "runtime model switched");
+    }
+
+    /// 推入一条轮中纠偏（Mid-Turn Steering）指令；当前 turn 下一推理步前自动注入。
+    pub fn push_steering(&self, input: UserInput) {
+        self.steering_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(input);
+    }
+
+    /// 当前待消费的轮中纠偏指令数。
+    #[must_use]
+    pub fn pending_steering_count(&self) -> usize {
+        self.steering_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// 主动触发上下文压缩（`/compact [focus]`）。
+    ///
+    /// # Errors
+    /// 压缩管道或熔断器报错时返回 `RuntimeError`。
+    pub async fn compact_context(
+        &self,
+        focus: Option<String>,
+    ) -> Result<crate::context::CompactionSummary, RuntimeError> {
+        self.ctx.compact_with_focus(focus).await
+    }
+
+    /// 获取当前上下文各部分 token 占用透视（`/context`）。
+    #[must_use]
+    pub async fn context_breakdown(&self) -> crate::context::ContextBreakdown {
+        self.ctx.context_breakdown(&self.tools).await
     }
 
     /// 返回审计 sink（只读浏览审计，`workspace.rs` 用）。
@@ -742,10 +779,11 @@ impl Runtime {
                     self.persist_event(&event).await;
                     self.events.emit(event);
 
-                    // 5. 无工具调用 → 终止。stop_reason 优先采用 provider 报告值
-                    //    （如 MaxTokens 截断），缺省回退 EndTurn——前端/审计不再把
-                    //    截断误读为正常结束。
+                    // 5. 无工具调用 → 若有轮中纠偏指令到达则先注入继续循环，否则正常终止。
                     if assistant_msg.tool_calls.is_empty() {
+                        if self.drain_steering_messages().await? > 0 {
+                            continue;
+                        }
                         let event = Event::TurnEnd {
                             stop_reason: llm_stop_reason.unwrap_or(StopReason::EndTurn),
                         };
@@ -887,6 +925,10 @@ impl Runtime {
                             "[沙箱拒绝硬熔断：连续多次被内核级拒绝，已强制终止本轮]".to_string(),
                         )));
                     }
+
+                    // 7.2 消费工具批次执行期间到达的 Mid-Turn Steering 纠偏指令（此时 tool_result
+                    //     已全部回灌，追加 Role::User 严格满足 provider 消息配对不变式）。
+                    let _ = self.drain_steering_messages().await?;
                 }
 
                 // 达到 max_iters 上限
@@ -981,6 +1023,10 @@ impl Runtime {
             // 缓冲残留到下一个用户轮次的首个请求 system 头部（用户看到针对
             // 上一轮已终结问题的陈旧提醒）。
             self.pending_hook_contexts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            self.steering_queue
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
@@ -1084,6 +1130,43 @@ impl Runtime {
         for c in drained {
             let _ = writeln!(system, "<hook_context>\n{c}\n</hook_context>");
         }
+    }
+
+    /// 排空并持久化轮中纠偏队列中的全部用户输入，返回实际注入条数。
+    async fn drain_steering_messages(&self) -> Result<usize, RuntimeError> {
+        let pending: Vec<UserInput> = self
+            .steering_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let mut injected = 0usize;
+        for input in pending {
+            if input.text.trim().is_empty() {
+                continue;
+            }
+            let msg = Message::user_text(input.text);
+            if let Err(e) = self.storage.append(&self.session.id, &msg).await {
+                metrics::record_error("storage");
+                return Err(RuntimeError::Storage(e));
+            }
+            self.ctx.append(msg.clone()).await;
+            let event = Event::MessageAppended(msg);
+            self.persist_event(&event).await;
+            self.events.emit(event);
+            injected += 1;
+        }
+        if injected > 0 {
+            tracing::info!(
+                session = %self.session.id,
+                injected,
+                "mid-turn steering messages injected"
+            );
+        }
+        Ok(injected)
     }
 
     /// 持久化并广播终态提示消息（失败仅告警不阻断中断路径）。

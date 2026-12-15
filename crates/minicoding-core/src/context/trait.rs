@@ -16,6 +16,44 @@ pub struct ContextSnapshot {
     pub token_count: usize,
 }
 
+/// 上下文空间占用透视报告（供 `/context` 命令展示）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContextBreakdown {
+    pub context_window: usize,
+    pub high_watermark: usize,
+    pub low_watermark: usize,
+    pub system_tokens: usize,
+    pub tools_tokens: usize,
+    pub history_tokens: usize,
+    pub message_count: usize,
+}
+
+impl ContextBreakdown {
+    /// 已用总 token（system + tools + history）。
+    #[must_use]
+    pub const fn used_tokens(&self) -> usize {
+        self.system_tokens
+            .saturating_add(self.tools_tokens)
+            .saturating_add(self.history_tokens)
+    }
+
+    /// 距高水位剩余可用 token。
+    #[must_use]
+    pub const fn free_until_compact(&self) -> usize {
+        self.high_watermark.saturating_sub(self.used_tokens())
+    }
+}
+
+/// 手动或自动压缩的结果摘要（供 `/compact` 反馈）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactionSummary {
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+    pub masked_count: usize,
+    pub summarized_count: usize,
+    pub truncated_count: usize,
+}
+
 /// 上下文管理器 trait（`dyn` 兼容）。
 pub trait ContextManager: Send + Sync {
     fn append(&self, msg: Message) -> BoxFuture<'_, ()>;
@@ -52,5 +90,40 @@ pub trait ContextManager: Send + Sync {
     /// 压缩失败或熔断触发时返回 `RuntimeError`。
     fn force_compress(&self) -> BoxFuture<'_, Result<(), RuntimeError>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// 主动压缩上下文（供 `/compact [focus]` 或 `ModelSwitch` 触发）。
+    ///
+    /// 默认降级为 `force_compress` 并返回前后 token 快照。
+    ///
+    /// # Errors
+    /// 压缩失败或熔断触发时返回 `RuntimeError`。
+    fn compact_with_focus(
+        &self,
+        _focus: Option<String>,
+    ) -> BoxFuture<'_, Result<CompactionSummary, RuntimeError>> {
+        Box::pin(async move {
+            let before = self.token_count();
+            self.force_compress().await?;
+            let after = self.token_count();
+            Ok(CompactionSummary {
+                tokens_before: before,
+                tokens_after: after,
+                ..Default::default()
+            })
+        })
+    }
+
+    /// 查询上下文各部分 token 占比（供 `/context` 命令透明展示）。
+    fn context_breakdown(&self, _tools: &ToolRegistry) -> BoxFuture<'_, ContextBreakdown> {
+        let history_tokens = self.token_count();
+        let message_count = self.message_count();
+        Box::pin(async move {
+            ContextBreakdown {
+                history_tokens,
+                message_count,
+                ..Default::default()
+            }
+        })
     }
 }

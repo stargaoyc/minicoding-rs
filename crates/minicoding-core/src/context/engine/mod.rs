@@ -21,8 +21,9 @@ mod weight;
 
 pub use budget::TokenBudget;
 pub use compress::{
-    CircuitBreaker, CircuitBreakerConfig, CompressResult, StateKeep, SummarizeConfig,
-    compress_pipeline, summarize_with_fallback,
+    CircuitBreaker, CircuitBreakerConfig, CompactionPhase, CompressResult, MaskConfig, StateKeep,
+    SummarizeConfig, compress_pipeline, compress_pipeline_with_options, mask_old_observations,
+    summarize_with_fallback, summarize_with_fallback_focus,
 };
 pub use manager::ContextManagerImpl;
 pub use simple::SimpleContextManager;

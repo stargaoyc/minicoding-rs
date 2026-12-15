@@ -121,7 +121,7 @@ pub struct ContextConfig {
     pub compress_breaker_cooldown_sec: u64,
     /// L2 摘要选取比例（默认 0.5）。
     pub summarize_ratio: f64,
-    /// 单次摘要最大 token 数（默认 200）。
+    /// 单次摘要最大 token 数（默认 1024）。
     pub summarize_max_tokens: usize,
     /// L2 摘要 LLM 调用超时秒数（默认 30）。
     pub summarize_timeout_secs: u64,
@@ -144,7 +144,7 @@ impl Default for ContextConfig {
             compress_breaker_thrash_threshold: 2,
             compress_breaker_cooldown_sec: 60,
             summarize_ratio: 0.5,
-            summarize_max_tokens: 200,
+            summarize_max_tokens: 1024,
             summarize_timeout_secs: 30,
         }
     }
@@ -525,7 +525,7 @@ pub fn config_json_schema() -> serde_json::Value {
                     "compress_breaker_thrash_threshold": { "type": "integer", "minimum": 1, "default": 2 },
                     "compress_breaker_cooldown_sec": { "type": "integer", "minimum": 0, "default": 60 },
                     "summarize_ratio": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
-                    "summarize_max_tokens": { "type": "integer", "minimum": 1, "default": 200 },
+                    "summarize_max_tokens": { "type": "integer", "minimum": 1, "default": 1024 },
                     "summarize_timeout_secs": { "type": "integer", "minimum": 1, "default": 30 }
                 }
             },

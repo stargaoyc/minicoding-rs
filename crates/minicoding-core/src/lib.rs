@@ -41,7 +41,9 @@ pub mod util;
 pub mod prelude {
     pub use crate::agent::{NoopSubagentRunner, SubagentRunner};
     pub use crate::config::{HookEntry, HooksConfig, RuntimeConfig};
-    pub use crate::context::{ContextManager, ContextSnapshot};
+    pub use crate::context::{
+        CompactionSummary, ContextBreakdown, ContextManager, ContextSnapshot,
+    };
     pub use crate::extension::{
         Capability, Extension, ExtensionCarrier, ExtensionHost, ExtensionId, ExtensionInfo,
         ExtensionManifest, KeyBinding, NoopExtensionHost, NoopRegistrar, Registrar, SlashCommand,

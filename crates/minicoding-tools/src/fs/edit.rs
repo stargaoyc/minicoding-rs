@@ -20,7 +20,7 @@ impl FsEdit {
     pub fn new() -> Self {
         let schema = ToolSchema {
             name: "fs.edit".to_string(),
-            description: "精确字符串替换：在文件中查找 old_string 并替换为 new_string。默认要求唯一匹配；replace_all=true 时替换全部。"
+            description: "精确编辑文件：支持两种模式——(1) Hashline 行寻址模式：传入 checksum + start_line + end_line + new_string（可选 start_hash/end_hash 校验，无需复述旧文本）；(2) 传统模式：传入 old_string + new_string（默认要求唯一匹配；replace_all=true 替换全部）。"
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -31,7 +31,7 @@ impl FsEdit {
                     },
                     "old_string": {
                         "type": "string",
-                        "description": "待替换的精确字符串（必须在文件中唯一匹配）。"
+                        "description": "传统模式：待替换的精确字符串（必须在文件中唯一匹配）。"
                     },
                     "new_string": {
                         "type": "string",
@@ -39,10 +39,32 @@ impl FsEdit {
                     },
                     "replace_all": {
                         "type": "boolean",
-                        "description": "为 true 时替换全部匹配（默认 false：要求唯一匹配，多处匹配报错）。"
+                        "description": "传统模式：为 true 时替换全部匹配（默认 false）。"
+                    },
+                    "checksum": {
+                        "type": "string",
+                        "description": "Hashline 模式：fs.read(with_hashes=true) 返回的 12 位文件 checksum。"
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Hashline 模式：1-based 起始行号（含）。"
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Hashline 模式：1-based 结束行号（含）。"
+                    },
+                    "start_hash": {
+                        "type": "string",
+                        "description": "Hashline 模式（可选）：起始行 4 位锚点哈希校验。"
+                    },
+                    "end_hash": {
+                        "type": "string",
+                        "description": "Hashline 模式（可选）：结束行 4 位锚点哈希校验。"
                     }
                 },
-                "required": ["path", "old_string", "new_string"]
+                "required": ["path", "new_string"]
             }),
         };
         Self { schema }
@@ -58,10 +80,15 @@ impl Default for FsEdit {
 #[derive(Deserialize)]
 struct EditInput {
     path: String,
-    old_string: String,
+    old_string: Option<String>,
     new_string: String,
     #[serde(default)]
     replace_all: bool,
+    checksum: Option<String>,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    start_hash: Option<String>,
+    end_hash: Option<String>,
 }
 
 impl Tool for FsEdit {
@@ -88,11 +115,21 @@ impl Tool for FsEdit {
             let args: EditInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
 
-            // 无意义操作：新旧字符串相同，提前拒绝避免无谓 IO
-            if args.old_string == args.new_string {
-                return Ok(ToolResult::err_text(
-                    "old_string equals new_string: nothing to do",
-                ));
+            let use_hashline = args.checksum.is_some()
+                || args.start_line.is_some()
+                || args.end_line.is_some();
+
+            if !use_hashline {
+                let Some(ref old_str) = args.old_string else {
+                    return Err(ToolError::InvalidInput(
+                        "missing `old_string` (or provide `checksum` + `start_line` + `end_line` for Hashline mode)".into(),
+                    ));
+                };
+                if old_str == &args.new_string {
+                    return Ok(ToolResult::err_text(
+                        "old_string equals new_string: nothing to do",
+                    ));
+                }
             }
 
             let path = resolve_path(&workdir, &args.path)?;
@@ -104,26 +141,58 @@ impl Tool for FsEdit {
                     _ => ToolError::Io(e),
                 })?;
 
-            let count = content.matches(&args.old_string).count();
-            if count == 0 {
-                return Ok(ToolResult::err_text(format!(
-                    "old_string not found in {}",
-                    args.path
-                )));
-            }
-            if count > 1 && !args.replace_all {
-                // 唯一性强制（默认）：多处匹配要求更多上下文，防止误替换
-                return Ok(ToolResult::err_text(format!(
-                    "old_string is not unique ({} matches) in {}: provide more context or set replace_all=true",
-                    count, args.path
-                )));
-            }
-
             let before_bytes = content.as_bytes().to_vec();
-            let new_content = if args.replace_all {
-                content.replace(&args.old_string, &args.new_string)
+            let (new_content, summary) = if use_hashline {
+                let checksum = args.checksum.as_deref().ok_or_else(|| {
+                    ToolError::InvalidInput("Hashline mode requires `checksum`".into())
+                })?;
+                let start_line = args.start_line.ok_or_else(|| {
+                    ToolError::InvalidInput("Hashline mode requires `start_line`".into())
+                })?;
+                let end_line = args.end_line.ok_or_else(|| {
+                    ToolError::InvalidInput("Hashline mode requires `end_line`".into())
+                })?;
+                let edit = crate::fs::hashline::HashlineEdit {
+                    start_line,
+                    end_line,
+                    new_string: args.new_string,
+                    start_hash: args.start_hash,
+                    end_hash: args.end_hash,
+                };
+                match crate::fs::hashline::apply_hashline_edits(&content, checksum, &[edit]) {
+                    Ok(updated) => {
+                        let new_cs = crate::fs::hashline::file_checksum(&updated);
+                        (
+                            updated,
+                            format!(
+                                "edited {} (lines {start_line}-{end_line}, new checksum: {new_cs})",
+                                args.path
+                            ),
+                        )
+                    }
+                    Err(e) => return Ok(ToolResult::err_text(e.to_string())),
+                }
             } else {
-                content.replacen(&args.old_string, &args.new_string, 1)
+                let old_string = args.old_string.as_deref().unwrap_or_default();
+                let count = content.matches(old_string).count();
+                if count == 0 {
+                    return Ok(ToolResult::err_text(format!(
+                        "old_string not found in {}",
+                        args.path
+                    )));
+                }
+                if count > 1 && !args.replace_all {
+                    return Ok(ToolResult::err_text(format!(
+                        "old_string is not unique ({} matches) in {}: provide more context or set replace_all=true",
+                        count, args.path
+                    )));
+                }
+                let updated = if args.replace_all {
+                    content.replace(old_string, &args.new_string)
+                } else {
+                    content.replacen(old_string, &args.new_string, 1)
+                };
+                (updated, format!("edited {}", args.path))
             };
             let after_bytes = new_content.as_bytes().to_vec();
             // 原子写（tmp + rename）
@@ -142,7 +211,7 @@ impl Tool for FsEdit {
             )
             .await;
 
-            Ok(ToolResult::ok_text(format!("edited {}", args.path)))
+            Ok(ToolResult::ok_text(summary))
         })
     }
 

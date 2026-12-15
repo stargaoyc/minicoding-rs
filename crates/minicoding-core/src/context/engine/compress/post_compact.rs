@@ -180,8 +180,13 @@ pub async fn inject_post_compact(
         return system_prompt.to_string();
     }
 
+    let sep = if system_prompt.contains(minicoding_core::prompt::EPHEMERAL_SYSTEM_DELIMITER) {
+        "\n\n"
+    } else {
+        minicoding_core::prompt::EPHEMERAL_SYSTEM_DELIMITER
+    };
     format!(
-        "{system_prompt}\n\n<post_compact_context>\n以下是你最近读取过的文件内容（压缩后恢复），无需重新 read：\n\n{}\n</post_compact_context>",
+        "{system_prompt}{sep}<post_compact_context>\n以下是你最近读取过的文件内容（压缩后恢复），无需重新 read：\n\n{}\n</post_compact_context>",
         sections.join("\n\n")
     )
 }

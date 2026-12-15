@@ -1,8 +1,12 @@
-//! L2 旧消息摘要（见 `docs/design.md` §3.3）。
+//! Level 2：连续前缀结构化交接压缩（Contiguous Prefix Structured Compaction，RFC-0003）。
 //!
-//! 对权重最低的 N 条非 system 消息调 LLM 生成摘要，摘要替换原文并标注
-//! `[summarized @ ts]`。LLM 调用失败时走降级链（§3.8，见 `fallback.rs`），
-//! 启发式兜底恒成功，故本函数不因 LLM 失败而返回错误。
+//! 相比跨时间线按权重随机抽样：
+//! - **严格连续前缀切分**：仅摘要最旧连续前缀 `[0..split_idx]`（跳过 `System` 与 `pinned`），
+//!   彻底杜绝把后期工具结果“时空倒流”插回早期对话的因果错乱；
+//! - **尾部热区与近期用户原话保真**：始终保留尾部最近至少 2 条非 system 消息（并按 `ratio`
+//!   切分前缀），对齐 `tool_group` 原子配对边界；
+//! - **高信息密度结构化交接**：默认 `max_summary_tokens = 1024`，防 Prompt Injection 边界与
+//!   `/compact <focus>` 聚焦指引，失败自动走降级链（C-29）。
 
 use minicoding_core::model::{
     CompressedRange, ContentBlock, Message, MessageMeta, MessageSource, Role, RuntimeError,
@@ -11,23 +15,17 @@ use minicoding_core::provider::{LlmProvider, Tokenizer};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use super::super::weight::message_weight;
-
 use super::CompressResult;
-use super::fallback::summarize_with_fallback;
+use super::fallback::summarize_with_fallback_focus;
 
 /// L2 摘要配置。
 #[derive(Debug, Clone)]
 pub struct SummarizeConfig {
-    /// 待摘要消息占非 system 消息的比例（默认 0.5，即半数）。
+    /// 待摘要连续前缀占可压缩非 system 消息的比例（默认 0.5）。
     pub ratio: f64,
-    /// 摘要最大 token 数（默认 200）。
+    /// 结构化交接摘要最大 token 数（默认 1024，确保精确保留文件路径/符号/错误现场）。
     pub max_summary_tokens: usize,
-    /// 单次 LLM 摘要调用超时秒数（默认 30，对齐 `memory/session_sum.rs`）。
-    ///
-    /// 此前无超时——provider 挂起时 `ContextManagerImpl`
-    /// 持有的 messages 写锁被无限期占用，阻塞所有 `append`/`build_chat_request`。
-    /// 超时按该 provider 失败处理，进入降级链（C-29 不可跳过）。
+    /// 单次 LLM 摘要调用超时秒数（默认 30）。
     pub llm_timeout_secs: u64,
 }
 
@@ -35,23 +33,13 @@ impl Default for SummarizeConfig {
     fn default() -> Self {
         Self {
             ratio: 0.5,
-            max_summary_tokens: 200,
+            max_summary_tokens: 1024,
             llm_timeout_secs: 30,
         }
     }
 }
 
-/// L2 旧消息摘要。
-///
-/// 选取权重最低的 N 条非 system 消息（`N = 非system消息数 × ratio`，向下取整），
-/// 调 `summarize_with_fallback`（含降级链）生成摘要，替换为单条标注
-/// `[summarized @ ts]` 的 assistant 消息（`metadata.summarized = true`）。
-/// 替换数记入 `result.summarized_count`；降级到启发式兜底时记 `result.fallback_used`。
-///
-/// 选取集经配对组扩展——`assistant(tool_calls)` 与其后
-/// 紧随的 `Role::Tool` 结果原子替换，实际替换数可能大于 N。
-///
-/// system 消息权重恒 ≥ 1.0（见 `weight.rs`），不会被选中。
+/// Level 2 连续前缀结构化摘要（默认无 focus）。
 ///
 /// # Errors
 /// 仅当降级链终端发生不可恢复错误时返回错误（LLM 失败由启发式兜底吸收）。
@@ -63,73 +51,77 @@ pub async fn summarize_old_messages(
     result: &mut CompressResult,
     anchor_seq: Option<u64>,
 ) -> Result<(), RuntimeError> {
+    summarize_old_messages_with_focus(messages, tokenizer, provider, config, result, anchor_seq, None)
+        .await
+}
+
+/// Level 2 连续前缀结构化摘要（支持 `/compact <focus>` 聚焦指令）。
+///
+/// # Errors
+/// 仅当降级链终端发生不可恢复错误时返回错误。
+pub async fn summarize_old_messages_with_focus(
+    messages: &mut Vec<Message>,
+    tokenizer: &dyn Tokenizer,
+    provider: &dyn LlmProvider,
+    config: &SummarizeConfig,
+    result: &mut CompressResult,
+    anchor_seq: Option<u64>,
+    focus: Option<&str>,
+) -> Result<(), RuntimeError> {
     let total = messages.len();
     if total < 2 {
         return Ok(());
     }
 
-    // 计算非 system 消息的权重，选最低的 N 条
-    // pinned 消息必须豁免——L3/L4 均已排除
-    // pinned（rolling.rs:41 / hard_truncate.rs:51），L2 此前只排除 System，
-    // pinned 消息权重 ×2.0 仍可能被大批低权重消息超越而遭摘要替换，语义不一致。
-    let mut weighted: Vec<(usize, f64)> = messages
+    // 仅收集可压缩的非 System、非 pinned 消息索引（天然按时间升序排列）。
+    let compressible: Vec<usize> = messages
         .iter()
         .enumerate()
         .filter(|(_, m)| m.role != Role::System && !m.metadata.pinned)
-        .map(|(i, m)| (i, message_weight(m, i, total)))
+        .map(|(i, _)| i)
         .collect();
+    if compressible.len() < 2 {
+        return Ok(());
+    }
 
-    // 消息数远小于 f64 尾数精度，且 ratio ∈ [0,1] 结果恒非负；按 design.md §3.3 取半数。
     #[allow(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss
     )]
-    let n = (weighted.len() as f64 * config.ratio) as usize;
-    if n == 0 {
+    let raw_n = (compressible.len() as f64 * config.ratio).ceil() as usize;
+    // 至少保留尾部最新 1 条可压缩消息（非空对话保活），同时至少压缩最旧 1 条。
+    let max_prefix = compressible.len().saturating_sub(1);
+    let n = raw_n.clamp(1, max_prefix);
+
+    // 严格取最旧连续前缀（保持时间因果顺序，绝不跨时间线抽样抠洞）。
+    let prefix_candidates: Vec<usize> = compressible.into_iter().take(n).collect();
+    let to_summarize = super::tool_group::expand_to_groups(messages, &prefix_candidates);
+    if to_summarize.is_empty() {
         return Ok(());
     }
 
-    // 按权重升序排序，取最低的 N 个，再按原位置排序以保持上下文顺序
-    weighted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    let mut to_summarize: Vec<usize> = weighted.iter().take(n).map(|(i, _)| *i).collect();
-    to_summarize.sort_unstable();
-
-    // 配对组扩展——选中组内任一成员则整组纳入替换，
-    // 避免"摘要掉 tool_call、留下孤儿 tool_result"（或反向）破坏后续请求；
-    // 替换产物是纯文本 assistant 消息，不含任何工具引用。扩展后索引仍升序去重。
-    let to_summarize = super::tool_group::expand_to_groups(messages, &to_summarize);
-
-    // 收集待摘要消息的引用（供降级链渲染与启发式兜底使用）
     let selected: Vec<&Message> = to_summarize
         .iter()
         .filter_map(|&i| messages.get(i))
         .collect();
 
-    // 调降级链生成摘要（主 provider → 备用 → 启发式兜底，C-29 不可跳过）
-    let summary = summarize_with_fallback(&selected, provider, None, config).await?;
+    let summary =
+        summarize_with_fallback_focus(&selected, provider, None, config, focus).await?;
 
-    // 启发式兜底产生的摘要以 `[heuristic fallback]` 开头，标记降级发生
     if summary.starts_with("[heuristic fallback]") {
         result.fallback_used = true;
     }
 
-    // 替换：在第一个被摘要消息的位置插入摘要消息，删除所有被摘要消息
     let insert_pos = to_summarize[0];
     let now = OffsetDateTime::now_utc();
     let ts = now.format(&Rfc3339).unwrap_or_default();
 
-    // 推算被替代消息的序号区间与掉 token 量
-    // （消息序号锚点：压缩前最后消息序号 = anchor_seq，index i 的序号 =
-    // anchor_seq - (压缩前消息数 - 1 - i)）。
     let compressed_range = anchor_seq.map(|anchor| {
-        let total = messages.len();
+        let total_now = messages.len();
         let from_index = to_summarize[0];
         let to_index = to_summarize[to_summarize.len() - 1];
-        // 与 mod.rs `seq_of` 同用 saturating_sub
-        // ——裸减法在 anchor < total-1-i（anchor 与历史长度口径不一致时）
-        // debug 下 panic、release 回绕出天文序号进审计与消息 metadata。
-        let seq_of = |i: usize| anchor.saturating_sub(total as u64 - 1 - i as u64);
+        let seq_of = |i: usize| anchor.saturating_sub(total_now as u64 - 1 - i as u64);
         let from_seq = seq_of(from_index);
         let to_seq = seq_of(to_index);
         let dropped_tokens: usize = selected
@@ -161,13 +153,11 @@ pub async fn summarize_old_messages(
         },
     };
 
-    // 从后向前删除被摘要消息（索引升序，逆序 remove 不偏移），再在原首位置插入摘要
     for &i in to_summarize.iter().rev() {
         messages.remove(i);
     }
     messages.insert(insert_pos, summary_msg);
 
-    // 实际替换数 = 组扩展后的集合大小（可能大于权重选取的 n）
     result.summarized_count += to_summarize.len();
     Ok(())
 }

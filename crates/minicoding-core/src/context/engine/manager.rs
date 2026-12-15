@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use camino::Utf8PathBuf;
 use minicoding_core::config::RuntimeConfig;
-use minicoding_core::context::{ContextManager, ContextSnapshot};
+use minicoding_core::context::{
+    CompactionSummary, ContextBreakdown, ContextManager, ContextSnapshot,
+};
 use minicoding_core::hooks::{DispatchConfig, HookEvent, HookInput, HookRegistry};
 use minicoding_core::metrics;
 use minicoding_core::model::{Message, RuntimeError};
@@ -27,9 +29,9 @@ use tokio::sync::Mutex;
 
 use super::budget::TokenBudget;
 use super::compress::{
-    CircuitBreaker, CircuitBreakerConfig, CompressResult, PostCompactConfig, PredictiveTracker,
-    StateKeep, SummarizeConfig, compress_pipeline, extract_read_files, inject_post_compact,
-    should_predict_compact,
+    CircuitBreaker, CircuitBreakerConfig, CompactionPhase, CompressResult, PostCompactConfig,
+    PredictiveTracker, StateKeep, SummarizeConfig, compress_pipeline_with_options,
+    extract_read_files, inject_post_compact, should_predict_compact,
 };
 
 ///  低估检测常量——连续 3 次实际用量超本地估算 20% 触发压缩阈值收紧。
@@ -37,19 +39,16 @@ const UNDERESTIMATE_TRIGGER: usize = 3;
 ///  低估判定的整数百分比阈值（实际 ≥ 估算 × 120% 视为低估）。
 const UNDERESTIMATE_RATIO_PCT: usize = 120;
 
-/// 根据压缩结果计算压缩级别（0-4，用于 metrics 维度）。
+/// 根据压缩结果计算压缩级别（0-3，用于 metrics 维度）。
 ///
-/// 级别语义：`0`=无操作；`1`=L1 裁剪；`2`=L2 摘要；`3`=L3 滚动；`4`=L4 硬截断。
-/// 取最高级别（多级同时触发时反映"最激进"的压缩手段）。
+/// 级别语义：`0`=无操作；`1`=L1 前缀观测遮罩；`2`=L2 连续前缀结构化交接；`3`=L3 按 token 硬截断。
 fn compress_level(result: &CompressResult) -> u8 {
     if result.truncated_count > 0 {
-        4
-    } else if result.dropped_count > 0 {
         3
     } else if result.summarized_count > 0 {
         2
     } else {
-        u8::from(result.clipped_count > 0)
+        u8::from(result.masked_count > 0 || result.clipped_count > 0)
     }
 }
 
@@ -330,11 +329,33 @@ impl ContextManagerImpl {
         )
     )]
     pub async fn compress(&self) -> Result<(), RuntimeError> {
+        let _ = self
+            .compress_with_options(CompactionPhase::PreTurn, None)
+            .await?;
+        Ok(())
+    }
+
+    /// 带触发阶段与可选聚焦指引的压缩入口（供 `/compact [focus]`、MidTurn 与 ModelSwitch 共用）。
+    ///
+    /// # Errors
+    /// 熔断触发返回 `BudgetExceeded`；管道致命失败透传 `RuntimeError`。
+    #[tracing::instrument(
+        skip(self, focus),
+        fields(
+            otel.name = span_name::COMPRESS,
+            compress.phase = ?phase,
+            compress.tokens_before = tracing::field::Empty,
+            compress.tokens_after = tracing::field::Empty,
+        )
+    )]
+    pub async fn compress_with_options(
+        &self,
+        phase: CompactionPhase,
+        focus: Option<&str>,
+    ) -> Result<CompactionSummary, RuntimeError> {
         let state_keep = StateKeep::snapshot(&self.system_prompt);
         let provider_ref = self.provider.as_deref();
 
-        // PreCompact Hook——压缩管道启动前派发（extras 携带压缩前 token
-        // 预估值；tokens_after 未知，由 PostCompact 携带）。
         let tokens_estimate_before = self.token_count();
         self.dispatch_compress_hook(
             HookEvent::PreCompact,
@@ -345,7 +366,6 @@ impl ContextManagerImpl {
         let threshold = self.effective_compact_threshold();
         let fixed_overhead = self.fixed_overhead.load(Ordering::SeqCst);
         let effective_threshold = threshold.saturating_sub(fixed_overhead);
-        // 对齐管道内各层压缩目标与外层 oversize 判据，避免固定开销或低估收紧触发假 Thrash
         let effective_budget =
             if effective_threshold > 0 && effective_threshold < self.budget.compact_threshold() {
                 TokenBudget {
@@ -362,13 +382,15 @@ impl ContextManagerImpl {
             let mut guard = self.messages.write().await;
             let tokens_before = self.tokenizer.count_messages(&guard);
             let anchor_seq = self.last_append_seq();
-            let outcome = compress_pipeline(
+            let outcome = compress_pipeline_with_options(
                 &mut guard,
                 self.tokenizer.as_ref(),
                 &effective_budget,
                 provider_ref,
                 anchor_seq,
                 &self.summarize_config,
+                phase,
+                focus,
             )
             .await;
             let tokens = self.tokenizer.count_messages(&guard);
@@ -377,23 +399,17 @@ impl ContextManagerImpl {
             (outcome, tokens, tokens_before)
         };
 
-        // Span 属性：动态记录压缩前后 token 数
         let span = tracing::Span::current();
         span.record("compress.tokens_before", tokens_before);
         span.record("compress.tokens_after", new_tokens);
 
-        // Metrics：压缩前后 token 分布（histogram）
         metrics::record_context_tokens("before_compress", tokens_before as u64);
         metrics::record_context_tokens("after_compress", new_tokens as u64);
 
-        // 审计落盘在熔断器锁**之外**——audit 是
-        // 文件 IO await，此前在 breaker 锁内执行，并发 build_chat_request 的
-        // 预检会被无谓阻塞。level 在两个 match 分支各自重算（纯函数，开销可忽略）。
         if let Ok(result) = &outcome {
             let level = compress_level(result);
             self.record_compress_audit(result, level, tokens_before, new_tokens)
                 .await;
-            // PostCompact Hook——压缩成功后派发（extras 携带压缩前后 token 数）。
             self.dispatch_compress_hook(
                 HookEvent::PostCompact,
                 serde_json::json!({
@@ -406,27 +422,22 @@ impl ContextManagerImpl {
 
         let mut breaker = self.circuit_breaker.lock().await;
 
-        match outcome {
+        let summary = match outcome {
             Ok(result) => {
                 let level = compress_level(&result);
-                // 成功判据使用有效阈值（扣除 fixed_overhead）——
-                // 此前只看 messages-only，fixed_overhead 大时压缩"成功"后实际
-                // 请求仍超窗，且熔断被 record_success 重置。
-                //
-                // `effective_threshold == 0` 表示 system prompt +
-                // 工具 schemas 本身已 ≥ 完整阈值——小窗口模型下任何压缩都无济于事，
-                // 此时判定"超阈值"会让**每**次压缩都 oversize → thrash 熔断，
-                // 会话连第一条消息都发不出（无降级路径）。改为：窗口装不下固定
-                // 开销时跳过 oversize 分支（记录 normal，交由 build_chat_request
-                // 侧的能力降级：post_compact 预算随剩余窗口收缩）。
                 if effective_threshold > 0 && new_tokens > effective_threshold {
-                    // used 报有效用量（messages + fixed_overhead），
-                    // budget 报原始阈值——此前 used 只报 messages 误导排障
                     Self::handle_oversize(&mut breaker, level, new_tokens, effective_threshold)?;
                 } else {
                     breaker.record_success();
                     metrics::record_compress(level, "ok");
                     metrics::set_circuit_breaker("compress", "normal");
+                }
+                CompactionSummary {
+                    tokens_before,
+                    tokens_after: new_tokens,
+                    masked_count: result.masked_count.max(result.clipped_count),
+                    summarized_count: result.summarized_count,
+                    truncated_count: result.truncated_count,
                 }
             }
             Err(e) => {
@@ -456,7 +467,6 @@ impl ContextManagerImpl {
                         budget: threshold,
                     });
                 }
-                // fail_count < 3：传播原始错误（降级链已在 pipeline 内尝试）
                 tracing::warn!(
                     fail_count = breaker.fail_count(),
                     "压缩失败但未达熔断阈值，传播错误"
@@ -464,10 +474,10 @@ impl ContextManagerImpl {
                 metrics::record_compress(0, "err");
                 return Err(e);
             }
-        }
+        };
 
         state_keep.assert_unchanged(&self.system_prompt);
-        Ok(())
+        Ok(summary)
     }
 
     /// 处理"压缩成功但 token 仍超阈值"分支（Thrash 检测）。
@@ -878,10 +888,50 @@ impl ContextManager for ContextManagerImpl {
         self.count.load(Ordering::SeqCst)
     }
 
-    /// `force_compress` 走完整压缩管道 + 熔断/降级链
-    /// （与 `compress()` 同实现——`compress` 已 `pub async fn`，trait 方法包装转发）。
     fn force_compress(&self) -> BoxFuture<'_, Result<(), RuntimeError>> {
         Box::pin(async move { self.compress().await })
+    }
+
+    fn compact_with_focus(
+        &self,
+        focus: Option<String>,
+    ) -> BoxFuture<'_, Result<CompactionSummary, RuntimeError>> {
+        Box::pin(async move {
+            self.compress_with_options(CompactionPhase::Manual, focus.as_deref())
+                .await
+        })
+    }
+
+    fn context_breakdown(&self, tools: &ToolRegistry) -> BoxFuture<'_, ContextBreakdown> {
+        let tool_schemas = tools.schemas();
+        Box::pin(async move {
+            let base_system = self
+                .build_base_system_prompt(&tool_schemas)
+                .await
+                .unwrap_or_else(|_| self.system_prompt.clone());
+            let system_tokens = self.tokenizer.count(&base_system);
+            let tools_tokens = tool_schemas
+                .iter()
+                .map(|t| {
+                    self.tokenizer.count(&t.name)
+                        + self.tokenizer.count(&t.description)
+                        + serde_json::to_string(&t.input_schema)
+                            .map(|j| self.tokenizer.count(&j))
+                            .unwrap_or_default()
+                })
+                .sum();
+            let history_tokens = self.token_count();
+            let message_count = self.message_count();
+            ContextBreakdown {
+                context_window: self.budget.context_window,
+                high_watermark: self.effective_compact_threshold(),
+                low_watermark: self.budget.target_threshold(),
+                system_tokens,
+                tools_tokens,
+                history_tokens,
+                message_count,
+            }
+        })
     }
 }
 

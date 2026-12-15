@@ -595,6 +595,7 @@ impl RuntimeBuilder {
             durable_seq: Arc::new(TokioMutex::new(0)),
             tool_pipeline: self.tool_pipeline,
             turn_gate: TokioMutex::new(()),
+            steering_queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
         })
     }
 }

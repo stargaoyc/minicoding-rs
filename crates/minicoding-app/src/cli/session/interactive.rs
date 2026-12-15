@@ -177,6 +177,42 @@ async fn run_interactive_inner(rt: &Runtime, memory_slot: Option<MemoryQuerySlot
                     }
                     Err(e) => anstream::eprintln!("{RED}会话摘要生成失败: {e}{RED:#}"),
                 },
+                Some(SlashCommand::Compact(focus)) => match rt.compact_context(focus).await {
+                    Ok(summary) => {
+                        anstream::eprintln!(
+                            "{GREEN}上下文压缩完成: {} -> {} tokens (masked={}, summarized={}, truncated={}){GREEN:#}",
+                            summary.tokens_before,
+                            summary.tokens_after,
+                            summary.masked_count,
+                            summary.summarized_count,
+                            summary.truncated_count
+                        );
+                    }
+                    Err(e) => anstream::eprintln!("{RED}/compact 失败: {e}{RED:#}"),
+                },
+                Some(SlashCommand::Context) => {
+                    let b = rt.context_breakdown().await;
+                    anstream::eprintln!(
+                        "{DIM}上下文占用: used={} / window={} (high={} / low={} / free={}) | system={} tools={} history={} ({} msgs){DIM:#}",
+                        b.used_tokens(),
+                        b.context_window,
+                        b.high_watermark,
+                        b.low_watermark,
+                        b.free_until_compact(),
+                        b.system_tokens,
+                        b.tools_tokens,
+                        b.history_tokens,
+                        b.message_count
+                    );
+                }
+                Some(SlashCommand::Steer(msg)) => {
+                    if msg.is_empty() {
+                        anstream::eprintln!("{DIM}用法: /steer <补充纠偏指令>{DIM:#}");
+                    } else {
+                        rt.push_steering(UserInput::from_text(msg));
+                        anstream::eprintln!("{GREEN}已加入轮中纠偏队列（下一推理步注入）{GREEN:#}");
+                    }
+                }
                 None => {}
             }
             continue;

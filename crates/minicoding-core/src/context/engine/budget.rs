@@ -68,9 +68,9 @@ impl TokenBudget {
             .saturating_sub(self.safety_margin)
     }
 
-    /// 压缩触发阈值 = 可用预算 × `ratio`（默认 0.85，见 `docs/design.md` §3.3）。
+    /// 压缩触发阈值（High Watermark）= 可用预算 × `ratio`（默认 0.85）。
     ///
-    /// 当 `token_count` 超过此阈值时触发压缩管道。
+    /// 当 `token_count` 超过此高水位时触发压缩管道。
     #[must_use]
     // 上下文窗口远小于 f64 尾数精度，且结果恒非负；按 design.md §3.4 用比例系数。
     #[allow(
@@ -80,6 +80,22 @@ impl TokenBudget {
     )]
     pub fn compact_threshold(&self) -> usize {
         (self.usable() as f64 * self.ratio) as usize
+    }
+
+    /// 滞回低水位压缩目标（Low Watermark）≈ `compact_threshold * 0.706`（0.85 高水位对应 ~0.60）。
+    ///
+    /// 每次触发压缩后一次性释放约 25% 上下文净空，换取后续多轮零压缩与连续 Prompt Cache 命中，
+    /// 避免在 85% 边缘每轮微调历史导致反复 Cache Write 击穿。
+    #[must_use]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub fn target_threshold(&self) -> usize {
+        let high = self.compact_threshold();
+        let target = ((high as f64) * 0.706) as usize;
+        target.min(high)
     }
 }
 
@@ -121,5 +137,7 @@ mod tests {
         assert_eq!(b.compact_threshold(), (usable as f64 * 0.85) as usize);
         // 128000 - 4096 - 1024 = 122880; * 0.85 = 104448
         assert_eq!(b.compact_threshold(), 104_448);
+        assert!(b.target_threshold() < b.compact_threshold());
+        assert!(b.target_threshold() >= 70_000 && b.target_threshold() <= 75_000);
     }
 }

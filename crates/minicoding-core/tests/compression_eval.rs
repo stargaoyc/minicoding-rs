@@ -535,11 +535,11 @@ async fn smoke_l2_summarize_reachable() {
     );
 }
 
-/// L3 可达：无 provider（跳过 L2）+ 中等超出 → 滚动窗口丢最旧 10 条。
+/// L3 可达：无 provider（跳过 L2）+ 超出阈值 → 按 token 精确前缀硬截断。
 #[tokio::test]
-async fn smoke_l3_rolling_reachable() {
+async fn smoke_l3_hard_truncate_without_provider_reachable() {
     let tokenizer = CharTokenizer;
-    // threshold = 5015；30 × 200 = 6000 超阈值
+    // threshold = 5015；30 × 200 = 6000 超阈值，按 token 精确丢弃最旧 5 条即收敛（无需盲砍 10 条）
     let budget = TokenBudget {
         context_window: 6_000,
         reserved_output: 100,
@@ -560,10 +560,10 @@ async fn smoke_l3_rolling_reachable() {
     .await
     .expect("pipeline 应成功");
     assert_eq!(result.summarized_count, 0, "无 provider 时 L2 跳过");
-    assert_eq!(result.dropped_count, 10, "L3 应丢弃最旧 10 条");
-    assert_eq!(result.truncated_count, 0, "L4 不应触发");
-    assert_eq!(result.dropped_range, Some((1, 10)), "L3 应记录丢弃区间");
+    assert_eq!(result.truncated_count, 5, "L3 应精确丢弃最旧 5 条");
+    assert_eq!(result.dropped_range, Some((1, 5)), "L3 应记录丢弃区间");
     assert!(result.dropped_tokens > 0);
+    assert!(tokenizer.count_messages(&msgs) <= budget.compact_threshold());
 }
 
 /// L4 可达：极小窗口下 L3 保留 20 条仍超阈值 → 硬截断兜底收敛。

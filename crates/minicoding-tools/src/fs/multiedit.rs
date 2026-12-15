@@ -20,7 +20,7 @@ impl FsMultiEdit {
     pub fn new() -> Self {
         let schema = ToolSchema {
             name: "fs.multiedit".to_string(),
-            description: "对同一文件按顺序执行多次精确字符串替换（每个替换做唯一性校验），全部成功才写回（原子性，任一失败则文件保持原状）。"
+            description: "对同一文件原子执行多处编辑：支持 Hashline 模式（顶层传 checksum + 每项传 start_line/end_line/new_string，自动检测重叠并按行号降序应用）或传统模式（每项传 old_string/new_string），全部成功才写回。"
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -29,22 +29,44 @@ impl FsMultiEdit {
                         "type": "string",
                         "description": "文件路径（相对路径基于工作目录解析）。"
                     },
+                    "checksum": {
+                        "type": "string",
+                        "description": "Hashline 模式（可选）：fs.read(with_hashes=true) 返回的 12 位文件 checksum。"
+                    },
                     "edits": {
                         "type": "array",
-                        "description": "按顺序执行的替换列表（前一个替换的结果作为下一个替换的输入）。",
+                        "description": "待执行的替换列表。",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "old_string": {
                                     "type": "string",
-                                    "description": "待替换的精确字符串（必须在当前内容中唯一匹配）。"
+                                    "description": "传统模式：待替换的精确字符串。"
+                                },
+                                "start_line": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "description": "Hashline 模式：1-based 起始行号（含）。"
+                                },
+                                "end_line": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "description": "Hashline 模式：1-based 结束行号（含）。"
+                                },
+                                "start_hash": {
+                                    "type": "string",
+                                    "description": "Hashline 模式（可选）：起始行 4 位锚点哈希。"
+                                },
+                                "end_hash": {
+                                    "type": "string",
+                                    "description": "Hashline 模式（可选）：结束行 4 位锚点哈希。"
                                 },
                                 "new_string": {
                                     "type": "string",
                                     "description": "替换后的新字符串。"
                                 }
                             },
-                            "required": ["old_string", "new_string"]
+                            "required": ["new_string"]
                         }
                     }
                 },
@@ -64,13 +86,18 @@ impl Default for FsMultiEdit {
 #[derive(Deserialize)]
 struct MultiEditInput {
     path: String,
+    checksum: Option<String>,
     edits: Vec<Edit>,
 }
 
 #[derive(Deserialize)]
 struct Edit {
-    old_string: String,
+    old_string: Option<String>,
     new_string: String,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    start_hash: Option<String>,
+    end_hash: Option<String>,
 }
 
 impl Tool for FsMultiEdit {
@@ -111,31 +138,75 @@ impl Tool for FsMultiEdit {
             // journal 需要编辑前的原始内容（C-28），必须在替换前捕获
             let before_bytes = content.clone().into_bytes();
 
-            for (i, edit) in args.edits.iter().enumerate() {
-                if edit.old_string == edit.new_string {
-                    return Ok(ToolResult::err_text(format!(
-                        "edit #{}: old_string equals new_string: nothing to do",
-                        i + 1
-                    )));
+            let edit_count = args.edits.len();
+            let summary = if let Some(ref checksum) = args.checksum {
+                let mut h_edits = Vec::with_capacity(edit_count);
+                for (i, e) in args.edits.into_iter().enumerate() {
+                    let start_line = e.start_line.ok_or_else(|| {
+                        ToolError::InvalidInput(format!(
+                            "edit #{}: Hashline mode requires `start_line`",
+                            i + 1
+                        ))
+                    })?;
+                    let end_line = e.end_line.ok_or_else(|| {
+                        ToolError::InvalidInput(format!(
+                            "edit #{}: Hashline mode requires `end_line`",
+                            i + 1
+                        ))
+                    })?;
+                    h_edits.push(crate::fs::hashline::HashlineEdit {
+                        start_line,
+                        end_line,
+                        new_string: e.new_string,
+                        start_hash: e.start_hash,
+                        end_hash: e.end_hash,
+                    });
                 }
-                let count = content.matches(&edit.old_string).count();
-                if count == 0 {
-                    return Ok(ToolResult::err_text(format!(
-                        "edit #{}: old_string not found in {}",
-                        i + 1,
-                        args.path
-                    )));
+                match crate::fs::hashline::apply_hashline_edits(&content, checksum, &h_edits) {
+                    Ok(updated) => {
+                        let new_cs = crate::fs::hashline::file_checksum(&updated);
+                        content = updated;
+                        format!(
+                            "applied {edit_count} edit(s) to {} (new checksum: {new_cs})",
+                            args.path
+                        )
+                    }
+                    Err(e) => return Ok(ToolResult::err_text(e.to_string())),
                 }
-                if count > 1 {
-                    return Ok(ToolResult::err_text(format!(
-                        "edit #{}: old_string is not unique ({} matches) in {}: provide more context",
-                        i + 1,
-                        count,
-                        args.path
-                    )));
+            } else {
+                for (i, edit) in args.edits.iter().enumerate() {
+                    let Some(ref old_string) = edit.old_string else {
+                        return Err(ToolError::InvalidInput(format!(
+                            "edit #{}: missing `old_string` (or provide top-level `checksum` + `start_line`/`end_line`)",
+                            i + 1
+                        )));
+                    };
+                    if old_string == &edit.new_string {
+                        return Ok(ToolResult::err_text(format!(
+                            "edit #{}: old_string equals new_string: nothing to do",
+                            i + 1
+                        )));
+                    }
+                    let count = content.matches(old_string.as_str()).count();
+                    if count == 0 {
+                        return Ok(ToolResult::err_text(format!(
+                            "edit #{}: old_string not found in {}",
+                            i + 1,
+                            args.path
+                        )));
+                    }
+                    if count > 1 {
+                        return Ok(ToolResult::err_text(format!(
+                            "edit #{}: old_string is not unique ({} matches) in {}: provide more context",
+                            i + 1,
+                            count,
+                            args.path
+                        )));
+                    }
+                    content = content.replacen(old_string.as_str(), &edit.new_string, 1);
                 }
-                content = content.replacen(&edit.old_string, &edit.new_string, 1);
-            }
+                format!("applied {edit_count} edit(s) to {}", args.path)
+            };
 
             // 全部替换成功，原子写回（tmp + rename，崩溃不截断）
             crate::util::atomic_write(&path, content.as_bytes())
@@ -154,11 +225,7 @@ impl Tool for FsMultiEdit {
             )
             .await;
 
-            Ok(ToolResult::ok_text(format!(
-                "applied {} edit(s) to {}",
-                args.edits.len(),
-                args.path
-            )))
+            Ok(ToolResult::ok_text(summary))
         })
     }
 

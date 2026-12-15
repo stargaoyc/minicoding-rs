@@ -764,6 +764,23 @@ impl App {
                 let _ = self.ui_tx.try_send(UiCommand::Summary);
                 self.status_msg = "生成摘要中…".to_string();
             }
+            SlashCommand::Compact(focus) => {
+                let _ = self.ui_tx.try_send(UiCommand::Compact(focus));
+                self.status_msg = "压缩上下文中…".to_string();
+            }
+            SlashCommand::Context => {
+                let _ = self.ui_tx.try_send(UiCommand::ContextBreakdown);
+                self.status_msg = "查询上下文占用…".to_string();
+            }
+            SlashCommand::Steer(msg) => {
+                if msg.is_empty() {
+                    self.lines
+                        .push(ChatLine::System("用法: /steer <补充纠偏指令>".to_string()));
+                } else {
+                    let _ = self.ui_tx.try_send(UiCommand::Steer(msg));
+                    self.status_msg = "已发送轮中纠偏指令".to_string();
+                }
+            }
         }
     }
 

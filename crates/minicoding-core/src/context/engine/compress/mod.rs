@@ -1,15 +1,15 @@
-//! 4 级压缩管道编排（见 `docs/design.md` §3.3）。
+//! 正交 V2 上下文压缩管道编排（RFC-0003 Stage 1）。
 //!
-//! 当 `token_count > budget.compact_threshold()`（usable × 0.85）时触发压缩管道，
-//! 逐级尝试：
+//! 配合入口层 `ToolOutputSpillMiddleware`（Tier 0）构成 **Tier 0 + 正交三级** 架构，
+//! 采用高/低双水位滞回（默认 85% 触发 → 压至 ~60% 目标）以最大化 Prompt Cache 命中率：
 //!
-//! - **L1 工具结果裁剪**：大于阈值的 `tool_result` 截断为 "前 K 行 + ... + 后 K 行 + 元信息"
-//! - **L2 旧消息摘要**：对权重最低的 N 条消息调 LLM 生成摘要，替换原文
-//! - **L3 滚动窗口**：仅保留最近 W 条非 system 消息 + 全部 system 消息
-//! - **L4 硬截断**：兜底，按 token 数从尾部保留，记录 warn 日志
-//!
-//! 每级后检查 token 是否降到阈值以下，降了则提前返回（C-29：降级链顺序不可跳）。
-//! L2 需 `LlmProvider`，为 `None` 时跳过 L2（其余级别仍按序执行）。
+//! - **Level 1 前缀块级观测遮罩（`mask.rs`）**：零 LLM 成本、可逆；保护尾部最近轮次，
+//!   按时间顺序将旧 `ToolResult` 折叠为单行存根（保留 `spill.read` 指针与报错尾部）；
+//! - **Level 2 连续前缀结构化交接（`summarize.rs` + `fallback.rs`）**：有 LLM 成本、保语义；
+//!   对最旧连续前缀 `[0..split_idx]` 生成 6 段式结构化交接摘要（带 `<transcript_data>`
+//!   防注入边界与 `/compact <focus>` 支持），彻底避免跨时间线抠洞；
+//! - **Level 3 按 Token 精确前缀硬截断（`hard_truncate.rs`）**：零 LLM 成本硬收敛安全网
+//!   （合并取代原按固定条数盲砍的冗余 `rolling.rs`）。
 
 use minicoding_core::model::{Message, RuntimeError};
 use minicoding_core::provider::{LlmProvider, Tokenizer};
@@ -21,40 +21,51 @@ pub mod circuit_breaker;
 pub mod clip;
 pub mod fallback;
 pub mod hard_truncate;
+pub mod mask;
 pub mod post_compact;
 pub mod predictive;
-pub mod rolling;
 pub mod state_keep;
 pub mod summarize;
 mod tool_group;
 
 pub use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
 pub use clip::ClipConfig;
-pub use fallback::summarize_with_fallback;
+pub use fallback::{summarize_with_fallback, summarize_with_fallback_focus};
 pub use hard_truncate::hard_truncate;
+pub use mask::{MaskConfig, mask_old_observations};
 pub use post_compact::{PostCompactConfig, extract_read_files, inject_post_compact};
 pub use predictive::{PredictiveTracker, should_predict_compact};
-pub use rolling::{RollingConfig, rolling_window};
 pub use state_keep::StateKeep;
-pub use summarize::{SummarizeConfig, summarize_old_messages};
+pub use summarize::{SummarizeConfig, summarize_old_messages, summarize_old_messages_with_focus};
 
-/// 压缩结果统计（记录每级压缩的执行情况）。
+/// 压缩触发阶段（三轴 Compaction 模型：轮前 / 轮中工具循环 / 模型切换 / 手动 `/compact`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompactionPhase {
+    #[default]
+    PreTurn,
+    MidTurn,
+    ModelSwitch,
+    Manual,
+}
+
+/// 压缩结果统计（记录各级压缩的执行情况）。
 #[derive(Debug, Clone, Default)]
 pub struct CompressResult {
-    /// L1 裁剪的 `tool_result` 块数。
+    /// Level 1 观测遮罩/裁剪的 `tool_result` 块数（兼容指标名）。
     pub clipped_count: usize,
-    /// L2 摘要替换的消息数。
+    /// Level 1 前缀块级观测遮罩的 `tool_result` 块数。
+    pub masked_count: usize,
+    /// Level 2 连续前缀摘要替换的消息数。
     pub summarized_count: usize,
-    /// L3 滚动窗口丢弃的消息数。
+    /// 保留兼容字段（正交 V2 管道不再使用固定条数滚动窗口）。
     pub dropped_count: usize,
-    /// L4 硬截断丢弃的消息数。
+    /// Level 3 硬截断丢弃的消息数。
     pub truncated_count: usize,
-    /// L2 是否降级到启发式兜底（C-29 降级链，见 `fallback.rs`）。
+    /// Level 2 是否降级到启发式兜底（C-29 降级链）。
     pub fallback_used: bool,
-    /// L3/L4 丢弃消息的序号区间 `(from_seq, to_seq)`（消息序号锚点）。
+    /// Level 3 丢弃消息的序号区间 `(from_seq, to_seq)`。
     pub dropped_range: Option<(u64, u64)>,
-    /// 被替代/被丢弃消息的总 token 数（L2 的记入摘要消息 metadata，
-    /// L3/L4 的记入此处）。
+    /// 被替代/被丢弃消息的总 token 数。
     pub dropped_tokens: usize,
 }
 
@@ -64,19 +75,11 @@ fn token_count(messages: &[Message], tokenizer: &dyn Tokenizer) -> usize {
 }
 
 /// 由消息序号锚点推算 index `i` 对应的事件序号。
-///
-/// 压缩前最后一条消息（index `total - 1`）对应 `anchor_seq`，index `i` 的序号
-/// = `anchor_seq - (total - 1 - i)`（Step 事件等非消息事件不占消息序号，故为
-/// 消息维度的近似事件序号，审计追溯足够）。
 fn seq_of(i: usize, total: usize, anchor_seq: u64) -> u64 {
     anchor_seq.saturating_sub(total as u64 - 1 - i as u64)
 }
 
-/// 4 级压缩管道入口。
-///
-/// 按 `docs/design.md` §3.3 顺序执行 L1→L2→L3→L4，每级后检查 token 是否降到
-/// `budget.compact_threshold()` 以下，降了则提前返回。L2 需要 `provider`，
-/// 为 `None` 时跳过 L2（L1→L3→L4 仍按序执行）。
+/// 正交 V2 压缩管道入口（兼容既有签名，默认 `CompactionPhase::PreTurn` 无 focus）。
 ///
 /// # Errors
 /// 仅当压缩管道发生不可恢复错误时返回 `RuntimeError`（L2 摘要内置启发式降级兜底）。
@@ -88,59 +91,77 @@ pub async fn compress_pipeline(
     anchor_seq: Option<u64>,
     summarize_config: &SummarizeConfig,
 ) -> Result<CompressResult, RuntimeError> {
-    let mut result = CompressResult::default();
-    let threshold = budget.compact_threshold();
+    compress_pipeline_with_options(
+        messages,
+        tokenizer,
+        budget,
+        provider,
+        anchor_seq,
+        summarize_config,
+        CompactionPhase::PreTurn,
+        None,
+    )
+    .await
+}
 
-    // L1: 工具结果裁剪（同步；最大优先 + 预算内即停）
+/// 正交 V2 压缩管道完整入口（支持触发阶段 `CompactionPhase` 与 `/compact <focus>`）。
+///
+/// 按 L1 前缀观测遮罩 → L2 连续前缀结构化交接 → L3 按 token 硬截断递进；
+/// 目标水位采用 `budget.target_threshold()`（低水位滞回），`Manual` 模式下强制执行一次 L2 交接。
+///
+/// # Errors
+/// 仅当压缩管道发生不可恢复错误时返回 `RuntimeError`。
+#[allow(clippy::too_many_arguments)]
+pub async fn compress_pipeline_with_options(
+    messages: &mut Vec<Message>,
+    tokenizer: &dyn Tokenizer,
+    budget: &TokenBudget,
+    provider: Option<&dyn LlmProvider>,
+    anchor_seq: Option<u64>,
+    summarize_config: &SummarizeConfig,
+    phase: CompactionPhase,
+    focus: Option<&str>,
+) -> Result<CompressResult, RuntimeError> {
+    let mut result = CompressResult::default();
+    let high_threshold = budget.compact_threshold();
+    let target_threshold = budget.target_threshold();
+
+    // Level 1: 前缀块级观测遮罩（同步、零 LLM 成本、保护尾部热区、压至低水位即停）
     {
-        let _span = tracing::info_span!("compress", level = "L1").entered();
-        clip::clip_tool_results(
+        let _span = tracing::info_span!("compress", level = "L1", ?phase).entered();
+        mask::mask_old_observations(
             messages,
-            &ClipConfig::default(),
+            &MaskConfig::default(),
             tokenizer,
-            threshold,
+            target_threshold,
             &mut result,
         );
     }
-    if token_count(messages, tokenizer) <= threshold {
+    if phase != CompactionPhase::Manual && token_count(messages, tokenizer) <= target_threshold {
         return Ok(result);
     }
 
-    // L2: 旧消息摘要（需 provider，异步调 LLM）
+    // Level 2: 连续前缀结构化交接摘要（需 provider，异步调 LLM）
     if let Some(p) = provider {
-        summarize_old_messages(
+        summarize_old_messages_with_focus(
             messages,
             tokenizer,
             p,
             summarize_config,
             &mut result,
             anchor_seq,
+            focus,
         )
-        .instrument(tracing::info_span!("compress", level = "L2"))
+        .instrument(tracing::info_span!("compress", level = "L2", ?phase))
         .await?;
-        if token_count(messages, tokenizer) <= threshold {
+        if token_count(messages, tokenizer) <= high_threshold {
             return Ok(result);
         }
     }
 
-    // L3: 滚动窗口（同步）
-    {
-        let _span = tracing::info_span!("compress", level = "L3").entered();
-        rolling_window(
-            messages,
-            &RollingConfig::default(),
-            &mut result,
-            tokenizer,
-            anchor_seq,
-        );
-    }
-    if token_count(messages, tokenizer) <= threshold {
-        return Ok(result);
-    }
-
-    // L4: 硬截断兜底（同步）
-    {
-        let _span = tracing::info_span!("compress", level = "L4").entered();
+    // Level 3: 按 token 精确前缀硬截断兜底（直接取代冗余固定窗口 rolling.rs）
+    if token_count(messages, tokenizer) > high_threshold {
+        let _span = tracing::info_span!("compress", level = "L3", ?phase).entered();
         hard_truncate(messages, tokenizer, budget, &mut result, anchor_seq);
     }
     Ok(result)
@@ -326,10 +347,10 @@ mod tests {
         );
     }
 
-    // === 场景 3：L1 不足时降级 L3 rolling（无 provider 跳过 L2）===
+    // === 场景 3：L1 不足且无 provider 时直接降级 L3 token 精确硬截断 ===
 
     #[tokio::test]
-    async fn l3_rolling_when_l1_insufficient_no_provider() {
+    async fn l3_hard_truncate_when_l1_insufficient_no_provider() {
         let tokenizer = CharTokenizer;
         // threshold = (6000 - 100) * 0.85 = 5015
         let budget = TokenBudget {
@@ -338,14 +359,13 @@ mod tests {
             safety_margin: 0,
             ratio: 0.85,
         };
-        // 30 条 × 200 字符 = 6000 tokens > 5015
+        // 30 条 × 200 字符 = 6000 tokens > 5015；丢弃最旧 5 条剩 25 条 (5000 <= 5015)
         let mut msgs: Vec<Message> = (0..30)
             .map(|_| Message::user_text("x".repeat(200)))
             .collect();
         let tokens_before = tokenizer.count_messages(&msgs);
         assert!(tokens_before > budget.compact_threshold());
 
-        // anchor=30：追溯区间 [1,10]（丢弃最旧 10 条）
         let result = compress_pipeline(
             &mut msgs,
             &tokenizer,
@@ -356,33 +376,20 @@ mod tests {
         )
         .await
         .expect("compress_pipeline 应成功");
-        // L3 丢弃区间与 token 量
-        assert_eq!(
-            result.dropped_range,
-            Some((1, 10)),
-            "L3 应记录丢弃区间 [1,10]"
-        );
-        assert_eq!(
-            result.dropped_tokens, 2_000,
-            "L3 应记录丢弃 token 量（10×200）"
-        );
-        // L1：无 tool_result，不裁剪
-        assert_eq!(result.clipped_count, 0, "L1 不应裁剪纯文本消息");
-        // L2：无 provider，跳过
+        assert_eq!(result.clipped_count, 0, "L1 不应遮罩纯文本消息");
         assert_eq!(result.summarized_count, 0, "无 provider 时 L2 应跳过");
-        // L3：30 > 20，丢弃 10 条
-        assert_eq!(result.dropped_count, 10, "L3 rolling 应丢弃 10 条最旧消息");
-        // L3 后 20 × 200 = 4000 < 5015，L4 不触发
-        assert_eq!(result.truncated_count, 0, "L4 不应触发");
-        assert_eq!(msgs.len(), 20, "应保留 20 条");
+        assert_eq!(result.truncated_count, 5, "L3 应按 token 精确丢弃 5 条最旧消息");
+        assert_eq!(result.dropped_range, Some((1, 5)));
+        assert_eq!(result.dropped_tokens, 1_000);
+        assert_eq!(msgs.len(), 25);
+        assert!(tokenizer.count_messages(&msgs) <= budget.compact_threshold());
     }
 
-    // === 场景 4：L3 不足时降级 L4 hard_truncate ===
+    // === 场景 4：极小窗口下 L3 hard_truncate 精确收敛 ===
 
     #[tokio::test]
-    async fn l4_hard_truncate_when_l3_insufficient() {
+    async fn l3_hard_truncate_converges_on_tiny_window() {
         let tokenizer = CharTokenizer;
-        // 极小窗口让 threshold 极低，L3 保留 20 条后仍超阈值
         // threshold = 200 * 0.85 = 170
         let budget = TokenBudget {
             context_window: 200,
@@ -390,16 +397,13 @@ mod tests {
             safety_margin: 0,
             ratio: 0.85,
         };
-        // 30 条 × 10 字符 = 300 > 170
-        // L3: keep 20 → 200 > 170，仍超阈值
-        // L4: 从头部丢弃直到 ≤ 170
+        // 30 条 × 10 字符 = 300 > 170；需丢弃 13 条剩 17 条 (170 <= 170)
         let mut msgs: Vec<Message> = (0..30)
-            .map(|_| Message::user_text("0123456789")) // 10 字符
+            .map(|_| Message::user_text("0123456789"))
             .collect();
         let tokens_before = tokenizer.count_messages(&msgs);
         assert!(tokens_before > budget.compact_threshold());
 
-        // anchor=30：L3 丢 [1,10]，L4 丢 [11,14]（10 字符 ×4 条）
         let result = compress_pipeline(
             &mut msgs,
             &tokenizer,
@@ -410,27 +414,12 @@ mod tests {
         )
         .await
         .expect("compress_pipeline 应成功");
-        // L3 丢弃 10 条
-        assert_eq!(result.dropped_count, 10, "L3 应丢弃 10 条");
-        // L4 追溯区间（L3 后剩 20 条 200 tokens，丢 3 条 → 170 ≤ 阈值 [11,13]）
-        assert_eq!(
-            result.dropped_range,
-            Some((11, 13)),
-            "L4 应记录丢弃区间 [11,13]"
-        );
-        assert_eq!(
-            result.dropped_tokens, 130,
-            "L4 应累计丢弃 token 量（10×10+3×10）"
-        );
-        // L4 必须触发（L3 后 200 > 170）
-        assert!(
-            result.truncated_count > 0,
-            "L4 应丢弃额外消息: truncated_count={}",
-            result.truncated_count
-        );
+        assert_eq!(result.truncated_count, 13);
+        assert_eq!(result.dropped_range, Some((1, 13)));
+        assert_eq!(result.dropped_tokens, 130);
         assert!(
             tokenizer.count_messages(&msgs) <= budget.compact_threshold(),
-            "L4 后应降至阈值下: {}",
+            "L3 后应降至阈值下: {}",
             tokenizer.count_messages(&msgs)
         );
     }

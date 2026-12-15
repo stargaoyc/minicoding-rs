@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 312,
-    "total_rust_loc": 98581,
+    "rust_file_count": 313,
+    "total_rust_loc": 99615,
     "god_files_gt_1000_loc": 19,
-    "large_files_501_1000_loc": 31,
+    "large_files_501_1000_loc": 30,
     "max_file": {
       "path": "crates/minicoding-core/src/policy/engine/builtin.rs",
       "loc": 2142
@@ -15,8 +15,8 @@
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 68,
-    "total": 68,
+    "passed": 72,
+    "total": 72,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -290,6 +290,22 @@
       "spill_read_session_sandboxed_tool": {
         "passed": true,
         "detail": "ToolOutputSpillMiddleware must pair with session-sandboxed SpillRead (registered in SDK assembly root) instead of instructing fs.read outside workdir"
+      },
+      "compaction_v2_hysteresis_and_orthogonal_tiers": {
+        "passed": true,
+        "detail": "V2 compaction must use hysteresis target_threshold, prefix block masking, contiguous structured handoff with prompt-injection fencing, full_text heuristic fallback, and remove dead rolling.rs"
+      },
+      "slash_compact_and_context_diagnostics": {
+        "passed": true,
+        "detail": "/compact [focus] and /context breakdown must be wired across ContextManagerImpl, SlashCommand, CLI REPL, and TUI"
+      },
+      "hashline_checksum_editing": {
+        "passed": true,
+        "detail": "fs.read, fs.edit, and fs.multiedit must support Hashline checksum line-addressed atomic editing with stale/conflict checks"
+      },
+      "session_actor_mid_turn_steering_and_followup": {
+        "passed": true,
+        "detail": "Runtime, SessionActor, TUI, and HTTP server must support Mid-Turn Steering and bounded FollowUp turn queueing"
       }
     }
   }

@@ -9,11 +9,13 @@
 
 use super::event::EventBus;
 use super::rt::{Runtime, TurnPhase};
+use crate::context::{CompactionSummary, ContextBreakdown};
 use crate::journal::UndoReport;
 use crate::model::{RuntimeError, SessionId, TurnOutcome, UserInput};
 use crate::policy::PermissionMode;
 use crate::sandbox::SandboxPolicy;
 use camino::Utf8PathBuf;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -21,6 +23,9 @@ use tokio_util::sync::CancellationToken;
 
 /// 控制通道默认容量（足以承载并发状态查询、取消与管理命令，防止无界堆积）。
 const ACTOR_CHANNEL_CAPACITY: usize = 64;
+
+/// 排队等待执行的 FollowUp 轮次上限（C-07 防无界内存堆积）。
+pub const MAX_FOLLOW_UP_QUEUE: usize = 8;
 
 /// 不可变工作区快照：确保 `workdir` 与 `sandbox_policy` 永远保持原子一致。
 #[derive(Debug, Clone)]
@@ -60,6 +65,7 @@ pub struct SessionStatus {
     pub permission_mode: PermissionMode,
     pub durable_seq: u64,
     pub next_event_seq: u64,
+    pub queued_follow_ups: usize,
 }
 
 /// 投递给 [`SessionActor`] 的强类型控制命令。
@@ -71,6 +77,16 @@ pub enum SessionCommand {
         reply: oneshot::Sender<Result<(), RuntimeError>>,
     },
     SubmitTurn {
+        input: UserInput,
+        reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>,
+    },
+    /// 轮中实时纠偏：若存在运行中 turn 则压入 steering 队列，否则立即启动新 turn。
+    Steer {
+        input: UserInput,
+        reply: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    /// 队列续接：空闲时立即执行，忙时排入有界 `follow_up_queue` 顺序执行。
+    QueueFollowUp {
         input: UserInput,
         reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>,
     },
@@ -95,6 +111,15 @@ pub enum SessionCommand {
     Summarize {
         reply: oneshot::Sender<Result<Option<String>, RuntimeError>>,
     },
+    /// 主动触发结构化上下文压缩（`/compact [focus]`）。
+    Compact {
+        focus: Option<String>,
+        reply: oneshot::Sender<Result<CompactionSummary, RuntimeError>>,
+    },
+    /// 查询上下文各部分 token 占比（`/context`）。
+    ContextBreakdown {
+        reply: oneshot::Sender<ContextBreakdown>,
+    },
     /// 优雅关闭 Actor：取消运行中 turn、等待收尾并退出循环。
     Shutdown,
 }
@@ -104,12 +129,13 @@ struct ActiveTurn {
     reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>,
 }
 
-/// 单会话独占 Actor，串行化所有状态变更并在 turn 执行期间即时响应 `CancelTurn` / `Shutdown`。
+/// 单会话独占 Actor，串行化所有状态变更并在 turn 执行期间即时响应 `CancelTurn` / `Steer` / `Shutdown`。
 pub struct SessionActor {
     runtime: Arc<Runtime>,
     cmd_rx: mpsc::Receiver<SessionCommand>,
     status_tx: watch::Sender<SessionStatus>,
     active_turn: Option<ActiveTurn>,
+    follow_up_queue: VecDeque<(UserInput, oneshot::Sender<Result<TurnOutcome, RuntimeError>>)>,
 }
 
 impl SessionActor {
@@ -132,6 +158,7 @@ impl SessionActor {
             cmd_rx,
             status_tx,
             active_turn: None,
+            follow_up_queue: VecDeque::new(),
         };
         tokio::spawn(actor.run());
 
@@ -166,10 +193,24 @@ impl SessionActor {
                         };
                         let _ = active.reply.send(outcome);
                     }
+                    if let Some((next_input, next_reply)) = self.follow_up_queue.pop_front() {
+                        self.start_turn(next_input, next_reply);
+                    }
                     self.publish_status().await;
                 }
             }
         }
+    }
+
+    fn start_turn(
+        &mut self,
+        input: UserInput,
+        reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>,
+    ) {
+        let rt = Arc::clone(&self.runtime);
+        let handle = tokio::spawn(async move { rt.run_turn_owned(input).await });
+        self.active_turn = Some(ActiveTurn { handle, reply });
+        self.publish_phase(TurnPhase::Preparing);
     }
 
     async fn handle_command(&mut self, cmd: SessionCommand) -> bool {
@@ -188,10 +229,28 @@ impl SessionActor {
                 if self.active_turn.is_some() {
                     let _ = reply.send(Err(RuntimeError::TurnInProgress));
                 } else {
-                    let rt = Arc::clone(&self.runtime);
-                    let handle = tokio::spawn(async move { rt.run_turn_owned(input).await });
-                    self.active_turn = Some(ActiveTurn { handle, reply });
-                    self.publish_phase(TurnPhase::Preparing);
+                    self.start_turn(input, reply);
+                }
+            }
+            SessionCommand::Steer { input, reply } => {
+                if self.active_turn.is_some() {
+                    self.runtime.push_steering(input);
+                } else {
+                    let (detached_tx, _detached_rx) = oneshot::channel();
+                    self.start_turn(input, detached_tx);
+                }
+                let _ = reply.send(Ok(()));
+            }
+            SessionCommand::QueueFollowUp { input, reply } => {
+                if self.active_turn.is_none() {
+                    self.start_turn(input, reply);
+                } else if self.follow_up_queue.len() >= MAX_FOLLOW_UP_QUEUE {
+                    let _ = reply.send(Err(RuntimeError::Config(format!(
+                        "follow-up queue full (max {MAX_FOLLOW_UP_QUEUE})"
+                    ))));
+                } else {
+                    self.follow_up_queue.push_back((input, reply));
+                    self.publish_status().await;
                 }
             }
             SessionCommand::CancelTurn => {
@@ -236,6 +295,19 @@ impl SessionActor {
                 let res = self.runtime.summarize_session().await;
                 let _ = reply.send(res);
             }
+            SessionCommand::Compact { focus, reply } => {
+                if self.active_turn.is_some() {
+                    let _ = reply.send(Err(RuntimeError::TurnInProgress));
+                } else {
+                    let res = self.runtime.compact_context(focus).await;
+                    self.publish_status().await;
+                    let _ = reply.send(res);
+                }
+            }
+            SessionCommand::ContextBreakdown { reply } => {
+                let breakdown = self.runtime.context_breakdown().await;
+                let _ = reply.send(breakdown);
+            }
             SessionCommand::Shutdown => {
                 self.drain_on_shutdown().await;
                 return false;
@@ -246,6 +318,9 @@ impl SessionActor {
 
     async fn drain_on_shutdown(&mut self) {
         self.runtime.cancel();
+        for (_, queued_reply) in self.follow_up_queue.drain(..) {
+            let _ = queued_reply.send(Err(RuntimeError::Interrupted));
+        }
         if let Some(active) = self.active_turn.take() {
             let outcome = match active.handle.await {
                 Ok(res) => res,
@@ -285,6 +360,7 @@ impl SessionActor {
             permission_mode: mode,
             durable_seq,
             next_event_seq,
+            queued_follow_ups: self.follow_up_queue.len(),
         });
     }
 }
@@ -314,6 +390,7 @@ fn build_status_sync(runtime: &Runtime) -> SessionStatus {
         permission_mode: mode,
         durable_seq,
         next_event_seq,
+        queued_follow_ups: 0,
     }
 }
 
@@ -405,6 +482,53 @@ impl SessionHandle {
         self.send_cmd(SessionCommand::SubmitTurn { input, reply: tx })
             .await?;
         recv_reply(rx).await?
+    }
+
+    /// 轮中实时纠偏（Mid-Turn Steering）：不取消当前工具调用，在工具批次结束后注入补充指令。
+    ///
+    /// # Errors
+    /// Actor 已关闭时返回 `RuntimeError::Interrupted`。
+    pub async fn steer(&self, input: UserInput) -> Result<(), RuntimeError> {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(SessionCommand::Steer { input, reply: tx })
+            .await?;
+        recv_reply(rx).await?
+    }
+
+    /// 将后续任务排入有界 FollowUp 队列（最多 [`MAX_FOLLOW_UP_QUEUE`] 条），当前 turn 完成后自动接续执行。
+    ///
+    /// # Errors
+    /// 队列已满、Actor 已关闭或 turn 执行失败时返回 `RuntimeError`。
+    pub async fn queue_follow_up(&self, input: UserInput) -> Result<TurnOutcome, RuntimeError> {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(SessionCommand::QueueFollowUp { input, reply: tx })
+            .await?;
+        recv_reply(rx).await?
+    }
+
+    /// 主动触发正交 V2 结构化压缩（`/compact [focus]`，与运行中 turn 互斥）。
+    ///
+    /// # Errors
+    /// 正在运行 turn 或压缩失败时返回 `RuntimeError`。
+    pub async fn compact(
+        &self,
+        focus: Option<String>,
+    ) -> Result<CompactionSummary, RuntimeError> {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(SessionCommand::Compact { focus, reply: tx })
+            .await?;
+        recv_reply(rx).await?
+    }
+
+    /// 查询上下文各部分 token 占用透视（`/context`）。
+    ///
+    /// # Errors
+    /// Actor 已关闭时返回 `RuntimeError::Interrupted`。
+    pub async fn context_breakdown(&self) -> Result<ContextBreakdown, RuntimeError> {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(SessionCommand::ContextBreakdown { reply: tx })
+            .await?;
+        recv_reply(rx).await
     }
 
     /// 即时取消当前运行中的 turn（非阻塞，永远不会等待 turn 结束）。
