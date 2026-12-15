@@ -230,13 +230,23 @@ fn main_budget() -> TokenBudget {
     }
 }
 
-/// 跑主场景管道（failing provider → 启发式兜底），返回 `(压缩前 token 数,
-/// CompressResult)`；消息就地修改。
-async fn run_main_pipeline(
+/// L2 强压场景预算：threshold = (8000 − 100) × 0.85 ≈ 6715，L1 遮罩全部旧工具输出后
+/// 剩余助手/用户正文仍超低水位，强制触发 L2 连续前缀摘要与降级链。
+fn l2_budget() -> TokenBudget {
+    TokenBudget {
+        context_window: 8_000,
+        reserved_output: 100,
+        safety_margin: 0,
+        ratio: 0.85,
+    }
+}
+
+/// 按给定预算跑压缩管道（failing provider → 启发式兜底），返回 `(压缩前 token 数, CompressResult)`。
+async fn run_pipeline_with_budget(
     messages: &mut Vec<Message>,
+    budget: TokenBudget,
 ) -> (usize, minicoding_core::context::CompressResult) {
     let tokenizer = CharTokenizer;
-    let budget = main_budget();
     let before = tokenizer.count_messages(messages);
     let anchor = u64::try_from(before).unwrap_or(u64::MAX);
     let provider = MockSummaryProvider::failing();
@@ -251,6 +261,13 @@ async fn run_main_pipeline(
     .await
     .expect("降级链终端恒成功，管道不应失败");
     (before, result)
+}
+
+/// 跑主场景管道（20K 预算，验证 L1 前缀块级观测遮罩在工具密集语料上的零成本收敛）。
+async fn run_main_pipeline(
+    messages: &mut Vec<Message>,
+) -> (usize, minicoding_core::context::CompressResult) {
+    run_pipeline_with_budget(messages, main_budget()).await
 }
 
 /// 输出指纹：`(role, 归一化全文)` 序列。归一化剥离摘要消息内嵌的 RFC3339
@@ -331,10 +348,19 @@ async fn eval_pairing_invariant_holds_after_compression() {
     assert_pairing_invariant(&msgs); // 语料本身合法
     let (_, result) = run_main_pipeline(&mut msgs).await;
     assert!(
-        result.summarized_count > 0 || result.dropped_count > 0 || result.truncated_count > 0,
+        result.masked_count > 0
+            || result.summarized_count > 0
+            || result.dropped_count > 0
+            || result.truncated_count > 0,
         "语料应触发实质性压缩"
     );
     assert_pairing_invariant(&msgs);
+
+    // 更紧预算触发 L1+L2 组合压缩时，配对完整性不变式同样必须成立
+    let mut msgs_l2 = build_corpus();
+    let (_, res_l2) = run_pipeline_with_budget(&mut msgs_l2, l2_budget()).await;
+    assert!(res_l2.summarized_count > 0, "紧预算应触发 L2 连续前缀摘要");
+    assert_pairing_invariant(&msgs_l2);
 }
 
 // ── 断言 (2)：token 降幅落在 [30%, 95%] ─────────────────────────────────────
@@ -363,7 +389,7 @@ async fn eval_token_reduction_within_band() {
 #[tokio::test]
 async fn eval_compressed_ranges_monotonic_and_positive() {
     let mut msgs = build_corpus();
-    let (_, result) = run_main_pipeline(&mut msgs).await;
+    let (_, result) = run_pipeline_with_budget(&mut msgs, l2_budget()).await;
     let ranges = compressed_ranges(&msgs);
     assert!(!ranges.is_empty(), "压缩产物应携带 CompressedRange");
     let mut prev_end: Option<u64> = None;
@@ -390,7 +416,7 @@ async fn eval_compressed_ranges_monotonic_and_positive() {
 #[tokio::test]
 async fn eval_heuristic_fallback_marker_and_sentinels() {
     let mut msgs = build_corpus();
-    let (_, result) = run_main_pipeline(&mut msgs).await;
+    let (_, result) = run_pipeline_with_budget(&mut msgs, l2_budget()).await;
     assert!(result.fallback_used, "failing provider 应回降启发式兜底");
 
     let summaries: Vec<&Message> = msgs.iter().filter(|m| m.metadata.summarized).collect();

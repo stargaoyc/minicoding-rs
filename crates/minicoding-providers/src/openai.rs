@@ -237,9 +237,18 @@ impl LlmProvider for OpenAiProvider {
 
     fn chat_stream(
         &self,
-        req: ChatRequest,
+        mut req: ChatRequest,
     ) -> BoxFuture<'_, Result<BoxStream<'static, Result<Delta, LlmError>>, LlmError>> {
         Box::pin(async move {
+            // 统一请求规整：清洗超长/非法 tool_call_id 并为推理模型剥离不支持的采样参数。
+            crate::common::apply_request_transforms(
+                &mut req,
+                &crate::common::TransformConfig {
+                    max_tool_call_id_len: 40,
+                    coalesce_same_role: false,
+                    strip_reasoning_sampling: true,
+                },
+            );
             let body = self.build_request_body(&req);
             let base = self.api_base.trim_end_matches('/');
             //  api_base 为空时 URL 变成 `/chat/completions`（reqwest 相对路径

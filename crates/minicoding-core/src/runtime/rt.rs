@@ -288,6 +288,17 @@ impl Runtime {
         tracing::info!(model, "runtime model switched");
     }
 
+    /// 运行期覆盖完成前自动验证门命令（供 `minicoding exec --verify` 与 TOML Recipes 强制启用）。
+    pub fn set_verify_command(&self, command: Option<String>) {
+        let mut cfg = self
+            .config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cfg.verify.command = command
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+    }
+
     /// 推入一条轮中纠偏（Mid-Turn Steering）指令；当前 turn 下一推理步前自动注入。
     pub fn push_steering(&self, input: UserInput) {
         self.steering_queue
@@ -823,7 +834,15 @@ impl Runtime {
                                 );
                                 self.set_turn_phase(TurnPhase::Compacting);
                                 emergency_compressed = true;
-                                if let Err(ce) = self.ctx.force_compress().await {
+                                let compress_res = if iter > 0 {
+                                    self.ctx
+                                        .compact_phase(crate::context::CompactionPhase::MidTurn, None)
+                                        .await
+                                        .map(|_| ())
+                                } else {
+                                    self.ctx.force_compress().await
+                                };
+                                if let Err(ce) = compress_res {
                                     metrics::record_error("context");
                                     //   返回压缩管道本身的错误（熔断/降级链），
                                     // 而非原始 ContextLength——审计可区分"LLM 400"与"压缩熔断"。

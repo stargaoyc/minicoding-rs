@@ -249,6 +249,7 @@ mod tests {
             timeout_sec: 60,
             max_retries: 3,
             small: None,
+            fallbacks: Vec::new(),
         };
 
         save_provider_config(provider.clone(), None).expect("save provider config");
@@ -285,6 +286,7 @@ mod tests {
             timeout_sec: 60,
             max_retries: 3,
             small: None,
+            fallbacks: Vec::new(),
         };
         // 首次保存 revision 0 → 1
         save_provider_config(provider.clone(), Some(0)).expect("首写应成功");

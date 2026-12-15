@@ -235,6 +235,7 @@ pub fn run_recipe_command(cmd: &RecipeCommand) -> Result<i32> {
                 model: None,
                 api_base: None,
                 api_key: None,
+                verify: spec.verify_command.clone(),
             };
             run_exec_command(&exec_cmd).with_context(|| format!("failed to run recipe `{name}`"))
         }

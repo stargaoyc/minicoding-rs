@@ -92,7 +92,7 @@ pub trait ContextManager: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
-    /// 主动压缩上下文（供 `/compact [focus]` 或 `ModelSwitch` 触发）。
+    /// 主动压缩上下文（供 `/compact [focus]`、`MidTurn` 或 `ModelSwitch` 触发）。
     ///
     /// 默认降级为 `force_compress` 并返回前后 token 快照。
     ///
@@ -112,6 +112,20 @@ pub trait ContextManager: Send + Sync {
                 ..Default::default()
             })
         })
+    }
+
+    /// 按指定三轴触发阶段（`PreTurn` / `MidTurn` / `ModelSwitch` / `Manual`）执行压缩。
+    ///
+    /// 默认委托 [`Self::compact_with_focus`]，保证所有测试 mock 与自定义实现零破坏兼容。
+    ///
+    /// # Errors
+    /// 压缩失败或熔断触发时返回 `RuntimeError`。
+    fn compact_phase(
+        &self,
+        _phase: crate::context::CompactionPhase,
+        focus: Option<String>,
+    ) -> BoxFuture<'_, Result<CompactionSummary, RuntimeError>> {
+        self.compact_with_focus(focus)
     }
 
     /// 查询上下文各部分 token 占比（供 `/context` 命令透明展示）。

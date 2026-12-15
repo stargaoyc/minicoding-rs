@@ -11,8 +11,9 @@ use minicoding_core::provider::LlmProvider;
 use minicoding_core::sandbox::{SandboxDriver, SandboxPolicy};
 use minicoding_core::storage::AuditSink;
 use minicoding_providers::{
-    ANTHROPIC_PROVIDER_ID, AnthropicProvider, OLLAMA_DEFAULT_API_BASE, OLLAMA_PROVIDER_ID,
-    OllamaProvider, OpenAiProvider, PROVIDER_ID as OPENAI_PROVIDER_ID,
+    ANTHROPIC_PROVIDER_ID, AnthropicProvider, FallbackConfig, FallbackProvider,
+    OLLAMA_DEFAULT_API_BASE, OLLAMA_PROVIDER_ID, OllamaProvider, OpenAiProvider,
+    PROVIDER_ID as OPENAI_PROVIDER_ID,
 };
 use minicoding_store::{AutoMemory, ProjectDocLoaderImpl, inject_project_doc_sync};
 use std::sync::Arc;
@@ -182,37 +183,31 @@ fn load_project_doc_sync(workdir: &Utf8PathBuf) -> minicoding_core::prompt::Proj
     }
 }
 
-/// 根据 `kind` 分派构造主 LLM provider（`openai`/`anthropic`/`ollama`）。
-///
-/// # Errors
-/// 未知 provider 或底层 HTTP/分词器初始化失败时返回 `LlmError`。
-pub(crate) fn build_main_provider(
+/// 构造单个底层 `LlmProvider` 实例（不含故障转移包装）。
+fn build_single_provider(
     kind: &str,
-    cfg: &ProviderConfig,
+    name: Option<String>,
+    api_base: &str,
+    api_key: &str,
+    model: &str,
 ) -> Result<Arc<dyn LlmProvider>, minicoding_core::model::LlmError> {
     match kind {
         OPENAI_PROVIDER_ID => Ok(Arc::new(OpenAiProvider::with_name(
-            cfg.name.clone(),
-            &cfg.api_base,
-            &cfg.api_key,
-            &cfg.model,
+            name, api_base, api_key, model,
         )?)),
         ANTHROPIC_PROVIDER_ID => Ok(Arc::new(AnthropicProvider::with_name(
-            cfg.name.clone(),
-            &cfg.api_base,
-            &cfg.api_key,
-            &cfg.model,
+            name, api_base, api_key, model,
         )?)),
         OLLAMA_PROVIDER_ID => {
-            let api_base = if cfg.api_base.is_empty() {
+            let resolved_base = if api_base.is_empty() {
                 OLLAMA_DEFAULT_API_BASE.to_string()
             } else {
-                cfg.api_base.clone()
+                api_base.to_string()
             };
             Ok(Arc::new(OllamaProvider::with_name(
-                cfg.name.clone(),
-                api_base,
-                &cfg.model,
+                name,
+                resolved_base,
+                model,
             )?))
         }
         other => Err(minicoding_core::model::LlmError::Client {
@@ -220,6 +215,51 @@ pub(crate) fn build_main_provider(
             body: format!("未知 provider `{other}`：支持 `openai`/`anthropic`/`ollama`"),
         }),
     }
+}
+
+/// 根据 `kind` 分派构造主 LLM provider（`openai`/`anthropic`/`ollama`）；
+/// 若配置了 `[[provider.fallbacks]]`，自动包裹 [`FallbackProvider`] 提供 429/5xx 无缝故障转移。
+///
+/// # Errors
+/// 未知 provider 或底层 HTTP/分词器初始化失败时返回 `LlmError`。
+pub(crate) fn build_main_provider(
+    kind: &str,
+    cfg: &ProviderConfig,
+) -> Result<Arc<dyn LlmProvider>, minicoding_core::model::LlmError> {
+    let primary = build_single_provider(
+        kind,
+        cfg.name.clone(),
+        &cfg.api_base,
+        &cfg.api_key,
+        &cfg.model,
+    )?;
+    if cfg.fallbacks.is_empty() {
+        return Ok(primary);
+    }
+
+    let mut chain: Vec<Arc<dyn LlmProvider>> = Vec::with_capacity(cfg.fallbacks.len() + 1);
+    let group_id = primary.id().to_string();
+    chain.push(primary);
+    for fb in &cfg.fallbacks {
+        let fb_kind = fb.kind.as_deref().unwrap_or(kind);
+        let fb_base = fb.api_base.as_deref().unwrap_or(&cfg.api_base);
+        let fb_key = fb.api_key.as_deref().unwrap_or(&cfg.api_key);
+        match build_single_provider(fb_kind, fb.name.clone(), fb_base, fb_key, &fb.model) {
+            Ok(p) => chain.push(p),
+            Err(e) => {
+                tracing::warn!(
+                    fallback_model = %fb.model,
+                    error = %e,
+                    "跳过初始化失败的 fallback provider"
+                );
+            }
+        }
+    }
+    if chain.len() == 1 {
+        return Ok(chain.remove(0));
+    }
+    let fb_provider = FallbackProvider::new(group_id, chain, FallbackConfig::default())?;
+    Ok(Arc::new(fb_provider))
 }
 
 /// 根据 `[provider.small]` 配置构造小 LLM provider（缺省继承主 `api_base`/`api_key`）。

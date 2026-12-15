@@ -32,6 +32,22 @@
             "api_base": { "type": ["string", "null"] },
             "api_key": { "type": ["string", "null"] }
           }
+        },
+        "fallbacks": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["model"],
+            "properties": {
+              "kind": { "type": ["string", "null"], "enum": ["openai", "anthropic", "ollama", null] },
+              "name": { "type": ["string", "null"] },
+              "api_base": { "type": ["string", "null"] },
+              "api_key": { "type": ["string", "null"] },
+              "model": { "type": "string" }
+            }
+          }
         }
       }
     },

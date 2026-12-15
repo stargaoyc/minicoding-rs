@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
-use minicoding_core::config::{ProviderConfig, SmallProviderConfig};
+use minicoding_core::config::SmallProviderConfig;
 use minicoding_core::context::ContextManagerImpl;
 use minicoding_core::memory::{MemoryStore, SessionSummarizer};
 use minicoding_core::model::Session;
@@ -19,11 +19,7 @@ use minicoding_core::sandbox::{SandboxDriver, SandboxPolicy};
 use minicoding_core::skill::SkillStore;
 use minicoding_core::storage::AuditSink;
 use minicoding_core::tool::ToolRegistry;
-use minicoding_providers::{
-    ANTHROPIC_PROVIDER_ID, AnthropicProvider, OLLAMA_DEFAULT_API_BASE, OLLAMA_PROVIDER_ID,
-    OllamaProvider, OpenAiProvider, PROVIDER_ID as OPENAI_PROVIDER_ID, RetryConfig, RetryProvider,
-    TiktokenTokenizer,
-};
+use minicoding_providers::{OLLAMA_PROVIDER_ID, RetryConfig, RetryProvider, TiktokenTokenizer};
 use minicoding_store::{
     AutoMemory, DiskSkillStore, LongTermMemory, ProjectDocLoaderImpl, SessionSummarizerImpl,
     StorageBundle, find_repo_root, inject_project_doc_sync,
@@ -168,9 +164,10 @@ pub fn build_runtime_with_storage(
         }
     }
 
-    // 3. 构造 provider（含 RetryProvider 装饰器，C-13 bounded retries）
+    // 3. 构造 provider（委托 SDK 单一装配原语，支持 [[provider.fallbacks]] 故障转移 + RetryProvider）
     let main_provider: Arc<dyn LlmProvider> =
-        build_provider(&provider_kind, &config.provider).context("provider 构造失败")?;
+        crate::sdk::provider_setup::build_main_provider(&provider_kind, &config.provider)
+            .context("provider 构造失败")?;
     let retry_config = RetryConfig {
         max_retries: config.provider.max_retries,
         initial_backoff_ms: 500,
@@ -186,19 +183,21 @@ pub fn build_runtime_with_storage(
     //     账号但换便宜模型做摘要/压缩，降本见 `design.md` §3.8）。
     //     small provider 始终用 OpenAI 兼容协议（与 CLI builder 对齐）。
     let small_provider: Option<Arc<dyn LlmProvider>> = match &config.provider.small {
-        Some(small_cfg) => match build_small_provider(small_cfg, &config.provider) {
-            Ok(p) => {
-                let p: Arc<dyn LlmProvider> = Arc::new(p);
-                Some(Arc::new(RetryProvider::new(p, retry_config)))
+        Some(small_cfg) => {
+            match crate::sdk::provider_setup::build_small_provider(small_cfg, &config.provider) {
+                Ok(p) => {
+                    let p: Arc<dyn LlmProvider> = Arc::new(p);
+                    Some(Arc::new(RetryProvider::new(p, retry_config)))
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "small provider 构造失败，摘要/压缩回退到主 provider"
+                    );
+                    None
+                }
             }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "small provider 构造失败，摘要/压缩回退到主 provider"
-                );
-                None
-            }
-        },
+        }
         None => None,
     };
     // 摘要用 provider：small 优先，回退主 provider（保证 L2 摘要始终可用）。
@@ -428,65 +427,4 @@ pub fn build_runtime_with_storage(
     )));
 
     Ok(rt)
-}
-
-/// 按 `provider_kind` 分派构造主 provider（与 CLI builder 一致）。
-fn build_provider(
-    kind: &str,
-    cfg: &minicoding_core::config::ProviderConfig,
-) -> Result<Arc<dyn LlmProvider>, minicoding_core::model::LlmError> {
-    match kind {
-        OPENAI_PROVIDER_ID => Ok(Arc::new(OpenAiProvider::with_name(
-            cfg.name.clone(),
-            &cfg.api_base,
-            &cfg.api_key,
-            &cfg.model,
-        )?)),
-        ANTHROPIC_PROVIDER_ID => Ok(Arc::new(AnthropicProvider::with_name(
-            cfg.name.clone(),
-            &cfg.api_base,
-            &cfg.api_key,
-            &cfg.model,
-        )?)),
-        OLLAMA_PROVIDER_ID => {
-            let api_base = if cfg.api_base.is_empty() {
-                OLLAMA_DEFAULT_API_BASE.to_string()
-            } else {
-                cfg.api_base.clone()
-            };
-            Ok(Arc::new(OllamaProvider::with_name(
-                cfg.name.clone(),
-                api_base,
-                &cfg.model,
-            )?))
-        }
-        other => Err(minicoding_core::model::LlmError::Client {
-            status: 400,
-            body: format!("未知 provider `{other}`：支持 `openai`/`anthropic`/`ollama`"),
-        }),
-    }
-}
-
-/// 根据 `[provider.small]` 配置构造 small provider（与 CLI builder 一致）。
-///
-/// `small_cfg.api_base`/`api_key` 为 `None` 时继承主 `[provider]` 配置：
-/// 让用户用便宜模型（如 `gpt-4o-mini`）做摘要/压缩/记忆提取，降本见
-/// `design.md` §3.8。small provider 始终用 `OpenAI` 兼容协议。
-///
-/// # Errors
-/// `OpenAiProvider::new` 失败时返回 `LlmError` 描述（reqwest 初始化失败、
-/// tiktoken 词表加载失败等）。
-fn build_small_provider(
-    small_cfg: &SmallProviderConfig,
-    main_cfg: &ProviderConfig,
-) -> Result<OpenAiProvider, minicoding_core::model::LlmError> {
-    let api_base = small_cfg
-        .api_base
-        .clone()
-        .unwrap_or_else(|| main_cfg.api_base.clone());
-    let api_key = small_cfg
-        .api_key
-        .clone()
-        .unwrap_or_else(|| main_cfg.api_key.clone());
-    OpenAiProvider::new(&api_base, &api_key, &small_cfg.model)
 }

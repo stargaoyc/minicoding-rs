@@ -15,8 +15,10 @@ use minicoding_core::model::SessionId;
 use minicoding_core::paths;
 use minicoding_core::provider::BoxFuture;
 use minicoding_core::tool::SAFE_ENV_WHITELIST;
+use minicoding_core::util::fs_private::write_private;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
@@ -37,7 +39,7 @@ const SHADOW_EXCLUDES: &[&str] = &[
     ":!dist",
 ];
 
-#[derive(Default)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct SessionCheckpointState {
     history: Vec<CheckpointRecord>,
     redo_stack: Vec<CheckpointRecord>,
@@ -88,6 +90,40 @@ impl ShadowGitCheckpointStore {
             let _ = write!(hex, "{b:02x}");
         }
         self.root_dir.join(hex)
+    }
+
+    fn session_index_path(&self, session_id: &str) -> Utf8PathBuf {
+        let safe: String = session_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let name = if safe.is_empty() {
+            "default".to_string()
+        } else {
+            safe
+        };
+        self.root_dir.join("sessions").join(format!("{name}.json"))
+    }
+}
+
+fn load_persisted_state(path: &Utf8Path) -> SessionCheckpointState {
+    let Ok(raw) = std::fs::read_to_string(path.as_std_path()) else {
+        return SessionCheckpointState::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_persisted_state(path: &Utf8Path, state: &SessionCheckpointState) {
+    if let Ok(json) = serde_json::to_string_pretty(state)
+        && let Err(e) = write_private(path.as_std_path(), json.as_bytes())
+    {
+        tracing::warn!(path = %path, error = %e, "shadow checkpoint index persist failed");
     }
 }
 
@@ -188,11 +224,77 @@ fn capture_tree_sha(repo_dir: &Utf8Path, workdir: &Utf8Path) -> Result<String, J
     Ok(sha)
 }
 
-/// 将指定 `tree_sha` 恢复到 `workdir`，仅覆盖被追踪工作区文件，严禁触碰 `.git`。
+/// 列出给定 `tree_sha` 下的全部工作区相对文件路径（`-z` NUL 分隔，兼容含空格/非 ASCII 路径）。
+fn list_tree_files(repo_dir: &Utf8Path, tree_sha: &str) -> Result<HashSet<String>, JournalError> {
+    let out = sanitized_git_command()
+        .env("GIT_DIR", repo_dir.as_std_path())
+        .args(["ls-tree", "-r", "-z", "--name-only", tree_sha])
+        .output()
+        .map_err(JournalError::Io)?;
+    if !out.status.success() {
+        return Err(JournalError::Io(std::io::Error::other(format!(
+            "shadow git ls-tree failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ))));
+    }
+    let files = out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| std::str::from_utf8(s).ok().map(str::to_string))
+        .collect();
+    Ok(files)
+}
+
+/// 安全移除检查点之后新增的孤儿文件（绝不触碰 `.git`、符号链接或越界路径），并清理空父目录。
+fn remove_orphan_files(
+    workdir: &Utf8Path,
+    current_files: &HashSet<String>,
+    target_files: &HashSet<String>,
+) -> Result<(), JournalError> {
+    let workdir_std = workdir.as_std_path();
+    for rel in current_files {
+        if target_files.contains(rel) {
+            continue;
+        }
+        let rel_path = Path::new(rel);
+        if rel_path.is_absolute()
+            || rel_path.components().any(|c| {
+                matches!(c, std::path::Component::ParentDir)
+                    || matches!(c, std::path::Component::Normal(s) if matches!(s.to_str(), Some(".git" | ".hg" | ".svn")))
+            })
+        {
+            continue;
+        }
+        let full = workdir_std.join(rel_path);
+        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        std::fs::remove_file(&full).map_err(JournalError::Io)?;
+        // 清理变为全空的中间子目录（停在 workdir 边界内）
+        let mut parent = full.parent();
+        while let Some(dir) = parent {
+            if dir == workdir_std || !dir.starts_with(workdir_std) {
+                break;
+            }
+            if std::fs::remove_dir(dir).is_err() {
+                break;
+            }
+            parent = dir.parent();
+        }
+    }
+    Ok(())
+}
+
+/// 将指定 `tree_sha` 恢复到 `workdir`，还原旧文件并精准清理该检查点之后新增的文件，严禁触碰 `.git`。
 fn restore_tree_sha(
     repo_dir: &Utf8Path,
     workdir: &Utf8Path,
     tree_sha: &str,
+    current_tree_sha: Option<&str>,
 ) -> Result<(), JournalError> {
     validate_workdir_no_symlink_escape(workdir.as_std_path())?;
     let index_file = repo_dir.join(format!("restore.{}", ulid::Ulid::new()));
@@ -225,6 +327,12 @@ fn restore_tree_sha(
             "shadow git checkout-index failed: {}",
             String::from_utf8_lossy(&checkout_out.stderr)
         ))));
+    }
+
+    if let Some(cur_sha) = current_tree_sha {
+        let current_files = list_tree_files(repo_dir, cur_sha)?;
+        let target_files = list_tree_files(repo_dir, tree_sha)?;
+        remove_orphan_files(workdir, &current_files, &target_files)?;
     }
     Ok(())
 }
@@ -271,6 +379,7 @@ impl CheckpointStore for ShadowGitCheckpointStore {
         message_count: usize,
     ) -> BoxFuture<'_, Result<Option<CheckpointRecord>, JournalError>> {
         let repo_dir = self.shadow_repo_dir(workdir);
+        let index_path = self.session_index_path(session_id);
         let wd = workdir.to_owned();
         let sid = session_id.clone();
         let sessions = Arc::clone(&self.sessions);
@@ -286,7 +395,9 @@ impl CheckpointStore for ShadowGitCheckpointStore {
             let mut guard = sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = guard.entry(sid.clone()).or_default();
+            let entry = guard
+                .entry(sid.clone())
+                .or_insert_with(|| load_persisted_state(&index_path));
             if entry
                 .history
                 .last()
@@ -309,6 +420,9 @@ impl CheckpointStore for ShadowGitCheckpointStore {
                 let overflow = entry.history.len() - MAX_CHECKPOINTS_PER_SESSION;
                 entry.history.drain(0..overflow);
             }
+            let snapshot_to_save = entry.clone();
+            drop(guard);
+            save_persisted_state(&index_path, &snapshot_to_save);
             Ok(Some(rec))
         })
     }
@@ -321,18 +435,19 @@ impl CheckpointStore for ShadowGitCheckpointStore {
         mode: RewindMode,
     ) -> BoxFuture<'_, Result<RewindReport, JournalError>> {
         let repo_dir = self.shadow_repo_dir(workdir);
+        let index_path = self.session_index_path(session_id);
         let wd = workdir.to_owned();
         let sid = session_id.clone();
         let sessions = Arc::clone(&self.sessions);
         Box::pin(async move {
             let steps = steps.max(1);
             let target = {
-                let guard = sessions
+                let mut guard = sessions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let Some(state) = guard.get(&sid) else {
-                    return Err(JournalError::NoEntries);
-                };
+                let state = guard
+                    .entry(sid.clone())
+                    .or_insert_with(|| load_persisted_state(&index_path));
                 if state.history.is_empty() {
                     return Err(JournalError::NoEntries);
                 }
@@ -348,7 +463,7 @@ impl CheckpointStore for ShadowGitCheckpointStore {
                 let current_sha = tokio::task::spawn_blocking(move || {
                     verify_branch_guard(target_branch.as_deref(), &wd_clone)?;
                     let pre_sha = capture_tree_sha(&repo_clone, &wd_clone)?;
-                    restore_tree_sha(&repo_clone, &wd_clone, &target_sha)?;
+                    restore_tree_sha(&repo_clone, &wd_clone, &target_sha, Some(&pre_sha))?;
                     Ok::<_, JournalError>(pre_sha)
                 })
                 .await
@@ -366,22 +481,26 @@ impl CheckpointStore for ShadowGitCheckpointStore {
                 None
             };
 
-            let mut guard = sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let state = guard.entry(sid).or_default();
-            if let Some(redo) = redo_snapshot {
-                state.redo_stack.push(redo);
-            }
-            let keep_len = state.history.len().saturating_sub(steps).max(1);
-            state.history.truncate(keep_len);
+            let (redo_available, snapshot_to_save) = {
+                let mut guard = sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let state = guard.entry(sid).or_default();
+                if let Some(redo) = redo_snapshot {
+                    state.redo_stack.push(redo);
+                }
+                let keep_len = state.history.len().saturating_sub(steps).max(1);
+                state.history.truncate(keep_len);
+                (!state.redo_stack.is_empty(), state.clone())
+            };
+            save_persisted_state(&index_path, &snapshot_to_save);
 
             Ok(RewindReport {
                 checkpoint_id: target.id,
                 tree_sha: target.tree_sha,
                 restored_message_count: target.message_count,
                 mode,
-                redo_available: !state.redo_stack.is_empty(),
+                redo_available,
             })
         })
     }
@@ -392,6 +511,7 @@ impl CheckpointStore for ShadowGitCheckpointStore {
         workdir: &Utf8Path,
     ) -> BoxFuture<'_, Result<RewindReport, JournalError>> {
         let repo_dir = self.shadow_repo_dir(workdir);
+        let index_path = self.session_index_path(session_id);
         let wd = workdir.to_owned();
         let sid = session_id.clone();
         let sessions = Arc::clone(&self.sessions);
@@ -400,9 +520,9 @@ impl CheckpointStore for ShadowGitCheckpointStore {
                 let mut guard = sessions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let Some(state) = guard.get_mut(&sid) else {
-                    return Err(JournalError::NoEntries);
-                };
+                let state = guard
+                    .entry(sid.clone())
+                    .or_insert_with(|| load_persisted_state(&index_path));
                 state.redo_stack.pop().ok_or(JournalError::NoEntries)?
             };
 
@@ -412,22 +532,27 @@ impl CheckpointStore for ShadowGitCheckpointStore {
             let sha = redo_target.tree_sha.clone();
             tokio::task::spawn_blocking(move || {
                 verify_branch_guard(branch.as_deref(), &wd_clone)?;
-                restore_tree_sha(&repo_clone, &wd_clone, &sha)
+                let pre_sha = capture_tree_sha(&repo_clone, &wd_clone)?;
+                restore_tree_sha(&repo_clone, &wd_clone, &sha, Some(&pre_sha))
             })
             .await
             .map_err(|e| JournalError::Io(std::io::Error::other(e.to_string())))??;
 
-            let mut guard = sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let state = guard.entry(sid).or_default();
-            state.history.push(redo_target.clone());
+            let (redo_available, snapshot_to_save) = {
+                let mut guard = sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let state = guard.entry(sid).or_default();
+                state.history.push(redo_target.clone());
+                (!state.redo_stack.is_empty(), state.clone())
+            };
+            save_persisted_state(&index_path, &snapshot_to_save);
             Ok(RewindReport {
                 checkpoint_id: redo_target.id,
                 tree_sha: redo_target.tree_sha,
                 restored_message_count: redo_target.message_count,
                 mode: RewindMode::CodeOnly,
-                redo_available: !state.redo_stack.is_empty(),
+                redo_available,
             })
         })
     }
@@ -437,12 +562,16 @@ impl CheckpointStore for ShadowGitCheckpointStore {
         session_id: &SessionId,
     ) -> BoxFuture<'_, Result<Vec<CheckpointRecord>, JournalError>> {
         let sid = session_id.clone();
+        let index_path = self.session_index_path(session_id);
         let sessions = Arc::clone(&self.sessions);
         Box::pin(async move {
-            let guard = sessions
+            let mut guard = sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok(guard.get(&sid).map_or_default(|s| s.history.clone()))
+            let state = guard
+                .entry(sid)
+                .or_insert_with(|| load_persisted_state(&index_path));
+            Ok(state.history.clone())
         })
     }
 }
@@ -460,7 +589,7 @@ mod tests {
         let workdir = Utf8PathBuf::from_path_buf(work_tmp.path().to_path_buf()).unwrap();
 
         std::fs::write(workdir.join("main.rs"), "fn main() { println!(\"v1\"); }\n").unwrap();
-        let store = ShadowGitCheckpointStore::with_root(shadow_root);
+        let store = ShadowGitCheckpointStore::with_root(shadow_root.clone());
         let sid = "sess_cp_1".to_string();
 
         let cp1 = store
@@ -477,9 +606,17 @@ mod tests {
                 .is_none()
         );
 
-        // Simulate shell.run mutating workspace outside FileChangeJournal
+        // Simulate shell.run mutating existing file AND creating a brand new file outside FileChangeJournal
         std::fs::write(workdir.join("main.rs"), "fn main() { println!(\"v2\"); }\n").unwrap();
-        let report = store
+        std::fs::create_dir_all(workdir.join("generated")).unwrap();
+        std::fs::write(workdir.join("generated/orphan.rs"), "// newly created\n").unwrap();
+
+        // Reload a brand-new store instance from disk to verify cross-restart persistence (--resume)
+        let reopened = ShadowGitCheckpointStore::with_root(shadow_root.clone());
+        let listed = reopened.list(&sid).await.expect("list after reopen");
+        assert_eq!(listed.len(), 1);
+
+        let report = reopened
             .rewind(&sid, &workdir, 1, RewindMode::Both)
             .await
             .expect("rewind ok");
@@ -490,17 +627,22 @@ mod tests {
             "fn main() { println!(\"v1\"); }\n"
         );
         assert!(
+            !workdir.join("generated/orphan.rs").exists(),
+            "files created after checkpoint must be removed on rewind"
+        );
+        assert!(
             !workdir.join(".git").exists(),
             "must never create .git inside user workdir"
         );
 
-        // Redo restores v2
-        let redo = store.redo_rewind(&sid, &workdir).await.expect("redo ok");
+        // Redo restores v2 and the newly created file
+        let redo = reopened.redo_rewind(&sid, &workdir).await.expect("redo ok");
         assert!(!redo.redo_available);
         assert_eq!(
             std::fs::read_to_string(workdir.join("main.rs")).unwrap(),
             "fn main() { println!(\"v2\"); }\n"
         );
+        assert!(workdir.join("generated/orphan.rs").exists());
         let _ = redo.tree_sha;
     }
 }

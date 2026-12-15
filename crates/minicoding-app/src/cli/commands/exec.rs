@@ -102,6 +102,10 @@ pub struct ExecCommand {
     /// API key（建议用环境变量 `OPENAI_API_KEY`）。
     #[arg(long, env = "OPENAI_API_KEY")]
     pub api_key: Option<String>,
+
+    /// 完成前自动验证门命令（Verification Gate，如 `"cargo test"`；非零退出自动回灌自修）。
+    #[arg(long)]
+    pub verify: Option<String>,
 }
 
 /// 执行 `exec` 子命令。
@@ -155,6 +159,10 @@ pub fn run_exec_command(cmd: &ExecCommand) -> Result<i32> {
         },
     )
     .context("构建 Runtime 失败")?;
+
+    if cmd.verify.is_some() {
+        rt.set_verify_command(cmd.verify.clone());
+    }
 
     let runtime = tokio::runtime::Runtime::new()?;
     let exit_code = runtime.block_on(async {

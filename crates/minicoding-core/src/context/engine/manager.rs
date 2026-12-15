@@ -902,6 +902,14 @@ impl ContextManager for ContextManagerImpl {
         })
     }
 
+    fn compact_phase(
+        &self,
+        phase: CompactionPhase,
+        focus: Option<String>,
+    ) -> BoxFuture<'_, Result<CompactionSummary, RuntimeError>> {
+        Box::pin(async move { self.compress_with_options(phase, focus.as_deref()).await })
+    }
+
     fn context_breakdown(&self, tools: &ToolRegistry) -> BoxFuture<'_, ContextBreakdown> {
         let tool_schemas = tools.schemas();
         Box::pin(async move {

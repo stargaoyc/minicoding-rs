@@ -285,7 +285,7 @@ impl LlmProvider for AnthropicProvider {
 
     fn chat_stream(
         &self,
-        req: ChatRequest,
+        mut req: ChatRequest,
     ) -> BoxFuture<'_, Result<BoxStream<'static, Result<Delta, LlmError>>, LlmError>> {
         Box::pin(async move {
             // extended thinking 与工具调用互斥 gate
@@ -301,6 +301,15 @@ impl LlmProvider for AnthropicProvider {
                         .to_string(),
                 ));
             }
+            // 统一请求规整：清洗 tool_call_id（Anthropic 字符集约束）并合并相邻同角色消息。
+            crate::common::apply_request_transforms(
+                &mut req,
+                &crate::common::TransformConfig {
+                    max_tool_call_id_len: 64,
+                    coalesce_same_role: true,
+                    strip_reasoning_sampling: false,
+                },
+            );
             let body = self.build_request_body(&req);
             let url = format!("{}/v1/messages", self.api_base.trim_end_matches('/'));
 

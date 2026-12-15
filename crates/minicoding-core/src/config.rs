@@ -91,6 +91,28 @@ pub struct ProviderConfig {
     /// 未设置（`None`）时与主 provider 相同；设置后可配更便宜模型降本。
     /// `api_base`/`api_key` 为 `None` 时继承主 provider。
     pub small: Option<SmallProviderConfig>,
+    /// 有序备选故障转移 provider 列表（`[[provider.fallbacks]]`，RFC-0004 Track 1）。
+    ///
+    /// 主模型遭遇 429 限流 / 5xx / 网络或超时故障时自动按序故障转移并置入冷却窗口。
+    #[serde(default)]
+    pub fallbacks: Vec<FallbackProviderConfig>,
+}
+
+/// 单个故障转移备选 provider 配置（`[[provider.fallbacks]]`）。
+///
+/// 仅 `model` 必填；`kind`/`api_base`/`api_key` 缺省时继承主 `[provider]` 配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FallbackProviderConfig {
+    /// 可选协议类型（`openai` / `anthropic` / `ollama`；`None` 继承主 provider）。
+    pub kind: Option<String>,
+    /// 可选自定义显示名（用于日志/指标区分）。
+    pub name: Option<String>,
+    /// API base URL（`None` 继承主 provider）。
+    pub api_base: Option<String>,
+    /// API key，支持 `env:VAR_NAME` 引用（`None` 继承主 provider）。
+    pub api_key: Option<String>,
+    /// 备选模型名称。
+    pub model: String,
 }
 
 /// 小 LLM 配置（`[provider.small]`，M2）。
@@ -117,6 +139,7 @@ impl Default for ProviderConfig {
             timeout_sec: 120,
             max_retries: 3,
             small: None,
+            fallbacks: Vec::new(),
         }
     }
 }
@@ -396,6 +419,22 @@ pub fn resolve_env_vars(config: &mut RuntimeConfig) {
     if let Some(base) = resolve_env_syntax(&config.provider.api_base) {
         config.provider.api_base = base;
     }
+    if let Some(small) = &mut config.provider.small {
+        if let Some(key) = small.api_key.as_deref().and_then(resolve_env_syntax) {
+            small.api_key = Some(key);
+        }
+        if let Some(base) = small.api_base.as_deref().and_then(resolve_env_syntax) {
+            small.api_base = Some(base);
+        }
+    }
+    for fb in &mut config.provider.fallbacks {
+        if let Some(key) = fb.api_key.as_deref().and_then(resolve_env_syntax) {
+            fb.api_key = Some(key);
+        }
+        if let Some(base) = fb.api_base.as_deref().and_then(resolve_env_syntax) {
+            fb.api_base = Some(base);
+        }
+    }
 }
 
 /// 加载配置（分层：config.toml > last-known-good > 默认）。
@@ -480,6 +519,11 @@ fn scrubbed_for_lkg(cfg: &RuntimeConfig) -> RuntimeConfig {
     {
         small.api_key = None;
     }
+    for fb in &mut c.provider.fallbacks {
+        if !fb.api_key.as_deref().is_some_and(is_env_reference) {
+            fb.api_key = None;
+        }
+    }
     c
 }
 
@@ -515,6 +559,7 @@ pub fn provider_from_env() -> ProviderConfig {
 
 /// 导出 `config.toml` 的 JSON Schema（Draft 2020-12，供编辑器补全与 `minicoding doctor --schema` 使用）。
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn config_json_schema() -> serde_json::Value {
     serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -544,6 +589,22 @@ pub fn config_json_schema() -> serde_json::Value {
                             "api_base": { "type": ["string", "null"] },
                             "api_key": { "type": ["string", "null"] }
                         }
+                    },
+                    "fallbacks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["model"],
+                            "properties": {
+                                "kind": { "type": ["string", "null"], "enum": ["openai", "anthropic", "ollama", null] },
+                                "name": { "type": ["string", "null"] },
+                                "api_base": { "type": ["string", "null"] },
+                                "api_key": { "type": ["string", "null"] },
+                                "model": { "type": "string" }
+                            }
+                        },
+                        "default": []
                     }
                 }
             },
