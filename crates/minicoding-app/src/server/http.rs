@@ -1260,6 +1260,9 @@ mod tests {
 
     #[tokio::test]
     async fn auth_bearer_token_accepted() {
+        let _lock = ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _guard = EnvGuard::set(dir.path().to_str().expect("utf8 path"));
         let app = test_app(Some("secret-token"));
         let req = axum::http::Request::builder()
             .uri("/sessions")
@@ -1272,6 +1275,9 @@ mod tests {
 
     #[tokio::test]
     async fn auth_query_token_accepted_for_sse() {
+        let _lock = ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _guard = EnvGuard::set(dir.path().to_str().expect("utf8 path"));
         let app = test_app(Some("secret-token"));
         // ?token= 豁免仅限 SSE 事件端点（EventSource 无法自定义 header）
         let req = axum::http::Request::builder()
@@ -1314,6 +1320,9 @@ mod tests {
 
     #[tokio::test]
     async fn no_auth_config_allows_all() {
+        let _lock = ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _guard = EnvGuard::set(dir.path().to_str().expect("utf8 path"));
         let app = test_app(None);
         let resp = app
             .oneshot(

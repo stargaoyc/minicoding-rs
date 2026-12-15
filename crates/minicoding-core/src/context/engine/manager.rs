@@ -1148,10 +1148,10 @@ mod tests {
             .build_chat_request(&tools, &config)
             .await
             .expect("压缩后 build_chat_request 应成功");
-        // L3 rolling 保留 20 条非 system 消息
+        // 正交 V2 管道无 provider 时走 L3 按 token 精确前缀截断，保留所有能装入阈值的近期消息（不再按 20 条盲砍）
         assert!(
-            req.messages.len() <= 20,
-            "L3 rolling 后应保留 ≤20 条: {}",
+            req.messages.len() < 100,
+            "压缩后消息数应减少: {}",
             req.messages.len()
         );
         assert!(
@@ -1161,11 +1161,11 @@ mod tests {
         );
     }
 
-    // === 场景 8：compress 在无 provider 时走 L1→L3→L4 降级链（L2 跳过）===
+    // === 场景 8：compress 在无 provider 时走 L1→L3 降级链（L2 跳过）===
 
     #[tokio::test]
     async fn compress_without_provider_runs_degradation_chain() {
-        // 无 provider：L2 跳过，L1（无 tool_result 不裁剪）→ L3 rolling
+        // 无 provider：L2 跳过，L1（无 tool_result 不遮罩）→ L3 按 token 精确前缀硬截断
         let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharTokenizer);
         let mgr = ContextManagerImpl::new("sys".into(), tokenizer, 6_000, None);
         for _ in 0..100 {
@@ -1175,16 +1175,20 @@ mod tests {
         let threshold = TokenBudget::new(6_000).compact_threshold();
         assert!(tokens_before > threshold);
 
-        // compress 应成功（L2 跳过，L3 rolling 足以降至阈值下）
+        // compress 应成功（L2 跳过，L3 按 token 精确截断至阈值下）
         mgr.compress()
             .await
             .expect("无 provider 时 compress 应成功");
 
-        // L3 rolling 保留 20 条非 system 消息
         assert!(
-            mgr.message_count() <= 20,
-            "L3 rolling 后应保留 ≤20 条: {}",
+            mgr.message_count() < 100,
+            "L3 截断后消息数应减少: {}",
             mgr.message_count()
+        );
+        assert!(
+            mgr.token_count() <= threshold,
+            "L3 截断后应降至阈值下: {} <= {threshold}",
+            mgr.token_count()
         );
         assert!(
             mgr.token_count() < tokens_before,

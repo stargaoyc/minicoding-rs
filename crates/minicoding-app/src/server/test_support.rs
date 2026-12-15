@@ -1,33 +1,6 @@
 //! 测试支撑（仅 `cfg(test)` 编入测试二进制）。
 //!
-//! 串行化依赖 `MINICODING_HOME` 全局环境变量的磁盘隔离测试（供 `session_mgr` 与 `http` 共用）。
+//! 复用 crate 级统一 `crate::test_env::{ENV_LOCK, EnvGuard}`，确保 `server` 与 `cli`
+//! 所有涉及 `MINICODING_HOME` 的测试严格串行，无跨模块并发竞态。
 
-/// 串行化所有依赖 `MINICODING_HOME` 的测试。`tokio::sync::Mutex`：guard 需跨
-/// `.await` 持有（seed 磁盘数据、HTTP oneshot 均为 async），std Mutex 会触发
-/// `clippy::await_holding_lock`。
-pub static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// 测试期间临时设置 `MINICODING_HOME`，`Drop` 时恢复原值。
-pub struct EnvGuard {
-    original: Option<String>,
-}
-
-impl EnvGuard {
-    /// 设置隔离目录（通常为 tempfile 路径），返回恢复 guard。
-    pub fn set(value: &str) -> Self {
-        let original = std::env::var("MINICODING_HOME").ok();
-        // SAFETY: ENV_LOCK 串行化所有 MINICODING_HOME 访问，无并发 set/remove。
-        unsafe { std::env::set_var("MINICODING_HOME", value) };
-        Self { original }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: 同 `set()`，ENV_LOCK 保证串行访问；Drop 在测试 scope 结束时同步调用。
-        match &self.original {
-            Some(v) => unsafe { std::env::set_var("MINICODING_HOME", v) },
-            None => unsafe { std::env::remove_var("MINICODING_HOME") },
-        }
-    }
-}
+pub use crate::test_env::{ENV_LOCK, EnvGuard};

@@ -724,6 +724,10 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_list_sessions_emits_sessions_listed() {
+        let _lock = crate::server::test_support::ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _guard =
+            crate::server::test_support::EnvGuard::set(dir.path().to_str().expect("utf8 path"));
         let mgr = Arc::new(SessionManager::new(test_params(), Duration::from_secs(5)));
         // 用内存 stdout 模拟（实际生产用 tokio::io::stdout）
         let stdout: SharedStdout = Arc::new(Mutex::new(tokio::io::BufWriter::new(Box::new(
@@ -736,6 +740,10 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_get_session_for_nonexistent_returns_error() {
+        let _lock = crate::server::test_support::ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _guard =
+            crate::server::test_support::EnvGuard::set(dir.path().to_str().expect("utf8 path"));
         let mgr = Arc::new(SessionManager::new(test_params(), Duration::from_secs(5)));
         let stdout: SharedStdout = Arc::new(Mutex::new(tokio::io::BufWriter::new(Box::new(
             tokio::io::sink(),
@@ -842,6 +850,10 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_create_session_bypass_with_confirm_allowed() {
+        let _lock = crate::server::test_support::ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _guard =
+            crate::server::test_support::EnvGuard::set(dir.path().to_str().expect("utf8 path"));
         let mgr = Arc::new(SessionManager::new(test_params(), Duration::from_secs(5)));
         let stdout: SharedStdout = Arc::new(Mutex::new(tokio::io::BufWriter::new(Box::new(
             tokio::io::sink(),

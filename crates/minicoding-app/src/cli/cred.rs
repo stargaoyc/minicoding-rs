@@ -142,12 +142,8 @@ pub fn delete_api_key() -> Result<()> {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::pedantic)]
-    #![allow(unsafe_code)] // 测试中 set_var/remove_var 在 Rust 2024 标记为 unsafe
     use super::*;
-    use std::sync::Mutex;
-
-    // 所有修改 MINICODING_HOME 的测试共享此锁，强制串行执行（env var 是进程全局）。
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    use crate::test_env::{ENV_LOCK, EnvGuard};
 
     /// 文件 fallback 写入 + 读取 + 删除的集成测试。
     ///
@@ -155,12 +151,9 @@ mod tests {
     /// keyring 部分依赖 OS 守护进程，CI 可能不可用，故仅测文件 fallback。
     #[test]
     fn file_fallback_round_trip() {
-        let _guard = ENV_LOCK.lock().expect("env lock poisoned");
+        let _lock = ENV_LOCK.blocking_lock();
         let tmp = tempfile::tempdir().expect("create tempdir");
-        // SAFETY: 持有 ENV_LOCK 保证串行，无并发 set_var 风险。
-        unsafe {
-            std::env::set_var("MINICODING_HOME", tmp.path());
-        }
+        let _env = EnvGuard::set(tmp.path().to_str().expect("utf8 path"));
 
         // 写入（绕过 keyring，仅测文件 fallback）
         store_api_key_to_file("sk-test-key-12345").expect("store api key to file");
@@ -173,22 +166,14 @@ mod tests {
         delete_api_key().expect("delete api key");
         let after = load_api_key_from_file().expect("load after delete");
         assert!(after.is_none(), "credentials should be deleted");
-
-        // SAFETY: 同上。
-        unsafe {
-            std::env::remove_var("MINICODING_HOME");
-        }
     }
 
     /// 空内容应被视为无凭证。
     #[test]
     fn empty_file_returns_none() {
-        let _guard = ENV_LOCK.lock().expect("env lock poisoned");
+        let _lock = ENV_LOCK.blocking_lock();
         let tmp = tempfile::tempdir().expect("create tempdir");
-        // SAFETY: 持有 ENV_LOCK 保证串行。
-        unsafe {
-            std::env::set_var("MINICODING_HOME", tmp.path());
-        }
+        let _env = EnvGuard::set(tmp.path().to_str().expect("utf8 path"));
 
         let path = credentials_file_path().unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -196,42 +181,26 @@ mod tests {
 
         let loaded = load_api_key_from_file().expect("load api key from file");
         assert!(loaded.is_none(), "空文件应返回 None");
-
-        // SAFETY: 同上。
-        unsafe {
-            std::env::remove_var("MINICODING_HOME");
-        }
     }
 
     /// 不存在文件应返回 None（不报错）。
     #[test]
     fn missing_file_returns_none() {
-        let _guard = ENV_LOCK.lock().expect("env lock poisoned");
+        let _lock = ENV_LOCK.blocking_lock();
         let tmp = tempfile::tempdir().expect("create tempdir");
-        // SAFETY: 持有 ENV_LOCK 保证串行。
-        unsafe {
-            std::env::set_var("MINICODING_HOME", tmp.path());
-        }
+        let _env = EnvGuard::set(tmp.path().to_str().expect("utf8 path"));
 
         let loaded = load_api_key_from_file().expect("load api key from file");
         assert!(loaded.is_none(), "不存在的文件应返回 None");
-
-        // SAFETY: 同上。
-        unsafe {
-            std::env::remove_var("MINICODING_HOME");
-        }
     }
 
     /// 文件 fallback 权限应为 0600（仅 Linux/Unix 校验）。
     #[cfg(unix)]
     #[test]
     fn file_permissions_are_0600() {
-        let _guard = ENV_LOCK.lock().expect("env lock poisoned");
+        let _lock = ENV_LOCK.blocking_lock();
         let tmp = tempfile::tempdir().expect("create tempdir");
-        // SAFETY: 持有 ENV_LOCK 保证串行。
-        unsafe {
-            std::env::set_var("MINICODING_HOME", tmp.path());
-        }
+        let _env = EnvGuard::set(tmp.path().to_str().expect("utf8 path"));
 
         store_api_key_to_file("sk-test-perms").expect("store api key to file");
 
@@ -239,10 +208,5 @@ mod tests {
         let meta = std::fs::metadata(&path).expect("metadata");
         let mode = meta.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "credentials 文件权限应为 0600");
-
-        // SAFETY: 同上。
-        unsafe {
-            std::env::remove_var("MINICODING_HOME");
-        }
     }
 }
