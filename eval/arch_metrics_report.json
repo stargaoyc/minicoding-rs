@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 313,
-    "total_rust_loc": 99615,
-    "god_files_gt_1000_loc": 19,
-    "large_files_501_1000_loc": 30,
+    "rust_file_count": 324,
+    "total_rust_loc": 103049,
+    "god_files_gt_1000_loc": 20,
+    "large_files_501_1000_loc": 31,
     "max_file": {
       "path": "crates/minicoding-core/src/policy/engine/builtin.rs",
       "loc": 2142
@@ -15,8 +15,8 @@
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 72,
-    "total": 72,
+    "passed": 76,
+    "total": 76,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -306,6 +306,22 @@
       "session_actor_mid_turn_steering_and_followup": {
         "passed": true,
         "detail": "Runtime, SessionActor, TUI, and HTTP server must support Mid-Turn Steering and bounded FollowUp turn queueing"
+      },
+      "shadow_git_checkpoint_and_rewind": {
+        "passed": true,
+        "detail": "ShadowGitCheckpointStore must isolate GIT_DIR, enforce branch guard and tree-SHA dedup, and wire /rewind & /redo-rewind across Actor/CLI/TUI/Server"
+      },
+      "agent_lsp_client_and_repo_map": {
+        "passed": true,
+        "detail": "minicoding-tools must provide bounded stdio LSP client + post-edit diagnostics middleware + pure-Rust PageRank repo.map wired in SDK & Server"
+      },
+      "sqlite_atomic_outbox_and_verification_gate": {
+        "passed": true,
+        "detail": "SqliteStore must provide atomic message+event outbox & session-tree migration, and Runtime must run sandboxed Verification Gate guarded by Shell AST"
+      },
+      "provider_transform_fallback_and_toml_recipes": {
+        "passed": true,
+        "detail": "Providers must expose ProviderTransform & FallbackProvider/RoleRouter, CLI must support TOML recipes, and .pre-commit-config.yaml must align with 7+1 crates"
       }
     }
   }

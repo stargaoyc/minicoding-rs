@@ -74,6 +74,9 @@ fn print_capabilities() {
     if cfg!(feature = "lsp") {
         caps.push("lsp");
     }
+    if cfg!(feature = "lsp-client") {
+        caps.push("lsp-client");
+    }
     if cfg!(feature = "extensions") {
         caps.push("extensions");
     }

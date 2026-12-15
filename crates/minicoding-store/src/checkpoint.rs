@@ -331,10 +331,10 @@ impl CheckpointStore for ShadowGitCheckpointStore {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let Some(state) = guard.get(&sid) else {
-                    return Err(JournalError::Empty);
+                    return Err(JournalError::NoEntries);
                 };
                 if state.history.is_empty() {
-                    return Err(JournalError::Empty);
+                    return Err(JournalError::NoEntries);
                 }
                 let target_idx = state.history.len().saturating_sub(steps);
                 state.history[target_idx].clone()
@@ -401,9 +401,9 @@ impl CheckpointStore for ShadowGitCheckpointStore {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let Some(state) = guard.get_mut(&sid) else {
-                    return Err(JournalError::Empty);
+                    return Err(JournalError::NoEntries);
                 };
-                state.redo_stack.pop().ok_or(JournalError::Empty)?
+                state.redo_stack.pop().ok_or(JournalError::NoEntries)?
             };
 
             let repo_clone = repo_dir.clone();

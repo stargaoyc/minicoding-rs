@@ -33,11 +33,13 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 
 CREATE TABLE IF NOT EXISTS messages (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id      TEXT NOT NULL,
-    msg_id          TEXT NOT NULL,
-    created_at_ns   INTEGER NOT NULL,
-    payload_json    TEXT NOT NULL
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id          TEXT NOT NULL,
+    msg_id              TEXT NOT NULL,
+    created_at_ns       INTEGER NOT NULL,
+    payload_json        TEXT NOT NULL,
+    parent_id           TEXT,
+    checkpoint_tree_sha TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages (session_id, id);
 
@@ -115,6 +117,7 @@ impl SqliteStore {
         }
         let conn = Connection::open(path.as_std_path()).map_err(sqlite_io_err)?;
         conn.execute_batch(SCHEMA_SQL).map_err(sqlite_io_err)?;
+        ensure_session_tree_columns(&conn)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -140,6 +143,7 @@ impl SqliteStore {
     pub fn in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory().map_err(sqlite_io_err)?;
         conn.execute_batch(SCHEMA_SQL).map_err(sqlite_io_err)?;
+        ensure_session_tree_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -426,6 +430,153 @@ impl SqliteStore {
             .map_err(sqlite_io_err)?;
         Ok(())
     }
+
+    /// 原子事务 Outbox（`Database.effect` 模式）：在单事务内同时持久化消息（含会话树 `parent_id` 与
+    /// `checkpoint_tree_sha`）、更新 `sessions` 计数并追加事件流，仅在 `tx.commit()` 成功后返回，
+    /// 由调用方通过 [`TransactionEffects::flush`] 统一向外发射事件，杜绝事务回滚/崩溃导致的撕裂。
+    ///
+    /// # Errors
+    /// 序列化失败、事件序号不单调或数据库事务失败时返回 `StorageError`。
+    pub fn append_message_and_event_atomic(
+        &self,
+        session: &SessionId,
+        msg: &Message,
+        parent_id: Option<&str>,
+        checkpoint_tree_sha: Option<&str>,
+        record: EventRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        let conn = Arc::clone(&self.conn);
+        let session_id = session.clone();
+        let msg = msg.clone();
+        let parent = parent_id.map(str::to_string);
+        let tree_sha = checkpoint_tree_sha.map(str::to_string);
+        Box::pin(async move {
+            let msg_payload =
+                serde_json::to_string(&msg).map_err(|e| StorageError::Serialize(e.to_string()))?;
+            let ev_payload = serde_json::to_string(&record)
+                .map_err(|e| StorageError::Serialize(e.to_string()))?;
+            let created_ns = ts_to_ns(msg.created_at);
+            let default_summary = if matches!(msg.role, Role::User) {
+                let text = msg.text();
+                (!text.is_empty()).then(|| text.chars().take(80).collect::<String>())
+            } else {
+                None
+            };
+            let seq_i64 = i64::try_from(record.seq)
+                .map_err(|_| StorageError::Corrupted("event seq overflow".into()))?;
+            let ts_ns = ts_to_ns(record.timestamp);
+            let schema_ver = i64::from(record.schema_version);
+            tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
+                let mut guard = conn
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let tx = guard.transaction().map_err(sqlite_io_err)?;
+                let max_seq: Option<i64> = tx
+                    .query_row(
+                        "SELECT MAX(seq) FROM events WHERE session_id = ?1",
+                        params![session_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(sqlite_io_err)?;
+                if let Some(last) = max_seq
+                    && seq_i64 <= last
+                {
+                    return Err(StorageError::Corrupted(format!(
+                        "event seq {seq_i64} is not greater than persisted tail seq {last}"
+                    )));
+                }
+                tx.execute(
+                    "INSERT INTO messages (session_id, msg_id, created_at_ns, payload_json, parent_id, checkpoint_tree_sha) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![session_id, msg.id, created_ns, msg_payload, parent, tree_sha],
+                )
+                .map_err(sqlite_io_err)?;
+                tx.execute(
+                    "INSERT INTO sessions (id, created_at_ns, last_message_ns, message_count, summary) \
+                     VALUES (?1, ?2, ?2, 1, ?3) \
+                     ON CONFLICT(id) DO UPDATE SET \
+                       last_message_ns = MAX(sessions.last_message_ns, excluded.last_message_ns), \
+                       message_count = sessions.message_count + 1, \
+                       summary = COALESCE(sessions.summary, excluded.summary)",
+                    params![session_id, created_ns, default_summary],
+                )
+                .map_err(sqlite_io_err)?;
+                tx.execute(
+                    "INSERT INTO events (session_id, seq, timestamp_ns, schema_version, payload_json) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![session_id, seq_i64, ts_ns, schema_ver, ev_payload],
+                )
+                .map_err(sqlite_io_err)?;
+                tx.commit().map_err(sqlite_io_err)?;
+                Ok(())
+            })
+            .await
+            .map_err(join_io_err)?
+        })
+    }
+}
+
+/// 事务提交后副作用分发器（OpenCode `Database.effect` 模式）：
+/// 收集事务期间产生的内存事件，仅在持久化提交成功后经 [`Self::flush`] 统一发射；
+/// 若事务失败或提前 drop，所有待发副作用自动丢弃。
+#[derive(Default)]
+pub struct TransactionEffects {
+    callbacks: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl std::fmt::Debug for TransactionEffects {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransactionEffects")
+            .field("pending", &self.callbacks.len())
+            .finish()
+    }
+}
+
+impl TransactionEffects {
+    /// 创建空副作用收集器。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 登记一条仅在事务提交成功后执行的副作用回调。
+    pub fn on_commit<F>(&mut self, f: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.callbacks.push(Box::new(f));
+    }
+
+    /// 事务提交成功后按序触发所有已登记副作用。
+    pub fn flush(self) {
+        for cb in self.callbacks {
+            cb();
+        }
+    }
+}
+
+/// 幂等补齐旧 SQLite 库的 Session Tree 列（`parent_id` 与 `checkpoint_tree_sha`）。
+fn ensure_session_tree_columns(conn: &Connection) -> Result<(), StorageError> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(messages)")
+        .map_err(sqlite_io_err)?;
+    let existing: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(sqlite_io_err)?
+        .filter_map(Result::ok)
+        .collect();
+    if !existing.iter().any(|c| c == "parent_id") {
+        conn.execute("ALTER TABLE messages ADD COLUMN parent_id TEXT", [])
+            .map_err(sqlite_io_err)?;
+    }
+    if !existing.iter().any(|c| c == "checkpoint_tree_sha") {
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN checkpoint_tree_sha TEXT",
+            [],
+        )
+        .map_err(sqlite_io_err)?;
+    }
+    Ok(())
 }
 
 impl Storage for SqliteStore {

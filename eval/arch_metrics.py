@@ -877,6 +877,75 @@ def evaluate_invariants() -> dict[str, dict]:
         "Runtime, SessionActor, TUI, and HTTP server must support Mid-Turn Steering and bounded FollowUp turn queueing",
     )
 
+    # 73. RFC-0003 Stage 4: Shadow Git Checkpoint + Session Tree (/rewind & /redo-rewind)
+    cp_core_rs = strip_test_module(read_text("crates/minicoding-core/src/journal/checkpoint.rs"))
+    cp_store_rs = strip_test_module(read_text("crates/minicoding-store/src/checkpoint.rs"))
+    record(
+        "shadow_git_checkpoint_and_rewind",
+        "pub trait CheckpointStore" in cp_core_rs
+        and "pub struct ShadowGitCheckpointStore" in cp_store_rs
+        and '"GIT_DIR"' in cp_store_rs
+        and "fn verify_branch_guard(" in cp_store_rs
+        and "prev.tree_sha == tree_sha" in cp_store_rs
+        and "SessionCommand::Rewind" in actor_rs
+        and "SessionCommand::RedoRewind" in actor_rs
+        and "SlashCommand::Rewind" in cli_repl
+        and "SlashCommand::RedoRewind" in tui_app
+        and "ShadowGitCheckpointStore::open_default()" in sdk_builder
+        and "ShadowGitCheckpointStore::open_default()" in server_builder,
+        "ShadowGitCheckpointStore must isolate GIT_DIR, enforce branch guard and tree-SHA dedup, and wire /rewind & /redo-rewind across Actor/CLI/TUI/Server",
+    )
+
+    # 74. RFC-0003 Stage 5: Agent LSP Client + Post-Edit Diagnostics Middleware + Pure-Rust RepoMap
+    lsp_mgr_rs = strip_test_module(read_text("crates/minicoding-tools/src/lsp/manager.rs"))
+    lsp_mw_rs = strip_test_module(read_text("crates/minicoding-tools/src/lsp/middleware.rs"))
+    lsp_tr_rs = strip_test_module(read_text("crates/minicoding-tools/src/lsp/transport.rs"))
+    repo_map_rs = strip_test_module(read_text("crates/minicoding-tools/src/repo_map.rs"))
+    record(
+        "agent_lsp_client_and_repo_map",
+        "pub struct LspClientManager" in lsp_mgr_rs
+        and "SAFE_ENV_WHITELIST" in lsp_mgr_rs
+        and "pub struct LspDiagnosticsMiddleware" in lsp_mw_rs
+        and "MAX_LSP_FRAME_BYTES" in lsp_tr_rs
+        and "pub struct RepoMapTool" in repo_map_rs
+        and "register_repo_map_tool(" in sdk_builder
+        and "LspDiagnosticsMiddleware::new(" in sdk_builder
+        and "LspDiagnosticsMiddleware::new(" in server_builder,
+        "minicoding-tools must provide bounded stdio LSP client + post-edit diagnostics middleware + pure-Rust PageRank repo.map wired in SDK & Server",
+    )
+
+    # 75. RFC-0003 Stage 6: SQLite Atomic Outbox (TransactionEffects + Session Tree columns) & Sandboxed Verification Gate
+    record(
+        "sqlite_atomic_outbox_and_verification_gate",
+        "pub fn append_message_and_event_atomic(" in sqlite_mod
+        and "pub struct TransactionEffects" in sqlite_mod
+        and "fn ensure_session_tree_columns(" in sqlite_mod
+        and "checkpoint_tree_sha" in sqlite_mod
+        and "pub struct VerifyConfig" in core_cfg
+        and "async fn run_verification_gate(" in rt_rs
+        and "shell_hits_blacklist(" in rt_rs.split("async fn run_verification_gate(", 1)[-1],
+        "SqliteStore must provide atomic message+event outbox & session-tree migration, and Runtime must run sandboxed Verification Gate guarded by Shell AST",
+    )
+
+    # 76. RFC-0003 Stage 6: ProviderTransform + RoleRouter/FallbackProvider + TOML Recipes + pre-commit aligned
+    transform_rs = strip_test_module(read_text("crates/minicoding-providers/src/common/transform.rs"))
+    router_rs = strip_test_module(read_text("crates/minicoding-providers/src/common/router.rs"))
+    recipe_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/recipe.rs"))
+    pre_commit_yml = read_text(".pre-commit-config.yaml")
+    record(
+        "provider_transform_fallback_and_toml_recipes",
+        "pub fn apply_request_transforms(" in transform_rs
+        and "pub fn sanitize_tool_call_ids(" in transform_rs
+        and "pub struct FallbackProvider" in router_rs
+        and "pub struct RoleRouter" in router_rs
+        and "pub struct RecipeSpec" in recipe_rs
+        and "pub fn render_recipe_prompt(" in recipe_rs
+        and '#[command(name = "recipe")]' in cli_main
+        and "--exclude minicoding-app" in pre_commit_yml
+        and "--exclude minicoding-tui" not in pre_commit_yml,
+        "Providers must expose ProviderTransform & FallbackProvider/RoleRouter, CLI must support TOML recipes, and .pre-commit-config.yaml must align with 7+1 crates",
+    )
+
     return checks
 
 

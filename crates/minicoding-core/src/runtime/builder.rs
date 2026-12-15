@@ -61,6 +61,8 @@ pub struct RuntimeBuilder {
     sandbox_fail_closed: bool,
     /// 文件改动 journal（默认 `None`，仅 `file-undo` feature 启用时注入）。
     journal: Option<Arc<dyn Journal>>,
+    /// 独立 Shadow Git 检查点存储（默认 `NoopCheckpointStore`）。
+    checkpoints: Option<Arc<dyn crate::journal::CheckpointStore>>,
     /// 沙箱拒绝检测器（默认 `NoopDenialDetector`， 由 sandbox 注入）。
     denial_detector: Option<Arc<dyn crate::sandbox::SandboxDenialDetector>>,
     /// 沙箱拒绝熔断器（默认 `NoopDenialTracker`， 由 sandbox 注入）。
@@ -141,6 +143,7 @@ impl RuntimeBuilder {
             sandbox_policy: None,
             sandbox_fail_closed: false,
             journal: None,
+            checkpoints: None,
             denial_detector: None,
             sandbox_breaker: None,
             hook_registry: None,
@@ -198,6 +201,13 @@ impl RuntimeBuilder {
     #[must_use]
     pub fn with_tool_middleware(mut self, mw: Arc<dyn crate::tool::ToolMiddleware>) -> Self {
         self.tool_pipeline = self.tool_pipeline.with_middleware(mw);
+        self
+    }
+
+    /// 注入独立 Shadow Git 工作区检查点存储（`/rewind` & `/redo-rewind`，默认 `NoopCheckpointStore`）。
+    #[must_use]
+    pub fn checkpoint_store(mut self, store: Arc<dyn crate::journal::CheckpointStore>) -> Self {
+        self.checkpoints = Some(store);
         self
     }
 
@@ -560,6 +570,10 @@ impl RuntimeBuilder {
             sandbox_driver: self.sandbox_driver.unwrap_or_else(|| Arc::new(NoopDriver)),
             sandbox_fail_closed: self.sandbox_fail_closed,
             journal: self.journal,
+            checkpoints: self
+                .checkpoints
+                .unwrap_or_else(|| Arc::new(crate::journal::NoopCheckpointStore)),
+            redo_messages_stack: std::sync::Mutex::new(Vec::new()),
             current_turn: std::sync::atomic::AtomicU32::new(0),
             denial_detector: self
                 .denial_detector

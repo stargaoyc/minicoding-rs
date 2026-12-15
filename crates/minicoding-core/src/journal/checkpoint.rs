@@ -107,9 +107,7 @@ impl CheckpointStore for NoopCheckpointStore {
         _steps: usize,
         _mode: RewindMode,
     ) -> BoxFuture<'_, Result<RewindReport, JournalError>> {
-        Box::pin(async {
-            Err(JournalError::Empty)
-        })
+        Box::pin(async { Err(JournalError::NoEntries) })
     }
 
     fn redo_rewind(
@@ -117,9 +115,7 @@ impl CheckpointStore for NoopCheckpointStore {
         _session_id: &SessionId,
         _workdir: &Utf8Path,
     ) -> BoxFuture<'_, Result<RewindReport, JournalError>> {
-        Box::pin(async {
-            Err(JournalError::Empty)
-        })
+        Box::pin(async { Err(JournalError::NoEntries) })
     }
 
     fn list(

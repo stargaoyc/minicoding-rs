@@ -213,6 +213,33 @@ async fn run_interactive_inner(rt: &Runtime, memory_slot: Option<MemoryQuerySlot
                         anstream::eprintln!("{GREEN}已加入轮中纠偏队列（下一推理步注入）{GREEN:#}");
                     }
                 }
+                Some(SlashCommand::Rewind { steps }) => {
+                    match rt
+                        .rewind_checkpoint(steps, minicoding_core::journal::RewindMode::Both)
+                        .await
+                    {
+                        Ok(rep) => {
+                            anstream::eprintln!(
+                                "{GREEN}已回溯至检查点 {} (tree={}, 保留 {} 条消息；可用 /redo-rewind 恢复){GREEN:#}",
+                                rep.checkpoint_id,
+                                &rep.tree_sha[..rep.tree_sha.len().min(8)],
+                                rep.restored_message_count
+                            );
+                        }
+                        Err(e) => anstream::eprintln!("{RED}/rewind 失败: {e}{RED:#}"),
+                    }
+                }
+                Some(SlashCommand::RedoRewind) => match rt.redo_rewind_checkpoint().await {
+                    Ok(rep) => {
+                        anstream::eprintln!(
+                            "{GREEN}已撤销回溯并恢复检查点 {} (tree={}, {} 条消息){GREEN:#}",
+                            rep.checkpoint_id,
+                            &rep.tree_sha[..rep.tree_sha.len().min(8)],
+                            rep.restored_message_count
+                        );
+                    }
+                    Err(e) => anstream::eprintln!("{RED}/redo-rewind 失败: {e}{RED:#}"),
+                },
                 None => {}
             }
             continue;

@@ -19,6 +19,7 @@ thiserror = { workspace = true }
 camino = { workspace = true }
 fs2 = { workspace = true }
 time = { workspace = true }
+ulid = { workspace = true }
 sha2 = { workspace = true }
 rusqlite = { workspace = true, optional = true }
 

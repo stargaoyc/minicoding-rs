@@ -23,7 +23,12 @@ mod openai;
 mod tokenizer;
 
 pub use anthropic::{AnthropicProvider, ApproxTokenizer, PROVIDER_ID as ANTHROPIC_PROVIDER_ID};
-pub use common::{CredentialResolver, NdjsonStream, RetryConfig, RetryProvider};
+pub use common::{
+    CredentialResolver, FallbackConfig, FallbackProvider, ModelRole, NdjsonStream, RetryConfig,
+    RetryProvider, RoleRouter, TransformConfig, apply_request_transforms, coalesce_adjacent_roles,
+    is_reasoning_model_name, sanitize_single_tool_call_id, sanitize_tool_call_ids,
+    strip_unsupported_reasoning_params,
+};
 pub use ollama::{
     DEFAULT_API_BASE as OLLAMA_DEFAULT_API_BASE, OllamaProvider, PROVIDER_ID as OLLAMA_PROVIDER_ID,
 };

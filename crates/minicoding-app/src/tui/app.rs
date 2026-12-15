@@ -781,6 +781,14 @@ impl App {
                     self.status_msg = "已发送轮中纠偏指令".to_string();
                 }
             }
+            SlashCommand::Rewind { steps } => {
+                let _ = self.ui_tx.try_send(UiCommand::Rewind { steps });
+                self.status_msg = "检查点回溯中…".to_string();
+            }
+            SlashCommand::RedoRewind => {
+                let _ = self.ui_tx.try_send(UiCommand::RedoRewind);
+                self.status_msg = "恢复回溯前状态…".to_string();
+            }
         }
     }
 

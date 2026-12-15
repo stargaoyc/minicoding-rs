@@ -32,6 +32,10 @@ pub enum SlashCommand {
     Context,
     /// `/steer <message>`：轮中实时纠偏，向正在执行的 turn 注入补充用户指令。
     Steer(String),
+    /// `/rewind [steps]`：经独立 Shadow Git 检查点回溯代码与对话（默认 1 步）。
+    Rewind { steps: usize },
+    /// `/redo-rewind`：撤销最近一次 `/rewind`，恢复回溯前状态。
+    RedoRewind,
     /// 未识别的斜杠命令，携带命令名（`"/"` 单独输入时为空串）。
     Unknown(String),
 }
@@ -54,6 +58,8 @@ impl fmt::Display for SlashCommand {
             Self::Compact(None) => f.write_str("/compact"),
             Self::Context => f.write_str("/context"),
             Self::Steer(msg) => write!(f, "/steer {msg}"),
+            Self::Rewind { steps } => write!(f, "/rewind {steps}"),
+            Self::RedoRewind => f.write_str("/redo-rewind"),
             Self::Unknown(name) => write!(f, "/{name}"),
         }
     }
@@ -107,6 +113,15 @@ pub fn parse(input: &str) -> Option<SlashCommand> {
                 .to_owned();
             Some(SlashCommand::Steer(msg))
         }
+        Some("rewind") => {
+            let steps = parts
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1)
+                .max(1);
+            Some(SlashCommand::Rewind { steps })
+        }
+        Some("redo-rewind") => Some(SlashCommand::RedoRewind),
         Some(name) => Some(SlashCommand::Unknown(name.to_owned())),
     }
 }

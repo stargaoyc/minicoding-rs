@@ -94,8 +94,8 @@ repos:
       - id: cargo-coverage
         name: cargo llvm-cov (≥80%)
         description: 覆盖率门禁（AGENTS.md §2.8，与 CI coverage job 一致）
-        # 排除前端层（tui/cli/server/desktop），库 crate 覆盖率目标 ≥80%
-        entry: bash -c 'cargo llvm-cov --workspace --exclude minicoding-desktop --all-features --exclude minicoding-tui --exclude minicoding-cli --exclude minicoding-server --fail-under-lines 80'
+        # 排除前端宿主与桌面壳，核心与能力库 crate 覆盖率目标 ≥80%
+        entry: bash -c 'cargo llvm-cov --workspace --exclude minicoding-desktop --exclude minicoding-app --all-features --fail-under-lines 80'
         language: system
         types: [rust]
         pass_filenames: false

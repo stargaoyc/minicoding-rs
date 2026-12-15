@@ -7,9 +7,13 @@
 //!
 //! 手动 `Pin<Box<dyn Future + Send>>` 返回类型保证 `dyn` 兼容。
 
+mod checkpoint;
 mod journal_impl;
 mod trait_def;
 
+pub use checkpoint::{
+    CheckpointId, CheckpointRecord, CheckpointStore, NoopCheckpointStore, RewindMode, RewindReport,
+};
 pub use journal_impl::FileChangeJournal;
 pub use trait_def::{ChangeEntry, DiffEntry, FileChange, Journal, OpId, UndoReport};
 

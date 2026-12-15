@@ -103,6 +103,10 @@ pub fn assemble_sdk_tool_registry(
     minicoding_tools::register_skill_tools(&mut tools, skill_store);
     // 6d. 注册会话级溢出日志分页回读工具（spill.read，与 ToolOutputSpillMiddleware 配套，不放宽 fs.read 沙箱）
     tools.register(Arc::new(minicoding_core::tool::SpillRead::new()));
+    // 6e. 注册纯 Rust 代码骨架图工具（repo.map，Personalized PageRank）与可选 Agent 侧 LSP 工具
+    minicoding_tools::register_repo_map_tool(&mut tools);
+    #[cfg(feature = "lsp-client")]
+    minicoding_tools::register_lsp_tools(&mut tools, minicoding_tools::LspClientManager::shared());
     tools
 }
 
@@ -600,6 +604,15 @@ fn inner_build_runtime(
             minicoding_core::tool::ToolOutputSpillMiddleware::default(),
         ));
 
+    #[cfg(feature = "lsp-client")]
+    {
+        builder = builder.with_tool_middleware(Arc::new(
+            minicoding_tools::LspDiagnosticsMiddleware::new(
+                minicoding_tools::LspClientManager::shared(),
+            ),
+        ));
+    }
+
     // 11b. 注入沙箱驱动 + 策略（C-22：沙箱为第二道防线）
     //      与 11b-0 共用同一 driver/policy 实例（父子沙箱行为严格一致）。
     #[cfg(feature = "sandbox")]
@@ -623,6 +636,11 @@ fn inner_build_runtime(
             minicoding_core::journal::FileChangeJournal::new(Some(workdir_path.clone())),
         );
         builder = builder.journal(journal);
+    }
+
+    // 11c-2. 注入独立 Shadow Git 检查点存储（支持 `/rewind` 与 `/redo-rewind`）
+    if let Ok(cp_store) = minicoding_store::ShadowGitCheckpointStore::open_default() {
+        builder = builder.checkpoint_store(Arc::new(cp_store));
     }
 
     // 11d. 注入 Hook 注册表（`hooks` feature 启用时）

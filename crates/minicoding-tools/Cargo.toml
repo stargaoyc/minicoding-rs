@@ -56,6 +56,7 @@ wiremock = { workspace = true }
 default = []
 web = ["dep:reqwest", "dep:url"]
 mcp = ["dep:tokio-util", "dep:toml", "dep:base64", "dep:rmcp", "dep:http", "dep:jsonschema"]
+lsp-client = []
 [target.'cfg(unix)'.dependencies]
 # C-07：进程组整树终止（pre_exec setpgid + 超时 killpg）
 libc = "0.2"

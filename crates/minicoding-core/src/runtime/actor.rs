@@ -10,7 +10,7 @@
 use super::event::EventBus;
 use super::rt::{Runtime, TurnPhase};
 use crate::context::{CompactionSummary, ContextBreakdown};
-use crate::journal::UndoReport;
+use crate::journal::{RewindMode, RewindReport, UndoReport};
 use crate::model::{RuntimeError, SessionId, TurnOutcome, UserInput};
 use crate::policy::PermissionMode;
 use crate::sandbox::SandboxPolicy;
@@ -119,6 +119,16 @@ pub enum SessionCommand {
     /// 查询上下文各部分 token 占比（`/context`）。
     ContextBreakdown {
         reply: oneshot::Sender<ContextBreakdown>,
+    },
+    /// 独立 Shadow Git 工作区与对话回溯（`/rewind [steps]`）。
+    Rewind {
+        steps: usize,
+        mode: RewindMode,
+        reply: oneshot::Sender<Result<RewindReport, RuntimeError>>,
+    },
+    /// 撤销最近一次 `/rewind`（`/redo-rewind`）。
+    RedoRewind {
+        reply: oneshot::Sender<Result<RewindReport, RuntimeError>>,
     },
     /// 优雅关闭 Actor：取消运行中 turn、等待收尾并退出循环。
     Shutdown,
@@ -307,6 +317,24 @@ impl SessionActor {
             SessionCommand::ContextBreakdown { reply } => {
                 let breakdown = self.runtime.context_breakdown().await;
                 let _ = reply.send(breakdown);
+            }
+            SessionCommand::Rewind { steps, mode, reply } => {
+                if self.active_turn.is_some() {
+                    let _ = reply.send(Err(RuntimeError::TurnInProgress));
+                } else {
+                    let res = self.runtime.rewind_checkpoint(steps, mode).await;
+                    self.publish_status().await;
+                    let _ = reply.send(res);
+                }
+            }
+            SessionCommand::RedoRewind { reply } => {
+                if self.active_turn.is_some() {
+                    let _ = reply.send(Err(RuntimeError::TurnInProgress));
+                } else {
+                    let res = self.runtime.redo_rewind_checkpoint().await;
+                    self.publish_status().await;
+                    let _ = reply.send(res);
+                }
             }
             SessionCommand::Shutdown => {
                 self.drain_on_shutdown().await;
@@ -591,6 +619,36 @@ impl SessionHandle {
     pub async fn summarize(&self) -> Result<Option<String>, RuntimeError> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(SessionCommand::Summarize { reply: tx })
+            .await?;
+        recv_reply(rx).await?
+    }
+
+    /// 经独立 Shadow Git 检查点回溯工作区代码与/或对话（与运行中 turn 互斥）。
+    ///
+    /// # Errors
+    /// 正在运行 turn、无检查点或分支不匹配时返回 `RuntimeError`。
+    pub async fn rewind(
+        &self,
+        steps: usize,
+        mode: RewindMode,
+    ) -> Result<RewindReport, RuntimeError> {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(SessionCommand::Rewind {
+            steps,
+            mode,
+            reply: tx,
+        })
+        .await?;
+        recv_reply(rx).await?
+    }
+
+    /// 撤销最近一次 `/rewind`（与运行中 turn 互斥）。
+    ///
+    /// # Errors
+    /// 正在运行 turn、无 redo 快照或分支不匹配时返回 `RuntimeError`。
+    pub async fn redo_rewind(&self) -> Result<RewindReport, RuntimeError> {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(SessionCommand::RedoRewind { reply: tx })
             .await?;
         recv_reply(rx).await?
     }

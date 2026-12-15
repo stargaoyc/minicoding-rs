@@ -243,6 +243,10 @@ pub struct Runtime {
     /// Mid-Turn Steering 队列（RFC-0003 Stage 3）：轮中接收的补充纠偏指令，在工具批次结束后
     /// 原子追加为正式 `Role::User` 消息，绝不破坏 `assistant(tool_calls)` / `tool_result` 配对。
     pub(crate) steering_queue: std::sync::Mutex<VecDeque<UserInput>>,
+    /// 独立 Shadow Git 工作区检查点存储（RFC-0003 Stage 4：支持撤销含 shell.run 改动）。
+    pub(crate) checkpoints: Arc<dyn crate::journal::CheckpointStore>,
+    /// `/rewind` 前保存的对话历史快照栈（供 `/redo-rewind` 同步恢复对话）。
+    pub(crate) redo_messages_stack: std::sync::Mutex<Vec<Vec<Message>>>,
 }
 
 impl Runtime {
@@ -316,6 +320,74 @@ impl Runtime {
     #[must_use]
     pub async fn context_breakdown(&self) -> crate::context::ContextBreakdown {
         self.ctx.context_breakdown(&self.tools).await
+    }
+
+    /// 经独立 Shadow Git 检查点回溯工作区代码与/或对话历史（`/rewind [steps]`）。
+    ///
+    /// # Errors
+    /// 检查点为空、分支不匹配或 IO 失败时返回 `RuntimeError`。
+    pub async fn rewind_checkpoint(
+        &self,
+        steps: usize,
+        mode: crate::journal::RewindMode,
+    ) -> Result<crate::journal::RewindReport, RuntimeError> {
+        let workdir = self.workspace_snapshot().workdir;
+        let report = self
+            .checkpoints
+            .rewind(&self.session.id, &workdir, steps.max(1), mode)
+            .await
+            .map_err(|e| RuntimeError::Config(format!("rewind failed: {e}")))?;
+
+        if matches!(
+            mode,
+            crate::journal::RewindMode::ConversationOnly | crate::journal::RewindMode::Both
+        ) {
+            let current_snap = self.ctx.snapshot().await;
+            let mut restored = current_snap.messages.clone();
+            if report.restored_message_count < restored.len() {
+                restored.truncate(report.restored_message_count);
+            }
+            self.redo_messages_stack
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(current_snap.messages);
+            self.ctx
+                .restore(crate::context::ContextSnapshot {
+                    messages: restored,
+                    token_count: 0,
+                })
+                .await;
+        }
+        Ok(report)
+    }
+
+    /// 撤销最近一次 `/rewind`，恢复回溯前的工作区代码与对话历史（`/redo-rewind`）。
+    ///
+    /// # Errors
+    /// 无可恢复的 redo 快照、分支不匹配或 IO 失败时返回 `RuntimeError`。
+    pub async fn redo_rewind_checkpoint(&self) -> Result<crate::journal::RewindReport, RuntimeError> {
+        let workdir = self.workspace_snapshot().workdir;
+        let mut report = self
+            .checkpoints
+            .redo_rewind(&self.session.id, &workdir)
+            .await
+            .map_err(|e| RuntimeError::Config(format!("redo-rewind failed: {e}")))?;
+        let saved_msgs = self
+            .redo_messages_stack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop();
+        if let Some(messages) = saved_msgs {
+            report.restored_message_count = messages.len();
+            report.mode = crate::journal::RewindMode::Both;
+            self.ctx
+                .restore(crate::context::ContextSnapshot {
+                    messages,
+                    token_count: 0,
+                })
+                .await;
+        }
+        Ok(report)
     }
 
     /// 返回审计 sink（只读浏览审计，`workspace.rs` 用）。
@@ -655,6 +727,20 @@ impl Runtime {
                     ));
             }
 
+            // 0. 轮前捕获独立 Shadow Git 工作区检查点（best-effort，Tree SHA 相同自动去重）。
+            {
+                let ws_dir = self.workspace_snapshot().workdir;
+                let turn_idx = self.current_turn.load(std::sync::atomic::Ordering::Relaxed);
+                let msg_count = self.ctx.message_count();
+                if let Err(e) = self
+                    .checkpoints
+                    .capture(&self.session.id, &ws_dir, turn_idx, msg_count)
+                    .await
+                {
+                    tracing::debug!(error = %e, "shadow checkpoint capture skipped");
+                }
+            }
+
             // 1. 构造用户消息并入库
             // `attachments`/`context_hint` 字段
             // 尚无消费方（图片/文件附件管道未实现）——显式 warn 拒绝静默丢失，
@@ -696,6 +782,8 @@ impl Runtime {
                 let mut fingerprint_streaks: HashMap<String, u32> = HashMap::new();
                 // 指纹 → 已提醒的最高阈值级（避免同一级重复提醒）
                 let mut reminded_levels: HashMap<String, u32> = HashMap::new();
+                // Verification Gate 本轮已执行的自动校验重试计数（RFC-0003 Stage 6）
+                let mut verify_attempts: u32 = 0;
 
                 for iter in 0..max_iters {
                     self.current_turn
@@ -779,10 +867,36 @@ impl Runtime {
                     self.persist_event(&event).await;
                     self.events.emit(event);
 
-                    // 5. 无工具调用 → 若有轮中纠偏指令到达则先注入继续循环，否则正常终止。
+                    // 5. 无工具调用 → 先检查轮中纠偏队列，再执行 Verification Gate（如配置），通过后终止。
                     if assistant_msg.tool_calls.is_empty() {
                         if self.drain_steering_messages().await? > 0 {
                             continue;
+                        }
+                        if let Some(ref verify_cmd) = config_snapshot.verify.command
+                            && !verify_cmd.trim().is_empty()
+                            && verify_attempts < config_snapshot.verify.max_retries
+                        {
+                            verify_attempts += 1;
+                            if let Some(failure_feedback) = self
+                                .run_verification_gate(
+                                    verify_cmd,
+                                    config_snapshot.verify.timeout_sec,
+                                    verify_attempts,
+                                    config_snapshot.verify.max_retries,
+                                )
+                                .await
+                            {
+                                let fb_msg = Message::user_text(failure_feedback);
+                                if let Err(e) = self.storage.append(&self.session.id, &fb_msg).await {
+                                    metrics::record_error("storage");
+                                    return Err(RuntimeError::Storage(e));
+                                }
+                                self.ctx.append(fb_msg.clone()).await;
+                                let ev = Event::MessageAppended(fb_msg);
+                                self.persist_event(&ev).await;
+                                self.events.emit(ev);
+                                continue;
+                            }
                         }
                         let event = Event::TurnEnd {
                             stop_reason: llm_stop_reason.unwrap_or(StopReason::EndTurn),
@@ -1167,6 +1281,68 @@ impl Runtime {
             );
         }
         Ok(injected)
+    }
+
+    /// 完成前自动验证门（Verification Gate，RFC-0003 Stage 6）：
+    /// 先经 Shell AST L0 黑名单拦截危险命令，再经 `shell.run`（复用 OS 沙箱 + `SAFE_ENV_WHITELIST`）
+    /// 执行校验命令；通过返回 `None`，失败返回 `<verification_failed>` 反馈供模型自修。
+    async fn run_verification_gate(
+        &self,
+        verify_cmd: &str,
+        timeout_sec: u64,
+        attempt: u32,
+        max_retries: u32,
+    ) -> Option<String> {
+        let input = serde_json::json!({
+            "command": verify_cmd,
+            "timeout_ms": timeout_sec.saturating_mul(1000),
+        });
+        if crate::policy::engine::shell_ast::shell_hits_blacklist(&input) {
+            tracing::warn!(command = %verify_cmd, "verification gate command blocked by L0 Shell AST blacklist");
+            return None;
+        }
+        if self.tools.get("shell.run").is_none() {
+            return None;
+        }
+        let ws = self.workspace_snapshot();
+        let cancel_token = self.cancel_token();
+        let ctx = crate::tool::ToolContext::new(ws.workdir, self.session.id.clone())
+            .with_limits(Duration::from_secs(timeout_sec), 64 * 1024, 64 * 1024)
+            .with_canceller(cancel_token)
+            .with_sandbox(self.sandbox_driver.clone(), ws.sandbox_policy)
+            .with_sandbox_fail_closed(self.sandbox_fail_closed);
+        let call = crate::model::ToolCall {
+            id: format!("verify-{attempt}-{}", ulid::Ulid::new()),
+            name: "shell.run".to_string(),
+            input,
+        };
+        match self.tools.dispatch(&call, &ctx).await {
+            Ok(res) if !res.is_error => {
+                tracing::info!(attempt, command = %verify_cmd, "verification gate passed");
+                None
+            }
+            Ok(res) => {
+                let output = match res.content {
+                    crate::model::ToolContent::Text(t) => t,
+                    crate::model::ToolContent::Json(v) => v.to_string(),
+                    _ => "(non-text verification output)".to_string(),
+                };
+                tracing::warn!(attempt, max_retries, command = %verify_cmd, "verification gate failed; feeding back to agent");
+                Some(format!(
+                    "<verification_failed attempt=\"{attempt}/{max_retries}\" command=\"{verify_cmd}\">\n\
+                     自动验证未通过，请根据下方输出修复问题后重新完成任务：\n\n{output}\n\
+                     </verification_failed>"
+                ))
+            }
+            Err(e) => {
+                tracing::warn!(attempt, error = %e, command = %verify_cmd, "verification gate execution error");
+                Some(format!(
+                    "<verification_failed attempt=\"{attempt}/{max_retries}\" command=\"{verify_cmd}\">\n\
+                     自动验证执行失败: {e}\n\
+                     </verification_failed>"
+                ))
+            }
+        }
     }
 
     /// 持久化并广播终态提示消息（失败仅告警不阻断中断路径）。

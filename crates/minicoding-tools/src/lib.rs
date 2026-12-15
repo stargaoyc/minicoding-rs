@@ -30,8 +30,11 @@
 
 mod fs;
 mod git;
+#[cfg(feature = "lsp-client")]
+pub mod lsp;
 mod memory;
 mod plan;
+pub mod repo_map;
 mod shell;
 mod skills;
 mod task;
@@ -54,6 +57,7 @@ pub use memory::{
     register_memory_tools,
 };
 pub use plan::{PlanExit, register_plan_tools};
+pub use repo_map::{RepoMapTool, build_repo_map, register_repo_map_tool};
 pub use shell::{
     BackgroundShellStatus, BackgroundShellStore, InMemoryBackgroundShellStore, ShellBackground,
     ShellKill, ShellOutput, ShellRun, register_shell_tools,
@@ -69,3 +73,9 @@ pub use worktree::WorktreeSubagentRunner;
 
 #[cfg(feature = "web")]
 pub use web::{WebFetch, WebSearch, register_web_tools};
+
+#[cfg(feature = "lsp-client")]
+pub use lsp::{
+    LspClientManager, LspDefinitionTool, LspDiagnostic, LspDiagnosticsMiddleware,
+    LspDiagnosticsTool, LspReferencesTool, LspServerSpec, LspSymbolsTool, register_lsp_tools,
+};

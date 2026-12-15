@@ -54,7 +54,10 @@ pub mod prelude {
         HookInput, HookMatcher, HookOutput, HookRegistry, NoopHookRegistry, OnHookError,
         VerdictSerde,
     };
-    pub use crate::journal::{ChangeEntry, DiffEntry, FileChange, Journal, UndoReport};
+    pub use crate::journal::{
+        ChangeEntry, CheckpointId, CheckpointRecord, CheckpointStore, DiffEntry, FileChange,
+        Journal, NoopCheckpointStore, OpId, RewindMode, RewindReport, UndoReport,
+    };
     pub use crate::mcp::{McpClient, McpScope, McpServerConfig, McpTransport, ToolHint};
     pub use crate::memory::{MemoryStore, ProjectDocLoader};
     pub use crate::metrics;

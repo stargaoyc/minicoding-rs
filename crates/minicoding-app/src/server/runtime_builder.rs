@@ -380,6 +380,15 @@ pub fn build_runtime_with_storage(
             minicoding_core::tool::ToolOutputSpillMiddleware::default(),
         ));
 
+    #[cfg(feature = "lsp-client")]
+    {
+        builder = builder.with_tool_middleware(Arc::new(
+            minicoding_tools::LspDiagnosticsMiddleware::new(
+                minicoding_tools::LspClientManager::shared(),
+            ),
+        ));
+    }
+
     if let Some(registry) = hook_registry {
         builder = builder.hook_registry(registry);
     }
@@ -388,6 +397,10 @@ pub fn build_runtime_with_storage(
         minicoding_core::journal::FileChangeJournal::new(Some(workdir.clone())),
     );
     builder = builder.journal(journal);
+
+    if let Ok(cp_store) = minicoding_store::ShadowGitCheckpointStore::open_default() {
+        builder = builder.checkpoint_store(Arc::new(cp_store));
+    }
 
     if let Some(s) = preloaded {
         builder = builder.session(s);

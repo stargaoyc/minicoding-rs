@@ -39,6 +39,10 @@ pub enum UiCommand {
     ContextBreakdown,
     /// `/steer <message>`：向运行中 turn 注入轮中纠偏指令。
     Steer(String),
+    /// `/rewind [steps]`：经独立 Shadow Git 检查点回溯代码与对话。
+    Rewind { steps: usize },
+    /// `/redo-rewind`：撤销最近一次 `/rewind`。
+    RedoRewind,
     /// 即时取消当前 turn（Ctrl-C），永不阻塞于 turn 执行。
     CancelTurn,
     /// 退出 TUI（优雅关闭 Actor 与后台转发任务）。
@@ -258,6 +262,33 @@ async fn handle_ui_command(
             let msg = match handle.steer(UserInput::from_text(text)).await {
                 Ok(()) => "已注入轮中纠偏指令（将在当前工具批次后生效）".to_string(),
                 Err(e) => format!("/steer 失败: {e}"),
+            };
+            rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()
+        }
+        UiCommand::Rewind { steps } => {
+            let msg = match handle
+                .rewind(steps.max(1), minicoding_core::journal::RewindMode::Both)
+                .await
+            {
+                Ok(rep) => format!(
+                    "已回溯至检查点 {} (tree={}, 保留 {} 条消息；可用 /redo-rewind 恢复)",
+                    rep.checkpoint_id,
+                    &rep.tree_sha[..rep.tree_sha.len().min(8)],
+                    rep.restored_message_count
+                ),
+                Err(e) => format!("/rewind 失败: {e}"),
+            };
+            rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()
+        }
+        UiCommand::RedoRewind => {
+            let msg = match handle.redo_rewind().await {
+                Ok(rep) => format!(
+                    "已撤销回溯并恢复检查点 {} (tree={}, {} 条消息)",
+                    rep.checkpoint_id,
+                    &rep.tree_sha[..rep.tree_sha.len().min(8)],
+                    rep.restored_message_count
+                ),
+                Err(e) => format!("/redo-rewind 失败: {e}"),
             };
             rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()
         }

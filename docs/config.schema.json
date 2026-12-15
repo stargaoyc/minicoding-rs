@@ -83,6 +83,15 @@
         "on_hook_error": { "type": "string", "enum": ["continue", "deny", "abort"], "default": "continue" },
         "default_timeout_sec": { "type": "integer", "minimum": 1, "default": 30 }
       }
+    },
+    "verify": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "command": { "type": ["string", "null"], "default": null },
+        "max_retries": { "type": "integer", "minimum": 0, "default": 3 },
+        "timeout_sec": { "type": "integer", "minimum": 1, "default": 120 }
+      }
     }
   }
 }

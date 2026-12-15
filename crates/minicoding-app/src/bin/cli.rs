@@ -33,7 +33,8 @@ use minicoding_app::cli::commands::McpCommand;
 #[cfg(feature = "serve")]
 use minicoding_app::cli::commands::ServeCommand;
 use minicoding_app::cli::commands::{
-    BackupCommand, CredCommand, DoctorCommand, ExecCommand, MigrateStorageCommand, SessionCommand,
+    BackupCommand, CredCommand, DoctorCommand, ExecCommand, MigrateStorageCommand, RecipeCommand,
+    SessionCommand,
 };
 use minicoding_app::cli::{commands, otel_init, session};
 use minicoding_core::model::{TurnOutcome, UserInput};
@@ -73,6 +74,9 @@ enum Command {
     /// 将历史 JSONL 存储一次性幂等迁移到 SQLite WAL (`state.db`)。
     #[command(name = "migrate-storage")]
     MigrateStorage(MigrateStorageCommand),
+    /// 参数化声明式 TOML 工作流配方（list / run）。
+    #[command(name = "recipe")]
+    Recipe(RecipeCommand),
     /// 记忆管理（list/read/clear；`memory` feature）。
     #[cfg(feature = "memory")]
     #[command(name = "memory")]
@@ -302,6 +306,10 @@ fn main() -> Result<()> {
         Some(Command::MigrateStorage(mig_cmd)) => {
             commands::run_migrate_storage_command(mig_cmd).context("migrate-storage 子命令失败")?;
             return Ok(());
+        }
+        Some(Command::Recipe(recipe_cmd)) => {
+            let code = commands::run_recipe_command(recipe_cmd).context("recipe 子命令失败")?;
+            std::process::exit(code);
         }
         #[cfg(feature = "memory")]
         Some(Command::Memory(mem_cmd)) => {

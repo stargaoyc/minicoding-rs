@@ -27,6 +27,46 @@ pub struct RuntimeConfig {
     pub tools: ToolsConfig,
     pub storage: StorageConfig,
     pub hooks: HooksConfig,
+    /// 完成前自动验证门配置（Verification Gate，RFC-0003 Stage 6）。
+    pub verify: VerifyConfig,
+}
+
+/// 完成前自动验证门配置（`[verify]`）。
+///
+/// 配置 `command` 后，Agent 即将宣告 `EndTurn` 前会在现有 OS 沙箱内自动执行校验命令
+/// （例如 `cargo check && cargo test --lib`）；若失败则将截断输出回灌 Agent Loop 自修，
+/// 直至通过或达到 `max_retries` 上限。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VerifyConfig {
+    /// 可选校验命令（经 Shell AST 黑名单 + OS 沙箱执行）。
+    pub command: Option<String>,
+    /// 单轮最多自动验证重试次数（默认 3）。
+    pub max_retries: u32,
+    /// 单次校验命令超时秒数（默认 120）。
+    pub timeout_sec: u64,
+}
+
+impl Default for VerifyConfig {
+    fn default() -> Self {
+        Self {
+            command: None,
+            max_retries: 3,
+            timeout_sec: 120,
+        }
+    }
+}
+
+/// 角色化多模型路由分类（RFC-0003 Stage 6）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRole {
+    #[default]
+    Default,
+    Planner,
+    FastSearch,
+    Summarizer,
+    Reviewer,
 }
 
 /// LLM provider 配置。
@@ -554,6 +594,15 @@ pub fn config_json_schema() -> serde_json::Value {
                 "properties": {
                     "on_hook_error": { "type": "string", "enum": ["continue", "deny", "abort"], "default": "continue" },
                     "default_timeout_sec": { "type": "integer", "minimum": 1, "default": 30 }
+                }
+            },
+            "verify": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "command": { "type": ["string", "null"], "default": null },
+                    "max_retries": { "type": "integer", "minimum": 0, "default": 3 },
+                    "timeout_sec": { "type": "integer", "minimum": 1, "default": 120 }
                 }
             }
         }
