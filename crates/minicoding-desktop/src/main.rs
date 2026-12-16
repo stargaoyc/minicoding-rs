@@ -1,6 +1,6 @@
 //! `minicoding-desktop` 二进制入口（仅 `desktop` feature 启用时编译）。
 //!
-//! 启动 Tauri WebView，注册 invoke 命令供前端调用：
+//! 启动 Tauri `WebView`，注册 invoke 命令供前端调用：
 //! - `start_session`：启动 sidecar，返回端口
 //! - `get_provider_config` / `save_provider_config`：读写 `config.toml` 的 provider 配置
 //! - `store_api_key` / `load_api_key` / `delete_api_key`：OS keyring 凭证管理

@@ -142,7 +142,7 @@ pub fn store_api_key(key: &str) -> Result<()> {
 /// 删除 keyring 中的 API key。
 ///
 /// # Errors
-/// keyring 删除失败（非 NoEntry）时返回错误。
+/// keyring 删除失败（非 `NoEntry`）时返回错误。
 #[cfg(feature = "desktop")]
 pub fn delete_api_key() -> Result<()> {
     let entry =

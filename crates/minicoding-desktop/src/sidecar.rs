@@ -224,7 +224,7 @@ fn force_kill_by_pid(pid: u32) {
     }
 }
 
-/// Tauri WebView origin allowlist (`http://tauri.localhost` on Windows, `tauri://localhost` on macOS/Linux).
+/// Tauri `WebView` origin allowlist (`http://tauri.localhost` on Windows, `tauri://localhost` on macOS/Linux).
 ///
 /// Passed explicitly to the sidecar via `--cors-origin` while preserving strict token authentication.
 #[cfg(feature = "desktop")]
