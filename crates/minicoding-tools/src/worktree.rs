@@ -91,12 +91,16 @@ impl WorktreeSubagentRunner {
         if !self.allow_setup_hook {
             return Ok(());
         }
-        let script_name = if cfg!(windows) {
-            "worktree-setup.ps1"
+        let script_path = if cfg!(windows) {
+            let cmd_script = self.workdir.join(".minicoding").join("worktree-setup.cmd");
+            if cmd_script.exists() {
+                cmd_script
+            } else {
+                self.workdir.join(".minicoding").join("worktree-setup.ps1")
+            }
         } else {
-            "worktree-setup.sh"
+            self.workdir.join(".minicoding").join("worktree-setup.sh")
         };
-        let script_path = self.workdir.join(".minicoding").join(script_name);
         let Ok(meta) = std::fs::symlink_metadata(script_path.as_std_path()) else {
             return Ok(());
         };
@@ -119,15 +123,23 @@ impl WorktreeSubagentRunner {
         }
 
         let mut cmd = if cfg!(windows) {
-            let mut c = tokio::process::Command::new("powershell");
-            c.args([
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                script_path.as_str(),
-            ]);
-            c
+            if script_path.extension() == Some("cmd") {
+                let mut c = tokio::process::Command::new("cmd");
+                c.args(["/C", script_path.as_str()]);
+                c
+            } else {
+                let mut c = tokio::process::Command::new("powershell");
+                c.args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    script_path.as_str(),
+                ]);
+                c
+            }
         } else {
             let mut c = tokio::process::Command::new("sh");
             c.arg(script_path.as_str());
@@ -925,7 +937,7 @@ mod tests {
         let script_dir = workdir.join(".minicoding");
         std::fs::create_dir_all(script_dir.as_std_path()).unwrap();
         let script_name = if cfg!(windows) {
-            "worktree-setup.ps1"
+            "worktree-setup.cmd"
         } else {
             "worktree-setup.sh"
         };
@@ -943,7 +955,7 @@ mod tests {
 
         // 2. 合法初始化脚本在 worktree 内正常执行
         let benign = if cfg!(windows) {
-            "Set-Content -Path 'hook_ready.txt' -Value 'ready'\n"
+            "@echo ready > hook_ready.txt\r\n"
         } else {
             "echo ready > hook_ready.txt\n"
         };

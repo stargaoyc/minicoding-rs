@@ -203,6 +203,10 @@ jobs:
     timeout-minutes: 45 # ：防 job 挂起烧满 runner 上限
     steps:
       - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
       - uses: pnpm/action-setup@v4
         with:
           # 与 desktop-release.yml 一致：钉精确版（pnpm-lock.yaml 由 11.13.0 生成，

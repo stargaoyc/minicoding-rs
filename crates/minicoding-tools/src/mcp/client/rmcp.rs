@@ -35,7 +35,7 @@ use minicoding_core::metrics;
 use minicoding_core::model::{ToolContent, ToolResult, ToolResultMeta, ToolSchema};
 use minicoding_core::otel::span_name;
 use minicoding_core::provider::BoxFuture;
-use rmcp::model::{CallToolRequestParams, ClientInfo, ContentBlock};
+use rmcp::model::{CallToolRequestParams, ClientConfig, ContentBlock};
 use rmcp::service::{RunningService, ServiceExt};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::TokioChildProcess;
@@ -81,7 +81,7 @@ impl RequestKey {
 /// 单个 MCP server 的连接状态（进程池条目）。
 struct ServerConnection {
     /// rmcp 运行中的 client service（deref 到 `Peer<RoleClient>` 用于调用）。
-    service: RunningService<rmcp::service::RoleClient, ClientInfo>,
+    service: RunningService<rmcp::service::RoleClient, ClientConfig>,
     /// 握手时缓存的工具 schema（已用 `mcp_tool_name` 命名）。
     tools: Vec<ToolSchema>,
     /// 工具 hint（C-25，供 wrapper 判定 `side_effect`；默认不信任）。
@@ -293,7 +293,7 @@ impl RmcpClient {
                     server: cfg.name.clone(),
                     reason: format!("spawn failed: {e}"),
                 })?;
-                tokio::time::timeout(startup_timeout, ClientInfo::default().serve(transport))
+                tokio::time::timeout(startup_timeout, ClientConfig::default().serve(transport))
                     .await
                     .map_err(|_| McpError::StartFailed {
                         server: cfg.name.clone(),
@@ -307,7 +307,7 @@ impl RmcpClient {
             McpTransport::Http { .. } => {
                 let config = Self::build_http_config(cfg)?;
                 let transport = StreamableHttpClientTransport::from_config(config);
-                tokio::time::timeout(startup_timeout, ClientInfo::default().serve(transport))
+                tokio::time::timeout(startup_timeout, ClientConfig::default().serve(transport))
                     .await
                     .map_err(|_| McpError::StartFailed {
                         server: cfg.name.clone(),

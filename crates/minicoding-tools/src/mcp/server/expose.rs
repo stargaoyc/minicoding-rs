@@ -14,8 +14,8 @@ use std::sync::Arc;
 use minicoding_core::model::{ToolContent, ToolResult, ToolSchema};
 use minicoding_core::tool::{ToolContext, ToolRegistry};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, Implementation, ListToolsResult, PaginatedRequestParams,
-    ServerInfo,
+    CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListToolsResult,
+    PaginatedRequestParams, ServerConfig,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData as McpError, ServerHandler, serve_server};
@@ -73,12 +73,12 @@ impl ToolExposer {
 
 impl ServerHandler for ToolExposer {
     /// 握手时返回 server 信息（声明 tools capability）。
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         let capabilities = rmcp::model::ServerCapabilities::builder()
             .enable_tools()
             .build();
-        // rmcp `ServerInfo`（`InitializeResult`）为 `#[non_exhaustive]`，必须走构造器。
-        ServerInfo::new(capabilities)
+        // rmcp `ServerConfig`（`InitializeResult`）为 `#[non_exhaustive]`，必须走构造器。
+        ServerConfig::new(capabilities)
             .with_server_info(self.server_impl.clone())
             .with_instructions(format!(
                 "minicoding MCP server: exposes {} built-in tools (fs.read/fs.write/shell.run etc.). \
@@ -118,12 +118,12 @@ impl ServerHandler for ToolExposer {
         }))
     }
 
-    /// `tools/call`：派发到 `ToolRegistry::get` → `Tool::execute`，转换结果为 `CallToolResult`。
+    /// `tools/call`：派发到 `ToolRegistry::get` → `Tool::execute`，转换结果为 `CallToolResponse`。
     fn call_tool(
         &self,
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> impl std::future::Future<Output = Result<CallToolResult, McpError>>
+    ) -> impl std::future::Future<Output = Result<CallToolResponse, McpError>>
     + rmcp::service::MaybeSendFuture
     + '_ {
         let name = request.name.to_string();
@@ -168,14 +168,14 @@ impl ServerHandler for ToolExposer {
                                 tracing::warn!(error = %e, "mcp exposed deny audit failed");
                             }
                         }
-                        return Ok(CallToolResult::error(vec![
+                        return Ok(CallToolResponse::from(CallToolResult::error(vec![
                             rmcp::model::ContentBlock::text(format!("permission denied: {reason}")),
-                        ]));
+                        ])));
                     }
                     Err(e) => {
-                        return Ok(CallToolResult::error(vec![
+                        return Ok(CallToolResponse::from(CallToolResult::error(vec![
                             rmcp::model::ContentBlock::text(format!("permission check error: {e}")),
-                        ]));
+                        ])));
                     }
                     Ok(
                         minicoding_core::policy::Verdict::Allow
@@ -201,7 +201,7 @@ impl ServerHandler for ToolExposer {
                     tracing::warn!(error = %e, "mcp exposed tool audit failed (best-effort)");
                 }
             }
-            Ok(convert_tool_result_to_mcp(result))
+            Ok(CallToolResponse::from(convert_tool_result_to_mcp(result)))
         }
     }
 }

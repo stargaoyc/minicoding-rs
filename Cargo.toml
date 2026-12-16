@@ -28,14 +28,14 @@ authors = ["stargaoyc"]
 # 统一依赖版本管理（见 AGENTS.md §2.7、tech-stack.md §12）
 [workspace.dependencies]
 # 异步运行时
-tokio = { version = "1.45", features = ["rt-multi-thread", "macros", "fs", "process", "io-util", "sync", "time", "signal"] }
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "fs", "process", "io-util", "sync", "time", "signal"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures = "0.3"
 
 # 序列化
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 toml = "0.8"
 
 # Base64 编解码（MCP wire format 的 image/audio data，见 modules.md §8；
@@ -69,7 +69,7 @@ semver = { version = "1.0", features = ["serde"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 
 # URL 解析（轻量，无网络 IO；SSRF 校验用，见 policy/ssrf.rs）
-url = "2.5"
+url = "2.5.9"
 
 # CLI（仅 cli 引入，见 tech-stack.md §4）
 clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
@@ -126,7 +126,7 @@ criterion = { version = "0.5", features = ["html_reports"] }
 fs2 = "0.4"
 
 # SQLite WAL + FTS5 单一真相源存储后端（minicoding-storage 可选 `sqlite` feature）
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 # HTTP server（仅 minicoding-server 引入，见 tech-stack.md §4、modules.md §16）
 # `fs` feature 提供 `ServeDir`（M9 `--web` 静态资源托管，见 design.md §26.7）

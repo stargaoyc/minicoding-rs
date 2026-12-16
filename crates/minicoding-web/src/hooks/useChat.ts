@@ -253,7 +253,7 @@ export function useSSEStream(
         optsRef.current?.onTaskUpdated?.();
       }
     },
-    [qc, runEffects, sessionId],
+    [qc, runEffects, sessionId, handlePermissionRequested],
   );
 
   useEffect(() => {

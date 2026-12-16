@@ -378,8 +378,7 @@ fn expand_placeholders(template: &str, input: &HookInput) -> String {
             let key = &after_start[..end];
             let value = tool_input
                 .and_then(|v| v.get(key))
-                .map(json_value_to_string)
-                .unwrap_or_default();
+                .map_or_default(json_value_to_string);
             result.push_str(&shell_escape(&value));
             rest = &after_start[end + 1..];
         } else {

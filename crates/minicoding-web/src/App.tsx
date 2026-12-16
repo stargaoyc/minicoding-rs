@@ -93,7 +93,7 @@ function DesktopGate() {
   // apiBase 变化时同步到 HTTP/SSE 客户端（sidecar 启动后注入端口）
   useEffect(() => {
     setApiBaseClient(apiBase);
-  }, [apiBase]);
+  }, [apiBase, setApiBaseClient]);
 
   // Web 直连模式从 localStorage 恢复鉴权 token（Tauri 模式由 sidecar
   // 经 env 注入 `setApiToken`，此处为空串不影响）——此前 Web 形态开箱 401 且

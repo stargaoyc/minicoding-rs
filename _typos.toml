@@ -31,12 +31,24 @@ flate = "flate"
 fo = "fo"
 # base64 解码为 "abcdef123456"（redact.rs 测试向量），含 "Iz" 子串被 typos 误报
 iz = "iz"
+bwrap = "bwrap"
+hashline = "hashline"
+multiedit = "multiedit"
+worktree = "worktree"
+outbox = "outbox"
+subagent = "subagent"
+unshare = "unshare"
+autocrlf = "autocrlf"
+safecrlf = "safecrlf"
+rewake = "rewake"
 
 [files]
 extend-exclude = [
     "CHANGELOG.md",
     "Cargo.lock",
-    "docs/*.md",
+    "docs/**/*.md",
+    "eval/arch_metrics_report.json",
+    "eval/ablation_results.json",
     "*.jsonl",
     "*.log",
 ]

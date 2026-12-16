@@ -27,6 +27,7 @@ pub const SAFE_ENV_WHITELIST: &[&str] = &[
     "TMPDIR",
     // Windows runtime essentials for cmd/PowerShell/Winsock/DNS resolution
     "SYSTEMROOT",
+    "SYSTEMDRIVE",
     "WINDIR",
     "COMSPEC",
     "PATHEXT",

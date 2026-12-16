@@ -35,7 +35,7 @@ url = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
-rmcp = { version = "2.0", default-features = false, optional = true, features = [
+rmcp = { version = "3.9", default-features = false, optional = true, features = [
     "client",
     "server",
     "transport-child-process",
