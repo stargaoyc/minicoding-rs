@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * ts-rs post-processing script:
- * 1. Consolidates external type bindings from `crates/*/bindings/` into `src/api/generated/bindings/`.
+ * 1. Consolidates external type bindings from `crates/<crate>/bindings/` into `src/api/generated/bindings/`.
  * 2. Generates the barrel `src/api/generated/index.ts` from emitted `.ts` files.
  * 3. Extracts `EventDto` discriminated-union variants to regenerate `src/api/event-guard.ts`.
  *

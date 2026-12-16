@@ -17,15 +17,6 @@ export function extractThinking(message: Pick<Message, "content">): string {
     .join("\n\n");
 }
 
-/** 从消息 content 块提取持久化的思考链文本（`ContentBlock::Thinking`）。 */
-export function extractThinking(message: Pick<Message, "content">): string {
-  return message.content
-    .filter((b): b is Extract<ContentBlock, { type: "thinking" }> => b.type === "thinking")
-    .map((b) => b.thinking)
-    .filter((t) => t.trim().length > 0)
-    .join("\n\n");
-}
-
 /** 从 `ToolContent` 提取摘要文本（text/mixed/json 分支，截断 200 字符）。 */
 export function summarizeToolContent(content: ToolContent | undefined): string {
   if (!content) return "";
