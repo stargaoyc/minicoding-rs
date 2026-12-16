@@ -1,0 +1,11 @@
+# Architecture RFCs
+
+本目录记录 `minicoding-rs` 自 v2.0 起的架构演进提案（均已落地）：
+
+| 编号 | 文档 | 目标版本 | 状态 | 核心范围 |
+| :--- | :--- | :---: | :---: | :--- |
+| RFC-0001 | [0001-v2-architecture.md](0001-v2-architecture.md) | `v2.0.0` | Implemented | 单一装配根、SQLite WAL + FTS5、`ToolPipeline` 与安全边界收口 |
+| RFC-0002 | [0002-actor-ast-consolidation.md](0002-actor-ast-consolidation.md) | `v2.0.0` | Implemented | 零依赖纯 Rust Shell AST、Per-Session Actor、`18 -> 7+1` Crate 物理收敛 |
+| RFC-0003 | [0003-v2-1-harness-evolution.md](0003-v2-1-harness-evolution.md) | `v2.1.0` | Implemented | 正交 V2 压缩管道、Hashline 编辑、Mid-Turn Steering、Shadow Git 回溯、Agent LSP Client + `repo.map`、SQLite Outbox + Verification Gate + Recipes |
+| RFC-0004 | [0004-v2-2-closure-and-harness.md](0004-v2-2-closure-and-harness.md) | `v2.2.0` | Implemented | 全链路接线收口、动态模型目录、`/cost` + `max_budget_usd`、多模态附件、独立只读 Review Sensor、`minicoding init`、红绿 Diff 审批预览、8 任务评估套件 |
+| RFC-0005 | [0005-v2-3-harness-excellence.md](0005-v2-3-harness-excellence.md) | `v2.3.0` | Implemented | Anthropic Thinking+Tools 持久化、OpenAI Responses API、`RoleRouter` + `ToolProfile`、Stale Read 优先遮罩、HTTP/Web 多模态、Windows 内存限额、A/B 消融与零信任加固 |

@@ -1,6 +1,6 @@
 # RFC-0005: Flagship v2.3 Harness Excellence — 推理持久化、Responses API、角色路由、上下文保鲜与工程卫生升级方案
 
-- **状态**: Approved & In Progress
+- **状态**: Implemented (`v2.3.0`)
 - **许可证策略**: **保持 `AGPL-3.0-only` 不变**
 - **范围约束**: **不缩减或移除多端形态矩阵**（保留 CLI / TUI / HTTP+SSE / Web / Desktop / NDJSON / ACP / LSP / Rust SDK 全部入口）
 - **前置基线**: RFC-0004 v2.2（83 项架构与安全不变量 100%、`clippy::pedantic -D warnings` 0 告警、全量 Rust 测试 100% 通过）

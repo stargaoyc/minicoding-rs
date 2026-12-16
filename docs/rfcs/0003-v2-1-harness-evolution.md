@@ -3,7 +3,7 @@
 - **状态**: Implemented（Stage 1–6 全量落盘：正交 V2 压缩管道、Hashline 编辑、Mid-Turn Steering、Shadow Git 检查点与 `/rewind`、Agent LSP Client + `repo.map`、SQLite 事务 Outbox + Verification Gate + `ProviderTransform`/`FallbackProvider` + TOML Recipes，76 项自动化架构与安全不变量 100% 通过）
 - **前置基线**: commit `e469b88`（RFC-001 Phase 0–3 + RFC-0002 Stage 1–3 全量落盘：7+1 Crate 物理收敛、零依赖纯 Rust Shell AST、Per-Session Actor、`ToolOutputSpillMiddleware` + `SpillRead`、MCP 延迟发现、Linux `bubblewrap`、`stable` 工具链，68 项架构与安全不变量 100% 通过）
 - **目标版本**: `v2.1.0`
-- **关联文档**: `docs/rfc-v2-architecture.md`, `docs/rfc-0002-actor-ast-consolidation.md`
+- **关联文档**: `docs/rfcs/0001-v2-architecture.md`, `docs/rfcs/0002-actor-ast-consolidation.md`
 
 ---
 

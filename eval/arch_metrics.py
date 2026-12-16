@@ -5,7 +5,7 @@ Produces a deterministic JSON report evaluating:
 - Workspace size, crate count, god-file distribution (>500 / >1000 LOC)
 - AI patch-diary comment density across Rust source files
 - Non-test unwrap()/expect() usage and cross-await span.enter() smells
-- Security, lifecycle, and protocol invariant checks defined in docs/rfc-v2-architecture.md
+- Security, lifecycle, and protocol invariant checks defined in docs/rfcs/0001-v2-architecture.md .. 0005-v2-3-harness-excellence.md
 """
 from __future__ import annotations
 

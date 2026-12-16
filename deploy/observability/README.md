@@ -2,7 +2,7 @@
 
 一键启动 OpenTelemetry 观测后端（collector + Jaeger + Prometheus + Grafana），供
 minicoding 各入口（CLI / server / 桌面 sidecar）上报 trace 与 metrics。设计详见
-`docs/observability.md` §7。
+`docs/observability.md`。
 
 ## 快速开始
 

@@ -8,7 +8,7 @@
 #   - Tauri 需要 `tauri build` 产出 GUI 安装包，流程与 cargo-dist 不兼容；
 #   - 桌面构建需要前端（pnpm）+ server 二进制（cargo）+ Tauri 系统库，独立 matrix 更清晰。
 #
-# 详见 `docs/design.md` §26 + `scripts/build-desktop.sh`。
+# 详见 `docs/build-guide.md` §4 + `scripts/build-desktop.sh`。
 
 name: Desktop Release
 

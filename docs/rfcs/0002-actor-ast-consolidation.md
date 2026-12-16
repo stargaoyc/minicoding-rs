@@ -3,7 +3,7 @@
 - **状态**: Implemented（Stage 1 Shell AST + Stage 2 Per-Session Actor + Stage 3 18→7+1 Crate 物理收敛 + v2.1 旗舰演进已全部落盘，68 项自动化架构与安全不变量 100% 通过）
 - **前置基线**: RFC-001 Phase 0–3 已完成（52 项架构与安全不变量 100% 通过，全仓 AI 补丁注释归零）
 - **目标版本**: `v2.0.0`
-- **关联文档**: `docs/rfc-v2-architecture.md`
+- **关联文档**: `docs/rfcs/0001-v2-architecture.md`
 
 ---
 
