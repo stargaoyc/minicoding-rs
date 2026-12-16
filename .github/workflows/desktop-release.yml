@@ -33,13 +33,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macOS：Apple Silicon + Intel（macos-14 为 Apple Silicon runner，
-          # x86_64 通过交叉编译产出 Intel 二进制，Rust 原生支持）
+          # macOS：Apple Silicon + Intel（macos-15 为 Apple Silicon runner，
+          # x86_64 通过交叉编译产出 Intel 二进制，Rust 原生支持；macos-14 已于 2026-11-02 退役）
           - os: macos-arm64
-            runner: macos-14
+            runner: macos-15
             target: aarch64-apple-darwin
           - os: macos-x86_64
-            runner: macos-14
+            runner: macos-15
             target: x86_64-apple-darwin
           # Windows
           - os: windows
