@@ -126,7 +126,13 @@ impl LlmProvider for FallbackProvider {
 
             for idx in order {
                 let backend = &self.backends[idx];
-                match backend.chat_stream(req.clone()).await {
+                let mut candidate_req = req.clone();
+                // 故障转移至备选 backend 时清空主模型名覆盖，让备选 backend 使用自身配置的模型
+                // （避免将主模型名如 `gpt-4o` 发往 Anthropic/DeepSeek 引发 400）。
+                if idx != 0 {
+                    candidate_req.params.model.clear();
+                }
+                match backend.chat_stream(candidate_req).await {
                     Ok(stream) => {
                         self.clear_cooldown(idx);
                         return Ok(stream);
@@ -183,6 +189,12 @@ impl RoleRouter {
         self
     }
 
+    /// 查询是否显式配置了给定角色的专用 provider（未配置返回 `None`）。
+    #[must_use]
+    pub fn get_role(&self, role: ModelRole) -> Option<Arc<dyn LlmProvider>> {
+        self.roles.get(&role).cloned()
+    }
+
     /// 解析给定角色对应的 provider；未显式配置时返回默认 provider。
     #[must_use]
     pub fn resolve(&self, role: ModelRole) -> Arc<dyn LlmProvider> {
@@ -225,7 +237,7 @@ mod tests {
         }
         fn chat_stream(
             &self,
-            _req: ChatRequest,
+            req: ChatRequest,
         ) -> BoxFuture<'_, Result<BoxStream<'static, Result<Delta, LlmError>>, LlmError>> {
             let fail = self.fail;
             let id = self.id;
@@ -235,8 +247,13 @@ mod tests {
                         retry_after_ms: None,
                     });
                 }
+                let model_tag = if req.params.model.is_empty() {
+                    "backend-default".to_string()
+                } else {
+                    req.params.model
+                };
                 let s = futures::stream::iter(vec![
-                    Ok(Delta::Text(format!("from-{id}"))),
+                    Ok(Delta::Text(format!("from-{id}:{model_tag}"))),
                     Ok(Delta::Stop(StopReason::EndTurn)),
                 ]);
                 Ok(Box::pin(s) as BoxStream<'static, _>)
@@ -283,7 +300,10 @@ mod tests {
         };
         let mut stream = fb.chat_stream(req).await.expect("failover ok");
         let first = stream.next().await.unwrap().unwrap();
-        assert!(matches!(first, Delta::Text(t) if t == "from-secondary"));
+        assert!(
+            matches!(first, Delta::Text(t) if t == "from-secondary:backend-default"),
+            "failover to secondary must clear primary model override so backend uses its own model"
+        );
     }
 
     #[test]

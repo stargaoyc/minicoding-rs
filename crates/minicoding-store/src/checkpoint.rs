@@ -120,6 +120,19 @@ fn load_persisted_state(path: &Utf8Path) -> SessionCheckpointState {
 }
 
 fn save_persisted_state(path: &Utf8Path, state: &SessionCheckpointState) {
+    if let Some(parent) = path.parent() {
+        if let Some(grand) = parent.parent()
+            && !grand.as_str().is_empty()
+            && let Err(e) = std::fs::create_dir_all(grand.as_std_path())
+        {
+            tracing::warn!(path = %grand, error = %e, "shadow checkpoint root dir create failed");
+            return;
+        }
+        if let Err(e) = paths::ensure_private_dir(parent) {
+            tracing::warn!(path = %parent, error = %e, "shadow checkpoint sessions dir create failed");
+            return;
+        }
+    }
     if let Ok(json) = serde_json::to_string_pretty(state)
         && let Err(e) = write_private(path.as_std_path(), json.as_bytes())
     {
@@ -135,6 +148,8 @@ fn sanitized_git_command() -> Command {
             cmd.env(var, val);
         }
     }
+    // 禁用 autocrlf 与仓库钩子：确保检查点逐字节无损还原（Windows 不被改写 CRLF），且绝不执行用户/系统 hook。
+    cmd.args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"]);
     cmd
 }
 

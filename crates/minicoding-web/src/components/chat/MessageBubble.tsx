@@ -4,7 +4,7 @@ import { ChevronDown, ChevronUp, User, Bot, Wrench } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import type { Message, ToolCall } from "../../api/generated";
 import { cn, formatTime } from "../../lib/utils";
-import { extractText, extractToolResultSummary, formatToolResultSummary, sandboxDenyLabel } from "../../lib/message";
+import { extractText, extractThinking, extractToolResultSummary, formatToolResultSummary, sandboxDenyLabel } from "../../lib/message";
 
 /** 工具结果超过该长度默认折叠（用户反馈"工具调用结果太长占屏"，可展开查看全文）。 */
 const TOOL_RESULT_COLLAPSE_THRESHOLD = 300;
@@ -135,6 +135,7 @@ function MessageBubbleInner({
   const config = ROLE_CONFIG[message.role] ?? ROLE_CONFIG.assistant;
   const Icon = config.icon;
   const text = extractText(message);
+  const persistedThinking = message.role === "assistant" ? extractThinking(message) : "";
   //  AI 消息空白修复：合并 `message.tool_calls` 顶层字段 + `content` 中的
   // `tool_use` 块。后端可能只把工具调用放在 content 的 `tool_use` 块中而顶层
   // `tool_calls` 为空（曾导致 assistant 纯工具调用消息完全空白）。
@@ -187,6 +188,16 @@ function MessageBubbleInner({
           </span>
         </div>
         <div className="prose prose-invert max-w-none text-sm leading-relaxed">
+          {persistedThinking && (
+            <details className="mb-2 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)]/60 px-2.5 py-1.5 text-xs text-[var(--color-text-muted)]">
+              <summary className="cursor-pointer select-none font-medium">
+                思考过程（{persistedThinking.length} 字符）
+              </summary>
+              <pre className="mt-1.5 whitespace-pre-wrap break-words font-sans text-xs leading-relaxed">
+                {persistedThinking}
+              </pre>
+            </details>
+          )}
           {sandboxDenied ? (
             <div className="rounded-md border border-[var(--color-risk-high)]/40 bg-[var(--color-risk-high)]/5 px-2.5 py-2 text-xs">
               <span className="mr-1.5 font-medium text-[var(--color-risk-high)]">

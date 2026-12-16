@@ -239,6 +239,9 @@ pub struct SubagentResult {
     pub token_used: usize,
     /// 子 Agent 是否正常结束（`false` = 超时/取消/熔断）。
     pub completed: bool,
+    /// 子 Agent 累计 LLM 用量与估算美元成本（冒泡汇总至父会话 `SessionCostStats` 与 `max_budget_usd` 护栏）。
+    #[serde(default)]
+    pub cost_stats: crate::provider::SessionCostStats,
 }
 
 impl SubagentResult {
@@ -250,6 +253,7 @@ impl SubagentResult {
             artifacts: Vec::new(),
             token_used,
             completed: true,
+            cost_stats: crate::provider::SessionCostStats::default(),
         }
     }
 
@@ -261,7 +265,15 @@ impl SubagentResult {
             artifacts: Vec::new(),
             token_used,
             completed: false,
+            cost_stats: crate::provider::SessionCostStats::default(),
         }
+    }
+
+    /// 附加子 Agent 的实时成本统计快照。
+    #[must_use]
+    pub fn with_cost_stats(mut self, stats: crate::provider::SessionCostStats) -> Self {
+        self.cost_stats = stats;
+        self
     }
 }
 

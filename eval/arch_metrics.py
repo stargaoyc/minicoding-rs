@@ -71,9 +71,10 @@ def collect_size_and_hygiene_metrics() -> dict:
         file_diary = 0
         for line in lines:
             stripped = line.lstrip()
-            if stripped.startswith("//"):
-                if any(p.search(stripped) for p in AI_DIARY_PATTERNS):
-                    file_diary += 1
+            if stripped.startswith("//") and any(
+                p.search(stripped) for p in AI_DIARY_PATTERNS
+            ):
+                file_diary += 1
             if EMOJI_PATTERN.search(line):
                 emoji_hits += 1
         if file_diary:
@@ -81,7 +82,7 @@ def collect_size_and_hygiene_metrics() -> dict:
             ai_diary_by_file[rel] = file_diary
 
         prod_code = strip_test_module(text)
-        if "/tests/" not in rel:
+        if "/tests/" not in rel and not rel.endswith("_tests.rs"):
             non_test_unwrap_expect += len(
                 re.findall(r"\.(?:unwrap|expect)\(", prod_code)
             )
@@ -209,7 +210,9 @@ def evaluate_invariants() -> dict[str, dict]:
     http_rs = strip_test_module(read_text("crates/minicoding-app/src/server/http.rs"))
     record(
         "http_web_static_assets_not_blocked_by_auth",
-        "api_routes = api_routes.layer(" in http_rs or "let api_routes = if let Some(token) = auth_token" in http_rs,
+        "api_routes = api_routes.layer(" in http_rs
+        or "let api_routes = if let Some(token) = auth_token" in http_rs
+        or "let api_routes = apply_auth_guard(api_routes, auth_token)" in http_rs,
         "auth middleware must wrap api_routes only so --web index.html/JS loads in browser",
     )
 
@@ -944,6 +947,256 @@ def evaluate_invariants() -> dict[str, dict]:
         and "--exclude minicoding-app" in pre_commit_yml
         and "--exclude minicoding-tui" not in pre_commit_yml,
         "Providers must expose ProviderTransform & FallbackProvider/RoleRouter, CLI must support TOML recipes, and .pre-commit-config.yaml must align with 7+1 crates",
+    )
+
+    # 77. RFC-0004 Track 1: CompactionPhase::MidTurn, ProviderTransform wired in OpenAI/Anthropic, FallbackProvider wired via ProviderConfig.fallbacks, ShadowGit orphan cleanup & persistence
+    ctx_trait_rs = strip_test_module(read_text("crates/minicoding-core/src/context/trait.rs"))
+    openai_rs = strip_test_module(read_text("crates/minicoding-providers/src/openai.rs"))
+    anthropic_rs = strip_test_module(read_text("crates/minicoding-providers/src/anthropic.rs"))
+    provider_setup_rs = strip_test_module(read_text("crates/minicoding-app/src/sdk/provider_setup.rs"))
+    checkpoint_rs = strip_test_module(read_text("crates/minicoding-store/src/checkpoint.rs"))
+    record(
+        "compaction_phase_and_fallback_provider_wired",
+        "fn compact_phase(" in ctx_trait_rs
+        and "CompactionPhase::MidTurn" in rt_rs
+        and "apply_request_transforms(" in openai_rs
+        and "apply_request_transforms(" in anthropic_rs
+        and "pub fallbacks: Vec<FallbackProviderConfig>" in core_cfg
+        and "FallbackProvider::new(" in provider_setup_rs
+        and "fn remove_orphan_files(" in checkpoint_rs
+        and "fn save_persisted_state(" in checkpoint_rs,
+        "compact_phase(MidTurn), ProviderTransform, ProviderConfig.fallbacks -> FallbackProvider, and ShadowGit orphan cleanup + disk persistence must all be wired end-to-end",
+    )
+
+    # 78. RFC-0004 Track 1: SQLite AtomicSessionOutbox wired into Runtime + SDK + Server
+    storage_trait_rs = strip_test_module(read_text("crates/minicoding-core/src/storage/trait.rs"))
+    sourcing_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/sourcing.rs"))
+    bundle_rs = strip_test_module(read_text("crates/minicoding-store/src/bundle.rs"))
+    record(
+        "sqlite_atomic_outbox_wired_in_runtime",
+        "pub trait AtomicSessionOutbox" in storage_trait_rs
+        and "impl minicoding_core::storage::AtomicSessionOutbox for SqliteStore" in sqlite_mod
+        and "pub fn atomic_outbox(" in bundle_rs
+        and "pub(crate) async fn persist_message_and_emit(" in sourcing_rs
+        and "storage_bundle.atomic_outbox()" in sdk_builder
+        and "storage_bundle.atomic_outbox()" in server_builder,
+        "SQLite AtomicSessionOutbox must be wired through StorageBundle into Runtime::persist_message_and_emit across SDK and Server",
+    )
+
+    # 79. RFC-0004 Track 2: Dynamic model catalog + /cost + max_budget_usd guardrail + multimodal UserInput.attachments
+    catalog_rs = strip_test_module(read_text("crates/minicoding-core/src/provider/catalog.rs"))
+    harness_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/harness.rs"))
+    slash_rs = strip_test_module(read_text("crates/minicoding-core/src/util/slash.rs"))
+    exec_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/exec.rs"))
+    record(
+        "model_catalog_cost_budget_and_multimodal_input",
+        "pub fn lookup_model(" in catalog_rs
+        and "pub struct SessionCostStats" in catalog_rs
+        and "pub max_budget_usd: Option<f64>" in core_cfg
+        and "Cost," in slash_rs
+        and "pub max_budget_usd: Option<f64>" in exec_rs
+        and "pub fn build_user_message_from_input(" in harness_rs
+        and "pub fn encode_base64(" in harness_rs
+        and "build_user_message_from_input(" in rt_rs
+        and "resolve_context_window(" in openai_rs
+        and "resolve_context_window(" in anthropic_rs,
+        "Dynamic model catalog, SessionCostStats (/cost), max_budget_usd fail-closed guardrail, and zero-dep multimodal UserInput.attachments must be wired",
+    )
+
+    # 80. RFC-0004 Track 3: Independent read-only Code Review Sensor + guarded Worktree setup hook
+    review_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/review.rs"))
+    worktree_rs = strip_test_module(read_text("crates/minicoding-tools/src/worktree.rs"))
+    record(
+        "outer_harness_review_sensor_and_worktree_hook",
+        "pub review_diff: bool" in core_cfg
+        and "pub fn run_review_sensor(" in review_rs
+        and '#[command(name = "review")]' in cli_main
+        and "pub review: bool" in exec_rs
+        and "pub const fn with_setup_hook(" in worktree_rs
+        and "is_shell_command_blacklisted(" in worktree_rs,
+        "Outer Harness must provide independent read-only Code Review Sensor (minicoding review / exec --review) and AST-guarded worktree setup hook",
+    )
+
+    # 81. RFC-0004 Track 4: 30s onboarding (`minicoding init`), colored Diff permission preview, HTTP/Web control API parity
+    init_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/init.rs"))
+    prompter_rs = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/prompter.rs"))
+    control_api_rs = strip_test_module(read_text("crates/minicoding-app/src/server/control_api.rs"))
+    web_client_ts = read_text("crates/minicoding-web/src/api/client.ts")
+    record(
+        "onboarding_init_diff_preview_and_web_control_api",
+        "pub fn run_init_command(" in init_rs
+        and '#[command(name = "init")]' in cli_main
+        and "pub fn build_permission_diff_preview(" in harness_rs
+        and "[permission diff preview]" in prompter_rs
+        and "pub async fn compact_session(" in control_api_rs
+        and "pub async fn session_cost(" in control_api_rs
+        and "export async function rewindSession(" in web_client_ts
+        and "export async function getSessionCost(" in web_client_ts,
+        "CLI must provide `minicoding init`, permission prompts must render colored diff previews, and HTTP/Web must expose compact/context/rewind/cost control APIs",
+    )
+
+    # 82. RFC-0004 Track 5: Modernized eval runner (minicoding-app + SQLite/cache metrics) & >=8 benchmark tasks
+    runner_py = read_text("eval/runner.py")
+    metrics_py = read_text("eval/metrics.py")
+    task_dirs = [
+        p for p in (REPO_ROOT / "eval" / "tasks").iterdir()
+        if p.is_dir() and not p.name.startswith("_") and (p / "task.json").exists()
+    ]
+    record(
+        "eval_runner_modernized_and_expanded_benchmarks",
+        '"minicoding-app"' in runner_py
+        and "minicoding-cli" not in runner_py
+        and "sqlite3" in metrics_py
+        and "cache_hit_pct" in metrics_py
+        and len(task_dirs) >= 8,
+        f"eval/runner.py must build minicoding-app, eval/metrics.py must support SQLite+cache metrics, and eval/tasks must have >=8 tasks (found {len(task_dirs)})",
+    )
+
+    # 83. RFC-0004 Deep Audit Closure: OpenAI vision image_url, FallbackProvider clears primary model on failover,
+    # ModelSwitch + set_context_window, config review_diff + allow_worktree_setup_hook wired, zero storage.append bypass in rt.rs, Web mid-turn steer
+    chat_input_tsx = read_text("crates/minicoding-web/src/components/chat/ChatInput.tsx")
+    record(
+        "v2_2_deep_audit_closure",
+        '"type": "image_url"' in openai_rs
+        and "candidate_req.params.model.clear()" in router_rs
+        and "fn set_context_window(" in ctx_trait_rs
+        and "CompactionPhase::ModelSwitch" in rt_rs
+        and "rt.verify_review_diff()" in exec_rs
+        and "allow_worktree_setup_hook" in core_cfg
+        and ".with_setup_hook(config.tools.allow_worktree_setup_hook)" in sdk_builder
+        and ".with_setup_hook(config.tools.allow_worktree_setup_hook)" in server_builder
+        and "self.storage.append(" not in rt_rs
+        and "onSteer?:" in chat_input_tsx,
+        "Deep audit invariants: OpenAI vision image_url, FallbackProvider model clear, ModelSwitch compaction, review_diff & worktree hook config wiring, zero rt.rs Outbox bypass, and Web mid-turn steer",
+    )
+
+    # 84. RFC-0005 Track A: Anthropic ThinkingBlock persistence (unblocking thinking+tools) & native OpenAI Responses API
+    msg_rs = strip_test_module(read_text("crates/minicoding-core/src/model/message.rs"))
+    acc_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/accumulator.rs"))
+    responses_rs = strip_test_module(read_text("crates/minicoding-providers/src/openai_responses.rs"))
+    record(
+        "anthropic_thinking_block_and_openai_responses_api",
+        "Thinking {" in msg_rs
+        and "ThinkingSignature(" in acc_rs
+        and '"signature_delta"' in anthropic_rs
+        and "strip_thinking_blocks" in transform_rs
+        and "pub struct OpenAiResponsesProvider" in responses_rs
+        and "fn supports_remote_compaction(&self) -> bool" in responses_rs
+        and "OPENAI_RESPONSES_PROVIDER_ID" in provider_setup_rs,
+        "ContentBlock::Thinking + signature persistence must unblock Anthropic thinking+tools, and OpenAiResponsesProvider must implement /v1/responses with remote compaction",
+    )
+
+    # 85. RFC-0005 Track B: [provider.roles] -> RoleRouter & anti-bloat ToolProfile wired end-to-end
+    tool_reg_rs = strip_test_module(read_text("crates/minicoding-core/src/tool/registry.rs"))
+    subagent_rs = strip_test_module(read_text("crates/minicoding-app/src/sdk/subagent.rs"))
+    record(
+        "role_router_config_and_tool_profile_wired",
+        "pub roles:" in core_cfg
+        and "pub enum ToolProfile" in core_cfg
+        and "pub fn schemas_for_profile(" in tool_reg_rs
+        and "schemas_for_profile(config.tools.profile)" in ctx_mgr
+        and "pub(crate) fn build_role_router(" in provider_setup_rs
+        and "pub fn with_role_router(" in subagent_rs
+        and ".with_role_router(role_router)" in sdk_builder
+        and ".with_role_router(role_router)" in server_builder
+        and "ModelRole::Reviewer" in review_rs,
+        "ProviderConfig.roles -> RoleRouter and ToolProfile schema filtering must be wired across core, SDK, Server, Subagent, and Review Sensor",
+    )
+
+    # 86. RFC-0005 Track C: Stale Context Read Detection & L1 priority observation masking
+    mask_rs = strip_test_module(read_text("crates/minicoding-core/src/context/engine/compress/mask.rs"))
+    record(
+        "stale_context_read_detection_and_priority_mask",
+        "pub fn detect_stale_read_call_ids(" in mask_rs
+        and "fn mask_stale_read_content(" in mask_rs
+        and "modified in later turn" in mask_rs,
+        "L1 observation masking must detect and prioritize masking stale fs.read results superseded by subsequent file writes/edits",
+    )
+
+    # 87. RFC-0005 Track D: HTTP/Web multimodal attachments & professional GridBackground branding
+    http_rs = strip_test_module(read_text("crates/minicoding-app/src/server/http.rs"))
+    session_mgr_rs = strip_test_module(read_text("crates/minicoding-app/src/server/session_mgr.rs"))
+    app_tsx = read_text("crates/minicoding-web/src/App.tsx")
+    grid_bg_exists = (REPO_ROOT / "crates/minicoding-web/src/components/GridBackground.tsx").exists()
+    anime_bg_exists = (REPO_ROOT / "crates/minicoding-web/src/components/AnimeBackground.tsx").exists()
+    record(
+        "http_web_multimodal_and_professional_branding",
+        "attachments: Vec<minicoding_core::model::Attachment>" in http_rs
+        and "pub async fn send_user_input_boxed(" in session_mgr_rs
+        and "handlePaste" in chat_input_tsx
+        and "Paperclip" in chat_input_tsx
+        and "GridBackground" in app_tsx
+        and grid_bg_exists
+        and not anime_bg_exists,
+        "HTTP/Web must support multimodal image attachments with size limits and use professional GridBackground branding",
+    )
+
+    # 88. RFC-0005 Track E: Windows Job memory limit + doctor container probe + smart init + ablation.py + god-file split
+    win_sandbox_rs = strip_test_module(read_text("crates/minicoding-sandbox/src/windows.rs"))
+    doctor_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/doctor.rs"))
+    ablation_py = read_text("eval/ablation.py")
+    builtin_loc = len((REPO_ROOT / "crates/minicoding-core/src/policy/engine/builtin.rs").read_text(encoding="utf-8").splitlines())
+    record(
+        "windows_job_memory_limit_smart_init_ablation_and_hygiene",
+        "JOB_OBJECT_LIMIT_JOB_MEMORY" in win_sandbox_rs
+        and "probe_command_exists" in doctor_rs
+        and "pub fn detect_project_stack(" in init_rs
+        and "def render_markdown_table(" in ablation_py
+        and builtin_loc < 500,
+        f"Windows sandbox must enforce Job memory cap, doctor must probe WSL/Docker, init must detect stack, ablation.py must exist, and builtin.rs must be <500 LOC (found {builtin_loc})",
+    )
+
+    # 89. RFC-0005 Deep Security & Telemetry Closure:
+    # Host-Side Handoff + .minicoding/ + PowerShell -enc protection, unified Anthropic total input usage,
+    # fallible SSE error mapping, subagent cost rollup into parent SessionCostStats, actionable Hashline errors,
+    # profile-aware /context breakdown, and Web persisted Thinking rendering + zero .petal CSS residue
+    patch_rules_rs = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/patch_rules.rs"))
+    shell_analyzer_rs = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/analyzer.rs"))
+    stream_runner_rs = strip_test_module(read_text("crates/minicoding-providers/src/common/stream_runner.rs"))
+    spawn_rs = strip_test_module(read_text("crates/minicoding-tools/src/task/spawn.rs"))
+    fs_edit_rs = strip_test_module(read_text("crates/minicoding-tools/src/fs/edit.rs"))
+    msg_bubble_tsx = read_text("crates/minicoding-web/src/components/chat/MessageBubble.tsx")
+    index_css = read_text("crates/minicoding-web/src/index.css")
+    record(
+        "v2_3_deep_security_and_telemetry_closure",
+        "in_harness_config_dir" in patch_rules_rs
+        and "targets_host_exec_config" in patch_rules_rs
+        and "-encodedcommand" in shell_analyzer_rs
+        and "lines_to_deltas_fallible" in stream_runner_rs
+        and "parse_event_fallible" in anthropic_rs
+        and "parse_fallible" in responses_rs
+        and "saturating_sub(cached_write)" in catalog_rs
+        and "pub fn merge(&mut self, other: &Self)" in catalog_rs
+        and "parent_stats.merge(&result.cost_stats)" in spawn_rs
+        and "format_actionable_hashline_error" in fs_edit_rs
+        and "context_breakdown_for_profile" in rt_rs
+        and "extractThinking" in msg_bubble_tsx
+        and ".petal" not in index_css,
+        "Deep v2.3 closure: Host-Side Handoff & PowerShell -enc protection, unified Anthropic usage, fallible SSE errors, subagent cost rollup, actionable Hashline errors, profile-aware /context, and Web Thinking + clean CSS",
+    )
+
+    # 90. RFC-0005 Zero-Trust & Harness Ergonomics Closure:
+    # Encoded pipeline shell AST blocking (CVE-2026-1337), HTTP Host header DNS-rebinding guard (CVE-2026-82533),
+    # extended stealth Host-Side Handoff (.husky/.npmrc/.gitmodules), RetryProvider::supports_remote_compaction forwarding,
+    # Silent-Success passing test output compaction, and declarative .minicoding/permissions.toml
+    retry_rs = strip_test_module(read_text("crates/minicoding-providers/src/common/retry.rs"))
+    spill_rs = strip_test_module(read_text("crates/minicoding-core/src/tool/spill.rs"))
+    proj_rules_rs = strip_test_module(read_text("crates/minicoding-core/src/policy/project_rules.rs"))
+    perm_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/permission.rs"))
+    record(
+        "zero_trust_encoded_pipe_dns_rebinding_silent_success_and_project_rules",
+        "DECODER_BINARIES" in shell_analyzer_rs
+        and "saw_decoder" in shell_analyzer_rs
+        and "is_allowed_host_header" in http_rs
+        and '".husky"' in patch_rules_rs
+        and '".gitmodules"' in patch_rules_rs
+        and "fn supports_remote_compaction(&self) -> bool" in retry_rs
+        and "stream.next().await" in retry_rs
+        and "pub fn try_compact_passing_test_output(" in spill_rs
+        and "pub struct ProjectPermissions" in proj_rules_rs
+        and "ProjectPermissions::load_from_workdir" in perm_rs
+        and "render_starter_permissions_toml" in init_rs,
+        "Zero-trust & harness ergonomics: encoded pipeline AST guard, HTTP Host DNS-rebinding guard, .husky/.gitmodules protection, RetryProvider remote-compaction forwarding, Silent-Success test compaction, and .minicoding/permissions.toml",
     )
 
     return checks

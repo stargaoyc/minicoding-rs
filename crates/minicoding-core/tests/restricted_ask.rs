@@ -53,6 +53,7 @@ impl minicoding_core::policy::PermissionPolicy for RestrictedAskPolicy {
             summary: "test write".to_string(),
             risk: minicoding_core::policy::Risk::Medium,
             options,
+            preview: None,
         });
         Box::pin(async move { Ok(verdict) })
     }

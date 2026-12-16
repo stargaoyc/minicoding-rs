@@ -192,6 +192,36 @@ pub fn apply_hashline_edits(
     Ok(rebuilt)
 }
 
+/// 将 [`HashlineError`] 格式化为自带最新 Hashline 切片的可执行修复指引（Error-as-Fix-Instruction）。
+///
+/// 当发生 `StaleChecksum` / `LineHashMismatch` / `LineOutOfRange` 时，直接在错误消息末尾回附
+/// 目标行附近最多 15 行的最新 `checksum` + `line:hash|` 锚点，使模型无需额外再调一轮 `fs.read` 即可立即自修。
+#[must_use]
+pub fn format_actionable_hashline_error(
+    content: &str,
+    err: &HashlineError,
+    hint_line: Option<usize>,
+) -> String {
+    let focus_line = match err {
+        HashlineError::LineHashMismatch { line, .. } => Some(*line),
+        HashlineError::StaleChecksum { .. } | HashlineError::LineOutOfRange { .. } => hint_line,
+        HashlineError::EditConflict { .. } | HashlineError::EmptyEdits => None,
+    };
+    let Some(center) = focus_line else {
+        return err.to_string();
+    };
+    let total_lines = content.lines().count();
+    if total_lines == 0 {
+        return err.to_string();
+    }
+    let clamped = center.clamp(1, total_lines);
+    let offset = clamped.saturating_sub(6); // 0-based: 5 lines of context before
+    let snippet = format_hashline_view(content, offset, 15);
+    format!(
+        "{err}\n\nCurrent Hashline slice around line {clamped} (use these updated anchors directly):\n{snippet}"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::pedantic)]
@@ -266,6 +296,9 @@ mod tests {
             err2,
             HashlineError::LineHashMismatch { line: 2, .. }
         ));
+        let actionable = format_actionable_hashline_error(content, &err2, Some(2));
+        assert!(actionable.contains(&format!("# checksum:{cs}")));
+        assert!(actionable.contains(&format!("2:{}| b", line_hash("b"))));
 
         let err3 = apply_hashline_edits(
             content,

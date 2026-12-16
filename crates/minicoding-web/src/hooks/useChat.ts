@@ -54,16 +54,25 @@ export function useTurnRunning(sessionId: string | null) {
   });
 }
 
+export type SendMessagePayload =
+  | string
+  | { text: string; attachments?: import("../api/generated").Attachment[] };
+
 export function useSendMessage(sessionId: string | null) {
   const qc = useQueryClient();
   //  乐观消息 id 唯一性计数器（跨会话单调，防同毫秒双发冲突）。
   const optimisticSeq = useRef(0);
   return useMutation({
     // POST /messages 返回 202 Accepted，实际流式结果由 SSE 推送。
-    mutationFn: (text: string) => sendMessage(sessionId!, text),
+    mutationFn: (payload: SendMessagePayload) => {
+      const text = typeof payload === "string" ? payload : payload.text;
+      const attachments = typeof payload === "string" ? undefined : payload.attachments;
+      return sendMessage(sessionId!, text, attachments);
+    },
     // 乐观更新：发送时立即在 UI 显示用户消息（不等 POST 完成）
-    onMutate: async (text: string) => {
+    onMutate: async (payload: SendMessagePayload) => {
       if (!sessionId) return {};
+      const text = typeof payload === "string" ? payload : payload.text;
       // 取消进行中的 refetch，避免覆盖乐观更新
       await qc.cancelQueries({ queryKey: ["messages", sessionId] });
       const prev = qc.getQueryData<Message[]>(["messages", sessionId]);
@@ -98,8 +107,10 @@ interface SSEStreamOptions {
     tool: string;
     summary: string;
     risk: "low" | "medium" | "high";
-    /** ：pending 快照携带的 options，SSE 实时事件无此字段 */
+    /** pending 快照携带的 options，SSE 实时事件无此字段 */
     options?: string[];
+    /** pending 快照携带的紧凑行级 Diff 预览 */
+    preview?: string | null;
   }) => void;
   /**  ：权限已决/本 turn 结束时回调——前端弹窗须自动关闭
    * （服务端超时 Deny 或他端已裁决时，pending 弹窗不再残留）。 */
@@ -143,6 +154,7 @@ export function useSSEStream(
       summary: string;
       risk: "low" | "medium" | "high";
       options?: string[];
+      preview?: string | null;
     }) => {
       const w: WaitingPermission = {
         id: e.id,
@@ -150,6 +162,7 @@ export function useSSEStream(
         summary: e.summary,
         risk: e.risk,
         options: e.options,
+        preview: e.preview,
       };
       waitingRef.current = w;
       setChatState((prev) => {
@@ -210,6 +223,26 @@ export function useSSEStream(
       if (event.type === "permission_requested") {
         waitingRef.current = state.waitingPermission;
         optsRef.current?.onPermissionRequested?.(state.waitingPermission!);
+        // 异步补拉 pending 快照，为实时弹窗补齐完整 options 与行级 Diff preview
+        if (sessionId) {
+          const requestedId = event.id;
+          getPendingPermissions(sessionId)
+            .then(({ pending }) => {
+              if (waitingRef.current?.id !== requestedId) return;
+              const matched = pending.find((p) => p.id === requestedId);
+              if (matched) {
+                handlePermissionRequested({
+                  id: matched.id,
+                  tool: matched.tool,
+                  summary: matched.summary,
+                  risk: matched.risk,
+                  options: matched.options,
+                  preview: matched.preview,
+                });
+              }
+            })
+            .catch(() => {});
+        }
       } else if (event.type === "permission_resolved" || event.type === "turn_end") {
         waitingRef.current = state.waitingPermission;
         //  权限已决/回合结束 → 前端弹窗自动关闭（服务端超时 Deny、
@@ -239,8 +272,9 @@ export function useSSEStream(
               tool: p.tool,
               summary: p.summary,
               risk: p.risk,
-              // 快照携带真实 options，前端据此渲染按钮
+              // 快照携带真实 options 与 Diff 预览，前端据此渲染按钮与改动对比
               options: p.options,
+              preview: p.preview,
             });
           }
         })

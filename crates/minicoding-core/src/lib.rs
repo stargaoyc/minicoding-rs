@@ -93,9 +93,9 @@ pub mod prelude {
     };
     pub use crate::skill::{NoopSkillStore, Skill, SkillError, SkillInfo, SkillStore};
     pub use crate::storage::{
-        AuditKind, AuditRecord, AuditSink, EventRecord, EventStore, NoopAudit, NoopEventStore,
-        NoopSnapshotStore, PersistedEvent, SCHEMA_VERSION, SNAPSHOT_INTERVAL, SessionSnapshot,
-        SessionState, SnapshotStore, Storage, try_persist,
+        AtomicSessionOutbox, AuditKind, AuditRecord, AuditSink, EventRecord, EventStore, NoopAudit,
+        NoopEventStore, NoopSnapshotStore, PersistedEvent, SCHEMA_VERSION, SNAPSHOT_INTERVAL,
+        SessionSnapshot, SessionState, SnapshotStore, Storage, try_persist,
     };
     pub use crate::tool::{
         SpillRead, Tool, ToolCallRequest, ToolContext, ToolGroup, ToolMiddleware, ToolNext,

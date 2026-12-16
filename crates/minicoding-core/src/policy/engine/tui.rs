@@ -87,6 +87,7 @@ mod tests {
             summary: "test summary".to_string(),
             risk: Risk::Medium,
             options: vec![PromptOption::AllowOnce, PromptOption::DenyOnce],
+            preview: None,
         }
     }
 

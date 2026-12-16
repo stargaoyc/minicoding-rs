@@ -91,6 +91,8 @@ pub struct ToolContext {
     /// 沙箱外运行）。由 Runtime 从 `sandbox_fail_closed` 配置注入，供
     /// `maybe_sandbox_fallback` 判定；CI/exec 场景为 `true`。
     pub sandbox_fail_closed: bool,
+    /// 父会话共享成本统计句柄（供 `task.spawn` 将子 Agent 开销冒泡汇总至父会话与 `max_budget_usd` 护栏）。
+    pub cost_tracker: Option<Arc<std::sync::Mutex<crate::provider::SessionCostStats>>>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -124,6 +126,7 @@ impl ToolContext {
             events: None,
             audit: None,
             sandbox_fail_closed: false,
+            cost_tracker: None,
         }
     }
 
@@ -198,6 +201,16 @@ impl ToolContext {
     #[must_use]
     pub fn with_journal_opt(mut self, journal: Option<Arc<dyn Journal>>) -> Self {
         self.journal = journal;
+        self
+    }
+
+    /// 链式注入父会话共享成本追踪器（供 `task.spawn` 汇总子 Agent 开销）。
+    #[must_use]
+    pub fn with_cost_tracker_opt(
+        mut self,
+        tracker: Option<Arc<std::sync::Mutex<crate::provider::SessionCostStats>>>,
+    ) -> Self {
+        self.cost_tracker = tracker;
         self
     }
 }

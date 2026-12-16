@@ -140,4 +140,16 @@ pub trait ContextManager: Send + Sync {
             }
         })
     }
+
+    /// 按 [`ToolProfile`] 精确统计上下文各部分 token 占比（确保 `/context` 与实际下发工具集口径一致）。
+    fn context_breakdown_for_profile(
+        &self,
+        tools: &ToolRegistry,
+        _profile: crate::config::ToolProfile,
+    ) -> BoxFuture<'_, ContextBreakdown> {
+        self.context_breakdown(tools)
+    }
+
+    /// 运行期切换模型后同步更新上下文窗口与输出预留（供 `/model` 与 `ModelSwitch` 使用）。
+    fn set_context_window(&self, _context_window: usize, _max_output: Option<usize>) {}
 }

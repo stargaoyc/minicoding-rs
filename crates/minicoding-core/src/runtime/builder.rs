@@ -22,7 +22,8 @@ use crate::runtime::EventBus;
 use crate::runtime::Runtime;
 use crate::sandbox::{NoopDriver, SandboxDriver, SandboxPolicy};
 use crate::storage::{
-    AuditSink, EventStore, NoopAudit, NoopEventStore, NoopSnapshotStore, SnapshotStore, Storage,
+    AtomicSessionOutbox, AuditSink, EventStore, NoopAudit, NoopEventStore, NoopSnapshotStore,
+    SnapshotStore, Storage,
 };
 use crate::tool::ToolRegistry;
 use camino::Utf8PathBuf;
@@ -112,6 +113,7 @@ pub struct RuntimeBuilder {
     policy_persist: Option<Arc<crate::policy::PolicyPersist>>,
     rewake: Option<Arc<dyn crate::hooks::AsyncRewakeScheduler>>,
     tool_pipeline: crate::tool::ToolPipeline,
+    atomic_outbox: Option<Arc<dyn AtomicSessionOutbox>>,
 }
 
 impl Default for RuntimeBuilder {
@@ -159,6 +161,7 @@ impl RuntimeBuilder {
             policy_persist: None,
             rewake: None,
             tool_pipeline: crate::tool::ToolPipeline::new(),
+            atomic_outbox: None,
         }
     }
 
@@ -208,6 +211,13 @@ impl RuntimeBuilder {
     #[must_use]
     pub fn checkpoint_store(mut self, store: Arc<dyn crate::journal::CheckpointStore>) -> Self {
         self.checkpoints = Some(store);
+        self
+    }
+
+    /// 注入单事务原子 Outbox（仅 SQLite 后端提供，单事务写入消息与事件流）。
+    #[must_use]
+    pub fn atomic_outbox(mut self, outbox: Arc<dyn AtomicSessionOutbox>) -> Self {
+        self.atomic_outbox = Some(outbox);
         self
     }
 
@@ -499,6 +509,7 @@ impl RuntimeBuilder {
     /// 必填项缺失时返回 [`RuntimeError::Config`]。
     /// 错误类型由裸 `String` 收敛为
     /// [`RuntimeError::Config`]（AGENTS §2.3 thiserror 约定）。
+    #[allow(clippy::too_many_lines)]
     pub fn build(self) -> Result<Runtime, RuntimeError> {
         let provider = self
             .provider
@@ -572,6 +583,9 @@ impl RuntimeBuilder {
                 .checkpoints
                 .unwrap_or_else(|| Arc::new(crate::journal::NoopCheckpointStore)),
             redo_messages_stack: std::sync::Mutex::new(Vec::new()),
+            cost_stats: Arc::new(std::sync::Mutex::new(
+                crate::provider::SessionCostStats::default(),
+            )),
             current_turn: std::sync::atomic::AtomicU32::new(0),
             denial_detector: self
                 .denial_detector
@@ -606,6 +620,8 @@ impl RuntimeBuilder {
             message_since_snapshot: AtomicU64::new(0),
             durable_seq: Arc::new(TokioMutex::new(0)),
             tool_pipeline: self.tool_pipeline,
+            atomic_outbox: self.atomic_outbox,
+            last_message_id: std::sync::Mutex::new(None),
             turn_gate: TokioMutex::new(()),
             steering_queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
         })

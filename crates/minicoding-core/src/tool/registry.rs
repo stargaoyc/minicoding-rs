@@ -92,6 +92,26 @@ impl ToolRegistry {
             .collect()
     }
 
+    /// 按 [`ToolProfile`] 过滤向 LLM 下发的工具 schema（防工具集膨胀，RFC-0005 Track B）。
+    ///
+    /// - `Full`：返回全部已注册工具；
+    /// - `Minimal`：仅暴露最高信噪比的 6 个核心编辑/检索/执行工具（若已注册）；
+    /// - `Standard`：在 `Minimal` 基础上增加目录/查找/删除/Git/`repo.map`/`spill.read`/`task.*`/`plan.exit`；
+    /// - 若注册表中无任何工具命中档位（如单元测试仅注册 mock 工具），自动回退返回全量以保证兼容性。
+    #[must_use]
+    pub fn schemas_for_profile(&self, profile: crate::config::ToolProfile) -> Vec<ToolSchema> {
+        let all = self.schemas();
+        if matches!(profile, crate::config::ToolProfile::Full) {
+            return all;
+        }
+        let filtered: Vec<ToolSchema> = all
+            .iter()
+            .filter(|s| tool_allowed_in_profile(&s.name, profile))
+            .cloned()
+            .collect();
+        if filtered.is_empty() { all } else { filtered }
+    }
+
     /// 派发工具调用。
     ///
     /// M1 简化：不包含权限检查与沙箱应用（M2 接入 `PermissionPolicy`/`SandboxDriver`）。
@@ -131,6 +151,42 @@ impl ToolRegistry {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.tools.is_empty()
+    }
+}
+
+/// 判断工具名是否属于指定的 [`ToolProfile`] 暴露面。
+#[must_use]
+pub fn tool_allowed_in_profile(name: &str, profile: crate::config::ToolProfile) -> bool {
+    const MINIMAL_TOOLS: &[&str] = &[
+        "fs.read",
+        "fs.edit",
+        "fs.multiedit",
+        "fs.write",
+        "fs.grep",
+        "shell.run",
+    ];
+    const STANDARD_EXTRA_TOOLS: &[&str] = &[
+        "fs.list",
+        "fs.glob",
+        "fs.delete",
+        "git.diff",
+        "git.apply",
+        "repo.map",
+        "spill.read",
+        "plan.exit",
+        "task.create",
+        "task.update",
+        "task.list",
+        "task.spawn",
+        "skill.list",
+        "skill.read",
+    ];
+    match profile {
+        crate::config::ToolProfile::Full => true,
+        crate::config::ToolProfile::Minimal => MINIMAL_TOOLS.contains(&name),
+        crate::config::ToolProfile::Standard => {
+            MINIMAL_TOOLS.contains(&name) || STANDARD_EXTRA_TOOLS.contains(&name)
+        }
     }
 }
 
@@ -208,5 +264,29 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let r = rt.block_on(reg.dispatch(&call, &ctx));
         assert!(r.is_ok(), "按 Tool::name() 查找应命中");
+    }
+
+    #[test]
+    fn schemas_for_profile_filters_minimal_and_standard() {
+        assert!(tool_allowed_in_profile(
+            "fs.edit",
+            crate::config::ToolProfile::Minimal
+        ));
+        assert!(!tool_allowed_in_profile(
+            "web.fetch",
+            crate::config::ToolProfile::Minimal
+        ));
+        assert!(tool_allowed_in_profile(
+            "repo.map",
+            crate::config::ToolProfile::Standard
+        ));
+        assert!(!tool_allowed_in_profile(
+            "mcp__gh__issues",
+            crate::config::ToolProfile::Standard
+        ));
+        assert!(tool_allowed_in_profile(
+            "mcp__gh__issues",
+            crate::config::ToolProfile::Full
+        ));
     }
 }

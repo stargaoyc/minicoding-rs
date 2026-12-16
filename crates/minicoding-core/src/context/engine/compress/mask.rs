@@ -12,6 +12,7 @@
 use super::CompressResult;
 use minicoding_core::model::{ContentBlock, Message, Role, ToolContent};
 use minicoding_core::provider::Tokenizer;
+use std::collections::{HashMap, HashSet};
 
 /// 前缀块级观测遮罩配置。
 #[derive(Debug, Clone)]
@@ -37,7 +38,85 @@ impl Default for MaskConfig {
     }
 }
 
-/// 按时间从旧到新执行前缀块级观测遮罩，直到回落至 `target_threshold` 以下。
+/// 检测已被后续写/改/删操作覆盖的过时 `fs.read` `call_id` 集合（Stale Context Detection，RFC-0005 Track C）。
+///
+/// 返回 `call_id -> modified_path` 映射：若某路径在消息下标 `w` 被 `fs.write`/`fs.edit`/`fs.multiedit`/
+/// `fs.delete`/`git.apply` 修改，则所有早于 `w` 的同路径 `fs.read` 均视为过时观测，
+/// 应在 L1 遮罩中优先清理以防模型基于陈旧快照产生幻觉或编辑冲突。
+#[must_use]
+pub fn detect_stale_read_call_ids(messages: &[Message]) -> HashMap<String, String> {
+    let mut read_calls: Vec<(usize, String, String)> = Vec::new();
+    let mut last_write_idx: HashMap<String, usize> = HashMap::new();
+
+    for (idx, msg) in messages.iter().enumerate() {
+        if msg.role != Role::Assistant {
+            continue;
+        }
+        for call in &msg.tool_calls {
+            match call.name.as_str() {
+                "fs.read" => {
+                    if let Some(p) = call.input.get("path").and_then(serde_json::Value::as_str) {
+                        let norm = normalize_track_path(p);
+                        if !norm.is_empty() {
+                            read_calls.push((idx, call.id.clone(), norm));
+                        }
+                    }
+                }
+                "fs.write" | "fs.edit" | "fs.multiedit" | "fs.delete" => {
+                    if let Some(p) = call.input.get("path").and_then(serde_json::Value::as_str) {
+                        let norm = normalize_track_path(p);
+                        if !norm.is_empty() {
+                            last_write_idx.insert(norm, idx);
+                        }
+                    }
+                }
+                "git.apply" => {
+                    if let Some(patch) = call.input.get("patch").and_then(serde_json::Value::as_str)
+                    {
+                        for p in extract_patch_paths(patch) {
+                            last_write_idx.insert(p, idx);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut stale = HashMap::new();
+    for (read_idx, call_id, norm_path) in read_calls {
+        if last_write_idx
+            .get(&norm_path)
+            .is_some_and(|&write_idx| write_idx > read_idx)
+        {
+            stale.insert(call_id, norm_path);
+        }
+    }
+    stale
+}
+
+fn normalize_track_path(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string()
+}
+
+fn extract_patch_paths(patch: &str) -> HashSet<String> {
+    let mut paths = HashSet::new();
+    for line in patch.lines() {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            let norm = normalize_track_path(rest);
+            if !norm.is_empty() {
+                paths.insert(norm);
+            }
+        }
+    }
+    paths
+}
+
+/// 按时间从旧到新执行前缀块级观测遮罩，直到回落至 `target_threshold` 以下；
+/// 优先折叠已被后续写操作覆盖的过时 `fs.read` 结果（Stale Context Detection）。
 pub fn mask_old_observations(
     messages: &mut [Message],
     config: &MaskConfig,
@@ -45,6 +124,31 @@ pub fn mask_old_observations(
     target_threshold: usize,
     result: &mut CompressResult,
 ) {
+    // 阶段 0（Stale Context Detection）：优先折叠已被后续写操作覆盖的旧 `fs.read` 结果，
+    // 即使位于常规尾部保护窗口内也先行降噪，消除陈旧文件内容干扰。
+    let stale_reads = detect_stale_read_call_ids(messages);
+    if !stale_reads.is_empty() {
+        for msg in messages.iter_mut() {
+            if msg.metadata.pinned {
+                continue;
+            }
+            for block in &mut msg.content {
+                if let ContentBlock::ToolResult {
+                    call_id,
+                    content,
+                    is_error,
+                    ..
+                } = block
+                    && let Some(stale_path) = stale_reads.get(call_id)
+                    && mask_stale_read_content(call_id, stale_path, content, *is_error)
+                {
+                    result.clipped_count += 1;
+                    result.masked_count += 1;
+                }
+            }
+        }
+    }
+
     if tokenizer.count_messages(messages) <= target_threshold {
         return;
     }
@@ -90,6 +194,39 @@ pub fn mask_old_observations(
         if msg_masked && tokenizer.count_messages(messages) <= target_threshold {
             break;
         }
+    }
+}
+
+fn mask_stale_read_content(
+    call_id: &str,
+    path: &str,
+    content: &mut ToolContent,
+    is_error: bool,
+) -> bool {
+    if is_error {
+        return false;
+    }
+    let ToolContent::Text(text) = content else {
+        return false;
+    };
+    if text.starts_with("[observation masked") || text.chars().count() <= 120 {
+        return false;
+    }
+    let total_lines = text.lines().count();
+    let total_chars = text.chars().count();
+    let id_tag = if call_id.is_empty() {
+        String::new()
+    } else {
+        format!("call_id={call_id}; ")
+    };
+    let stub = format!(
+        "[observation masked (stale: `{path}` modified in later turn): {id_tag}{total_lines} lines, {total_chars} chars omitted; re-read if needed]"
+    );
+    if stub.chars().count() < total_chars {
+        *text = stub;
+        true
+    } else {
+        false
     }
 }
 
@@ -307,6 +444,81 @@ mod tests {
         } = msgs[1].content[0]
         {
             assert!(t.contains("FATAL_ASSERTION_LINE_42"));
+        }
+    }
+
+    #[test]
+    fn stale_reads_are_masked_first_even_inside_tail_window() {
+        let mut asst_read = Message::assistant_text("reading src/lib.rs");
+        asst_read.tool_calls.push(minicoding_core::model::ToolCall {
+            id: "call_read_old".into(),
+            name: "fs.read".into(),
+            input: serde_json::json!({ "path": "./src/lib.rs" }),
+        });
+        let read_res = make_tool_msg(
+            "call_read_old",
+            &"old file content line\n".repeat(40),
+            false,
+        );
+
+        let mut asst_edit = Message::assistant_text("editing src/lib.rs");
+        asst_edit.tool_calls.push(minicoding_core::model::ToolCall {
+            id: "call_edit_1".into(),
+            name: "fs.edit".into(),
+            input: serde_json::json!({ "path": "src/lib.rs" }),
+        });
+        let edit_res = make_tool_msg("call_edit_1", "edited ok", false);
+
+        let mut asst_read_new = Message::assistant_text("re-reading src/lib.rs");
+        asst_read_new
+            .tool_calls
+            .push(minicoding_core::model::ToolCall {
+                id: "call_read_new".into(),
+                name: "fs.read".into(),
+                input: serde_json::json!({ "path": "src/lib.rs" }),
+            });
+        let read_new_res = make_tool_msg(
+            "call_read_new",
+            &"fresh file content line\n".repeat(40),
+            false,
+        );
+
+        let mut msgs = vec![
+            asst_read,
+            read_res,
+            asst_edit,
+            edit_res,
+            asst_read_new,
+            read_new_res,
+        ];
+        let mut res = CompressResult::default();
+        // Even with a large target_threshold, stale read before edit is detected and masked,
+        // while the fresh read after edit stays intact.
+        mask_old_observations(
+            &mut msgs,
+            &MaskConfig::default(),
+            &CharTokenizer,
+            100_000,
+            &mut res,
+        );
+        assert_eq!(res.masked_count, 1);
+        if let ContentBlock::ToolResult {
+            content: ToolContent::Text(ref t),
+            ..
+        } = msgs[1].content[0]
+        {
+            assert!(t.contains("stale: `src/lib.rs` modified in later turn"));
+        } else {
+            panic!("expected stale stub");
+        }
+        if let ContentBlock::ToolResult {
+            content: ToolContent::Text(ref t),
+            ..
+        } = msgs[5].content[0]
+        {
+            assert!(t.starts_with("fresh file content line"));
+        } else {
+            panic!("expected fresh content intact");
         }
     }
 }

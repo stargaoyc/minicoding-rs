@@ -115,22 +115,90 @@ impl Runtime {
         *self.event_seq.lock().await
     }
 
+    /// 原子持久化单条消息与对应 `MessageAppended` 事件，并在提交成功后更新上下文与广播总线。
+    ///
+    /// - 注入 `atomic_outbox`（SQLite WAL 后端）时，在 `event_seq` 锁内以单事务原子落盘
+    ///   `messages`（携带 Session Tree `parent_id`）、`sessions` 计数与 `events`，仅在
+    ///   `commit()` 成功后更新内存上下文与发射 `EventBus::emit`（`OpenCode` `Database.effect` 语义）；
+    /// - 未注入（JSONL 或内存测试后端）时自动回退至既有 `storage.append` + `persist_event` 路径。
+    ///
+    /// # Errors
+    /// 消息持久化失败时返回 `RuntimeError::Storage`。
+    pub(crate) async fn persist_message_and_emit(
+        &self,
+        msg: crate::model::Message,
+    ) -> Result<(), RuntimeError> {
+        let event = Event::MessageAppended(msg.clone());
+        if let Some(outbox) = &self.atomic_outbox
+            && let Some(persisted) = try_persist(&event)
+        {
+            let parent_id = self
+                .last_message_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let seq = {
+                let mut seq_guard = self.event_seq.lock().await;
+                let seq = *seq_guard;
+                let record = EventRecord::new(seq, self.session.id.clone(), persisted);
+                if let Err(e) = outbox
+                    .append_message_and_event(
+                        &self.session.id,
+                        &msg,
+                        parent_id.as_deref(),
+                        None,
+                        record,
+                    )
+                    .await
+                {
+                    crate::metrics::record_error("storage");
+                    return Err(RuntimeError::Storage(e));
+                }
+                *seq_guard = seq + 1;
+                seq
+            };
+            {
+                let mut guard = self.durable_seq.lock().await;
+                if seq > *guard {
+                    *guard = seq;
+                }
+            }
+            {
+                let mut last_id = self
+                    .last_message_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *last_id = Some(msg.id.clone());
+            }
+            // 提交成功后再执行内存副作用（上下文追加 + EventBus 广播 + 周期快照）
+            self.ctx.append(msg).await;
+            self.events.emit(event);
+            let count = self.message_since_snapshot.fetch_add(1, Ordering::SeqCst) + 1;
+            if count >= SNAPSHOT_INTERVAL as u64 {
+                self.create_snapshot(seq).await;
+                self.message_since_snapshot.store(0, Ordering::SeqCst);
+            }
+            return Ok(());
+        }
+
+        if let Err(e) = self.storage.append(&self.session.id, &msg).await {
+            crate::metrics::record_error("storage");
+            return Err(RuntimeError::Storage(e));
+        }
+        {
+            let mut last_id = self
+                .last_message_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *last_id = Some(msg.id.clone());
+        }
+        self.ctx.append(msg).await;
+        self.persist_event(&event).await;
+        self.events.emit(event);
+        Ok(())
+    }
+
     /// 持久化事件到 `EventStore` + 触发周期 snapshot（Event Sourcing 核心）。
-    ///
-    /// 由 `run_turn` 在 `events.emit(event)` 后调用。流程：
-    /// 1. `try_persist(&event)` 过滤瞬态事件（返回 `None` 直接返回）；
-    /// 2. 分配 seq（`event_seq` mutex 递增）；
-    /// 3. 构造 `EventRecord`，调 `EventStore::append`；
-    /// 4. 更新 `durable_seq`；
-    /// 5. `MessageAppended` 时递增 `message_since_snapshot`，达到
-    ///    `SNAPSHOT_INTERVAL` 触发 snapshot 落盘。
-    ///
-    /// **best-effort 语义**：持久化失败仅记 `warn` 日志，不中断主流程
-    /// （与 audit 失败处理一致）。崩溃时磁盘状态为已持久化事件的子集，
-    /// replay 可从最近 snapshot + 剩余事件重建。
-    ///
-    /// append 失败时**回滚已分配的 seq**——此前
-    /// 持久化事件到 `EventStore` 并触发周期 snapshot（best-effort）。
     ///
     /// 在 `event_seq` 互斥锁内完成 seq 分配与 `event_store.append`，保证与
     /// `PlanControllerHandle::persist_mode_changed` 严格串行有序；append 失败时

@@ -198,10 +198,17 @@ export interface SendMessageResponse {
   accepted: boolean;
 }
 
-export function sendMessage(sessionId: string, text: string): Promise<SendMessageResponse> {
+export function sendMessage(
+  sessionId: string,
+  text: string,
+  attachments?: import("./generated").Attachment[],
+): Promise<SendMessageResponse> {
   return http<SendMessageResponse>(`/sessions/${sessionId}/messages`, {
     method: "POST",
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({
+      text,
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
+    }),
   });
 }
 
@@ -265,8 +272,10 @@ export interface PendingPermissionDto {
   tool: string;
   summary: string;
   risk: "low" | "medium" | "high";
-  /** ：prompt 提供的决策选项（`allow_once`/`deny_once`/`allow_always`/`deny_always`）。 */
+  /** prompt 提供的决策选项（`allow_once`/`deny_once`/`allow_always`/`deny_always`）。 */
   options: string[];
+  /** 可选紧凑行级 Diff 预览（`fs.edit` / `fs.write` / `fs.multiedit`，经 C-04 脱敏）。 */
+  preview?: string | null;
 }
 
 // ─── Workspace API（项目工作区，见 design.md §26.9）────────────────────
@@ -397,6 +406,182 @@ export function subscribeEvents(
   return {
     close: () => source.close(),
   };
+}
+
+// ─── Advanced Session Control Plane (RFC-0004 Track 4) ──────────────────────
+
+export interface CompactionSummaryResponse {
+  tokens_before: number;
+  tokens_after: number;
+  masked_count: number;
+  summarized_count: number;
+  truncated_count: number;
+}
+
+export interface ContextBreakdownResponse {
+  context_window: number;
+  high_watermark: number;
+  low_watermark: number;
+  used_tokens: number;
+  free_until_compact: number;
+  system_tokens: number;
+  tools_tokens: number;
+  history_tokens: number;
+  message_count: number;
+}
+
+export interface RewindResponse {
+  checkpoint_id: string;
+  tree_sha: string;
+  restored_message_count: number;
+  mode: "code_only" | "conversation_only" | "both";
+  redo_available: boolean;
+}
+
+export interface SessionCostResponse {
+  llm_calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  cache_hit_ratio_pct: number;
+  total_cost_usd: number;
+}
+
+/** POST /sessions/{id}/steer — 向运行中 turn 注入轮中纠偏指令。 */
+export async function steerSession(sessionId: string, text: string): Promise<{ steered: boolean }> {
+  return http<{ steered: boolean }>(`/sessions/${encodeURIComponent(sessionId)}/steer`, {
+    method: "POST",
+    body: JSON.stringify({ text }),
+  });
+}
+
+/** POST /sessions/{id}/compact — 主动触发正交 V2 结构化压缩。 */
+export async function compactSession(
+  sessionId: string,
+  focus?: string,
+): Promise<CompactionSummaryResponse> {
+  return http<CompactionSummaryResponse>(`/sessions/${encodeURIComponent(sessionId)}/compact`, {
+    method: "POST",
+    body: JSON.stringify(focus ? { focus } : {}),
+  });
+}
+
+/** GET /sessions/{id}/context — 查询上下文占用与高低水位透视。 */
+export async function getContextBreakdown(sessionId: string): Promise<ContextBreakdownResponse> {
+  return http<ContextBreakdownResponse>(`/sessions/${encodeURIComponent(sessionId)}/context`);
+}
+
+/** POST /sessions/{id}/rewind — 经 Shadow Git 检查点回溯代码与/或对话。 */
+export async function rewindSession(
+  sessionId: string,
+  steps = 1,
+  mode: "code_only" | "conversation_only" | "both" = "both",
+): Promise<RewindResponse> {
+  return http<RewindResponse>(`/sessions/${encodeURIComponent(sessionId)}/rewind`, {
+    method: "POST",
+    body: JSON.stringify({ steps, mode }),
+  });
+}
+
+/** POST /sessions/{id}/redo-rewind — 撤销最近一次 /rewind。 */
+export async function redoRewindSession(sessionId: string): Promise<RewindResponse> {
+  return http<RewindResponse>(`/sessions/${encodeURIComponent(sessionId)}/redo-rewind`, {
+    method: "POST",
+  });
+}
+
+/** GET /sessions/{id}/cost — 查询会话累计 token、缓存命中率与美元花费。 */
+export async function getSessionCost(sessionId: string): Promise<SessionCostResponse> {
+  return http<SessionCostResponse>(`/sessions/${encodeURIComponent(sessionId)}/cost`);
+}
+
+// ─── Advanced Session Control API (RFC-0004 Track 4) ────────────────────────
+
+export interface CompactionSummaryResponse {
+  tokens_before: number;
+  tokens_after: number;
+  masked_count: number;
+  summarized_count: number;
+  truncated_count: number;
+}
+
+export interface ContextBreakdownResponse {
+  context_window: number;
+  high_watermark: number;
+  low_watermark: number;
+  used_tokens: number;
+  free_until_compact: number;
+  system_tokens: number;
+  tools_tokens: number;
+  history_tokens: number;
+  message_count: number;
+}
+
+export interface RewindResponse {
+  checkpoint_id: string;
+  tree_sha: string;
+  restored_message_count: number;
+  mode: "code_only" | "conversation_only" | "both";
+  redo_available: boolean;
+}
+
+export interface SessionCostResponse {
+  llm_calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  cache_hit_ratio_pct: number;
+  total_cost_usd: number;
+}
+
+/** `POST /sessions/{id}/steer` — 向运行中 turn 注入轮中纠偏指令。 */
+export async function steerSession(sessionId: string, text: string): Promise<{ steered: boolean }> {
+  return http<{ steered: boolean }>(`/sessions/${encodeURIComponent(sessionId)}/steer`, {
+    method: "POST",
+    body: JSON.stringify({ text }),
+  });
+}
+
+/** `POST /sessions/{id}/compact` — 主动执行正交 V2 结构化上下文压缩。 */
+export async function compactSession(
+  sessionId: string,
+  focus?: string,
+): Promise<CompactionSummaryResponse> {
+  return http<CompactionSummaryResponse>(`/sessions/${encodeURIComponent(sessionId)}/compact`, {
+    method: "POST",
+    body: JSON.stringify(focus ? { focus } : {}),
+  });
+}
+
+/** `GET /sessions/{id}/context` — 获取上下文各部分 token 占用与高低水位透视。 */
+export async function getContextBreakdown(sessionId: string): Promise<ContextBreakdownResponse> {
+  return http<ContextBreakdownResponse>(`/sessions/${encodeURIComponent(sessionId)}/context`);
+}
+
+/** `POST /sessions/{id}/rewind` — 经独立 Shadow Git 检查点回溯代码与/或对话。 */
+export async function rewindSession(
+  sessionId: string,
+  steps = 1,
+  mode: "code_only" | "conversation_only" | "both" = "both",
+): Promise<RewindResponse> {
+  return http<RewindResponse>(`/sessions/${encodeURIComponent(sessionId)}/rewind`, {
+    method: "POST",
+    body: JSON.stringify({ steps, mode }),
+  });
+}
+
+/** `POST /sessions/{id}/redo-rewind` — 撤销最近一次 `/rewind`。 */
+export async function redoRewindSession(sessionId: string): Promise<RewindResponse> {
+  return http<RewindResponse>(`/sessions/${encodeURIComponent(sessionId)}/redo-rewind`, {
+    method: "POST",
+  });
+}
+
+/** `GET /sessions/{id}/cost` — 获取会话累计 token、缓存命中率与实时估算美元花费。 */
+export async function getSessionCost(sessionId: string): Promise<SessionCostResponse> {
+  return http<SessionCostResponse>(`/sessions/${encodeURIComponent(sessionId)}/cost`);
 }
 
 // Re-export types for convenience

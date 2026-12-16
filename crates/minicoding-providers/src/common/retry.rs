@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use futures::StreamExt;
 use minicoding_core::model::LlmError;
 use minicoding_core::otel::span_name;
 use minicoding_core::provider::{
@@ -116,15 +117,25 @@ impl RetryProvider {
         Duration::from_millis(capped.saturating_mul(percent) / 100)
     }
 
-    /// 单次尝试 + 超时包裹。返回 `Ok(stream)` / `Err(llm_error)`。
+    /// 单次尝试 + 超时包裹（含首帧错误与首字超时探测：若流建立后首帧即返回可重试错误或首帧超时，
+    /// 视同建链失败交由重试循环处理，不破坏"不重复已产出内容"不变量）。
     #[tracing::instrument(skip(self), fields(otel.name = span_name::PROVIDER_RETRY))]
     async fn attempt(
         &self,
         req: ChatRequest,
     ) -> Result<BoxStream<'static, Result<Delta, LlmError>>, LlmError> {
-        match tokio::time::timeout(self.config.request_timeout, self.inner.chat_stream(req)).await {
-            Ok(Ok(stream)) => Ok(stream),
-            Ok(Err(e)) => Err(e),
+        let fut = async {
+            let mut stream = self.inner.chat_stream(req).await?;
+            match stream.next().await {
+                None => Ok(Box::pin(futures::stream::empty()) as BoxStream<'static, _>),
+                Some(Ok(first_delta)) => Ok(Box::pin(
+                    futures::stream::once(std::future::ready(Ok(first_delta))).chain(stream),
+                ) as BoxStream<'static, _>),
+                Some(Err(first_err)) => Err(first_err),
+            }
+        };
+        match tokio::time::timeout(self.config.request_timeout, fut).await {
+            Ok(res) => res,
             Err(_) => Err(LlmError::Timeout(self.config.request_timeout)),
         }
     }
@@ -193,6 +204,10 @@ impl LlmProvider for RetryProvider {
 
     fn count_tokens(&self, messages: &[minicoding_core::model::Message]) -> BoxFuture<'_, usize> {
         self.inner.count_tokens(messages)
+    }
+
+    fn supports_remote_compaction(&self) -> bool {
+        self.inner.supports_remote_compaction()
     }
 }
 
@@ -433,5 +448,64 @@ mod tests {
         // 相邻取值应产生多种不同结果（seed 递增 + 搅拌），至少出现 >1 种
         let distinct: std::collections::HashSet<u64> = (0..64).map(|_| jitter_percent()).collect();
         assert!(distinct.len() > 1, "抖动取值应有多样性: {distinct:?}");
+    }
+
+    #[tokio::test]
+    async fn retries_on_first_chunk_stream_error_before_any_delta() {
+        struct FirstChunkErrorProvider {
+            calls: AtomicU32,
+        }
+        impl LlmProvider for FirstChunkErrorProvider {
+            fn id(&self) -> &str {
+                "first-chunk-err"
+            }
+            fn capabilities(&self) -> Capabilities {
+                Capabilities {
+                    supports_tool_call: false,
+                    supports_vision: false,
+                    supports_streaming: true,
+                    supports_json_mode: false,
+                    context_window: 4096,
+                    max_output: 1024,
+                }
+            }
+            fn tokenizer(&self) -> Arc<dyn Tokenizer> {
+                Arc::new(CharTokenizer)
+            }
+            fn chat_stream(
+                &self,
+                _req: ChatRequest,
+            ) -> BoxFuture<'_, Result<BoxStream<'static, Result<Delta, LlmError>>, LlmError>>
+            {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if n == 0 {
+                        let s = stream::iter(vec![Err(LlmError::RateLimited {
+                            retry_after_ms: Some(1),
+                        })]);
+                        Ok(Box::pin(s) as BoxStream<'static, _>)
+                    } else {
+                        let s = stream::iter(vec![
+                            Ok(Delta::Text("recovered".into())),
+                            Ok(Delta::Stop(minicoding_core::model::StopReason::EndTurn)),
+                        ]);
+                        Ok(Box::pin(s) as BoxStream<'static, _>)
+                    }
+                })
+            }
+            fn count_tokens(&self, _messages: &[Message]) -> BoxFuture<'_, usize> {
+                Box::pin(async { 0 })
+            }
+        }
+
+        let inner = Arc::new(FirstChunkErrorProvider {
+            calls: AtomicU32::new(0),
+        });
+        let calls = Arc::clone(&inner);
+        let provider = RetryProvider::new(inner as Arc<dyn LlmProvider>, fast_config());
+        let mut s = provider.chat_stream(req()).await.expect("should recover");
+        assert_eq!(calls.calls.load(Ordering::SeqCst), 2);
+        let first = s.next().await.expect("delta").expect("ok");
+        assert!(matches!(first, Delta::Text(t) if t == "recovered"));
     }
 }

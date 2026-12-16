@@ -43,6 +43,8 @@ pub enum UiCommand {
     Rewind { steps: usize },
     /// `/redo-rewind`：撤销最近一次 `/rewind`。
     RedoRewind,
+    /// `/cost`：查询本会话累计 token、缓存命中率与实时估算美元花费。
+    Cost,
     /// 即时取消当前 turn（Ctrl-C），永不阻塞于 turn 执行。
     CancelTurn,
     /// 退出 TUI（优雅关闭 Actor 与后台转发任务）。
@@ -144,6 +146,13 @@ async fn handle_ui_command(
             let tx_turn = rt_tx.clone();
             tokio::spawn(async move {
                 let result = h.submit_turn(UserInput::from_text(text)).await;
+                let st = h.status();
+                let _ = tx_turn
+                    .send(AppEvent::Telemetry {
+                        cost_usd_micros: st.cost_usd_micros,
+                        cache_hit_pct_x10: st.cache_hit_pct_x10,
+                    })
+                    .await;
                 let mapped = result.map_err(|e| e.to_string());
                 let _ = tx_turn.send(AppEvent::TurnResult(mapped)).await;
             });
@@ -171,8 +180,11 @@ async fn handle_ui_command(
         }
         UiCommand::Status => {
             let status = handle.status();
+            #[allow(clippy::cast_precision_loss)]
+            let cost_usd = (status.cost_usd_micros as f64) / 1_000_000.0;
+            let cache_pct = f64::from(status.cache_hit_pct_x10) / 10.0;
             let msg = format!(
-                "模型: {} | 工作目录: {} | 权限模式: {:?} | 阶段: {:?} | 会话: {}",
+                "模型: {} | 工作目录: {} | 权限模式: {:?} | 阶段: {:?} | 成本: ${cost_usd:.4} (Cache {cache_pct:.1}%) | 会话: {}",
                 status.model,
                 status.workdir,
                 status.permission_mode,
@@ -293,6 +305,21 @@ async fn handle_ui_command(
                     rep.restored_message_count
                 ),
                 Err(e) => format!("/redo-rewind 失败: {e}"),
+            };
+            rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()
+        }
+        UiCommand::Cost => {
+            let msg = match handle.cost_stats().await {
+                Ok(s) => format!(
+                    "会话成本: ${:.4} | calls={} in={} out={} cache_read={} (Cache 命中率 {:.1}%)",
+                    s.total_cost_usd,
+                    s.llm_calls,
+                    s.input_tokens,
+                    s.output_tokens,
+                    s.cache_read_tokens,
+                    s.cache_hit_ratio_pct()
+                ),
+                Err(e) => format!("/cost 失败: {e}"),
             };
             rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()
         }

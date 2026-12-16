@@ -102,6 +102,29 @@ impl ToolMiddleware for ToolOutputSpillMiddleware {
             let ToolContent::Text(ref full_text) = result.content else {
                 return Ok(result);
             };
+            // Silent Success, Verbose Failure（ThoughtWorks 2026 Harness 实践）：
+            // 成功运行的 `shell.run` 若产出大量重复的 `test ... ok` / `PASSED` 噪音（即使低于 32 KiB 阈值），
+            // 自动落盘完整日志并折叠为高信噪比摘要，保留汇总统计与告警，节省上下文 token。
+            if tool_name == "shell.run"
+                && !result.is_error
+                && let Some(compact_summary) = try_compact_passing_test_output(full_text)
+            {
+                let safe_call = sanitize_component(&call_id);
+                let spill_hint = if let Ok(spill_path) =
+                    self.resolve_spill_path(&session_id, &safe_call)
+                    && write_private(spill_path.as_std_path(), full_text.as_bytes()).is_ok()
+                {
+                    format!(
+                        "\n[full passing test log saved for call_id={safe_call} — use spill.read to inspect individual tests]"
+                    )
+                } else {
+                    String::new()
+                };
+                result.metadata.bytes = full_text.len();
+                result.metadata.truncated = true;
+                result.content = ToolContent::Text(format!("{compact_summary}{spill_hint}"));
+                return Ok(result);
+            }
             if full_text.len() <= self.threshold_bytes {
                 return Ok(result);
             }
@@ -349,6 +372,55 @@ fn sanitize_component(raw: &str) -> String {
     }
 }
 
+/// 识别并折叠成功测试运行产生的冗长通过行（`test ... ok` / `PASSED`），保留汇总统计、耗时与警告。
+///
+/// 仅在通过行达到 30 行以上且不含失败标记时触发，绝不隐藏任何失败详情（Silent Success, Verbose Failure）。
+#[must_use]
+pub fn try_compact_passing_test_output(raw: &str) -> Option<String> {
+    use std::fmt::Write as _;
+    let mut passing_lines = 0usize;
+    let mut kept: Vec<&str> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let is_pass_noise = (trimmed.starts_with("test ") && trimmed.ends_with(" ... ok"))
+            || trimmed.ends_with(" PASSED")
+            || trimmed.starts_with("PASS ");
+        if is_pass_noise {
+            passing_lines += 1;
+            continue;
+        }
+        if trimmed.contains("FAILED")
+            || trimmed.starts_with("error[")
+            || trimmed.starts_with("error:")
+        {
+            return None;
+        }
+        let is_summary_or_warn = trimmed.starts_with("running ")
+            || trimmed.starts_with("test result: ok")
+            || trimmed.starts_with("Doc-tests ")
+            || trimmed.contains(" passed in ")
+            || trimmed.starts_with("warning:")
+            || trimmed.starts_with("warning[")
+            || trimmed.starts_with("Finished ");
+        if is_summary_or_warn {
+            kept.push(line);
+        }
+    }
+    if passing_lines < 30 || kept.is_empty() {
+        return None;
+    }
+    let mut summary = String::new();
+    for line in kept.iter().take(40) {
+        summary.push_str(line);
+        summary.push('\n');
+    }
+    let _ = write!(
+        summary,
+        "[silent-success compacted: omitted {passing_lines} individual passing test lines]"
+    );
+    Some(summary)
+}
+
 fn build_head_tail_preview(text: &str, max_chars: usize) -> String {
     let total_chars = text.chars().count();
     if total_chars <= max_chars {
@@ -497,5 +569,63 @@ mod tests {
 
         assert!(!res.metadata.truncated);
         assert!(matches!(res.content, ToolContent::Text(t) if t == big_body));
+    }
+
+    #[tokio::test]
+    async fn compacts_verbose_passing_test_output_and_keeps_failures_verbose() {
+        use std::fmt::Write as _;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8");
+        let mw = ToolOutputSpillMiddleware::new(64 * 1024, 300).with_base_dir(base.clone());
+        let pipe = ToolPipeline::new().with_middleware(Arc::new(mw));
+
+        let mut pass_log = String::from("running 40 tests\n");
+        for i in 0..40 {
+            let _ = writeln!(pass_log, "test suite::case_{i} ... ok");
+        }
+        pass_log.push_str("\ntest result: ok. 40 passed; 0 failed; 0 ignored\n");
+
+        let call = ToolCall {
+            id: "call_test_ok".into(),
+            name: "shell.run".into(),
+            input: json!({"command": "cargo test"}),
+        };
+        let ctx = ToolContext::new(base.clone(), "sess_test".into());
+        let pass_clone = pass_log.clone();
+        let res = pipe
+            .execute_with(
+                ToolCallRequest::new(call, ctx, SideEffect::Command),
+                move |_| Box::pin(async move { Ok(ToolResult::ok_text(pass_clone)) }),
+            )
+            .await
+            .expect("pipeline ok");
+        assert!(res.metadata.truncated);
+        let ToolContent::Text(txt) = res.content else {
+            panic!("expected text");
+        };
+        assert!(txt.contains("test result: ok. 40 passed"));
+        assert!(txt.contains("omitted 40 individual passing test lines"));
+        assert!(!txt.contains("suite::case_15"));
+
+        // Failure output must NEVER be compacted by silent-success path
+        let fail_log = format!("{pass_log}test suite::bad ... FAILED\n");
+        let call2 = ToolCall {
+            id: "call_test_fail".into(),
+            name: "shell.run".into(),
+            input: json!({"command": "cargo test"}),
+        };
+        let ctx2 = ToolContext::new(base, "sess_test".into());
+        let fail_clone = fail_log.clone();
+        let res2 = pipe
+            .execute_with(
+                ToolCallRequest::new(call2, ctx2, SideEffect::Command),
+                move |_| Box::pin(async move { Ok(ToolResult::err_text(fail_clone)) }),
+            )
+            .await
+            .expect("pipeline ok");
+        assert!(!res2.metadata.truncated);
+        assert!(
+            matches!(res2.content, ToolContent::Text(t) if t.contains("suite::bad ... FAILED"))
+        );
     }
 }

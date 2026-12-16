@@ -519,6 +519,19 @@ impl SqliteStore {
     }
 }
 
+impl minicoding_core::storage::AtomicSessionOutbox for SqliteStore {
+    fn append_message_and_event(
+        &self,
+        session: &SessionId,
+        msg: &Message,
+        parent_id: Option<&str>,
+        checkpoint_tree_sha: Option<&str>,
+        record: EventRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        self.append_message_and_event_atomic(session, msg, parent_id, checkpoint_tree_sha, record)
+    }
+}
+
 /// 事务提交后副作用分发器（OpenCode `Database.effect` 模式）：
 /// 收集事务期间产生的内存事件，仅在持久化提交成功后经 [`Self::flush`] 统一发射；
 /// 若事务失败或提前 drop，所有待发副作用自动丢弃。

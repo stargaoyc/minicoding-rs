@@ -76,6 +76,8 @@ pub struct InProcessSubagentRunner {
     permission_mode: PermissionMode,
     /// 并发闸门（F2）。信号量许可跨整个 `spawn` future 持有。
     semaphore: Arc<Semaphore>,
+    /// 可选角色路由器（RFC-0005 Track B：`Explore -> FastSearch`、`Plan -> Planner`）。
+    role_router: Option<minicoding_providers::RoleRouter>,
 }
 
 impl std::fmt::Debug for InProcessSubagentRunner {
@@ -122,7 +124,15 @@ impl InProcessSubagentRunner {
             workdir,
             permission_mode,
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SUBAGENTS)),
+            role_router: None,
         }
+    }
+
+    /// 注入角色化多模型路由器（`Explore -> FastSearch`、`Plan -> Planner`，未配置回退主 provider）。
+    #[must_use]
+    pub fn with_role_router(mut self, router: minicoding_providers::RoleRouter) -> Self {
+        self.role_router = Some(router);
+        self
     }
 
     /// 子 Agent 工具集清单（测试断言用）。
@@ -184,16 +194,38 @@ impl SubagentRunner for InProcessSubagentRunner {
         spec: SubagentSpec,
         input: String,
     ) -> BoxFuture<'_, Result<SubagentResult, RuntimeError>> {
-        // 先取全部 Arc 克隆，async 块不借用 `&self`（trait 返回 `BoxFuture<'_>`，
-        // 但克隆后 future 不依赖 self 生命周期，调试与组合更简单）。
-        let provider = self.provider.clone();
-        let tokenizer = self.tokenizer.clone();
+        // 按子 Agent 类型走 RoleRouter 解析专用模型（Explore -> FastSearch，Plan -> Planner）。
+        let target_role = match spec.ty {
+            minicoding_core::model::SubagentType::Explore => {
+                minicoding_core::config::ModelRole::FastSearch
+            }
+            minicoding_core::model::SubagentType::Plan => {
+                minicoding_core::config::ModelRole::Planner
+            }
+            minicoding_core::model::SubagentType::GeneralPurpose
+            | minicoding_core::model::SubagentType::Custom(_) => {
+                minicoding_core::config::ModelRole::Default
+            }
+        };
+        let provider = self
+            .role_router
+            .as_ref()
+            .map_or_else(|| self.provider.clone(), |r| r.resolve(target_role));
+        let mut child_config = self.child_config();
+        if let Some(role_cfg) = child_config.provider.roles.get(&target_role).cloned() {
+            child_config.provider.model = role_cfg.model;
+        }
+        // 跨 Provider RoleRouter 路由时优先使用目标 provider 自带分词器，保证 token 预算精确对齐。
+        let tokenizer = if self.role_router.is_some() {
+            provider.tokenizer()
+        } else {
+            self.tokenizer.clone()
+        };
         let storage = self.storage.clone();
         let prompter = self.prompter.clone();
         let policy = self.policy.clone();
         let audit = self.audit.clone();
         let sandbox = self.sandbox.clone();
-        let child_config = self.child_config();
         let system_prompt = self.resolve_system_prompt(&spec);
         let workdir = spec.workdir.clone().unwrap_or_else(|| self.workdir.clone());
         let semaphore = self.semaphore.clone();
@@ -208,13 +240,16 @@ impl SubagentRunner for InProcessSubagentRunner {
             })?;
 
             // 嵌套 Runtime：独立 ContextManager（无父历史）、独立 SessionId，
-            // 共享存储目录/provider/policy/prompter/sandbox。
-            let child_ctx: Arc<dyn ContextManager> = Arc::new(ContextManagerImpl::new(
-                system_prompt,
-                tokenizer.clone(),
-                provider.capabilities().context_window,
-                Some(provider.clone()),
-            ));
+            // 共享存储目录/provider/policy/prompter/sandbox；继承父级压缩水位配置。
+            let child_ctx: Arc<dyn ContextManager> = Arc::new(
+                ContextManagerImpl::new(
+                    system_prompt,
+                    tokenizer.clone(),
+                    provider.capabilities().context_window,
+                    Some(provider.clone()),
+                )
+                .with_budget_ratio(f64::from(child_config.context.budget_ratio)),
+            );
 
             let mut builder = RuntimeBuilder::new()
                 .provider(provider)
@@ -261,14 +296,15 @@ impl SubagentRunner for InProcessSubagentRunner {
                 ),
             };
 
-            // usage 累计：子上下文本轮全量 token 计数（独立上下文从零起算，
-            // 即本轮 LLM+工具消息的累计输入规模）。
+            // usage & cost 累计：同步提取子 Runtime 的实时成本与缓存统计，冒泡汇总至父会话与预算护栏。
             let token_used = child_ctx.token_count();
-            Ok(if completed {
+            let child_cost = rt.cost_stats();
+            let res = if completed {
                 SubagentResult::completed(truncate_summary(&text), token_used)
             } else {
                 SubagentResult::incomplete(truncate_summary(&text), token_used)
-            })
+            };
+            Ok(res.with_cost_stats(child_cost))
         })
     }
 }

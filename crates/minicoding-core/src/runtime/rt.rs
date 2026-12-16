@@ -31,7 +31,7 @@ use crate::provider::{BoxFuture, ChatRequest, Delta, LlmProvider};
 use crate::runtime::accumulator::DeltaAccumulator;
 use crate::runtime::{Event, EventBus};
 use crate::sandbox::SandboxDriver;
-use crate::storage::{AuditSink, EventStore, SnapshotStore, Storage};
+use crate::storage::{AtomicSessionOutbox, AuditSink, EventStore, SnapshotStore, Storage};
 use crate::tool::ToolRegistry;
 use camino::Utf8PathBuf;
 use futures::StreamExt;
@@ -210,6 +210,10 @@ pub struct Runtime {
     pub(crate) durable_seq: Arc<TokioMutex<u64>>,
     /// 工具执行中间件管道（默认空；注入后同时拦截只读与副作用工具调用）。
     pub(crate) tool_pipeline: crate::tool::ToolPipeline,
+    /// 可选单事务原子 Outbox（SQLite 后端下将消息 + 事件合并在单事务内原子提交）。
+    pub(crate) atomic_outbox: Option<Arc<dyn AtomicSessionOutbox>>,
+    /// 最近一条已落盘消息 ID（用于 Session Tree `parent_id` 链表维护）。
+    pub(crate) last_message_id: std::sync::Mutex<Option<String>>,
     /// Hook 注入上下文缓冲：PreToolUse Hook 的
     /// `inject_context` 在工具调用间隙**不能**直接 append（会插入
     /// `assistant(tool_calls)` 与 `tool_result` 之间，破坏配对）——先缓冲，
@@ -247,6 +251,8 @@ pub struct Runtime {
     pub(crate) checkpoints: Arc<dyn crate::journal::CheckpointStore>,
     /// `/rewind` 前保存的对话历史快照栈（供 `/redo-rewind` 同步恢复对话）。
     pub(crate) redo_messages_stack: std::sync::Mutex<Vec<Vec<Message>>>,
+    /// 会话级实时 token 用量、Prompt Cache 命中率与美元花费统计（RFC-0004 Track 2）。
+    pub(crate) cost_stats: Arc<std::sync::Mutex<crate::provider::SessionCostStats>>,
 }
 
 impl Runtime {
@@ -273,9 +279,6 @@ impl Runtime {
     /// `req.params.model`）。会话级生效，不回写 config.toml；同时刷新热更新
     /// 基线，避免 turn 边界被文件值回退覆盖。
     pub fn set_model(&self, model: &str) {
-        //  改运行期配置并登记显式覆盖——此后 turn 边界热更新不再用
-        // config.toml 回退模型（原实现同步"基线"方向恰好相反，同步后守卫
-        // 放行文件值回退，`/model` 选择只存活到当前 turn 结束）。
         let mut cfg = self
             .config
             .write()
@@ -285,7 +288,44 @@ impl Runtime {
         if let Ok(mut o) = self.explicit_overrides.lock() {
             o.insert("provider.model");
         }
+        if let Some(spec) = crate::provider::lookup_model(model) {
+            self.ctx
+                .set_context_window(spec.context_window, Some(spec.max_output));
+        }
         tracing::info!(model, "runtime model switched");
+    }
+
+    /// 切换模型并在目标窗口缩小时自动执行 `CompactionPhase::ModelSwitch` 预压缩（RFC-0004）。
+    pub async fn set_model_and_compact(&self, model: &str) {
+        self.set_model(model);
+        if let Some(spec) = crate::provider::lookup_model(model) {
+            let threshold = spec.context_window.saturating_mul(85) / 100;
+            if threshold > 0 && self.ctx.token_count() > threshold {
+                tracing::info!(
+                    model,
+                    new_window = spec.context_window,
+                    current_tokens = self.ctx.token_count(),
+                    "model switch shrunk context window; triggering ModelSwitch compaction"
+                );
+                if let Err(e) = self
+                    .ctx
+                    .compact_phase(crate::context::CompactionPhase::ModelSwitch, None)
+                    .await
+                {
+                    tracing::warn!(error = %e, "ModelSwitch pre-compaction failed (continuing)");
+                }
+            }
+        }
+    }
+
+    /// 查询配置是否启用了完成前独立只读 Code Review Sensor（`[verify] review_diff`）。
+    #[must_use]
+    pub fn verify_review_diff(&self) -> bool {
+        self.config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .verify
+            .review_diff
     }
 
     /// 运行期覆盖完成前自动验证门命令（供 `minicoding exec --verify` 与 TOML Recipes 强制启用）。
@@ -297,6 +337,30 @@ impl Runtime {
         cfg.verify.command = command
             .map(|c| c.trim().to_string())
             .filter(|c| !c.is_empty());
+    }
+
+    /// 运行期覆盖会话最大美元花费预算上限（供 `minicoding exec --max-budget-usd` 使用）。
+    pub fn set_max_budget_usd(&self, budget: Option<f64>) {
+        let mut cfg = self
+            .config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cfg.context.max_budget_usd = budget.filter(|b| b.is_finite() && *b >= 0.0);
+    }
+
+    /// 获取本会话累计 token 用量、Prompt Cache 命中率与美元成本快照（`/cost`）。
+    #[must_use]
+    pub fn cost_stats(&self) -> crate::provider::SessionCostStats {
+        self.cost_stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// 返回共享成本统计句柄（供 `task.spawn` 将子 Agent 费用冒泡汇总至父会话并纳入 `max_budget_usd` 护栏）。
+    #[must_use]
+    pub fn cost_stats_handle(&self) -> Arc<std::sync::Mutex<crate::provider::SessionCostStats>> {
+        self.cost_stats.clone()
     }
 
     /// 推入一条轮中纠偏（Mid-Turn Steering）指令；当前 turn 下一推理步前自动注入。
@@ -327,10 +391,18 @@ impl Runtime {
         self.ctx.compact_with_focus(focus).await
     }
 
-    /// 获取当前上下文各部分 token 占用透视（`/context`）。
+    /// 获取当前上下文各部分 token 占用透视（`/context`，与 `config.tools.profile` 实际下发工具集一致）。
     #[must_use]
     pub async fn context_breakdown(&self) -> crate::context::ContextBreakdown {
-        self.ctx.context_breakdown(&self.tools).await
+        let profile = self
+            .config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tools
+            .profile;
+        self.ctx
+            .context_breakdown_for_profile(&self.tools, profile)
+            .await
     }
 
     /// 经独立 Shadow Git 检查点回溯工作区代码与/或对话历史（`/rewind [steps]`）。
@@ -753,26 +825,11 @@ impl Runtime {
                 }
             }
 
-            // 1. 构造用户消息并入库
-            // `attachments`/`context_hint` 字段
-            // 尚无消费方（图片/文件附件管道未实现）——显式 warn 拒绝静默丢失，
-            // 提醒调用方当前不生效；实现接线后移除本告警。
-            if !user_input.attachments.is_empty() {
-                tracing::warn!(
-                    attachments = user_input.attachments.len(),
-                    context_hint = ?user_input.context_hint,
-                    "UserInput.attachments/context_hint are not yet consumed and will be dropped"
-                );
-            }
-            let user_msg = Message::user_text(user_input.text);
-            if let Err(e) = self.storage.append(&self.session.id, &user_msg).await {
-                metrics::record_error("storage");
-                return Err(RuntimeError::Storage(e));
-            }
-            self.ctx.append(user_msg.clone()).await;
-            let event = Event::MessageAppended(user_msg);
-            self.persist_event(&event).await;
-            self.events.emit(event);
+            // 1. 构造用户消息并入库（消费多模态 attachments 与 context_hint，RFC-0004 Track 2）
+            let ws_dir_for_input = self.workspace_snapshot().workdir;
+            let user_msg =
+                super::harness::build_user_message_from_input(user_input, &ws_dir_for_input);
+            self.persist_message_and_emit(user_msg).await?;
 
             // 配置快照：锁内短读后克隆（turn 循环内多处读取不再重复取锁）。
             // `max_iters`/`turn_timeout` 为 Copy 值，供外层 select! 超时分支复用。
@@ -800,6 +857,23 @@ impl Runtime {
                 for iter in 0..max_iters {
                     self.current_turn
                         .store(iter, std::sync::atomic::Ordering::Relaxed);
+                    // 会话级美元花费预算硬护栏（RFC-0004 Track 2）：超限时 fail-closed 停止新推理步
+                    if let Some(max_usd) = config_snapshot.context.max_budget_usd {
+                        let spent = self.cost_stats().total_cost_usd;
+                        if spent >= max_usd {
+                            let notice = format!(
+                                "[预算护栏触发：本会话累计估算费用 ${spent:.4} 已达到上限 ${max_usd:.4}，已停止继续推理]"
+                            );
+                            tracing::warn!(spent, max_usd, "session max_budget_usd reached; stopping turn");
+                            self.append_terminal_notice(&notice).await;
+                            let event = Event::TurnEnd {
+                                stop_reason: StopReason::Stopped,
+                            };
+                            self.persist_event(&event).await;
+                            self.events.emit(event);
+                            return Ok(TurnOutcome::Finished(Message::assistant_text(notice)));
+                        }
+                    }
                     // 2. 构建请求（system + tools + 压缩后的历史）
                     let mut req = match self.ctx.build_chat_request(&self.tools, &config_snapshot).await {
                         Ok(r) => r,
@@ -874,18 +948,11 @@ impl Runtime {
                     };
 
                     // 4. 落盘 assistant 消息
-                    if let Err(e) = self.storage.append(&self.session.id, &assistant_msg).await {
-                        metrics::record_error("storage");
-                        return Err(RuntimeError::Storage(e));
-                    }
-                    self.ctx.append(assistant_msg.clone()).await;
+                    self.persist_message_and_emit(assistant_msg.clone()).await?;
                     // count_tokens 校准：真实 input_tokens 回灌本地估算
                     if let Some(u) = llm_usage {
                         self.ctx.calibrate(u.input_tokens);
                     }
-                    let event = Event::MessageAppended(assistant_msg.clone());
-                    self.persist_event(&event).await;
-                    self.events.emit(event);
 
                     // 5. 无工具调用 → 先检查轮中纠偏队列，再执行 Verification Gate（如配置），通过后终止。
                     if assistant_msg.tool_calls.is_empty() {
@@ -907,14 +974,7 @@ impl Runtime {
                                 .await
                             {
                                 let fb_msg = Message::user_text(failure_feedback);
-                                if let Err(e) = self.storage.append(&self.session.id, &fb_msg).await {
-                                    metrics::record_error("storage");
-                                    return Err(RuntimeError::Storage(e));
-                                }
-                                self.ctx.append(fb_msg.clone()).await;
-                                let ev = Event::MessageAppended(fb_msg);
-                                self.persist_event(&ev).await;
-                                self.events.emit(ev);
+                                self.persist_message_and_emit(fb_msg).await?;
                                 continue;
                             }
                         }
@@ -1026,14 +1086,7 @@ impl Runtime {
                     // 7. 落盘 tool_result 并入上下文
                     for (id, result) in &results {
                         let msg = Self::tool_result_message(id.clone(), result.clone());
-                        if let Err(e) = self.storage.append(&self.session.id, &msg).await {
-                            metrics::record_error("storage");
-                            return Err(RuntimeError::Storage(e));
-                        }
-                        self.ctx.append(msg.clone()).await;
-                        let event = Event::MessageAppended(msg);
-                        self.persist_event(&event).await;
-                        self.events.emit(event);
+                        self.persist_message_and_emit(msg).await?;
                     }
 
                     // 7.1 step 边界结束：结果已全部回灌。
@@ -1232,14 +1285,10 @@ impl Runtime {
                 call.id.clone(),
                 ToolResult::err_text("[interrupted] 工具调用未执行（turn 被取消/超时）"),
             );
-            if self.storage.append(&self.session.id, &msg).await.is_err() {
-                // 回填失败不阻塞中断返回（已尽力；防御层 restore 时会再修）
-                continue;
+            // 统一经 persist_message_and_emit（SQLite 后端走单事务 Outbox + Session Tree parent_id）
+            if let Err(e) = self.persist_message_and_emit(msg).await {
+                tracing::warn!(error = %e, call_id = %call.id, "synthetic tool_result backfill persist failed");
             }
-            self.ctx.append(msg.clone()).await;
-            let event = Event::MessageAppended(msg);
-            self.persist_event(&event).await;
-            self.events.emit(event);
         }
     }
 
@@ -1280,14 +1329,7 @@ impl Runtime {
                 continue;
             }
             let msg = Message::user_text(input.text);
-            if let Err(e) = self.storage.append(&self.session.id, &msg).await {
-                metrics::record_error("storage");
-                return Err(RuntimeError::Storage(e));
-            }
-            self.ctx.append(msg.clone()).await;
-            let event = Event::MessageAppended(msg);
-            self.persist_event(&event).await;
-            self.events.emit(event);
+            self.persist_message_and_emit(msg).await?;
             injected += 1;
         }
         if injected > 0 {
@@ -1360,17 +1402,12 @@ impl Runtime {
         }
     }
 
-    /// 持久化并广播终态提示消息（失败仅告警不阻断中断路径）。
+    /// 持久化并广播终态提示消息（失败仅告警不阻断中断路径；统一走单事务 Outbox 路径）。
     async fn append_terminal_notice(&self, text: &str) {
         let msg = Message::assistant_text(text.to_string());
-        if let Err(e) = self.storage.append(&self.session.id, &msg).await {
-            metrics::record_error("storage");
+        if let Err(e) = self.persist_message_and_emit(msg).await {
             tracing::warn!(error = %e, "terminal notice persist failed");
         }
-        self.ctx.append(msg.clone()).await;
-        let event = Event::MessageAppended(msg);
-        self.persist_event(&event).await;
-        self.events.emit(event);
     }
 
     /// 流式调用 LLM 并聚合为 assistant 消息。
@@ -1381,6 +1418,7 @@ impl Runtime {
     ///
     /// `OTel`：`llm_call` span 包裹整次 provider 调用（design.md §15.1），字段不含
     /// 凭证（C-04：仅记 model 与消息数，不记 input 原文）。
+    #[allow(clippy::too_many_lines)]
     async fn stream_llm(
         &self,
         req: ChatRequest,
@@ -1455,8 +1493,15 @@ impl Runtime {
             acc.push(delta);
         }
 
-        // Metrics: 记录 LLM token 消耗
+        // Metrics & SessionCostStats: 记录 LLM token 消耗与实时成本
         if let Some(usage) = acc.usage() {
+            {
+                let mut stats = self
+                    .cost_stats
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                stats.record_usage(&model_name, usage);
+            }
             metrics::record_llm_tokens(&model_name, "input", usage.input_tokens as u64);
             metrics::record_llm_tokens(&model_name, "output", usage.output_tokens as u64);
             if let Some(cached) = usage.cache_read {

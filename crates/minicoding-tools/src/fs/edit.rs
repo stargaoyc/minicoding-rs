@@ -104,6 +104,7 @@ impl Tool for FsEdit {
         SideEffect::FileWrite
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute(
         &self,
         input: serde_json::Value,
@@ -169,7 +170,14 @@ impl Tool for FsEdit {
                             ),
                         )
                     }
-                    Err(e) => return Ok(ToolResult::err_text(e.to_string())),
+                    Err(e) => {
+                        let actionable = crate::fs::hashline::format_actionable_hashline_error(
+                            &content,
+                            &e,
+                            Some(start_line),
+                        );
+                        return Ok(ToolResult::err_text(actionable));
+                    }
                 }
             } else {
                 let old_string = args.old_string.as_deref().unwrap_or_default();

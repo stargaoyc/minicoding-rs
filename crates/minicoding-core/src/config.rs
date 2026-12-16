@@ -45,6 +45,9 @@ pub struct VerifyConfig {
     pub max_retries: u32,
     /// 单次校验命令超时秒数（默认 120）。
     pub timeout_sec: u64,
+    /// 启用独立上下文只读 Code Review Sensor（在任务结束后独立审查 `git diff`，默认 `false`，RFC-0004 Track 3）。
+    #[serde(default)]
+    pub review_diff: bool,
 }
 
 impl Default for VerifyConfig {
@@ -53,6 +56,7 @@ impl Default for VerifyConfig {
             command: None,
             max_retries: 3,
             timeout_sec: 120,
+            review_diff: false,
         }
     }
 }
@@ -96,14 +100,20 @@ pub struct ProviderConfig {
     /// 主模型遭遇 429 限流 / 5xx / 网络或超时故障时自动按序故障转移并置入冷却窗口。
     #[serde(default)]
     pub fallbacks: Vec<FallbackProviderConfig>,
+    /// 角色化多模型路由配置（`[provider.roles.<role>]`，RFC-0005 Track B）。
+    ///
+    /// 支持为 `summarizer` / `fast_search` / `planner` / `reviewer` 绑定专用低成本或强推理模型；
+    /// 未配置的角色自动回退至主 provider。
+    #[serde(default)]
+    pub roles: std::collections::HashMap<ModelRole, RoleProviderConfig>,
 }
 
-/// 单个故障转移备选 provider 配置（`[[provider.fallbacks]]`）。
+/// 单个故障转移或角色化备选 provider 配置（`[[provider.fallbacks]]` / `[provider.roles.*]`）。
 ///
 /// 仅 `model` 必填；`kind`/`api_base`/`api_key` 缺省时继承主 `[provider]` 配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FallbackProviderConfig {
-    /// 可选协议类型（`openai` / `anthropic` / `ollama`；`None` 继承主 provider）。
+    /// 可选协议类型（`openai` / `openai-responses` / `anthropic` / `ollama`；`None` 继承主 provider）。
     pub kind: Option<String>,
     /// 可选自定义显示名（用于日志/指标区分）。
     pub name: Option<String>,
@@ -114,6 +124,9 @@ pub struct FallbackProviderConfig {
     /// 备选模型名称。
     pub model: String,
 }
+
+/// 角色化模型路由条目配置别名（与 [`FallbackProviderConfig`] 同构）。
+pub type RoleProviderConfig = FallbackProviderConfig;
 
 /// 小 LLM 配置（`[provider.small]`，M2）。
 ///
@@ -140,6 +153,7 @@ impl Default for ProviderConfig {
             max_retries: 3,
             small: None,
             fallbacks: Vec::new(),
+            roles: std::collections::HashMap::new(),
         }
     }
 }
@@ -188,6 +202,9 @@ pub struct ContextConfig {
     pub summarize_max_tokens: usize,
     /// L2 摘要 LLM 调用超时秒数（默认 30）。
     pub summarize_timeout_secs: u64,
+    /// 单会话最大美元费用预算上限（`None` = 无硬上限；超限时 fail-closed 终止新推理步，RFC-0004 Track 2）。
+    #[serde(default)]
+    pub max_budget_usd: Option<f64>,
 }
 
 impl Default for ContextConfig {
@@ -209,8 +226,22 @@ impl Default for ContextConfig {
             summarize_ratio: 0.5,
             summarize_max_tokens: 1024,
             summarize_timeout_secs: 30,
+            max_budget_usd: None,
         }
     }
+}
+
+/// 工具暴露档位（反工具膨胀动态裁剪，RFC-0005 Track B）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolProfile {
+    /// 极简高信噪比 6 工具集（`fs.read`/`fs.edit`/`fs.multiedit`/`fs.write`/`fs.grep`/`shell.run`）。
+    Minimal,
+    /// 标准开发工具集（在 `Minimal` 基础上增加目录/搜索/Git/RepoMap/Spill/Task/Plan）。
+    Standard,
+    /// 全量已注册工具（含 Web / LSP / MCP，默认向后兼容）。
+    #[default]
+    Full,
 }
 
 /// 工具配置。
@@ -233,6 +264,12 @@ pub struct ToolsConfig {
     /// （见 `tech-stack.md` §13 决策记录）。
     #[serde(default = "default_parallel_reads")]
     pub parallel_reads: u32,
+    /// 是否允许隔离子 Agent Worktree 执行 `.minicoding/worktree-setup.{sh,ps1}` 钩子（默认 `false`，fail-closed）。
+    #[serde(default)]
+    pub allow_worktree_setup_hook: bool,
+    /// 下发给 LLM 的工具暴露档位（`minimal` / `standard` / `full`，默认 `full`）。
+    #[serde(default)]
+    pub profile: ToolProfile,
 }
 
 fn default_repeat_thresholds() -> Vec<u32> {
@@ -252,6 +289,8 @@ impl Default for ToolsConfig {
             shell_max_output_bytes: 1024 * 1024,
             repeat_guard_thresholds: default_repeat_thresholds(),
             parallel_reads: default_parallel_reads(),
+            allow_worktree_setup_hook: false,
+            profile: ToolProfile::Full,
         }
     }
 }
@@ -435,6 +474,14 @@ pub fn resolve_env_vars(config: &mut RuntimeConfig) {
             fb.api_base = Some(base);
         }
     }
+    for role_cfg in config.provider.roles.values_mut() {
+        if let Some(key) = role_cfg.api_key.as_deref().and_then(resolve_env_syntax) {
+            role_cfg.api_key = Some(key);
+        }
+        if let Some(base) = role_cfg.api_base.as_deref().and_then(resolve_env_syntax) {
+            role_cfg.api_base = Some(base);
+        }
+    }
 }
 
 /// 加载配置（分层：config.toml > last-known-good > 默认）。
@@ -524,6 +571,11 @@ fn scrubbed_for_lkg(cfg: &RuntimeConfig) -> RuntimeConfig {
             fb.api_key = None;
         }
     }
+    for role_cfg in c.provider.roles.values_mut() {
+        if !role_cfg.api_key.as_deref().is_some_and(is_env_reference) {
+            role_cfg.api_key = None;
+        }
+    }
     c
 }
 
@@ -573,7 +625,7 @@ pub fn config_json_schema() -> serde_json::Value {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "default": { "type": "string", "enum": ["openai", "anthropic", "ollama"], "default": "openai" },
+                    "default": { "type": "string", "enum": ["openai", "openai-responses", "anthropic", "ollama"], "default": "openai" },
                     "name": { "type": ["string", "null"] },
                     "api_base": { "type": "string", "default": "https://api.openai.com/v1" },
                     "api_key": { "type": "string" },
@@ -597,7 +649,7 @@ pub fn config_json_schema() -> serde_json::Value {
                             "additionalProperties": false,
                             "required": ["model"],
                             "properties": {
-                                "kind": { "type": ["string", "null"], "enum": ["openai", "anthropic", "ollama", null] },
+                                "kind": { "type": ["string", "null"], "enum": ["openai", "openai-responses", "anthropic", "ollama", null] },
                                 "name": { "type": ["string", "null"] },
                                 "api_base": { "type": ["string", "null"] },
                                 "api_key": { "type": ["string", "null"] },
@@ -605,6 +657,22 @@ pub fn config_json_schema() -> serde_json::Value {
                             }
                         },
                         "default": []
+                    },
+                    "roles": {
+                        "type": "object",
+                        "additionalProperties": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["model"],
+                            "properties": {
+                                "kind": { "type": ["string", "null"], "enum": ["openai", "openai-responses", "anthropic", "ollama", null] },
+                                "name": { "type": ["string", "null"] },
+                                "api_base": { "type": ["string", "null"] },
+                                "api_key": { "type": ["string", "null"] },
+                                "model": { "type": "string" }
+                            }
+                        },
+                        "default": {}
                     }
                 }
             },
@@ -627,7 +695,8 @@ pub fn config_json_schema() -> serde_json::Value {
                     "compress_breaker_cooldown_sec": { "type": "integer", "minimum": 0, "default": 60 },
                     "summarize_ratio": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
                     "summarize_max_tokens": { "type": "integer", "minimum": 1, "default": 1024 },
-                    "summarize_timeout_secs": { "type": "integer", "minimum": 1, "default": 30 }
+                    "summarize_timeout_secs": { "type": "integer", "minimum": 1, "default": 30 },
+                    "max_budget_usd": { "type": ["number", "null"], "minimum": 0.0, "default": null }
                 }
             },
             "tools": {
@@ -639,7 +708,9 @@ pub fn config_json_schema() -> serde_json::Value {
                     "shell_timeout_sec": { "type": "integer", "minimum": 1, "default": 120 },
                     "shell_max_output_bytes": { "type": "integer", "minimum": 1024, "default": 1_048_576 },
                     "repeat_guard_thresholds": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "default": [3, 5, 8] },
-                    "parallel_reads": { "type": "integer", "minimum": 0, "default": 8 }
+                    "parallel_reads": { "type": "integer", "minimum": 0, "default": 8 },
+                    "allow_worktree_setup_hook": { "type": "boolean", "default": false },
+                    "profile": { "type": "string", "enum": ["minimal", "standard", "full"], "default": "full" }
                 }
             },
             "storage": {
@@ -663,7 +734,8 @@ pub fn config_json_schema() -> serde_json::Value {
                 "properties": {
                     "command": { "type": ["string", "null"], "default": null },
                     "max_retries": { "type": "integer", "minimum": 0, "default": 3 },
-                    "timeout_sec": { "type": "integer", "minimum": 1, "default": 120 }
+                    "timeout_sec": { "type": "integer", "minimum": 1, "default": 120 },
+                    "review_diff": { "type": "boolean", "default": false }
                 }
             }
         }

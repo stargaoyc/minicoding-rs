@@ -23,6 +23,8 @@ pub struct TransformConfig {
     pub coalesce_same_role: bool,
     /// 是否为推理模型剥离 `temperature` / `top_p` / `stop` / `seed`。
     pub strip_reasoning_sampling: bool,
+    /// 是否剥离 `ContentBlock::Thinking`（非 Anthropic 通道应置 `true`，防止跨厂商切换时报错）。
+    pub strip_thinking_blocks: bool,
 }
 
 impl Default for TransformConfig {
@@ -31,6 +33,7 @@ impl Default for TransformConfig {
             max_tool_call_id_len: 40,
             coalesce_same_role: false,
             strip_reasoning_sampling: true,
+            strip_thinking_blocks: true,
         }
     }
 }
@@ -114,7 +117,9 @@ pub fn sanitize_tool_call_ids(messages: &mut [Message], max_len: usize) {
                 ContentBlock::ToolResult { call_id, .. } => {
                     *call_id = resolve(call_id);
                 }
-                ContentBlock::Text { .. } | ContentBlock::Image { .. } => {}
+                ContentBlock::Text { .. }
+                | ContentBlock::Image { .. }
+                | ContentBlock::Thinking { .. } => {}
             }
         }
     }
@@ -163,6 +168,12 @@ pub fn apply_request_transforms(req: &mut ChatRequest, cfg: &TransformConfig) {
     if cfg.strip_reasoning_sampling {
         let reasoning = is_reasoning_model_name(&req.params.model);
         strip_unsupported_reasoning_params(&mut req.params, reasoning);
+    }
+    if cfg.strip_thinking_blocks {
+        for msg in &mut req.messages {
+            msg.content
+                .retain(|b| !matches!(b, ContentBlock::Thinking { .. }));
+        }
     }
 }
 
@@ -232,6 +243,7 @@ mod tests {
                 max_tool_call_id_len: 40,
                 coalesce_same_role: true,
                 strip_reasoning_sampling: true,
+                strip_thinking_blocks: true,
             },
         );
         assert_eq!(req.messages.len(), 2);

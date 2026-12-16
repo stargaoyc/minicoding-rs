@@ -118,7 +118,7 @@ export function Sidebar() {
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-3">
         <div className="flex items-center ">
-          <div className="gradient-accent anime-glow flex h-7 w-7 items-center justify-center rounded-lg text-xs font-bold text-white dark:text-[#141418]">
+          <div className="gradient-accent accent-glow flex h-7 w-7 items-center justify-center rounded-lg text-xs font-bold text-white dark:text-[#141418]">
             m
           </div>
           <span className="gradient-text text-sm font-semibold">minicoding</span>

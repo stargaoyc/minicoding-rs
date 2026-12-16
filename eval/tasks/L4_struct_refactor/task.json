@@ -1,0 +1,7 @@
+{
+  "id": "L4-010",
+  "layer": "L4",
+  "name": "跨文件结构体字段与构造器重构（添加 timeout_ms 字段）",
+  "prompt": "请为 ClientConfig 结构体新增 `pub timeout_ms: u64` 字段（默认值 5000），并在 src/client.rs 与 tests/integration.rs 中同步更新构造器与校验逻辑，使 `Client::effective_timeout_ms()` 返回配置值且 cargo test 全部通过。任务 L4-010",
+  "attempts": 2
+}

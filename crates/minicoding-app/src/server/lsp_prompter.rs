@@ -125,6 +125,7 @@ mod tests {
             summary: "write to /tmp/test.txt".to_string(),
             risk: Risk::Medium,
             options: vec![PromptOption::AllowOnce, PromptOption::DenyOnce],
+            preview: None,
         }
     }
 

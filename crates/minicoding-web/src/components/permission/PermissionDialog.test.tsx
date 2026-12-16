@@ -50,4 +50,23 @@ describe("PermissionDialog", () => {
     render(<PermissionDialog pending={null} onResolve={() => {}} />);
     expect(screen.queryByRole("button", { name: "允许" })).toBeNull();
   });
+
+  it("携带 preview 时渲染红绿行级 Diff 预览", () => {
+    render(
+      <PermissionDialog
+        pending={{
+          id: "perm-t3",
+          sessionId: "sess-test",
+          tool: "fs.edit",
+          summary: "编辑 src/lib.rs",
+          risk: "medium",
+          preview: "--- a/src/lib.rs\n+++ b/src/lib.rs\n-let x = 1;\n+let x = 2;",
+        }}
+        onResolve={() => {}}
+      />,
+    );
+    expect(screen.getByText("Diff 预览")).toBeTruthy();
+    expect(screen.getByText("-let x = 1;")).toBeTruthy();
+    expect(screen.getByText("+let x = 2;")).toBeTruthy();
+  });
 });

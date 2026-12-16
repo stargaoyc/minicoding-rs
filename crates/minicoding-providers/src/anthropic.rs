@@ -261,21 +261,14 @@ impl LlmProvider for AnthropicProvider {
     }
 
     fn capabilities(&self) -> Capabilities {
+        let catalog = minicoding_core::provider::lookup_model(&self.model);
         Capabilities {
             supports_tool_call: true,
-            supports_vision: true,
+            supports_vision: catalog.as_ref().is_none_or(|m| m.supports_vision),
             supports_streaming: true,
             supports_json_mode: false,
-            // Claude 3.5 Sonnet 200K 上下文窗口（经
-            // `effective_context_window` 支持 `MINICODING_CONTEXT_WINDOW` env
-            // 覆盖——经网关接入 32K 小窗口模型时不再恒 200K 致压缩永不触发）
-            context_window: crate::common::effective_context_window(200_000),
-            // 与 MAX_OUTPUT_LIMIT 同步（8192 过时）。
-            // 与 `THINKING_MAX_OUTPUT_LIMIT`（64K）
-            // 对齐——`compute_max_tokens` 的 thinking 路径实际产出可达 64K，此前
-            // 声明 32K 使上游输出 token 预算预留不足（能力声明与实现上限不一致）。
-            // 输出预算宁多勿少（声明的 max_output 只影响预留，不限制真实产出）。
-            max_output: THINKING_MAX_OUTPUT_LIMIT,
+            context_window: minicoding_core::provider::resolve_context_window(&self.model, 200_000),
+            max_output: catalog.map_or(THINKING_MAX_OUTPUT_LIMIT, |m| m.max_output),
         }
     }
 
@@ -288,26 +281,15 @@ impl LlmProvider for AnthropicProvider {
         mut req: ChatRequest,
     ) -> BoxFuture<'_, Result<BoxStream<'static, Result<Delta, LlmError>>, LlmError>> {
         Box::pin(async move {
-            // extended thinking 与工具调用互斥 gate
-            // ——Anthropic 要求最后一个 assistant turn 的 thinking 块（含
-            // signature）随请求回传，而本通路不持久化 reasoning 块（trait 约定：
-            // 仅流式展示），任何"思考→调工具→回灌结果"的第二跳必然 400。
-            // 显式报错优于神秘 400；解除限制需 Message 持久化 thinking 块。
-            if req.params.thinking_budget_tokens.is_some() && !req.tools.is_empty() {
-                return Err(LlmError::Config(
-                    "Anthropic extended thinking 与工具调用暂不支持组合：\
-                     thinking 块（含 signature）未随会话持久化，第二跳请求必被 API 拒绝。\
-                     请关闭 thinking_budget_tokens 或在无工具会话中使用"
-                        .to_string(),
-                ));
-            }
-            // 统一请求规整：清洗 tool_call_id（Anthropic 字符集约束）并合并相邻同角色消息。
+            // 统一请求规整：清洗 tool_call_id（Anthropic 字符集约束）并合并相邻同角色消息；
+            // 保留已持久化的 `ContentBlock::Thinking`（含 signature），支持 extended thinking + tool_use 多跳交错。
             crate::common::apply_request_transforms(
                 &mut req,
                 &crate::common::TransformConfig {
                     max_tool_call_id_len: 64,
                     coalesce_same_role: true,
                     strip_reasoning_sampling: false,
+                    strip_thinking_blocks: false,
                 },
             );
             let body = self.build_request_body(&req);
@@ -330,10 +312,12 @@ impl LlmProvider for AnthropicProvider {
                 })
                 .await?;
 
-            // SSE data payload 按 `type` 分派（message_stop 等在 parse_event 内处理）
+            // SSE data payload 按 `type` 分派（流内 `error` 事件映射为 `Err(LlmError)` 供重试/故障转移恢复）
             let sse = crate::common::sse::from_response(resp);
-            let delta_stream =
-                crate::common::stream_runner::lines_to_deltas(Box::pin(sse), parse_event);
+            let delta_stream = crate::common::stream_runner::lines_to_deltas_fallible(
+                Box::pin(sse),
+                parse_event_fallible,
+            );
 
             Ok(Box::pin(delta_stream) as BoxStream<'static, _>)
         })
@@ -379,9 +363,23 @@ fn message_to_anthropic(m: &Message) -> Value {
         });
     }
 
-    // assistant + tool_calls：assistant + tool_use content blocks（+ 可选 text）
+    // assistant + tool_calls：先回传带签名的 thinking 块，再附可选 text 与 tool_use blocks
     if m.role == Role::Assistant && !m.tool_calls.is_empty() {
         let mut blocks: Vec<Value> = Vec::new();
+        for block in &m.content {
+            if let ContentBlock::Thinking {
+                thinking,
+                signature: Some(sig),
+            } = block
+                && !sig.is_empty()
+            {
+                blocks.push(json!({
+                    "type": "thinking",
+                    "thinking": thinking,
+                    "signature": sig,
+                }));
+            }
+        }
         let text = extract_text(&m.content);
         if !text.is_empty() {
             blocks.push(json!({"type": "text", "text": text}));
@@ -440,8 +438,20 @@ fn content_to_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
                     "source": {"type": "base64", "media_type": mime, "data": data},
                 }));
             }
-            // ToolUse/ToolResult 在上面分支单独处理，此处忽略
-            ContentBlock::ToolUse(_) | ContentBlock::ToolResult { .. } => {}
+            ContentBlock::Thinking {
+                thinking,
+                signature: Some(sig),
+            } if !sig.is_empty() => {
+                out.push(json!({
+                    "type": "thinking",
+                    "thinking": thinking,
+                    "signature": sig,
+                }));
+            }
+            // 无签名的 Thinking 块及由上层单独处理的 ToolUse/ToolResult 在此处忽略
+            ContentBlock::Thinking { .. }
+            | ContentBlock::ToolUse(_)
+            | ContentBlock::ToolResult { .. } => {}
         }
     }
     if out.is_empty() {
@@ -459,7 +469,9 @@ fn extract_text(blocks: &[ContentBlock]) -> String {
             ContentBlock::ToolResult { content, .. } => {
                 parts.push(tool_content_to_string(content));
             }
-            ContentBlock::ToolUse(_) | ContentBlock::Image { .. } => {}
+            ContentBlock::ToolUse(_)
+            | ContentBlock::Image { .. }
+            | ContentBlock::Thinking { .. } => {}
         }
     }
     parts.join("\n")
@@ -551,6 +563,12 @@ fn parse_event(event: &Value) -> Vec<Delta> {
                             deltas.push(Delta::Reasoning(text.to_string()));
                         }
                     }
+                    // 思考块签名增量（随 assistant 消息持久化，供多跳工具调用回传）
+                    "signature_delta" => {
+                        if let Some(sig) = delta.get("signature").and_then(Value::as_str) {
+                            deltas.push(Delta::ThinkingSignature(sig.to_string()));
+                        }
+                    }
                     "input_json_delta" => {
                         // 工具调用入参分片（partial_json），与 OpenAI 的 args_chunk 对齐
                         let partial = delta
@@ -587,17 +605,55 @@ fn parse_event(event: &Value) -> Vec<Delta> {
     deltas
 }
 
-/// 解析 Anthropic `usage` 对象为 [`Usage`]。
+/// 可报错的 Anthropic SSE 事件解析器：将流内 `{"type": "error", ...}` 映射为结构化 `LlmError`。
+fn parse_event_fallible(event: &Value) -> Vec<Result<Delta, LlmError>> {
+    if event.get("type").and_then(Value::as_str) == Some("error") {
+        let err_obj = event.get("error");
+        let err_type = err_obj
+            .and_then(|e| e.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("api_error");
+        let message = err_obj
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("anthropic stream error")
+            .to_string();
+        let mapped = match err_type {
+            "rate_limit_error" | "overloaded_error" => LlmError::RateLimited {
+                retry_after_ms: None,
+            },
+            "authentication_error" | "permission_error" => LlmError::AuthInvalid(message),
+            "invalid_request_error" if message.contains("prompt is too long") => {
+                LlmError::ContextLength(message)
+            }
+            _ => LlmError::Server {
+                status: 500,
+                body: format!("{err_type}: {message}"),
+            },
+        };
+        return vec![Err(mapped)];
+    }
+    parse_event(event).into_iter().map(Ok).collect()
+}
+
+/// 解析 Anthropic `usage` 对象为 [`Usage`]（统一总输入口径）。
 ///
-/// `message_start` 含 `input_tokens`/`output_tokens`（初始）；`message_delta` 含
-/// 累计 `output_tokens`。cache 字段 Anthropic 用 `cache_creation_input_tokens`/
-/// `cache_read_input_tokens`。
+/// Anthropic 的 `usage.input_tokens` 仅统计**未命中缓存**的尾部输入 token，
+/// `cache_read_input_tokens` 与 `cache_creation_input_tokens` 单独上报；
+/// 此处自动折算 `input_tokens = raw_input + cache_read + cache_write`，与 `OpenAI` /
+/// Responses API 及 `ContextManager::calibrate` / `SessionCostStats` 保持同一口径。
 fn parse_usage(usage: &Value) -> Usage {
+    let raw_input = usize_from_json(usage.get("input_tokens"));
+    let cache_read = usize_from_option_opt(usage.get("cache_read_input_tokens"));
+    let cache_write = usize_from_option_opt(usage.get("cache_creation_input_tokens"));
+    let total_input = raw_input
+        .saturating_add(cache_read.unwrap_or(0))
+        .saturating_add(cache_write.unwrap_or(0));
     Usage {
-        input_tokens: usize_from_json(usage.get("input_tokens")),
+        input_tokens: total_input,
         output_tokens: usize_from_json(usage.get("output_tokens")),
-        cache_read: usize_from_option_opt(usage.get("cache_read_input_tokens")),
-        cache_write: usize_from_option_opt(usage.get("cache_creation_input_tokens")),
+        cache_read,
+        cache_write,
     }
 }
 
@@ -1563,10 +1619,31 @@ mod tests {
             "cache_read_input_tokens": 30,
             "cache_creation_input_tokens": 10
         }));
-        assert_eq!(u.input_tokens, 100);
+        // 统一总输入口径：100(uncached) + 30(cache_read) + 10(cache_write) = 140
+        assert_eq!(u.input_tokens, 140);
         assert_eq!(u.output_tokens, 50);
         assert_eq!(u.cache_read, Some(30));
         assert_eq!(u.cache_write, Some(10));
+    }
+
+    #[test]
+    fn parse_event_fallible_maps_stream_error_events() {
+        let overloaded = json!({
+            "type": "error",
+            "error": { "type": "overloaded_error", "message": "Overloaded" }
+        });
+        let res = parse_event_fallible(&overloaded);
+        assert!(matches!(
+            res.as_slice(),
+            [Err(LlmError::RateLimited { .. })]
+        ));
+
+        let ctx_err = json!({
+            "type": "error",
+            "error": { "type": "invalid_request_error", "message": "prompt is too long: 210000 tokens" }
+        });
+        let res2 = parse_event_fallible(&ctx_err);
+        assert!(matches!(res2.as_slice(), [Err(LlmError::ContextLength(_))]));
     }
 
     #[test]
@@ -1612,6 +1689,32 @@ mod tests {
         let deltas = parse_event(&ev);
         assert_eq!(deltas.len(), 1);
         assert!(matches!(&deltas[0], Delta::Reasoning(t) if t == "先分析需求"));
+
+        let sig_event = json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "signature_delta", "signature": "sig_123"}
+        });
+        let sig_deltas = parse_event(&sig_event);
+        assert!(matches!(&sig_deltas[0], Delta::ThinkingSignature(s) if s == "sig_123"));
+
+        let mut msg = Message::assistant_text("calling tool");
+        msg.content.insert(
+            0,
+            ContentBlock::Thinking {
+                thinking: "reasoning".into(),
+                signature: Some("sig_123".into()),
+            },
+        );
+        msg.tool_calls.push(minicoding_core::model::ToolCall {
+            id: "toolu_1".into(),
+            name: "fs.read".into(),
+            input: json!({"path": "a.rs"}),
+        });
+        let serialized = message_to_anthropic(&msg);
+        assert_eq!(serialized["content"][0]["type"], "thinking");
+        assert_eq!(serialized["content"][0]["signature"], "sig_123");
+        assert_eq!(serialized["content"][2]["type"], "tool_use");
     }
 
     #[test]

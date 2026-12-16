@@ -36,6 +36,7 @@
 
 pub mod acp;
 pub(crate) mod bounded_io;
+pub mod control_api;
 pub mod http;
 #[cfg(feature = "lsp")]
 pub mod lsp;

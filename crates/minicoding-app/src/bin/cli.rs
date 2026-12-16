@@ -33,8 +33,8 @@ use minicoding_app::cli::commands::McpCommand;
 #[cfg(feature = "serve")]
 use minicoding_app::cli::commands::ServeCommand;
 use minicoding_app::cli::commands::{
-    BackupCommand, CredCommand, DoctorCommand, ExecCommand, MigrateStorageCommand, RecipeCommand,
-    SessionCommand,
+    BackupCommand, CredCommand, DoctorCommand, ExecCommand, InitCommand, MigrateStorageCommand,
+    RecipeCommand, ReviewCommand, SessionCommand,
 };
 use minicoding_app::cli::{commands, otel_init, session};
 use minicoding_core::model::{TurnOutcome, UserInput};
@@ -77,6 +77,12 @@ enum Command {
     /// 参数化声明式 TOML 工作流配方（list / run）。
     #[command(name = "recipe")]
     Recipe(RecipeCommand),
+    /// 30 秒开箱配置向导（探测 API Key / Ollama，默认生成 SQLite 配置与 AGENTS.md 骨架）。
+    #[command(name = "init")]
+    Init(InitCommand),
+    /// 独立上下文只读 Code Review Sensor（审查当前工作区或相对基线的 git diff）。
+    #[command(name = "review")]
+    Review(ReviewCommand),
     /// 记忆管理（list/read/clear；`memory` feature）。
     #[cfg(feature = "memory")]
     #[command(name = "memory")]
@@ -312,6 +318,14 @@ fn main() -> Result<()> {
             let code = commands::run_recipe_command(recipe_cmd).context("recipe 子命令失败")?;
             std::process::exit(code);
         }
+        Some(Command::Init(init_cmd)) => {
+            commands::run_init_command(init_cmd).context("init 子命令失败")?;
+            return Ok(());
+        }
+        Some(Command::Review(review_cmd)) => {
+            let code = commands::run_review_command(review_cmd).context("review 子命令失败")?;
+            std::process::exit(code);
+        }
         #[cfg(feature = "memory")]
         Some(Command::Memory(mem_cmd)) => {
             commands::run_memory_command(mem_cmd).context("memory 子命令失败")?;
@@ -384,7 +398,9 @@ fn main() -> Result<()> {
             session::run_interactive_session_with_memory_slot(&rt, Some(memory_slot)).await
         })
     } else {
-        let prompt = cli.prompt.expect("单次模式 prompt 必为 Some");
+        let Some(prompt) = cli.prompt else {
+            anyhow::bail!("单次模式缺少 prompt 参数");
+        };
         runtime.block_on(async {
             if !init_event_stream_and_history(&rt, has_preloaded_session).await {
                 return 1;

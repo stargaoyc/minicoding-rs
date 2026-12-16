@@ -129,6 +129,9 @@ pub struct PermissionPrompt {
     pub summary: String,
     pub risk: Risk,
     pub options: Vec<PromptOption>,
+    /// 可选紧凑行级 Diff 预览（`fs.edit` / `fs.write` / `fs.multiedit`，经 C-04 脱敏，供 CLI/TUI/Web 审批可视化）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 /// 风险等级。
@@ -301,6 +304,7 @@ mod tests {
             summary: "echo hi".to_string(),
             risk: Risk::Low,
             options: vec![PromptOption::AllowOnce, PromptOption::DenyOnce],
+            preview: None,
         };
         let decision = prompter.prompt(req).await;
         assert_eq!(decision, Decision::Allow);
@@ -379,6 +383,7 @@ mod tests {
             summary: "echo hi".to_string(),
             risk: Risk::Medium,
             options: vec![PromptOption::AllowOnce],
+            preview: None,
         });
         assert!(matches!(ask, Verdict::Ask(_)));
     }

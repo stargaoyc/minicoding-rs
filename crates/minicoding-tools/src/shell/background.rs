@@ -464,18 +464,23 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    fn test_workdir() -> String {
+        std::env::temp_dir().to_string_lossy().into_owned()
+    }
+
+    fn test_env() -> HashMap<String, String> {
+        minicoding_core::tool::sanitized_env()
+    }
+
     #[tokio::test]
     async fn store_spawn_and_output_basic() {
         let store = InMemoryBackgroundShellStore::new();
-        let mut env = HashMap::new();
-        if let Ok(path) = std::env::var("PATH") {
-            env.insert("PATH".to_string(), path);
-        }
+        let env = test_env();
 
         let shell_id = store
             .spawn(
                 "echo hello".to_string(),
-                "/tmp".to_string(),
+                test_workdir(),
                 env,
                 None,
                 1024 * 1024,
@@ -517,37 +522,33 @@ mod tests {
     #[tokio::test]
     async fn store_kill_stops_running_process() {
         let store = InMemoryBackgroundShellStore::new();
-        let mut env = HashMap::new();
-        if let Ok(path) = std::env::var("PATH") {
-            env.insert("PATH".to_string(), path);
-        }
+        let env = test_env();
 
-        // 长驻进程：sleep 30s
+        // 长驻进程：Unix 用 sleep 30，Windows 用 ping 环回等待
+        let long_cmd = if cfg!(windows) {
+            "ping -n 30 127.0.0.1 >nul".to_string()
+        } else {
+            "sleep 30".to_string()
+        };
         let shell_id = store
-            .spawn(
-                "sleep 30".to_string(),
-                "/tmp".to_string(),
-                env,
-                None,
-                1024 * 1024,
-            )
+            .spawn(long_cmd, test_workdir(), env, None, 1024 * 1024)
             .await
             .expect("spawn");
-        // 真实等待：确认 `sleep 30` 子进程仍在运行（OS 进程，虚拟时钟不适用）
+        // 真实等待：确认长驻子进程仍在运行（OS 进程，虚拟时钟不适用）
         tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
         assert!(
             !store.output(shell_id.clone()).await.expect("output").exited,
-            "sleep 应仍在运行"
+            "长驻进程应仍在运行"
         );
 
         store.kill(shell_id.clone()).await.expect("kill");
 
-        // killpg(SIGKILL) 后 wait task 应在轮询间隔内记录退出
+        // kill 后 wait task 应在轮询间隔内记录退出
         for _ in 0..30 {
             if store.output(shell_id.clone()).await.expect("output").exited {
                 return;
             }
-            // 真实等待：轮询 killpg(SIGKILL) 在 OS 侧的生效（start_paused 不适用）
+            // 真实等待：轮询 kill 在 OS 侧的生效（start_paused 不适用）
             tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
         }
         panic!("进程在 kill 后 3s 内仍未退出");
@@ -556,24 +557,20 @@ mod tests {
     #[tokio::test]
     async fn store_output_truncates_beyond_cap() {
         let store = InMemoryBackgroundShellStore::new();
-        let mut env = HashMap::new();
-        if let Ok(path) = std::env::var("PATH") {
-            env.insert("PATH".to_string(), path);
-        }
+        let env = test_env();
 
         // 输出远超极小 cap；缓冲应截断并带标记（进程本身正常退出）
+        let flood_cmd = if cfg!(windows) {
+            "for /L %i in (1,1,400) do @echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx".to_string()
+        } else {
+            "head -c 20000 /dev/zero | tr '\\0' 'x'".to_string()
+        };
         let shell_id = store
-            .spawn(
-                "head -c 20000 /dev/zero | tr '\\0' 'x'".to_string(),
-                "/tmp".to_string(),
-                env,
-                None,
-                4096,
-            )
+            .spawn(flood_cmd, test_workdir(), env, None, 4096)
             .await
             .expect("spawn");
-        // 真实等待：管道子进程写 20KB 后退出由 OS 调度决定（start_paused 不适用）
-        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+        // 真实等待：管道子进程写 >4KB 后退出由 OS 调度决定（start_paused 不适用）
+        tokio::time::sleep(tokio::time::Duration::from_millis(800)).await;
         let status = store.output(shell_id).await.expect("output");
         assert!(status.stdout.contains("[output truncated"), "应有截断标记");
         assert!(status.stdout.len() < 20000, "缓冲不应无上限累积");
@@ -582,24 +579,15 @@ mod tests {
     #[tokio::test]
     async fn store_kill_exited_is_idempotent() {
         let store = InMemoryBackgroundShellStore::new();
-        let mut env = HashMap::new();
-        if let Ok(path) = std::env::var("PATH") {
-            env.insert("PATH".to_string(), path);
-        }
+        let env = test_env();
 
         let shell_id = store
-            .spawn(
-                "true".to_string(),
-                "/tmp".to_string(),
-                env,
-                None,
-                1024 * 1024,
-            )
+            .spawn("exit 0".to_string(), test_workdir(), env, None, 1024 * 1024)
             .await
             .expect("spawn");
 
         // 等待命令完成。
-        // 真实等待：`true` 子进程退出由 OS 调度决定（start_paused 不适用）
+        // 真实等待：子进程退出由 OS 调度决定（start_paused 不适用）
         tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
 
         // kill 已退出的 shell 应成功（幂等）
@@ -610,15 +598,12 @@ mod tests {
     #[tokio::test]
     async fn store_spawn_accumulates_stderr() {
         let store = InMemoryBackgroundShellStore::new();
-        let mut env = HashMap::new();
-        if let Ok(path) = std::env::var("PATH") {
-            env.insert("PATH".to_string(), path);
-        }
+        let env = test_env();
 
         let shell_id = store
             .spawn(
                 "echo err >&2".to_string(),
-                "/tmp".to_string(),
+                test_workdir(),
                 env,
                 None,
                 1024 * 1024,
@@ -637,7 +622,8 @@ mod tests {
     async fn tool_missing_command_returns_invalid_input() {
         let store: Arc<dyn BackgroundShellStore> = Arc::new(InMemoryBackgroundShellStore::new());
         let tool = ShellBackground::new(store);
-        let ctx = minicoding_core::tool::ToolContext::new("/tmp".into(), "test".to_string());
+        let ctx =
+            minicoding_core::tool::ToolContext::new(test_workdir().into(), "test".to_string());
         let result = tool.execute(serde_json::json!({}), &ctx).await;
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), ToolError::InvalidInput(_)));
@@ -647,7 +633,8 @@ mod tests {
     async fn tool_spawn_returns_shell_id() {
         let store: Arc<dyn BackgroundShellStore> = Arc::new(InMemoryBackgroundShellStore::new());
         let tool = ShellBackground::new(Arc::clone(&store));
-        let ctx = minicoding_core::tool::ToolContext::new("/tmp".into(), "test".to_string());
+        let ctx =
+            minicoding_core::tool::ToolContext::new(test_workdir().into(), "test".to_string());
         let result = tool
             .execute(serde_json::json!({"command": "echo hi"}), &ctx)
             .await
@@ -664,15 +651,13 @@ mod tests {
         // 超过 MAX_TRACKED_SHELLS 后最旧条目被淘汰
         //（output 返回 NotFound），新条目仍可用。
         let store = InMemoryBackgroundShellStore::new();
-        let mut env = HashMap::new();
-        if let Ok(path) = std::env::var("PATH") {
-            env.insert("PATH".to_string(), path);
-        }
+        let env = test_env();
+        let wd = test_workdir();
 
         let first_id = store
             .spawn(
-                "true".to_string(),
-                "/tmp".to_string(),
+                "exit 0".to_string(),
+                wd.clone(),
                 env.clone(),
                 None,
                 1024 * 1024,
@@ -686,8 +671,8 @@ mod tests {
         for _ in 0..(MAX_TRACKED_SHELLS + 2) {
             last_id = store
                 .spawn(
-                    "true".to_string(),
-                    "/tmp".to_string(),
+                    "exit 0".to_string(),
+                    wd.clone(),
                     env.clone(),
                     None,
                     1024 * 1024,

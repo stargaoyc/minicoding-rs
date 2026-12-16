@@ -148,6 +148,23 @@ fn print_security_report() {
             }
         }
 
+        #[cfg(target_os = "windows")]
+        {
+            println!("job containment: active (64 procs max, 4 GiB memory cap, UI isolated)");
+            let has_wsl = probe_command_exists("wsl");
+            let has_docker = probe_command_exists("docker");
+            println!(
+                "container/wsl:   wsl={} docker={}",
+                if has_wsl { "available" } else { "no" },
+                if has_docker { "available" } else { "no" }
+            );
+            if has_docker || has_wsl {
+                println!(
+                    "recommendation:  run unattended `minicoding exec` inside Docker/WSL2 with `--sandbox external-sandbox` for full FS/net isolation."
+                );
+            }
+        }
+
         if !hardened {
             println!();
             println!("warning: 沙箱未硬化，副作用工具仅受应用层权限约束（C-22）。");
@@ -181,4 +198,15 @@ fn current_platform() -> &'static str {
     {
         "unknown"
     }
+}
+
+#[cfg(all(feature = "sandbox", target_os = "windows"))]
+fn probe_command_exists(program: &str) -> bool {
+    std::process::Command::new(program)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }

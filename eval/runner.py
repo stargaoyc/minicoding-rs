@@ -24,17 +24,20 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 TASKS_DIR = ROOT / "tasks"
-MINICODING = ROOT.parent / "target" / "debug" / "minicoding"
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
+MINICODING = ROOT.parent / "target" / "debug" / f"minicoding{EXE_SUFFIX}"
 # eval 是 Python 内置函数，不能直接 from eval import → 加到 sys.path 按包名导入
 sys.path.insert(0, str(ROOT.parent))
 import eval.metrics as eval_metrics  # type: ignore[import-untyped]
 
 
 def build_minicoding() -> None:
-    """确保 CLI 已构建。"""
+    """确保 CLI（minicoding-app --bin minicoding）已构建。"""
     if not MINICODING.exists():
         subprocess.run(
-            ["cargo", "build", "-p", "minicoding-cli"], cwd=ROOT.parent, check=True
+            ["cargo", "build", "-p", "minicoding-app", "--bin", "minicoding"],
+            cwd=ROOT.parent,
+            check=True,
         )
 
 
@@ -49,7 +52,7 @@ def load_tasks(layer: str | None) -> list[dict]:
         tj = tdir / "task.json"
         if not tj.exists():
             continue
-        task = json.loads(tj.read_text())
+        task = json.loads(tj.read_text(encoding="utf-8"))
         task["_dir"] = str(tdir)
         tasks.append(task)
     return tasks
@@ -80,9 +83,12 @@ def run_check(task: dict, ws: Path) -> tuple[bool, str]:
     try:
         r = subprocess.run(
             ["bash", str(check)],
+            check=False,
             cwd=ws,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=120,
         )
         return r.returncode == 0, r.stdout[-2000:] + r.stderr[-1000:]
@@ -104,7 +110,15 @@ def run_task_once(task: dict, ws: Path, extra_args: list[str], timeout_s: int) -
     ]
     t0 = time.time()
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+        r = subprocess.run(
+            cmd,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+        )
         elapsed = time.time() - t0
         return {
             "rc": r.returncode,
@@ -185,15 +199,16 @@ def summarize(results: list[dict]) -> None:
             m = r.get("metrics", {})
             print(f"  {mark}  {r['id']} {r['name']} ({r['elapsed_s']}s)"
                   f" | steps={m.get('steps',0)} tools={m.get('tool_calls',0)}"
-                  f" out_tokens={m.get('output_tokens',0)} cost=${m.get('cost_usd',0):.5f}")
+                  f" in={m.get('input_tokens',0)} out={m.get('output_tokens',0)}"
+                  f" cache={m.get('cache_hit_pct',0.0):.1f}% cost=${m.get('cost_usd',0):.5f}")
             if not r["passed"] and r["check_output"]:
                 print(f"       check: {r['check_output'][:300].replace(chr(10), ' | ')}")
     print(f"\n总计: {total_pass}/{len(results)} 通过"
           f" | total_steps={total_steps} total_out_tokens={total_tokens} total_cost=${total_cost:.4f}")
     # JSON 结果输出供 CI/归档
     out = ROOT / "results.json"
-    out.write_text(json.dumps(results, ensure_ascii=False, indent=2))
-    print(f"结果已写入 eval/results.json")
+    out.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+    print("结果已写入 eval/results.json")
 
 
 def main():
@@ -239,7 +254,12 @@ def main():
     results = run_tasks(tasks, argparse.Namespace(extra_args=extra, timeout=args.timeout, verbose=args.verbose))
     for r in results:
         m = r.get("metrics", {})
-        m["cost_usd"] = eval_metrics.cost_for(model, m.get("output_tokens", 0))
+        m["cost_usd"] = eval_metrics.cost_for(
+            model,
+            m.get("output_tokens", 0),
+            input_tokens=m.get("input_tokens", 0),
+            cache_read_tokens=m.get("cache_read_tokens", 0),
+        )
         r["metrics"] = m
     summarize(results)
 

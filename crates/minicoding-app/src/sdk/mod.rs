@@ -36,7 +36,7 @@ pub mod builder;
 pub mod cred;
 #[cfg(feature = "mcp")]
 pub mod mcp_setup;
-mod provider_setup;
+pub(crate) mod provider_setup;
 mod session_load;
 mod store;
 mod stream;

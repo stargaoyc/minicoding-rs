@@ -1,6 +1,6 @@
 # RFC-0004: Flagship v2.2 全链路收口、Outer Harness 演进与产品级体验升级方案
 
-- **状态**: Approved & In Progress
+- **状态**: Implemented (`v2.2.0`)
 - **许可证策略**: **保持 `AGPL-3.0-only` 不变**（遵循项目既定开源许可声明，不作变更）
 - **前置基线**: RFC-0002（7+1 Crate 物理收敛 + 纯 Rust Shell AST + Per-Session Actor）+ RFC-0003（正交 V2 压缩管道 + Hashline 编辑 + Mid-Turn Steering + Shadow Git `/rewind` + Agent LSP Client + `repo.map` + SQLite Outbox 原语 + Verification Gate + `ProviderTransform` + `FallbackProvider` + TOML Recipes）
 - **目标版本**: `v2.2.0`

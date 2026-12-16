@@ -45,9 +45,14 @@ fn git_cmd(workdir: &camino::Utf8PathBuf) -> tokio::process::Command {
     cmd
 }
 
+/// Worktree 初始化钩子脚本最大字节上限（32 KiB，C-07 防异常脚本）。
+const MAX_SETUP_HOOK_BYTES: u64 = 32 * 1024;
+/// Worktree 初始化钩子执行超时（30s）。
+const SETUP_HOOK_TIMEOUT_SECS: u64 = 30;
+
 /// Worktree 隔离子 Agent runner（装饰器）。
 ///
-/// 包裹内部 runner，在 `spawn` 前后处理 git worktree 创建/合并/清理。
+/// 包裹内部 runner，在 `spawn` 前后处理 git worktree 创建/初始化钩子/合并/清理。
 /// 非 git 仓库时降级为 `Shared`（不创建 worktree，直接委托）。
 #[allow(clippy::module_name_repetitions)] // 命名与 NoopSubagentRunner/SubagentRunner 家族保持一致
 pub struct WorktreeSubagentRunner {
@@ -55,16 +60,109 @@ pub struct WorktreeSubagentRunner {
     inner: Arc<dyn SubagentRunner>,
     /// 主工作目录（git 仓库根）。
     workdir: camino::Utf8PathBuf,
+    /// 是否允许执行 `.minicoding/worktree-setup.{sh,ps1}` 仓库初始化钩子（默认关闭，需显式开启）。
+    allow_setup_hook: bool,
 }
 
 impl WorktreeSubagentRunner {
-    /// 创建 worktree runner。
+    /// 创建 worktree runner（默认关闭仓库 setup hook，遵守 fail-closed 安全基线）。
     ///
     /// `inner`：实际执行 Agent 循环的 runner（如 `InProcessSubagentRunner`）。
     /// `workdir`：主工作目录（git 仓库根），worktree 将创建在 `{workdir}/.minicoding/worktrees/`。
     #[must_use]
     pub fn new(inner: Arc<dyn SubagentRunner>, workdir: camino::Utf8PathBuf) -> Self {
-        Self { inner, workdir }
+        Self {
+            inner,
+            workdir,
+            allow_setup_hook: false,
+        }
+    }
+
+    /// 显式开启或关闭 `.minicoding/worktree-setup` 初始化钩子（RFC-0004 Track 3）。
+    #[must_use]
+    pub const fn with_setup_hook(mut self, allow: bool) -> Self {
+        self.allow_setup_hook = allow;
+        self
+    }
+
+    /// 若已启用 `allow_setup_hook` 且存在受控初始化脚本，经 Shell AST 黑名单校验后以
+    /// `SAFE_ENV_WHITELIST` 与 30s 超时执行（如软链依赖缓存、复制 `.env.example`）。
+    async fn run_setup_hook(&self, worktree_path: &camino::Utf8Path) -> Result<(), String> {
+        if !self.allow_setup_hook {
+            return Ok(());
+        }
+        let script_name = if cfg!(windows) {
+            "worktree-setup.ps1"
+        } else {
+            "worktree-setup.sh"
+        };
+        let script_path = self.workdir.join(".minicoding").join(script_name);
+        let Ok(meta) = std::fs::symlink_metadata(script_path.as_std_path()) else {
+            return Ok(());
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "refusing symlink or non-file worktree setup hook: {script_path}"
+            ));
+        }
+        if meta.len() > MAX_SETUP_HOOK_BYTES {
+            return Err(format!(
+                "worktree setup hook exceeds {MAX_SETUP_HOOK_BYTES} bytes limit"
+            ));
+        }
+        let content = std::fs::read_to_string(script_path.as_std_path())
+            .map_err(|e| format!("failed to read worktree setup hook: {e}"))?;
+        if minicoding_core::policy::is_shell_command_blacklisted(&content) {
+            return Err(
+                "worktree setup hook blocked by L0 Shell AST security blacklist".to_string(),
+            );
+        }
+
+        let mut cmd = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("powershell");
+            c.args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                script_path.as_str(),
+            ]);
+            c
+        } else {
+            let mut c = tokio::process::Command::new("sh");
+            c.arg(script_path.as_str());
+            c
+        };
+        cmd.current_dir(worktree_path.as_std_path())
+            .env_clear()
+            .envs(minicoding_core::tool::sanitized_env())
+            .env("MINICODING_MAIN_WORKDIR", self.workdir.as_str())
+            .env("MINICODING_WORKTREE_DIR", worktree_path.as_str())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(SETUP_HOOK_TIMEOUT_SECS),
+            cmd.output(),
+        )
+        .await
+        {
+            Ok(Ok(out)) if out.status.success() => {
+                tracing::info!(script = %script_path, worktree = %worktree_path, "worktree setup hook succeeded");
+                Ok(())
+            }
+            Ok(Ok(out)) => Err(format!(
+                "worktree setup hook exited with {:?}: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            Ok(Err(e)) => Err(format!("worktree setup hook spawn error: {e}")),
+            Err(_) => Err(format!(
+                "worktree setup hook timed out after {SETUP_HOOK_TIMEOUT_SECS}s"
+            )),
+        }
     }
 
     /// 检查 `workdir` 是否是 git 仓库。
@@ -233,6 +331,13 @@ impl SubagentRunner for WorktreeSubagentRunner {
                                     worktree = %worktree_path,
                                     "worktree 已创建"
                                 );
+                                if let Err(hook_err) = self.run_setup_hook(&worktree_path).await {
+                                    tracing::warn!(
+                                        worktree = %worktree_path,
+                                        error = %hook_err,
+                                        "worktree setup hook skipped or failed (continuing)"
+                                    );
+                                }
                                 // Pass the created worktree path to the inner subagent runner.
                                 spec.workdir = Some(worktree_path.clone());
                                 Some((worktree_path, branch, wt_spec))
@@ -809,5 +914,44 @@ mod tests {
         );
         // 原 inner 结论仍保留在后半段
         assert!(result.summary.contains("ok"), "原 summary 不应被丢弃");
+    }
+
+    #[tokio::test]
+    async fn worktree_setup_hook_runs_benign_script_and_blocks_blacklisted_script() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workdir = camino::Utf8PathBuf::from_path_buf(tmp.path().to_owned()).unwrap();
+        setup_git_repo(&workdir).await;
+
+        let script_dir = workdir.join(".minicoding");
+        std::fs::create_dir_all(script_dir.as_std_path()).unwrap();
+        let script_name = if cfg!(windows) {
+            "worktree-setup.ps1"
+        } else {
+            "worktree-setup.sh"
+        };
+        let script_path = script_dir.join(script_name);
+
+        // 1. 危险脚本必须被 Shell AST 黑名单拦截
+        std::fs::write(script_path.as_std_path(), "rm -rf /\n").unwrap();
+        let runner = WorktreeSubagentRunner::new(Arc::new(OkRunner::default()), workdir.clone())
+            .with_setup_hook(true);
+        let err = runner
+            .run_setup_hook(&workdir)
+            .await
+            .expect_err("blacklisted setup hook must be rejected");
+        assert!(err.contains("blacklist"), "unexpected error: {err}");
+
+        // 2. 合法初始化脚本在 worktree 内正常执行
+        let benign = if cfg!(windows) {
+            "Set-Content -Path 'hook_ready.txt' -Value 'ready'\n"
+        } else {
+            "echo ready > hook_ready.txt\n"
+        };
+        std::fs::write(script_path.as_std_path(), benign).unwrap();
+        runner
+            .run_setup_hook(&workdir)
+            .await
+            .expect("benign setup hook ok");
+        assert!(workdir.join("hook_ready.txt").exists());
     }
 }

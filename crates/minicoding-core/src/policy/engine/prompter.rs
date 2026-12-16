@@ -97,6 +97,20 @@ impl PermissionPrompter for InteractivePrompter {
                 .options
                 .contains(&minicoding_core::policy::PromptOption::DenyAlways);
             eprintln!("[permission] {} (risk: {:?})", req.summary, req.risk);
+            if let Some(ref diff) = req.preview {
+                eprintln!("[permission diff preview]");
+                for line in diff.lines() {
+                    if line.starts_with('+') && !line.starts_with("+++") {
+                        eprintln!("  \x1b[32m{line}\x1b[0m");
+                    } else if line.starts_with('-') && !line.starts_with("---") {
+                        eprintln!("  \x1b[31m{line}\x1b[0m");
+                    } else if line.starts_with("@@") {
+                        eprintln!("  \x1b[36m{line}\x1b[0m");
+                    } else {
+                        eprintln!("  {line}");
+                    }
+                }
+            }
             if allow_always_offered && deny_always_offered {
                 eprintln!("[permission] [y]允许 / [a]始终允许 / [n]拒绝 / [N]始终拒绝");
                 match tokio::task::spawn_blocking(move || read_ynad(true)).await {
@@ -217,6 +231,7 @@ mod tests {
             summary: "test summary".to_string(),
             risk: Risk::Medium,
             options: vec![PromptOption::AllowOnce, PromptOption::DenyOnce],
+            preview: None,
         }
     }
 
@@ -251,6 +266,7 @@ mod tests {
                 summary: "low".into(),
                 risk: Risk::Low,
                 options: vec![PromptOption::AllowOnce],
+                preview: None,
             })
             .await;
         assert_eq!(low, Decision::Allow);
@@ -262,6 +278,7 @@ mod tests {
                 summary: "high".into(),
                 risk: Risk::High,
                 options: vec![PromptOption::AllowOnce],
+                preview: None,
             })
             .await;
         assert_eq!(high, Decision::Deny("high risk".to_string()));

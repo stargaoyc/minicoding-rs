@@ -106,6 +106,14 @@ pub struct ExecCommand {
     /// 完成前自动验证门命令（Verification Gate，如 `"cargo test"`；非零退出自动回灌自修）。
     #[arg(long)]
     pub verify: Option<String>,
+
+    /// 会话级最大估算美元花费上限（超过后 fail-closed 停止继续推理，防无人值守超支）。
+    #[arg(long)]
+    pub max_budget_usd: Option<f64>,
+
+    /// 任务完成后在全新只读上下文自动运行 Code Review Sensor 审查工作区 `git diff`。
+    #[arg(long)]
+    pub review: bool,
 }
 
 /// 执行 `exec` 子命令。
@@ -163,6 +171,9 @@ pub fn run_exec_command(cmd: &ExecCommand) -> Result<i32> {
     if cmd.verify.is_some() {
         rt.set_verify_command(cmd.verify.clone());
     }
+    if cmd.max_budget_usd.is_some() {
+        rt.set_max_budget_usd(cmd.max_budget_usd);
+    }
 
     let runtime = tokio::runtime::Runtime::new()?;
     let exit_code = runtime.block_on(async {
@@ -192,6 +203,21 @@ pub fn run_exec_command(cmd: &ExecCommand) -> Result<i32> {
         }
         run_single_turn(&rt, cmd.prompt.clone(), cmd.output).await
     });
+    if exit_code == 0 && (cmd.review || rt.verify_review_diff()) {
+        let review_rc = crate::cli::commands::review::run_review_sensor(
+            &cmd.workdir,
+            None,
+            None,
+            cmd.provider.as_deref(),
+            cmd.provider_name.as_deref(),
+            cmd.api_base.as_deref(),
+            cmd.api_key.as_deref(),
+            cmd.model.as_deref(),
+        )?;
+        if review_rc != 0 {
+            return Ok(review_rc);
+        }
+    }
     Ok(exit_code)
 }
 

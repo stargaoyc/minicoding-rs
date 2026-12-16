@@ -231,7 +231,7 @@ struct CreateSessionResponse {
     session_id: String,
 }
 
-/// `SendUserMessage` 请求 body。
+/// `SendUserMessage` 请求 body（支持多模态附件与 `context_hint`，RFC-0005 Track D）。
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(
@@ -240,6 +240,10 @@ struct CreateSessionResponse {
 )]
 struct SendMessageBody {
     text: String,
+    #[serde(default)]
+    attachments: Vec<minicoding_core::model::Attachment>,
+    #[serde(default)]
+    context_hint: minicoding_core::model::ContextHint,
 }
 
 /// `ResolvePermission` 请求 body。
@@ -392,6 +396,26 @@ fn build_router(
         .route("/sessions/{id}", get(get_session).delete(delete_session))
         .route("/sessions/{id}/messages", post(send_message))
         .route("/sessions/{id}/steer", post(steer_session))
+        .route(
+            "/sessions/{id}/compact",
+            post(crate::server::control_api::compact_session),
+        )
+        .route(
+            "/sessions/{id}/context",
+            get(crate::server::control_api::context_breakdown),
+        )
+        .route(
+            "/sessions/{id}/rewind",
+            post(crate::server::control_api::rewind_session),
+        )
+        .route(
+            "/sessions/{id}/redo-rewind",
+            post(crate::server::control_api::redo_rewind_session),
+        )
+        .route(
+            "/sessions/{id}/cost",
+            get(crate::server::control_api::session_cost),
+        )
         .route("/sessions/{id}/cancel", post(cancel_turn))
         .route("/sessions/{id}/undo", post(undo_session))
         .route("/sessions/{id}/permission-mode", post(set_permission_mode))
@@ -423,34 +447,9 @@ fn build_router(
         .route("/metrics", get(prometheus_metrics))
         .route("/health", get(health));
 
-    // 鉴权中间件仅包裹 API 路由，不拦截 `--web` 静态资源（SPA 入口与 JS/CSS）
-    let api_routes = if let Some(token) = auth_token {
-        let expected = token.to_string();
-        api_routes.layer(axum::middleware::from_fn(
-            move |req: axum::extract::Request, next: axum::middleware::Next| {
-                let expected = expected.clone();
-                async move {
-                    let path = req.uri().path();
-                    let authorized = path == "/health"
-                        || req.method() == axum::http::Method::OPTIONS
-                        || request_authorized(&req, &expected);
-                    if !authorized {
-                        return (
-                            axum::http::StatusCode::UNAUTHORIZED,
-                            axum::Json(serde_json::json!({
-                                "error": "unauthorized",
-                                "hint": "请配置访问令牌：Web 模式在设置中填入 SERVER_TOKEN（服务端启动时打印），或使用 --no-auth 仅限本机",
-                            })),
-                        )
-                            .into_response();
-                    }
-                    next.run(req).await
-                }
-            },
-        ))
-    } else {
-        api_routes
-    };
+    // 鉴权中间件与 Host 头守卫仅包裹 API 路由，不拦截 `--web` 静态资源（SPA 入口与 JS/CSS）
+    let api_routes = apply_auth_guard(api_routes, auth_token);
+    let api_routes = apply_host_guard(api_routes, cors_origins);
 
     let app = if let Some(dir) = web_dir {
         let serve_dir = ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html")));
@@ -462,6 +461,108 @@ fn build_router(
     app.layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(cors)
         .with_state(state)
+}
+
+/// 为 API 路由挂载可选 Bearer/SSE 鉴权中间件（`auth_token == None` 时直通）。
+fn apply_auth_guard(routes: Router<AppState>, auth_token: Option<&str>) -> Router<AppState> {
+    let Some(token) = auth_token else {
+        return routes;
+    };
+    let expected = token.to_string();
+    routes.layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let expected = expected.clone();
+            async move {
+                let path = req.uri().path();
+                let authorized = path == "/health"
+                    || req.method() == axum::http::Method::OPTIONS
+                    || request_authorized(&req, &expected);
+                if !authorized {
+                    return (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        axum::Json(serde_json::json!({
+                            "error": "unauthorized",
+                            "hint": "请配置访问令牌：Web 模式在设置中填入 SERVER_TOKEN（服务端启动时打印），或使用 --no-auth 仅限本机",
+                        })),
+                    )
+                        .into_response();
+                }
+                next.run(req).await
+            }
+        },
+    ))
+}
+
+/// 为 API 路由挂载 HTTP `Host` 头守卫中间件（防 DNS Rebinding / CVE-2026-82533）。
+fn apply_host_guard(routes: Router<AppState>, cors_origins: &[String]) -> Router<AppState> {
+    let allowed_hosts = extract_allowed_hosts(cors_origins);
+    routes.layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let allowed_hosts = allowed_hosts.clone();
+            async move {
+                if let Some(host_val) = req.headers().get(axum::http::header::HOST) {
+                    let Ok(host_str) = host_val.to_str() else {
+                        return (
+                            axum::http::StatusCode::FORBIDDEN,
+                            axum::Json(serde_json::json!({
+                                "error": "invalid_host",
+                                "hint": "拒绝非 UTF-8 Host 头（防 DNS Rebinding）",
+                            })),
+                        )
+                            .into_response();
+                    };
+                    if !is_allowed_host_header(host_str, &allowed_hosts) {
+                        tracing::warn!(host = %host_str, "blocked request with untrusted Host header (DNS rebinding guard)");
+                        return (
+                            axum::http::StatusCode::FORBIDDEN,
+                            axum::Json(serde_json::json!({
+                                "error": "forbidden_host",
+                                "hint": "拒绝非本机 Host 头（防 DNS Rebinding / CVE-2026-82533）；如需远程访问请显式配置 --cors-origin",
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+                next.run(req).await
+            }
+        },
+    ))
+}
+
+/// 从显式 `--cors-origin` 列表中提取额外放行的 Host 名（小写，不含端口）。
+fn extract_allowed_hosts(cors_origins: &[String]) -> Vec<String> {
+    cors_origins
+        .iter()
+        .filter_map(|origin| {
+            let rest = origin
+                .strip_prefix("http://")
+                .or_else(|| origin.strip_prefix("https://"))?;
+            let authority = rest.split('/').next()?;
+            Some(strip_host_port(authority).to_ascii_lowercase())
+        })
+        .collect()
+}
+
+/// 剥离 `Host` 头的端口后缀（兼容 IPv6 `[::1]:8080` 与 IPv4/域名 `localhost:8080`）。
+fn strip_host_port(host: &str) -> &str {
+    let trimmed = host.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &rest[..end];
+        }
+        return trimmed;
+    }
+    trimmed.split(':').next().unwrap_or(trimmed)
+}
+
+/// 校验 HTTP `Host` 头（防 DNS Rebinding / Host Header Spoofing）：
+/// 默认仅允许本机环回主机名（`localhost` / `127.0.0.1` / `::1`）或显式 `--cors-origin` 声明的主机。
+fn is_allowed_host_header(host: &str, extra_allowed: &[String]) -> bool {
+    let bare = strip_host_port(host).to_ascii_lowercase();
+    if matches!(bare.as_str(), "localhost" | "127.0.0.1" | "::1") {
+        return true;
+    }
+    extra_allowed.iter().any(|allowed| allowed == &bare)
 }
 
 /// 常量时间字符串比较（防时序侧信道逐字节猜 token）。
@@ -779,12 +880,28 @@ async fn send_message(
     Path(session_id): Path<String>,
     Json(body): Json<SendMessageBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), HttpError> {
-    // text 非空校验——空消息无意义且浪费 token。
-    if body.text.trim().is_empty() {
+    // text 与 attachments 不能同时为空；强校验附件数量与单图上限（C-07 防 OOM）。
+    if body.text.trim().is_empty() && body.attachments.is_empty() {
         return Err(HttpError {
             status: axum::http::StatusCode::BAD_REQUEST,
             message: "消息内容不能为空".to_string(),
         });
+    }
+    if body.attachments.len() > 4 {
+        return Err(HttpError {
+            status: axum::http::StatusCode::BAD_REQUEST,
+            message: "单条消息最多允许 4 个附件".to_string(),
+        });
+    }
+    for att in &body.attachments {
+        if let minicoding_core::model::Attachment::Image { data, .. } = att
+            && data.len() > minicoding_core::runtime::MAX_IMAGE_ATTACHMENT_BYTES
+        {
+            return Err(HttpError {
+                status: axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                message: "单张图片附件不能超过 4 MiB".to_string(),
+            });
+        }
     }
     //  （C-07）：排队 turn 上限——`try_acquire_owned` 失败即 429（客户端
     // 稍后重试），防止每次 POST spawn 的 task 无限堆积阻塞在 turn_lock。
@@ -808,9 +925,14 @@ async fn send_message(
     // permit 随 task 持有至 turn 结束（drop 释放信号量）。
     let mgr = state.mgr.clone();
     let sid = session_id.clone();
+    let user_input = minicoding_core::model::UserInput {
+        text: body.text,
+        attachments: body.attachments,
+        context_hint: body.context_hint,
+    };
     tokio::spawn(async move {
         let _permit = permit;
-        match SessionManager::send_message_boxed(mgr, sid.clone(), body.text).await {
+        match SessionManager::send_user_input_boxed(mgr, sid.clone(), user_input).await {
             Ok(TurnOutcome::Finished(msg)) => {
                 tracing::info!(session = %sid, chars = msg.text().chars().count(), "turn finished");
             }
@@ -1271,6 +1393,31 @@ mod tests {
             .expect("req");
         let resp = app.oneshot(req).await.expect("resp");
         assert_eq!(resp.status(), StatusCode::OK, "正确 Bearer token 应放行");
+    }
+
+    #[tokio::test]
+    async fn host_header_blocks_dns_rebinding_and_allows_localhost() {
+        let app = test_app(None);
+        let evil_req = axum::http::Request::builder()
+            .uri("/health")
+            .header(axum::http::header::HOST, "evil.attacker.com:8080")
+            .body(Body::empty())
+            .expect("req");
+        let resp = app.oneshot(evil_req).await.expect("resp");
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "非本机 Host 头应被 DNS Rebinding 守卫拦截"
+        );
+
+        let app2 = test_app(None);
+        let ok_req = axum::http::Request::builder()
+            .uri("/health")
+            .header(axum::http::header::HOST, "127.0.0.1:8080")
+            .body(Body::empty())
+            .expect("req");
+        let resp2 = app2.oneshot(ok_req).await.expect("resp");
+        assert_eq!(resp2.status(), StatusCode::OK, "本机 Host 头应放行");
     }
 
     #[tokio::test]

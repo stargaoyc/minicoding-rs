@@ -53,6 +53,25 @@ pub trait Storage: Send + Sync {
     ) -> BoxFuture<'_, Result<(), StorageError>>;
 }
 
+/// 单事务原子消息 + 事件持久化抽象（`OpenCode` `Database.effect` 模式）。
+///
+/// 由支持 ACID 事务的存储后端（如 `SqliteStore`）实现，在单次事务内原子落盘消息、
+/// 更新会话计数并追加事件流；仅当提交成功后由上层广播内存事件，消除两步写盘崩溃撕裂。
+pub trait AtomicSessionOutbox: Send + Sync {
+    /// 单事务原子追加消息与对应 `MessageAppended` 事件记录。
+    ///
+    /// # Errors
+    /// 序列化、事件序号不单调或数据库事务提交失败时返回 `StorageError`。
+    fn append_message_and_event(
+        &self,
+        session: &SessionId,
+        msg: &Message,
+        parent_id: Option<&str>,
+        checkpoint_tree_sha: Option<&str>,
+        record: crate::storage::EventRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+}
+
 /// 审计事件记录。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditRecord {

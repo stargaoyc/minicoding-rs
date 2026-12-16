@@ -1,22 +1,22 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 324,
-    "total_rust_loc": 103049,
-    "god_files_gt_1000_loc": 20,
-    "large_files_501_1000_loc": 31,
+    "rust_file_count": 336,
+    "total_rust_loc": 107746,
+    "god_files_gt_1000_loc": 16,
+    "large_files_501_1000_loc": 43,
     "max_file": {
-      "path": "crates/minicoding-core/src/policy/engine/builtin.rs",
-      "loc": 2142
+      "path": "crates/minicoding-providers/src/anthropic.rs",
+      "loc": 1985
     },
     "ai_diary_comment_lines": 0,
     "top_ai_diary_files": [],
-    "non_test_unwrap_expect_calls": 35,
+    "non_test_unwrap_expect_calls": 34,
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 76,
-    "total": 76,
+    "passed": 90,
+    "total": 90,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -322,6 +322,62 @@
       "provider_transform_fallback_and_toml_recipes": {
         "passed": true,
         "detail": "Providers must expose ProviderTransform & FallbackProvider/RoleRouter, CLI must support TOML recipes, and .pre-commit-config.yaml must align with 7+1 crates"
+      },
+      "compaction_phase_and_fallback_provider_wired": {
+        "passed": true,
+        "detail": "compact_phase(MidTurn), ProviderTransform, ProviderConfig.fallbacks -> FallbackProvider, and ShadowGit orphan cleanup + disk persistence must all be wired end-to-end"
+      },
+      "sqlite_atomic_outbox_wired_in_runtime": {
+        "passed": true,
+        "detail": "SQLite AtomicSessionOutbox must be wired through StorageBundle into Runtime::persist_message_and_emit across SDK and Server"
+      },
+      "model_catalog_cost_budget_and_multimodal_input": {
+        "passed": true,
+        "detail": "Dynamic model catalog, SessionCostStats (/cost), max_budget_usd fail-closed guardrail, and zero-dep multimodal UserInput.attachments must be wired"
+      },
+      "outer_harness_review_sensor_and_worktree_hook": {
+        "passed": true,
+        "detail": "Outer Harness must provide independent read-only Code Review Sensor (minicoding review / exec --review) and AST-guarded worktree setup hook"
+      },
+      "onboarding_init_diff_preview_and_web_control_api": {
+        "passed": true,
+        "detail": "CLI must provide `minicoding init`, permission prompts must render colored diff previews, and HTTP/Web must expose compact/context/rewind/cost control APIs"
+      },
+      "eval_runner_modernized_and_expanded_benchmarks": {
+        "passed": true,
+        "detail": "eval/runner.py must build minicoding-app, eval/metrics.py must support SQLite+cache metrics, and eval/tasks must have >=8 tasks (found 8)"
+      },
+      "v2_2_deep_audit_closure": {
+        "passed": true,
+        "detail": "Deep audit invariants: OpenAI vision image_url, FallbackProvider model clear, ModelSwitch compaction, review_diff & worktree hook config wiring, zero rt.rs Outbox bypass, and Web mid-turn steer"
+      },
+      "anthropic_thinking_block_and_openai_responses_api": {
+        "passed": true,
+        "detail": "ContentBlock::Thinking + signature persistence must unblock Anthropic thinking+tools, and OpenAiResponsesProvider must implement /v1/responses with remote compaction"
+      },
+      "role_router_config_and_tool_profile_wired": {
+        "passed": true,
+        "detail": "ProviderConfig.roles -> RoleRouter and ToolProfile schema filtering must be wired across core, SDK, Server, Subagent, and Review Sensor"
+      },
+      "stale_context_read_detection_and_priority_mask": {
+        "passed": true,
+        "detail": "L1 observation masking must detect and prioritize masking stale fs.read results superseded by subsequent file writes/edits"
+      },
+      "http_web_multimodal_and_professional_branding": {
+        "passed": true,
+        "detail": "HTTP/Web must support multimodal image attachments with size limits and use professional GridBackground branding"
+      },
+      "windows_job_memory_limit_smart_init_ablation_and_hygiene": {
+        "passed": true,
+        "detail": "Windows sandbox must enforce Job memory cap, doctor must probe WSL/Docker, init must detect stack, ablation.py must exist, and builtin.rs must be <500 LOC (found 359)"
+      },
+      "v2_3_deep_security_and_telemetry_closure": {
+        "passed": true,
+        "detail": "Deep v2.3 closure: Host-Side Handoff & PowerShell -enc protection, unified Anthropic usage, fallible SSE errors, subagent cost rollup, actionable Hashline errors, profile-aware /context, and Web Thinking + clean CSS"
+      },
+      "zero_trust_encoded_pipe_dns_rebinding_silent_success_and_project_rules": {
+        "passed": true,
+        "detail": "Zero-trust & harness ergonomics: encoded pipeline AST guard, HTTP Host DNS-rebinding guard, .husky/.gitmodules protection, RetryProvider remote-compaction forwarding, Silent-Success test compaction, and .minicoding/permissions.toml"
       }
     }
   }

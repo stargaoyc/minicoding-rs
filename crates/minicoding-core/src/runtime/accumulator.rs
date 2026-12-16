@@ -3,7 +3,7 @@
 //! 处理 `OpenAI` 风格的工具调用分片（`index` 递增、`args_chunk` 增量拼接）。
 //! 详见 `design.md` §2.2。
 
-use crate::model::{Message, StopReason, ToolCall};
+use crate::model::{ContentBlock, Message, StopReason, ToolCall};
 use crate::provider::{Delta, ToolCallDelta, Usage};
 use std::collections::BTreeMap;
 
@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 #[derive(Debug, Default)]
 pub struct DeltaAccumulator {
     text: String,
+    thinking: String,
+    thinking_signature: String,
     tool_calls: BTreeMap<u32, ToolCallAcc>,
     usage: Option<Usage>,
     stop_reason: Option<StopReason>,
@@ -35,8 +37,8 @@ impl DeltaAccumulator {
     pub fn push(&mut self, delta: Delta) {
         match delta {
             Delta::Text(s) => self.text.push_str(&s),
-            // 思考过程不进消息正文（流式已经 `Event::ReasoningDelta` 广播，见 `rt.rs`）
-            Delta::Reasoning(_) => {}
+            Delta::Reasoning(s) => self.thinking.push_str(&s),
+            Delta::ThinkingSignature(sig) => self.thinking_signature.push_str(&sig),
             Delta::ToolCall(tc) => self.push_tool_call(tc),
             // 合并语义而非替换——Anthropic 的
             // `message_delta` 只携带 output_tokens，若整包替换会把
@@ -99,6 +101,17 @@ impl DeltaAccumulator {
             .collect();
 
         let mut msg = Message::assistant_text(self.text);
+        if !self.thinking.is_empty() || !self.thinking_signature.is_empty() {
+            let signature =
+                (!self.thinking_signature.is_empty()).then_some(self.thinking_signature);
+            msg.content.insert(
+                0,
+                ContentBlock::Thinking {
+                    thinking: self.thinking,
+                    signature,
+                },
+            );
+        }
         msg.tool_calls = tool_calls;
         // token 计量：provider Usage.output_tokens
         // 落盘到消息元数据，供 CLI/TUI/Web 计量展示与 /tokens 会话累计。
@@ -168,5 +181,21 @@ mod tests {
         assert_eq!(msg.tool_calls.len(), 1);
         assert_eq!(msg.tool_calls[0].name, "fs.read");
         assert_eq!(msg.tool_calls[0].input["path"], "/tmp/a");
+    }
+
+    #[test]
+    fn preserves_thinking_block_and_signature_before_text() {
+        let mut acc = DeltaAccumulator::new();
+        acc.push(Delta::Reasoning("step 1 ".into()));
+        acc.push(Delta::Reasoning("step 2".into()));
+        acc.push(Delta::ThinkingSignature("sig_abc".into()));
+        acc.push(Delta::Text("final answer".into()));
+        let msg = acc.finalize();
+        assert_eq!(msg.text(), "final answer");
+        assert!(matches!(
+            &msg.content[0],
+            ContentBlock::Thinking { thinking, signature: Some(sig) }
+                if thinking == "step 1 step 2" && sig == "sig_abc"
+        ));
     }
 }

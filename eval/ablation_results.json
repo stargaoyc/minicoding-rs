@@ -1,0 +1,202 @@
+[
+  {
+    "profile": "baseline",
+    "description": "Minimal 6-tool profile, compression off, no verification gate",
+    "passed": 0,
+    "total": 8,
+    "pass_rate_pct": 0.0,
+    "avg_steps": 0.0,
+    "avg_cache_hit_pct": 0.0,
+    "total_cost_usd": 0.0,
+    "tasks": [
+      {
+        "id": "L1-001",
+        "layer": "L1",
+        "passed": false,
+        "elapsed_s": 0.0,
+        "steps": 0,
+        "tool_calls": 0,
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.0,
+        "dry_run": true
+      },
+      {
+        "id": "L2-011",
+        "layer": "L2",
+        "passed": false,
+        "elapsed_s": 0.0,
+        "steps": 0,
+        "tool_calls": 0,
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.0,
+        "dry_run": true
+      },
+      {
+        "id": "L2-001",
+        "layer": "L2",
+        "passed": false,
+        "elapsed_s": 0.0,
+        "steps": 0,
+        "tool_calls": 0,
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.0,
+        "dry_run": true
+      },
+      {
+        "id": "L2-010",
+        "layer": "L2",
+        "passed": false,
+        "elapsed_s": 0.0,
+        "steps": 0,
+        "tool_calls": 0,
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.0,
+        "dry_run": true
+      },
+      {
+        "id": "L3-001",
+        "layer": "L3",
+        "passed": false,
+        "elapsed_s": 0.0,
+        "steps": 0,
+        "tool_calls": 0,
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.0,
+        "dry_run": true
+      },
+      {
+        "id": "L4-001",
+        "layer": "L4",
+        "passed": false,
+        "elapsed_s": 0.0,
+        "steps": 0,
+        "tool_calls": 0,
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.0,
+        "dry_run": true
+      },
+      {
+        "id": "L4-011",
+        "layer": "L4",
+        "passed": false,
+        "elapsed_s": 0.0,
+        "steps": 0,
+        "tool_calls": 0,
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.0,
+        "dry_run": true
+      },
+      {
+        "id": "L4-010",
+        "layer": "L4",
+        "passed": false,
+        "elapsed_s": 0.0,
+        "steps": 0,
+        "tool_calls": 0,
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.0,
+        "dry_run": true
+      }
+    ]
+  },
+  {
+    "profile": "v2-full",
+    "description": "Full v2.3 harness (Hashline + repo.map + V2 compaction + stale-read mask + Verification Gate)",
+    "passed": 0,
+    "total": 8,
+    "pass_rate_pct": 0.0,
+    "avg_steps": 0.0,
+    "avg_cache_hit_pct": 0.0,
+    "total_cost_usd": 0.0,
+    "tasks": [
+      {
+        "id": "L1-001",
+        "layer": "L1",
+        "passed": false,
+        "elapsed_s": 0.0,
+        "steps": 0,
+        "tool_calls": 0,
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.0,
+        "dry_run": true
+      },
+      {
+        "id": "L2-011",
+        "layer": "L2",
+        "passed": false,
+        "elapsed_s": 0.0,
+        "steps": 0,
+        "tool_calls": 0,
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.0,
+        "dry_run": true
+      },
+      {
+        "id": "L2-001",
+        "layer": "L2",
+        "passed": false,
+        "elapsed_s": 0.0,
+        "steps": 0,
+        "tool_calls": 0,
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.0,
+        "dry_run": true
+      },
+      {
+        "id": "L2-010",
+        "layer": "L2",
+        "passed": false,
+        "elapsed_s": 0.0,
+        "steps": 0,
+        "tool_calls": 0,
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.0,
+        "dry_run": true
+      },
+      {
+        "id": "L3-001",
+        "layer": "L3",
+        "passed": false,
+        "elapsed_s": 0.0,
+        "steps": 0,
+        "tool_calls": 0,
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.0,
+        "dry_run": true
+      },
+      {
+        "id": "L4-001",
+        "layer": "L4",
+        "passed": false,
+        "elapsed_s": 0.0,
+        "steps": 0,
+        "tool_calls": 0,
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.0,
+        "dry_run": true
+      },
+      {
+        "id": "L4-011",
+        "layer": "L4",
+        "passed": false,
+        "elapsed_s": 0.0,
+        "steps": 0,
+        "tool_calls": 0,
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.0,
+        "dry_run": true
+      },
+      {
+        "id": "L4-010",
+        "layer": "L4",
+        "passed": false,
+        "elapsed_s": 0.0,
+        "steps": 0,
+        "tool_calls": 0,
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.0,
+        "dry_run": true
+      }
+    ]
+  }
+]

@@ -1,7 +1,19 @@
 import { useCallback, useEffect } from "react";
-import { ListTodo, Loader2, AlertCircle, Settings, ShieldAlert, ShieldX, Square, Undo2, Activity } from "lucide-react";
+import {
+  ListTodo,
+  Loader2,
+  AlertCircle,
+  Settings,
+  ShieldAlert,
+  ShieldX,
+  Square,
+  Undo2,
+  Activity,
+  History,
+  Minimize2,
+} from "lucide-react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { AnimeBackground } from "./components/AnimeBackground";
+import { GridBackground } from "./components/GridBackground";
 import { Sidebar } from "./components/layout/Sidebar";
 import { MessageList } from "./components/chat/MessageList";
 import { PlanPanel } from "./components/chat/PlanPanel";
@@ -26,8 +38,12 @@ import { useSessions } from "./hooks/useSessions";
 import { loadServerToken } from "./stores/webSettings";
 import {
   useCancelTurn,
+  useCompactSession,
+  useRewindSession,
+  useSessionCost,
   useSetApiBase,
   useSetApiToken,
+  useSteerSession,
   useUndoSession,
 } from "./hooks/useTurnControl";
 import type { Task } from "./api/generated";
@@ -42,7 +58,7 @@ export default function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <DesktopGate />
-      <AnimeBackground />
+      <GridBackground />
     </QueryClientProvider>
   );
 }
@@ -166,6 +182,7 @@ function AppInner() {
           summary: e.summary,
           risk: e.risk,
           options: e.options,
+          preview: e.preview,
         });
       }
     },
@@ -177,13 +194,27 @@ function AppInner() {
   // api 层调用统一经 hooks 封装（AGENTS.md §8.3 分层令）
   const cancelTurnById = useCancelTurn();
   const undoSessionById = useUndoSession();
+  const compactSessionById = useCompactSession();
+  const rewindSessionById = useRewindSession();
+  const steerSessionById = useSteerSession();
+  const { data: sessionCost } = useSessionCost(activeSessionId, isStreaming);
 
   const handleSend = useCallback(
-    (text: string) => {
+    (text: string, attachments?: import("./api/generated").Attachment[]) => {
       if (!activeSessionId) return;
-      sendMessage.mutate(text);
+      sendMessage.mutate(attachments && attachments.length > 0 ? { text, attachments } : text);
     },
     [activeSessionId, sendMessage],
+  );
+
+  const handleSteer = useCallback(
+    (text: string) => {
+      if (!activeSessionId) return;
+      steerSessionById(activeSessionId, text).catch((e) => {
+        console.warn("steer failed:", e);
+      });
+    },
+    [activeSessionId, steerSessionById],
   );
 
   // 停止当前 turn（POST cancel；sendMessage 的 POST 阻塞至 turn 结束，取消后返回）
@@ -209,6 +240,28 @@ function AppInner() {
       });
   }, [activeSessionId, undoSessionById]);
 
+  const handleCompact = useCallback(() => {
+    if (!activeSessionId) return;
+    compactSessionById(activeSessionId)
+      .then((r) => {
+        console.info("[compact] done:", r);
+      })
+      .catch((e) => {
+        console.warn("compact failed:", e);
+      });
+  }, [activeSessionId, compactSessionById]);
+
+  const handleRewind = useCallback(() => {
+    if (!activeSessionId) return;
+    rewindSessionById(activeSessionId, 1, "both")
+      .then((r) => {
+        console.info("[rewind] restored checkpoint:", r.checkpoint_id);
+      })
+      .catch((e) => {
+        console.warn("rewind failed:", e);
+      });
+  }, [activeSessionId, rewindSessionById]);
+
   const turnBusy = sendMessage.isPending || isStreaming;
 
   return (
@@ -219,13 +272,42 @@ function AppInner() {
       <div className="flex flex-1 flex-col">
         {/* Top bar */}
         <div className="flex items-center justify-between border-b border-[var(--color-border)] px-4 py-2.5">
-          <div className="flex items-center ">
+          <div className="flex items-center gap-3">
             {activeSessionId ? (
               <span className="text-sm font-medium">会话 {activeSessionId.slice(-8)}</span>
             ) : (
               <span className="text-sm text-[var(--color-text-muted)]">选择或创建一个会话</span>
             )}
+            {activeSessionId && sessionCost && (
+              <span
+                className="rounded-md bg-[var(--color-surface-2)] px-2 py-0.5 font-mono text-xs text-[var(--color-text-muted)]"
+                title={`calls=${sessionCost.llm_calls} in=${sessionCost.input_tokens} out=${sessionCost.output_tokens} cache_read=${sessionCost.cache_read_tokens}`}
+              >
+                ${sessionCost.total_cost_usd.toFixed(4)} · Cache{" "}
+                {sessionCost.cache_hit_ratio_pct.toFixed(0)}%
+              </span>
+            )}
           </div>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={handleCompact}
+            disabled={!activeSessionId || turnBusy}
+            title="主动压缩上下文（V2 Compaction）"
+          >
+            <Minimize2 className="h-4 w-4" />
+            压缩
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={handleRewind}
+            disabled={!activeSessionId || turnBusy}
+            title="Shadow Git 检查点回溯代码与对话（/rewind）"
+          >
+            <History className="h-4 w-4" />
+            回溯
+          </Button>
           <Button
             variant="ghost"
             size="sm"
@@ -339,9 +421,10 @@ function AppInner() {
             )}
             <ChatInput
               onSend={handleSend}
+              onSteer={handleSteer}
               onCancel={handleCancel}
               isStreaming={turnBusy}
-              // 运行中不禁用输入框（可提前输入），仅禁止发送（turn 完成后发送）
+              // 运行中自动切换为 Mid-Turn Steering 模式（Enter 实时纠偏，不中断当前工具）
               sendDisabled={turnBusy}
             />
           </>
@@ -368,7 +451,7 @@ function AppInner() {
 function EmptyState() {
   return (
     <div className="flex flex-1 flex-col items-center justify-center ">
-      <div className="gradient-accent anime-glow flex h-20 w-20 items-center justify-center rounded-3xl text-3xl font-bold text-white dark:text-[#141418]">
+      <div className="gradient-accent accent-glow flex h-20 w-20 items-center justify-center rounded-3xl text-3xl font-bold text-white dark:text-[#141418]">
         m
       </div>
       <div className="space-y-2 text-center">

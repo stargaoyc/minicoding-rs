@@ -18,8 +18,10 @@ export interface PendingPermission {
   tool: string;
   summary: string;
   risk: Risk;
-  /** ：prompt 提供的决策选项，前端据此渲染按钮。 */
+  /** prompt 提供的决策选项，前端据此渲染按钮。 */
   options?: string[];
+  /** 可选紧凑行级 Diff 预览（`fs.edit` / `fs.write` / `fs.multiedit`，经 C-04 脱敏）。 */
+  preview?: string | null;
 }
 
 export type PermissionChoice = "allow" | "allow_always" | "deny" | "deny_always";

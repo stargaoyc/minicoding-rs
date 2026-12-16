@@ -75,7 +75,7 @@ export function PermissionDialog({ pending, onResolve }: PermissionDialogProps) 
             animate={{ scale: 1, opacity: 1, y: 0 }}
             exit={{ scale: 0.95, opacity: 0, y: 10 }}
             transition={{ type: "spring", damping: 20, stiffness: 300 }}
-            className="glass w-full max-w-md rounded-2xl p-6 shadow-2xl"
+            className="glass w-full max-w-lg rounded-2xl p-6 shadow-2xl"
           >
             <PermissionContent pending={pending} onResolve={onResolve} />
           </motion.div>
@@ -128,6 +128,28 @@ function PermissionContent({
         <div className="rounded-lg bg-[var(--color-surface)] p-3 text-sm leading-relaxed">
           {pending.summary}
         </div>
+        {pending.preview && (
+          <div className="max-h-56 overflow-auto rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] p-2.5 font-mono text-xs leading-5">
+            <div className="mb-1 text-[10px] uppercase tracking-wider text-[var(--color-text-muted)]">
+              Diff 预览
+            </div>
+            {pending.preview.split("\n").map((line, idx) => {
+              const cls =
+                line.startsWith("+") && !line.startsWith("+++")
+                  ? "text-emerald-400"
+                  : line.startsWith("-") && !line.startsWith("---")
+                    ? "text-rose-400"
+                    : line.startsWith("@@")
+                      ? "text-cyan-400"
+                      : "text-[var(--color-text-muted)]";
+              return (
+                <div key={idx} className={cn("whitespace-pre-wrap break-all", cls)}>
+                  {line}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Actions */}

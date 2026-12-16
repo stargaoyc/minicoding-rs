@@ -281,6 +281,7 @@ pub async fn check_project_scope_approval(
                     ),
                     risk: Risk::Medium,
                     options: vec![PromptOption::AllowOnce, PromptOption::DenyOnce],
+                    preview: None,
                 };
                 let decision = prompter.prompt(prompt).await;
                 let state = match decision {

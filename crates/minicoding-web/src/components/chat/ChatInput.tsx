@@ -1,14 +1,33 @@
-import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
-import { Send, Square, TriangleAlert } from "lucide-react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ClipboardEvent,
+  type KeyboardEvent,
+} from "react";
+import { Paperclip, Send, Square, TriangleAlert, X } from "lucide-react";
 import { Button } from "../ui/button";
 import { cn } from "../../lib/utils";
+import type { Attachment } from "../../api/generated";
+
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
+interface PendingImage {
+  name: string;
+  mime: string;
+  data: number[];
+}
 
 interface ChatInputProps {
-  onSend: (text: string) => void;
+  onSend: (text: string, attachments?: Attachment[]) => void;
+  /** 轮中实时纠偏回调（`POST /sessions/{id}/steer`）：运行中按 Enter 直接注入纠偏而非阻塞。 */
+  onSteer?: (text: string) => void;
   onCancel?: () => void;
   /** 流式生成中（显示停止按钮）。 */
   isStreaming: boolean;
-  /** 运行中禁止发送（输入框不禁用，可提前输入下一条消息）。 */
+  /** 运行中禁止发送普通消息（若提供 `onSteer` 则切换为轮中纠偏模式）。 */
   sendDisabled?: boolean;
   /** 输入框硬禁用（会话不可用等场景）。 */
   disabled?: boolean;
@@ -50,13 +69,16 @@ function pushInputHistory(history: string[], text: string): void {
 
 export function ChatInput({
   onSend,
+  onSteer,
   onCancel,
   isStreaming,
   sendDisabled,
   disabled,
 }: ChatInputProps) {
   const [text, setText] = useState("");
+  const [images, setImages] = useState<PendingImage[]>([]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   // 历史浏览游标：null = 正在编辑新内容；否则指向 inputHistory 下标
   const [histIndex, setHistIndex] = useState<number | null>(null);
   // 按 ↑ 前保存的编辑中草稿（按 ↓ 回到末尾时恢复）
@@ -79,22 +101,76 @@ export function ChatInput({
     return () => clearTimeout(t);
   }, [blockedHint]);
 
-  const canSend = text.trim().length > 0 && !sendDisabled && !disabled;
+  const canSend = (text.trim().length > 0 || images.length > 0) && !sendDisabled && !disabled;
+
+  const appendImageFiles = async (files: FileList | File[]) => {
+    const incoming = Array.from(files);
+    const added: PendingImage[] = [];
+    for (const file of incoming) {
+      if (images.length + added.length >= 4) {
+        setBlockedHint("单条消息最多附加 4 张图片");
+        break;
+      }
+      if (!ALLOWED_IMAGE_MIMES.has(file.type)) {
+        setBlockedHint(`不支持的图片格式：${file.type || file.name}`);
+        continue;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        setBlockedHint(`图片 ${file.name} 超过 4 MiB 上限`);
+        continue;
+      }
+      const buf = await file.arrayBuffer();
+      added.push({
+        name: file.name || "pasted-image",
+        mime: file.type,
+        data: Array.from(new Uint8Array(buf)),
+      });
+    }
+    if (added.length > 0) {
+      setImages((prev) => [...prev, ...added]);
+    }
+  };
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const pastedFiles = Array.from(e.clipboardData.items)
+      .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+      .map((item) => item.getAsFile())
+      .filter((f): f is File => f !== null);
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      void appendImageFiles(pastedFiles);
+    }
+  };
 
   const handleSend = () => {
     const trimmed = text.trim();
-    if (!trimmed) return;
-    if (sendDisabled || disabled) {
-      // 运行中按 Enter：给出明确反馈（"正在运行"），不再静默丢弃输入——
-      // 用户之前反馈"卡死之后再输入对话就立刻结束/不执行"，根因之一是
-      // 发送被静默吞掉且无任何提示。提示用户可点停止打断。
+    if (!trimmed && images.length === 0) return;
+    if (disabled) {
+      return;
+    }
+    if (sendDisabled) {
+      if (onSteer && trimmed) {
+        onSteer(trimmed);
+        setText("");
+        pushInputHistory(historyRef.current, trimmed);
+        setHistIndex(null);
+        const el = textareaRef.current;
+        if (el) el.style.height = "auto";
+        setBlockedHint("已发送轮中纠偏指令（将在当前工具批次结束后注入）");
+        return;
+      }
       setBlockedHint("任务仍在运行，可点击停止按钮打断后再发送");
       return;
     }
-    onSend(trimmed);
+    const attachments: Attachment[] | undefined =
+      images.length > 0
+        ? images.map((img) => ({ type: "image", mime: img.mime, data: img.data }))
+        : undefined;
+    onSend(trimmed, attachments);
     setText("");
+    setImages([]);
     // 发送成功后记入历史（跨刷新持久化，重开对话按 ↑ 可回读），游标复位
-    pushInputHistory(historyRef.current, trimmed);
+    if (trimmed) pushInputHistory(historyRef.current, trimmed);
     setHistIndex(null);
     // 发送后重置高度（回到单行）
     const el = textareaRef.current;
@@ -156,22 +232,68 @@ export function ChatInput({
           {blockedHint}
         </div>
       )}
+      {images.length > 0 && (
+        <div className="mb-2 flex flex-wrap gap-1.5">
+          {images.map((img, idx) => (
+            <span
+              key={`${img.name}-${idx}`}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--color-border)] bg-[var(--color-surface-2)] px-2 py-0.5 text-xs text-[var(--color-text-muted)]"
+            >
+              <span>
+                {img.name} ({Math.max(1, Math.round(img.data.length / 1024))} KiB)
+              </span>
+              <button
+                type="button"
+                onClick={() => setImages((prev) => prev.filter((_, i) => i !== idx))}
+                className="hover:text-[var(--color-text)]"
+                aria-label={`移除附件 ${img.name}`}
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
       <div
         className={cn(
-          "glass flex items-end  rounded-2xl px-3 py-2 transition-all",
+          "glass flex items-end gap-1.5 rounded-2xl px-3 py-2 transition-all",
           "focus-within:border-[var(--color-accent)]/60",
           "focus-within:shadow-[0_0_20px_color-mix(in_srgb,var(--color-accent-grad-from)_18%,transparent)]",
         )}
       >
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/gif"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files) void appendImageFiles(e.target.files);
+            e.target.value = "";
+          }}
+        />
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          disabled={disabled || sendDisabled}
+          onClick={() => fileInputRef.current?.click()}
+          title="附加图片（PNG/JPEG/WebP/GIF，≤ 4 MiB；亦支持 Ctrl+V 直接粘贴截图）"
+        >
+          <Paperclip className="h-4 w-4" />
+        </Button>
         <textarea
           ref={textareaRef}
           value={text}
           onChange={handleChange}
           onKeyDown={handleKey}
+          onPaste={handlePaste}
           placeholder={
             sendDisabled
-              ? "正在运行…可提前输入下一条消息（完成后发送；或点停止打断）"
-              : "输入消息，Enter 发送，Shift+Enter 换行…"
+              ? onSteer
+                ? "正在运行…输入补充要求按 Enter 实时纠偏（/steer），或点右侧停止"
+                : "正在运行…可提前输入下一条消息（完成后发送；或点停止打断）"
+              : "输入消息或粘贴截图，Enter 发送，Shift+Enter 换行…"
           }
           rows={1}
           disabled={disabled}
@@ -192,7 +314,7 @@ export function ChatInput({
             onClick={handleSend}
             disabled={!canSend}
             title={sendDisabled ? "运行中，可点击停止打断后发送" : "发送"}
-            className="anime-glow"
+            className="accent-glow"
           >
             <Send className="h-4 w-4" />
           </Button>

@@ -603,6 +603,7 @@ impl minicoding_core::policy::PermissionPolicy for InputSensitivePolicy {
                 summary: format!("执行 {tool}（改写后输入）"),
                 risk: Risk::High,
                 options: Vec::new(),
+                preview: None,
             })
         } else {
             Verdict::Allow

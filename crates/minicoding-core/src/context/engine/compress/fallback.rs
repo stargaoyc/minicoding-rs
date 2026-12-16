@@ -88,8 +88,8 @@ pub async fn summarize_with_fallback_focus(
         }
     }
 
-    // 3. 启发式兜底（不调 LLM，必成功）
-    let summary = heuristic_summary(messages);
+    // 3. 启发式兜底（不调 LLM，必成功；按 max_summary_tokens 封顶防长对话爆窗）
+    let summary = heuristic_summary_bounded(messages, config.max_summary_tokens);
     tracing::warn!(
         msg_count = messages.len(),
         "L2 启发式兜底摘要（不调 LLM）：降级链终端"
@@ -167,7 +167,10 @@ If the transcript already contains a previous `[compacted checkpoint]` summary, 
             Delta::Text(t) => summary.push_str(&t),
             Delta::Stop(_) => break,
             // 思考过程不进入压缩摘要（与正文分离）
-            Delta::ToolCall(_) | Delta::Usage(_) | Delta::Reasoning(_) => {}
+            Delta::ToolCall(_)
+            | Delta::Usage(_)
+            | Delta::Reasoning(_)
+            | Delta::ThinkingSignature(_) => {}
         }
     }
     Ok(summary)
@@ -180,17 +183,44 @@ If the transcript already contains a previous `[compacted checkpoint]` summary, 
 /// 模型据此知道该段摘要是**低质量近似**而非全文语义浓缩（代码类消息首段常是
 /// 函数签名、中段实现逻辑被裁，无标记会误导模型以为摘要完整）。
 #[must_use]
+#[cfg(test)]
 fn heuristic_summary(messages: &[&Message]) -> String {
+    heuristic_summary_bounded(messages, usize::MAX / 4)
+}
+
+fn heuristic_summary_bounded(messages: &[&Message], max_summary_tokens: usize) -> String {
+    use std::fmt::Write as _;
+    let input_chars: usize = messages.iter().map(|m| m.full_text().chars().count()).sum();
+    let token_cap_chars = max_summary_tokens.saturating_mul(4);
+    let total_budget_chars = if messages.len() >= 4 {
+        token_cap_chars.min(input_chars / 2).max(512)
+    } else {
+        token_cap_chars.max(1024)
+    };
+    let non_masked_count = messages
+        .iter()
+        .filter(|m| {
+            !(m.role == minicoding_core::model::Role::Tool
+                && m.full_text().starts_with("[observation masked:"))
+        })
+        .count()
+        .max(1);
+    let per_msg_cap = (total_budget_chars / non_masked_count).clamp(48, HEURISTIC_CHARS_PER_MSG);
     let parts: Vec<String> = messages
         .iter()
         .map(|m| {
-            // 使用 full_text() 确保 Role::Tool 的 ToolResult 内容在降级兜底时不为空串。
+            // 使用 full_text() 确保 Role::Tool 的 ToolResult 内容在降级兜底时不为空串；
+            // 已被 L1 遮罩的旧工具结果直接折叠为极简标记，避免 L2 降级摘要反向膨胀。
             let text = m.full_text();
+            if m.role == minicoding_core::model::Role::Tool
+                && text.starts_with("[observation masked:")
+            {
+                return "[tool] (masked)".to_string();
+            }
             let char_count = text.chars().count();
-            let kept: String = text.chars().take(HEURISTIC_CHARS_PER_MSG).collect();
+            let kept: String = text.chars().take(per_msg_cap).collect();
             let mut seg = format!("[{}] {kept}", role_label(&m.role));
-            if char_count > HEURISTIC_CHARS_PER_MSG {
-                use std::fmt::Write as _;
+            if char_count > per_msg_cap {
                 let _ = write!(seg, " …(截断, 原文 {char_count} 字符)");
             }
             seg

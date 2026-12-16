@@ -18,9 +18,11 @@ export interface WaitingPermission {
   tool: string;
   summary: string;
   risk: "low" | "medium" | "high";
-  /** ：prompt 提供的决策选项（`GET /permissions/pending` 快照携带；
+  /** prompt 提供的决策选项（`GET /permissions/pending` 快照携带；
    * 实时 SSE 事件 DTO 暂无此字段，缺失时前端按全按钮渲染、core 折叠兜底）。 */
   options?: string[];
+  /** 可选紧凑行级 Diff 预览（`GET /permissions/pending` 快照携带，经 C-04 脱敏）。 */
+  preview?: string | null;
 }
 
 /**

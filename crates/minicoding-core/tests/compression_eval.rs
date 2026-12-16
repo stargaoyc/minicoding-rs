@@ -134,7 +134,9 @@ impl Tokenizer for CharTokenizer {
                                 total += t.chars().count();
                             }
                         }
-                        ContentBlock::Image { .. } | ContentBlock::ToolUse(_) => {}
+                        ContentBlock::Image { .. }
+                        | ContentBlock::ToolUse(_)
+                        | ContentBlock::Thinking { .. } => {}
                     }
                 }
                 total
@@ -230,11 +232,12 @@ fn main_budget() -> TokenBudget {
     }
 }
 
-/// L2 强压场景预算：threshold = (8000 − 100) × 0.85 ≈ 6715，L1 遮罩全部旧工具输出后
-/// 剩余助手/用户正文仍超低水位，强制触发 L2 连续前缀摘要与降级链。
+/// L2 强压场景预算：threshold = (16000 − 100) × 0.85 ≈ 13515，低水位 ≈ 9541。
+/// L1 遮罩旧工具输出后（~11.1K）仍高于低水位（强制进入 L2 连续前缀摘要与启发式降级链），
+/// 且 L2 完成后收敛到高水位之下而不被 L3 截断覆盖。
 fn l2_budget() -> TokenBudget {
     TokenBudget {
-        context_window: 8_000,
+        context_window: 16_000,
         reserved_output: 100,
         safety_margin: 0,
         ratio: 0.85,

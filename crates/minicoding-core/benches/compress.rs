@@ -28,7 +28,9 @@ impl Tokenizer for CharTokenizer {
                             minicoding_core::model::ToolContent::Text(t) => t.chars().count(),
                             _ => 0,
                         },
-                        ContentBlock::Image { .. } | ContentBlock::ToolUse(_) => 0,
+                        ContentBlock::Image { .. }
+                        | ContentBlock::ToolUse(_)
+                        | ContentBlock::Thinking { .. } => 0,
                     })
                     .sum::<usize>()
             })

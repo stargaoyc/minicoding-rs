@@ -542,6 +542,28 @@ impl Runtime {
                         let always_allowed = prompt
                             .options
                             .contains(&crate::policy::PromptOption::AllowAlways);
+                        // 项目级声明式权限规则（<workdir>/.minicoding/permissions.toml）：
+                        // deny 优先且始终生效；allow 仅在非受限 prompt（always_allowed）时生效，
+                        // shell allow 经 Shell AST 防拼接校验，绝不绕过 L0 黑名单或 C-23 写保护。
+                        let ws_dir_for_rules = self.workspace_snapshot().workdir;
+                        if let Some(proj_rules) =
+                            crate::policy::ProjectPermissions::load_from_workdir(&ws_dir_for_rules)
+                            && let Some(decision) =
+                                proj_rules.evaluate(call, rule_path.as_deref(), always_allowed)
+                        {
+                            let note = match &decision {
+                                Decision::Allow => Some(format!(
+                                    "project permission rule (.minicoding/permissions.toml) allowed {tool}",
+                                    tool = call.name
+                                )),
+                                Decision::Deny(_) => Some(format!(
+                                    "project permission rule (.minicoding/permissions.toml) denied {tool}",
+                                    tool = call.name
+                                )),
+                                _ => None,
+                            };
+                            return Ok((decision, None, note));
+                        }
                         if always_allowed {
                             if self
                                 .session_allows
@@ -578,14 +600,24 @@ impl Runtime {
                                 return Ok((decision, None, note));
                             }
                         }
-                        let prompt_id = prompt.id.clone();
+                        let mut prompt_with_preview = prompt.clone();
+                        if prompt_with_preview.preview.is_none() {
+                            let ws_dir = self.workspace_snapshot().workdir;
+                            prompt_with_preview.preview =
+                                super::harness::build_permission_diff_preview(
+                                    &call.name,
+                                    &call.input,
+                                    &ws_dir,
+                                );
+                        }
+                        let prompt_id = prompt_with_preview.id.clone();
                         self.events.emit(Event::PermissionRequested {
-                            id: prompt.id.clone(),
-                            tool: prompt.tool.clone(),
-                            summary: prompt.summary.clone(),
-                            risk: prompt.risk,
+                            id: prompt_with_preview.id.clone(),
+                            tool: prompt_with_preview.tool.clone(),
+                            summary: prompt_with_preview.summary.clone(),
+                            risk: prompt_with_preview.risk,
                         });
-                        let mut d = self.prompter.prompt(prompt.clone()).await;
+                        let mut d = self.prompter.prompt(prompt_with_preview).await;
                         // Collapse any unoffered AllowAlways/DenyAlways decision to one-shot semantics.
                         let allow_always_offered = prompt
                             .options

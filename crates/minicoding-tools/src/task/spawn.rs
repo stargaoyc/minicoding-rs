@@ -220,6 +220,7 @@ impl Tool for TaskSpawn {
     ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
         let runner = self.runner.clone();
         let plan_controller = self.plan_controller.clone();
+        let cost_tracker = ctx.cost_tracker.clone();
         // 子代理摘要截断上限（async 块外捕获，闭包 move）
         let max_out = ctx.max_output_bytes;
         Box::pin(async move {
@@ -281,11 +282,20 @@ impl Tool for TaskSpawn {
                 .await
                 .map_err(|e| ToolError::Exec(format!("subagent spawn failed: {e}")))?;
 
+            // 子 Agent 成本冒泡汇总至父会话 `SessionCostStats`（使父级 `/cost` 与 `max_budget_usd` 护栏覆盖子代理开销）
+            if let Some(tracker) = cost_tracker {
+                let mut parent_stats = tracker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                parent_stats.merge(&result.cost_stats);
+            }
+
             let (summary, truncated) = crate::util::truncate_output(result.summary, max_out);
             let mut json = json!({
                 "summary": summary,
                 "artifacts": result.artifacts,
                 "token_used": result.token_used,
+                "cost_usd": result.cost_stats.total_cost_usd,
                 "completed": result.completed,
             });
             if truncated {

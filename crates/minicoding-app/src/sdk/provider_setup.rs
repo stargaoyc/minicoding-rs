@@ -12,8 +12,9 @@ use minicoding_core::sandbox::{SandboxDriver, SandboxPolicy};
 use minicoding_core::storage::AuditSink;
 use minicoding_providers::{
     ANTHROPIC_PROVIDER_ID, AnthropicProvider, FallbackConfig, FallbackProvider,
-    OLLAMA_DEFAULT_API_BASE, OLLAMA_PROVIDER_ID, OllamaProvider, OpenAiProvider,
-    PROVIDER_ID as OPENAI_PROVIDER_ID,
+    OLLAMA_DEFAULT_API_BASE, OLLAMA_PROVIDER_ID, OPENAI_RESPONSES_PROVIDER_ID, OllamaProvider,
+    OpenAiProvider, OpenAiResponsesProvider, PROVIDER_ID as OPENAI_PROVIDER_ID, RetryConfig,
+    RetryProvider, RoleRouter,
 };
 use minicoding_store::{AutoMemory, ProjectDocLoaderImpl, inject_project_doc_sync};
 use std::sync::Arc;
@@ -195,6 +196,9 @@ fn build_single_provider(
         OPENAI_PROVIDER_ID => Ok(Arc::new(OpenAiProvider::with_name(
             name, api_base, api_key, model,
         )?)),
+        OPENAI_RESPONSES_PROVIDER_ID => Ok(Arc::new(OpenAiResponsesProvider::with_name(
+            name, api_base, api_key, model,
+        )?)),
         ANTHROPIC_PROVIDER_ID => Ok(Arc::new(AnthropicProvider::with_name(
             name, api_base, api_key, model,
         )?)),
@@ -212,7 +216,9 @@ fn build_single_provider(
         }
         other => Err(minicoding_core::model::LlmError::Client {
             status: 400,
-            body: format!("未知 provider `{other}`：支持 `openai`/`anthropic`/`ollama`"),
+            body: format!(
+                "未知 provider `{other}`：支持 `openai`/`openai-responses`/`anthropic`/`ollama`"
+            ),
         }),
     }
 }
@@ -279,4 +285,44 @@ pub(crate) fn build_small_provider(
         .clone()
         .unwrap_or_else(|| main_cfg.api_key.clone());
     OpenAiProvider::new(&api_base, &api_key, &small_cfg.model)
+}
+
+/// 按 `[provider.roles]` 装配 [`RoleRouter`]，未显式配置的角色自动回退至 `default_provider`。
+///
+/// 每个角色专属 provider 自动继承主 `kind`/`api_base`/`api_key` 并包裹 `RetryProvider`。
+#[must_use]
+pub(crate) fn build_role_router(
+    default_kind: &str,
+    cfg: &ProviderConfig,
+    default_provider: Arc<dyn LlmProvider>,
+    retry_config: &RetryConfig,
+) -> RoleRouter {
+    let mut router = RoleRouter::new(default_provider);
+    for (&role, role_cfg) in &cfg.roles {
+        let r_kind = role_cfg.kind.as_deref().unwrap_or(default_kind);
+        let r_base = role_cfg.api_base.as_deref().unwrap_or(&cfg.api_base);
+        let r_key = role_cfg.api_key.as_deref().unwrap_or(&cfg.api_key);
+        match build_single_provider(
+            r_kind,
+            role_cfg.name.clone(),
+            r_base,
+            r_key,
+            &role_cfg.model,
+        ) {
+            Ok(p) => {
+                let wrapped: Arc<dyn LlmProvider> =
+                    Arc::new(RetryProvider::new(p, retry_config.clone()));
+                router = router.with_role(role, wrapped);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    ?role,
+                    role_model = %role_cfg.model,
+                    error = %e,
+                    "角色 provider 初始化失败，回退至默认主 provider"
+                );
+            }
+        }
+    }
+    router
 }

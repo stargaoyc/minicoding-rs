@@ -333,6 +333,7 @@ mod tests {
             events: None,
             audit: None,
             sandbox_fail_closed: false,
+            cost_tracker: None,
         }
     }
 

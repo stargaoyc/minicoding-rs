@@ -66,6 +66,10 @@ pub struct SessionStatus {
     pub durable_seq: u64,
     pub next_event_seq: u64,
     pub queued_follow_ups: usize,
+    /// 本会话累计估算美元花费（微美元：`$1.00 = 1_000_000`）。
+    pub cost_usd_micros: u64,
+    /// 本会话 Prompt Cache 累计命中率十分位（`0..=1000` 表示 `0.0%..=100.0%`）。
+    pub cache_hit_pct_x10: u16,
 }
 
 /// 投递给 [`SessionActor`] 的强类型控制命令。
@@ -129,6 +133,10 @@ pub enum SessionCommand {
     /// 撤销最近一次 `/rewind`（`/redo-rewind`）。
     RedoRewind {
         reply: oneshot::Sender<Result<RewindReport, RuntimeError>>,
+    },
+    /// 查询本会话累计 token、Prompt Cache 命中率与美元成本（`/cost`）。
+    CostStats {
+        reply: oneshot::Sender<crate::provider::SessionCostStats>,
     },
     /// 优雅关闭 Actor：取消运行中 turn、等待收尾并退出循环。
     Shutdown,
@@ -283,7 +291,7 @@ impl SessionActor {
                 }
             }
             SessionCommand::SetModel { model, reply } => {
-                self.runtime.set_model(&model);
+                self.runtime.set_model_and_compact(&model).await;
                 self.publish_status().await;
                 let _ = reply.send(());
             }
@@ -340,6 +348,10 @@ impl SessionActor {
                     let _ = reply.send(res);
                 }
             }
+            SessionCommand::CostStats { reply } => {
+                let stats = self.runtime.cost_stats();
+                let _ = reply.send(stats);
+            }
             SessionCommand::Shutdown => {
                 self.drain_on_shutdown().await;
                 return false;
@@ -384,6 +396,7 @@ impl SessionActor {
         } else {
             TurnPhase::Idle
         };
+        let cost = self.runtime.cost_stats();
         let _ = self.status_tx.send(SessionStatus {
             session_id: self.runtime.session().id.clone(),
             phase,
@@ -393,6 +406,8 @@ impl SessionActor {
             durable_seq,
             next_event_seq,
             queued_follow_ups: self.follow_up_queue.len(),
+            cost_usd_micros: cost.cost_usd_micros(),
+            cache_hit_pct_x10: cost.cache_hit_pct_x10(),
         });
     }
 }
@@ -414,6 +429,7 @@ fn build_status_sync(runtime: &Runtime) -> SessionStatus {
         .map_or(PermissionMode::Default, |g| g.mode);
     let durable_seq = runtime.durable_seq.try_lock().map_or(0, |g| *g);
     let next_event_seq = runtime.event_seq.try_lock().map_or(1, |g| *g);
+    let cost = runtime.cost_stats();
     SessionStatus {
         session_id: runtime.session().id.clone(),
         phase: runtime.turn_phase(),
@@ -423,6 +439,8 @@ fn build_status_sync(runtime: &Runtime) -> SessionStatus {
         durable_seq,
         next_event_seq,
         queued_follow_ups: 0,
+        cost_usd_micros: cost.cost_usd_micros(),
+        cache_hit_pct_x10: cost.cache_hit_pct_x10(),
     }
 }
 
@@ -652,6 +670,17 @@ impl SessionHandle {
         self.send_cmd(SessionCommand::RedoRewind { reply: tx })
             .await?;
         recv_reply(rx).await?
+    }
+
+    /// 查询本会话实时 token、Prompt Cache 命中率与美元成本快照（`/cost`）。
+    ///
+    /// # Errors
+    /// Actor 已关闭时返回 `RuntimeError::Interrupted`。
+    pub async fn cost_stats(&self) -> Result<crate::provider::SessionCostStats, RuntimeError> {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(SessionCommand::CostStats { reply: tx })
+            .await?;
+        recv_reply(rx).await
     }
 
     /// 优雅关闭会话 Actor（取消运行中 turn 并回收任务）。

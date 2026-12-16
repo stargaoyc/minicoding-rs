@@ -1,177 +1,115 @@
 # minicoding-rs
 
-> 一个使用 Rust 实现的轻量级 AI Coding 助手，支持 CLI / TUI / Web / 桌面四形态
+> 面向终端工程师与 CI 自治流水线的 Rust AI Coding Agent 运行时与安全执行引擎
 
-`minicoding-rs` 是一个以 Rust 编写的 AI 编程助手。它通过大语言模型（LLM）与一组本地工具（文件读写、Shell 执行、代码检索等）的组合，完成"理解需求 → 读取代码 → 修改代码 → 验证结果"的闭环，目标是提供一个**高性能、可嵌入、可扩展、安全可控**的智能体运行时。
+`minicoding-rs` 是一个以 Rust 编写的开源 AI 编程助手与可嵌入智能体内核。它围绕 **“理解仓库 → 安全修改 → 自动验证 → 独立审查”** 的工程闭环构建，以 **零依赖纯 Rust Shell AST 分析 + OS 内核级沙箱 + 正交 V2 压缩 + Hashline 编辑 + Shadow Git 回溯** 作为核心护城河。
 
 ---
 
-## 1. 项目目标
+## 1. 产品定位与分级支持矩阵
 
-| 维度 | 目标 |
-|------|------|
-| 可扩展 | 工具、LLM Provider、上下文压缩策略、权限策略均可通过 trait + 注册表扩展 |
-| 安全 | 所有副作用操作（写文件、执行命令、网络）必须经过权限策略审核并留痕 |
-| 可嵌入 | 核心运行时以 library crate 形式提供，CLI/TUI/Web/桌面都是 frontend |
-| 可观测 | 全链路 trace（OpenTelemetry 兼容）、会话可回放、工具调用可审计 |
+为了避免多端分散导致体验割裂，本项目明确划分 **Tier-1 旗舰主战场** 与 **薄协议适配层**：
 
-## 2. 核心特性
+| 层级 | 形态 / 入口 | 核心定位 |
+| :--- | :--- | :--- |
+| **Tier-1 主战场** | **CLI / TUI 交互终端**（`minicoding` / `minicoding-tui`） | 开发者日常本地编程主界面：Hashline 精确编辑、LSP 诊断回灌、`repo.map` 骨架、权限行级红绿 Diff 审批、Shadow Git `/rewind`、实时成本与 Prompt Cache 命中率监控 |
+| **Tier-1 主战场** | **Headless 自治执行引擎**（`minicoding exec` / `recipe` / `review`） | CI/CD 与批量重构流水线：fail-closed OS 沙箱、Verification Gate 自动自修、`--max-budget-usd` 成本硬护栏、参数化 TOML Recipes、独立只读 Code Review Sensor |
+| **可嵌入内核** | **Rust SDK**（`minicoding_app::Client`） | 供第三方 Rust 程序零样板嵌入（默认无副作用、闭包权限审批、Per-Session Actor） |
+| **薄协议适配层** | **HTTP/SSE Server · Web UI · Tauri Desktop · NDJSON · ACP · LSP** | 复用同一 `SessionHandle` Actor 与安全装配根的多端协议适配与可视化壳层 |
 
-- **多 Provider 抽象**：统一支持 OpenAI 兼容接口、Anthropic、本地模型（通过 Ollama / llama.cpp HTTP）。
-- **工具系统**：基于 `Tool` trait 的注册式工具，内置文件操作（read/write/edit/multiedit/delete/glob/grep）、Shell（run/background/output/kill）、Web 抓取、Git、TaskCreate/TaskUpdate/TaskList（增量任务管理）、Plan、MCP 远程工具等。
-- **Agent 循环**：支持单轮、多轮；无副作用工具并行、有副作用工具严格串行；支持类型化子 Agent（Explore/Plan/General/Custom）隔离上下文。
-- **上下文管理**：基于 token 预算的 4 级压缩管道（裁剪→摘要→滚动→硬截断）；长期记忆双文件（md + index.json）+ mtime 缓存。
-- **项目记忆（AGENTS.md）**：分层加载的静态指令层，随仓库版本化，Agent 不可自主编辑；兼容 `CLAUDE.md`/`.cursorrules` fallback。
-- **权限模型**：`PermissionPolicy`/`PermissionPrompter` 双抽象（决策与交互分离）；per-tool allow/ask/deny + 审批模式（Untrusted/OnFailure/OnRequest/Never）与预设（read-only/auto/external-sandbox/full-access）。
-- **OS 级沙箱（一等公民）**：基于 Linux `landlock`（内核 LSM，fork 后 exec 前 `pre_exec` 应用）+ macOS Seatbelt（`sandbox_init` FFI）+ Windows Job Object（进程遏制，非安全边界）的自研轻量驱动；macOS/Linux 内核级隔离作为应用层权限之外的第二道防线；支持 `external-sandbox`（CI/容器）与 `danger-full-access`（显式确认）。
-- **Hooks 系统**：10 类生命周期事件（PreToolUse/PostToolUse/PostToolUseFailure/PreCompact/PostCompact/PermissionRequest/...），外部脚本 + JSON over stdio 协议，可拦截/改写/注入；含 asyncRewake 异步唤醒；L0 硬约束不可被 Hook 覆盖。
-- **MCP 集成**：作为 MCP client 连接外部 server（GitHub/Slack/数据库），`mcp__<server>__<tool>` 命名，project 作用域首次批准防恶意仓库植入；亦可作为 MCP server 被其他 Agent 调用。
-- **Plan 模式**：双重只读强制（硬门 + 软引导），`plan.exit` 提交计划并预批准。
-- **文件改动回滚**：`/undo` 会话内 operation 级撤销（`FileChangeJournal`，特性门控；默认关闭、纯内存——不落盘，仅会话内有效）。
-- **Event Sourcing**：会话状态建模为不可变事件流，支持快照回放、SSE 游标恢复、跨会话 fork。
-- **流式输出**：SSE / chunked 流式解析，支持工具调用增量解析。
-- **会话持久化**：JSONL 格式的会话日志 + Event Store，支持恢复与回放（默认禁副作用）。
-- **可观测性**：OpenTelemetry 一等公民（全链路 span：session/turn/llm/tool/permission/hook/mcp），OTLP 导出对接 Jaeger/Tempo/Grafana。
-- **四形态前端**：CLI（脚本化 + `minicoding exec` 批量模式）、TUI（全屏交互）、Web（React 19 + Vite + Tailwind v4 现代界面）、桌面（Tauri 2.x sidecar + 系统托盘 + 全局快捷键）。
+---
+
+## 2. 核心技术特性（v2.3）
+
+- **30 秒智能开箱引导**：`minicoding init` 自动探测 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `DEEPSEEK_API_KEY` 或本机 Ollama，并识别仓库项目栈（Rust / Node / Python / Go）自动预填 `[verify] command` 与对应 `AGENTS.md`，以 `0600` 权限生成极简 3 核心项 `config.toml`（默认 SQLite WAL 与 `env:VAR` 凭证引用）。
+- **多 Provider、Responses API、角色路由与故障转移**：统一支持 OpenAI Chat Completions、**OpenAI Responses API (`/v1/responses`，原生服务端 Compaction)**、Anthropic（**持久化 `ThinkingBlock` + `signature`，全面支持 Extended Thinking + Tool Use 交错多跳**）与 Ollama；内置主流模型能力与定价目录（支持 `~/.minicoding/models.json` 覆盖）、`ProviderTransform` 请求规整、`[[provider.fallbacks]]` 自动故障转移、`[provider.roles]` 角色化多模型路由（`summarizer` / `fast_search` / `planner` / `reviewer`）及 `/cost` + `max_budget_usd` 实时成本护栏。
+- **正交 V2 上下文引擎与检索保鲜**：严格分离稳定前缀与每轮动态上下文；L1 阶段优先检测并折叠被后续写/改/删操作覆盖的 **Stale `fs.read` 过时观测**，再按高低水位滞回执行前缀观测遮罩 + L2 结构化前缀摘要（`/compact [focus]`、`MidTurn`、`ModelSwitch` 缩窗预压缩）+ L3 原子组截断；大工具输出自动落盘并由 `spill.read` 分页回读。
+- **高精度代码理解、反膨胀工具档位与多模态管道**：
+  - `repo.map`（纯 Rust 符号提取 + PageRank 排序）与 Agent LSP Client（`lsp.diagnostics` / `lsp.definition` / `lsp.references` + 写后自动诊断回灌）；
+  - `fs.read(with_hashes=true)` + Hashline 行区间寻址 `fs.edit` / `fs.multiedit`（校验文件 checksum 与行哈希防错改）；
+  - `[tools] profile = "minimal" | "standard" | "full"` 反工具集膨胀动态裁剪；
+  - 端到端多模态图片（CLI / HTTP / Web 剪贴板粘贴与上传，MIME 白名单 + 4 MiB 上限）与工作区文件附件管道。
+- **Per-Session Actor 与 Outer Harness 闭环**：
+  - 独立会话 Actor 支持零死锁瞬时 `CancelTurn`、全端轮中纠偏 `/steer` 与有界 `follow_up` 队列；
+  - 独立 **Shadow Git 检查点**（`/rewind` / `/redo-rewind`）：不触碰用户 `.git`，跨重启持久化并精准清理检查点后新增文件；
+  - **Verification Gate**（`--verify` / TOML Recipes）+ 独立上下文只读 **Code Review Sensor**（`minicoding review` / `exec --review`）+ 受控 Worktree 初始化钩子（`[tools] allow_worktree_setup_hook`）。
+- **纵深安全防线**：
+  - 零依赖纯 Rust POSIX/Bash 递归下降 **Shell AST** L0 黑名单分析器；
+  - Linux Landlock ABI4 + Bubblewrap（`--unshare-net`）+ macOS Seatbelt + Windows Job Object（64 进程 + 4 GiB 作业内存硬上限 + UI 隔离 + `doctor` WSL2/Docker 探测）；
+  - 权限审批强制展示经 C-04 脱敏的**红绿行级 Diff 预览**（CLI / TUI / Web 全端覆盖），消除“盲点 Allow”；
+  - 全量决策落 `audit.log`（`0600`），凭证严格与子进程/项目级 MCP 隔离。
+- **SQLite WAL 原子 Outbox 与 Event Sourcing**：支持 JSONL 与 SQLite WAL（FTS5 全文检索 + Session Tree `parent_id` + 单事务原子消息/事件提交后广播），支持快照回放、SSE 断线游标恢复与无损迁移（`minicoding migrate-storage`）。
+
+---
 
 ## 3. 快速开始
 
 ```bash
-# 构建
-cargo build --release
+# 1. 构建发布版本
+cargo build --release -p minicoding-app
 
-# CLI 单次提问
-minicoding "解释 src/main.rs 的入口逻辑"
+# 2. 30 秒开箱初始化（自动探测 API Key / Ollama，默认生成 SQLite 配置与 AGENTS.md）
+minicoding init --yes
 
-# 交互式会话
+# 3. 交互式终端会话（CLI REPL 或全屏 TUI）
 minicoding --session
+minicoding-tui
 
-# 指定 Provider 与模型
-minicoding --provider anthropic --model claude-sonnet-4 "重构 utils 模块"
+# 4. Headless 自治执行（沙箱 + 自动验证门 + 成本上限 + 独立只读审查）
+minicoding exec --sandbox workspace-write --auto-approve \
+  --verify "cargo test --lib" \
+  --max-budget-usd 1.50 \
+  --review \
+  "修复 src/parser.rs 的边界回归并补齐单测"
 
-# 连接 OpenAI 兼容 API（DeepSeek/Moonshot/vLLM 等）
-minicoding --provider openai --provider-name deepseek \
-  --api-base https://api.deepseek.com \
-  --model deepseek-chat "重构 utils 模块"
+# 5. 独立只读 Code Review Sensor（审查当前改动或相对基线）
+minicoding review --base main
 
-# 持久化配置到 config.toml（避免每次输入参数）
-# ~/.minicoding/config.toml:
-# [provider]
-# default = "openai"
-# name = "deepseek"
-# api_base = "https://api.deepseek.com"
-# model = "deepseek-chat"
-minicoding "重构 utils 模块"  # 自动读取 config.toml
+# 6. 运行参数化 TOML Recipe 工作流
+minicoding recipe list
+minicoding recipe run fix-lint --param crate=minicoding-core
 
-# 安全模式
-minicoding --plan "审计依赖图"                # Plan：只读工具面（禁写）
-minicoding exec --sandbox external-sandbox "跑测试"  # CI/容器内批量执行（默认沙箱拒绝熔断）
-minicoding-server --preset read-only          # server 模式安全预设（auto/read-only/external-sandbox/full-access）
-
-# 启动 HTTP/SSE server（Web 模式）
-minicoding-server --bind 127.0.0.1:8080 --web ./crates/minicoding-web/dist --cors-origin http://localhost:5173
-
-# 作为 MCP server 被其他 Agent 调用
+# 7. 启动 HTTP/SSE Server 或 MCP Server
+minicoding-server --bind 127.0.0.1:8080 --web ./crates/minicoding-web/dist
 minicoding serve --as-mcp-server
 ```
 
-## 4. 项目结构
+---
 
-```
+## 4. 项目结构（7+1 Crate 严格单向 DAG）
+
+```text
 minicoding-rs/
-├── Cargo.toml / Cargo.lock      # workspace 配置与锁文件
-├── dist-workspace.toml          # 跨平台二进制构建配置（cargo-dist）
-├── rust-toolchain.toml          # Rust 工具链
-├── deny.toml                    # cargo-deny 依赖许可/来源门禁
-├── cliff.toml / _typos.toml     # changelog 生成 / typos 检查配置
-├── .pre-commit-config.yaml      # pre-commit 门禁
-├── .github/workflows/           # CI + release
-├── README.md
-├── AGENTS.md                    # AI 助手开发约束
-├── CHANGELOG.md
-├── LICENSE
-├── docs/                        # 设计文档
-│   ├── design.md                # 详细设计
-│   ├── architecture.md          # 分层架构
-│   ├── modules.md               # 模块详细设计
-│   ├── api.md                   # 接口设计
-│   ├── data-model.md            # 数据模型与存储
-│   ├── security.md              # 安全与权限
-│   ├── hooks.md
-│   ├── tech-stack.md
-│   ├── innovation.md
-│   ├── roadmap.md               # 开发路线图
-│   ├── dev-plan.md              # 详细开发计划
-│   ├── features.md              # 功能清单
-│   ├── rules.md
-│   ├── m9-design.md             # Web/桌面设计
-│   ├── getting-started.md
-│   ├── product-manual.md
-│   ├── build-guide.md
-│   ├── troubleshooting.md
-│   ├── learning-guide.md
-│   ├── observability.md         # 可观测性
-│   └── development-process.md   # 开发流程
-├── crates/                      # 7 核心 Crate + 1 独立桌面壳 + Web 前端
-│   ├── minicoding-core/         # 核心引擎：数据模型 + Trait + Per-Session Actor + 压缩管道 + Shell AST 策略 + Hooks + Journal + Extension SDK
-│   ├── minicoding-protocol/     # JSON-RPC 2.0 wire types + Event/Command DTO + SSE EventCursor + ts-rs 导出
-│   ├── minicoding-sandbox/      # OS 沙箱驱动（Linux Landlock/seccomp + macOS Seatbelt + Windows Job Object）
-│   ├── minicoding-providers/    # LLM Provider 实现（OpenAI / Anthropic / Ollama + Retry + Tiktoken）
-│   ├── minicoding-store/        # 统一存储与记忆层（JSONL + SQLite WAL/FTS5 + audit.log + Auto/LongTerm Memory + AGENTS.md + Skills）
-│   ├── minicoding-tools/        # 内置工具（fs/shell/web/git/task/plan/worktree）+ 可选 MCP Client/Server (`mcp` feature)
-│   ├── minicoding-app/          # 统一应用宿主（SDK + HTTP/SSE/NDJSON/ACP/LSP Server + CLI/TUI 多二进制）
-│   ├── minicoding-desktop/      # Tauri 2.x 桌面壳（feature gate `desktop`）
-│   └── minicoding-web/          # Web 前端（React 19 + Vite + Tailwind v4）
-├── scripts/                     # 构建/发布辅助脚本 + git hooks
-└── deploy/                      # 部署配置（observability）
+├── Cargo.toml / Cargo.lock      # workspace 配置与锁文件（7 核心 Crate + 1 独立桌面壳）
+├── deny.toml / cliff.toml       # 依赖许可与 changelog 门禁
+├── .pre-commit-config.yaml      # 本地 pre-commit 质量门禁
+├── AGENTS.md                    # 仓库编码、架构与安全不变量约束
+├── docs/                        # 架构设计、RFC-0002/0003/0004/0005、config.schema.json
+├── eval/                        # 8 任务端到端评估 + A/B 消融套件 + 90 项自动化架构/安全不变量门禁
+└── crates/
+    ├── minicoding-core/         # L1 核心引擎：模型/Trait/Actor/V2 压缩/Shell AST/Hooks/模型目录/Harness
+    ├── minicoding-protocol/     # L1 线协议：JSON-RPC 2.0 DTO + SSE EventCursor + ts-rs 导出
+    ├── minicoding-sandbox/      # L2 OS 沙箱：Linux Landlock/Bubblewrap + macOS Seatbelt + Windows Job Object
+    ├── minicoding-providers/    # L2 LLM 通道：OpenAI/Anthropic/Ollama + Transform + Retry + FallbackProvider
+    ├── minicoding-store/        # L2 存储与记忆：JSONL + SQLite WAL/Outbox/FTS5 + Shadow Git + Skills/Memory
+    ├── minicoding-tools/        # L2 工具集：fs(Hashline)/shell/web/git/repo.map/LSP Client/worktree/MCP
+    ├── minicoding-app/          # L3 唯一应用宿主：CLI/TUI/SDK/HTTP+SSE/NDJSON/ACP/LSP Server
+    ├── minicoding-desktop/      # 独立 Tauri 2.x 桌面壳（feature gate `desktop`）
+    └── minicoding-web/          # React 19 + Vite + Tailwind v4 Web 前端
 ```
+
+---
 
 ## 5. 文档导航
 
-### 核心设计文档
+| 类别 | 文档 |
+| :--- | :--- |
+| **核心演进 RFC** | [RFC-V2 架构](docs/rfc-v2-architecture.md) · [RFC-0002 Actor/AST 收敛](docs/rfc-0002-actor-ast-consolidation.md) · [RFC-0004 v2.2 旗舰收口](docs/rfc-0004-v2-2-flagship-closure-and-harness.md) · [RFC-0005 v2.3 Harness 演进](docs/rfc-0005-v2-3-harness-excellence.md) |
+| **系统设计** | [详细设计](docs/design.md) · [模块边界](docs/modules.md) · [安全与权限](docs/security.md) · [Hooks 协议](docs/hooks.md) · [配置 Schema](docs/config.schema.json) |
+| **使用与评估** | [上手指南](docs/getting-started.md) · [产品手册](docs/product-manual.md) · [构建指南](docs/build-guide.md) · [评估与架构门禁](eval/README.md) |
 
-| 文档 | 内容 |
-|------|------|
-| [详细设计](docs/design.md) | Agent 循环、上下文管理、工具调度、Plan/Undo/Task/MCP/Hooks/Event Sourcing/Web/桌面等核心机制 |
-| [模块设计](docs/modules.md) | 7+1 Crate 架构与 Web 前端的职责边界、内部结构、依赖方向 |
-| [接口设计](docs/api.md) | 核心 trait、公共 API、配置 schema |
-| [数据模型](docs/data-model.md) | Message / Session / ToolCall / Event 等数据结构与持久化 |
-| [安全与权限](docs/security.md) | 权限策略、审计、OS 沙箱、审批模式与预设 |
-| [Hooks 设计](docs/hooks.md) | 10 类生命周期 Hook、协议、asyncRewake、安全约束 |
-| [技术选型](docs/tech-stack.md) | 依赖库选择与理由 |
-| [架构文档](docs/architecture.md) | 分层架构、组件协作、数据流 |
+---
 
-### 开发与规划文档
-
-| 文档 | 内容 |
-|------|------|
-| [开发路线图](docs/roadmap.md) | 里程碑与交付计划 |
-| [开发计划](docs/dev-plan.md) | 任务级开发计划（含验收标准与依赖） |
-| [功能清单](docs/features.md) | 全功能总账（按领域分组） |
-| [大模型约束](docs/rules.md) | 运行时对 LLM 施加的 L0/L1/L2 约束 |
-| [开发过程文档](docs/development-process.md) | 项目开发全过程记录、关键设计决策、里程碑演进 |
-| [编码约束](AGENTS.md) | 本项目的编码/架构/文档/安全/前端规范 |
-
-### 用户与学习文档
-
-| 文档 | 内容 |
-|------|------|
-| [产品手册](docs/product-manual.md) | 面向最终用户的详细使用手册（安装/配置/四形态/工具/权限/FAQ） |
-| [上手指南](docs/getting-started.md) | 从零到运行 + 从 Claude Code / Codex 迁移指南 |
-| [构建指南](docs/build-guide.md) | 详细的构建说明（环境/依赖/跨平台/发布/CI/排查） |
-| [问题排查](docs/troubleshooting.md) | 常见问题与解决方案（构建/CI/运行时/测试/权限/前端） |
-
-## 6. 四形态前端
-
-| 形态 | 入口 | 适用场景 | 配置方式 |
-|------|------|---------|---------|
-| CLI | `minicoding` | 脚本化、批量执行（`minicoding exec`）、CI/容器 | `--api-base`/`--provider-name`/`config.toml`/env/keyring |
-| TUI | `minicoding-tui`（独立二进制） | 全屏交互式终端会话 | 同 CLI |
-| Web | `minicoding-server --web ./dist` | 浏览器访问，远程会话，多客户端 | `--api-base`/`config.toml`/env/keyring + `POST /sessions` body |
-| 桌面 | `minicoding-desktop`（feature `desktop`） | Tauri 原生应用，系统托盘 + 全局快捷键 | 应用内设置界面（写入 `config.toml` + keyring） |
-
-所有形态共享统一配置优先级：`CLI 参数 > 环境变量 > config.toml > provider 默认值`。API key 统一存 OS keyring（`KEYRING_SERVICE = "minicoding"`，C-04），CLI/server/desktop 三端共享同一 keyring entry。
-
-## 7. 许可证
+## 6. 许可证
 
 [AGPL-3.0-only](LICENSE)

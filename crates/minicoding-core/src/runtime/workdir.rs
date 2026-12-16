@@ -73,6 +73,7 @@ impl Runtime {
                 crate::policy::PromptOption::AllowOnce,
                 crate::policy::PromptOption::DenyOnce,
             ],
+            preview: None,
         };
 
         self.events.emit(Event::PermissionRequested {

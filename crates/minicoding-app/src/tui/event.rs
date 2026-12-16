@@ -34,4 +34,9 @@ pub enum AppEvent {
     /// 斜杠命令输出：`/tokens`/`/status`/`/model`/`/plan`/`/undo`
     /// 的执行结果文本，UI 渲染为 System 行。
     CommandOutput(String),
+    /// 会话遥测更新：同步累计花费（微美元）与 Prompt Cache 命中率至 TUI 状态栏。
+    Telemetry {
+        cost_usd_micros: u64,
+        cache_hit_pct_x10: u16,
+    },
 }

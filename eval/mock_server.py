@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """MiniCode 评估 mock LLM server（OpenAI 兼容 SSE）。"""
-import json, re, time
+import json
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 PORT = 8765

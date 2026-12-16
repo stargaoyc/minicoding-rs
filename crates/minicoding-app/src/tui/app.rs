@@ -226,6 +226,10 @@ pub struct App {
     scroll_offset: usize,
     // 主题配色（未来 Ctrl+Shift+T 切换深/浅色）
     theme: Theme,
+    /// 本会话实时累计估算美元成本（微美元，`$1.00 = 1_000_000`）。
+    cost_usd_micros: u64,
+    /// 本会话实时 Prompt Cache 命中率十分位（`0..=1000` 表示 `0.0%..=100.0%`）。
+    cache_hit_pct_x10: u16,
 }
 
 impl App {
@@ -265,6 +269,8 @@ impl App {
             history_file: None,
             scroll_offset: 0,
             theme: Theme::default(),
+            cost_usd_micros: 0,
+            cache_hit_pct_x10: 0,
         }
     }
 
@@ -337,11 +343,18 @@ impl App {
                 }
             }
             AppEvent::CommandOutput(text) => {
-                //  斜杠命令（tokens /status /model /plan /undo）结果
+                //  斜杠命令（tokens /status /model /plan /undo /cost）结果
                 for line in text.lines() {
                     self.lines.push(ChatLine::System(line.to_string()));
                 }
                 self.status_msg = "命令完成".to_string();
+            }
+            AppEvent::Telemetry {
+                cost_usd_micros,
+                cache_hit_pct_x10,
+            } => {
+                self.cost_usd_micros = cost_usd_micros;
+                self.cache_hit_pct_x10 = cache_hit_pct_x10;
             }
         }
     }
@@ -789,6 +802,10 @@ impl App {
                 let _ = self.ui_tx.try_send(UiCommand::RedoRewind);
                 self.status_msg = "恢复回溯前状态…".to_string();
             }
+            SlashCommand::Cost => {
+                let _ = self.ui_tx.try_send(UiCommand::Cost);
+                self.status_msg = "查询会话成本…".to_string();
+            }
         }
     }
 
@@ -907,6 +924,10 @@ impl App {
         } else {
             self.current_session_id.clone()
         };
+        #[allow(clippy::cast_precision_loss)]
+        let cost_usd = (self.cost_usd_micros as f64) / 1_000_000.0;
+        let cache_pct = f64::from(self.cache_hit_pct_x10) / 10.0;
+        let telemetry_badge = format!("[${cost_usd:.4} | cache {cache_pct:.0}%] ");
         let title = Line::from(vec![
             Span::styled(
                 " minicoding-tui ",
@@ -919,6 +940,7 @@ impl App {
                 format!("[{session_short}] "),
                 Style::default().fg(Color::Blue),
             ),
+            Span::styled(telemetry_badge, Style::default().fg(Color::Cyan)),
             Span::styled(
                 self.status_msg.as_str(),
                 Style::default().fg(Color::DarkGray),
@@ -950,11 +972,16 @@ impl App {
     }
 
     fn render_permission_popup(frame: &mut Frame, area: Rect, pending: &PendingPermission) {
-        // 高度 7 固定 + `(height - 7) / 2` 在终端
-        // 不足 7 行时 u16 下溢（debug panic / release 乱渲）。取 `min` 钳制，
-        // 且高度不足时贴顶渲染（不做负偏移）。
-        let width = 60.min(area.width);
-        let height = 7.min(area.height);
+        let preview_lines: Vec<&str> = pending
+            .prompt
+            .preview
+            .as_deref()
+            .map_or_default(|p| p.lines().take(12).collect());
+        let desired_width: u16 = if preview_lines.is_empty() { 64 } else { 84 };
+        let desired_height: u16 =
+            8u16.saturating_add(u16::try_from(preview_lines.len()).unwrap_or(12));
+        let width = desired_width.min(area.width);
+        let height = desired_height.min(area.height);
         let x = area.x + (area.width - width) / 2;
         let y = if area.height > height {
             area.y + (area.height - height) / 2
@@ -974,7 +1001,7 @@ impl App {
             .iter()
             .map(|opt| option_label(*opt))
             .collect();
-        let text = vec![
+        let mut text = vec![
             Line::from(vec![
                 Span::styled("权限请求 ", Style::default().add_modifier(Modifier::BOLD)),
                 Span::styled(
@@ -984,13 +1011,31 @@ impl App {
             ]),
             Line::from(format!("工具: {}", pending.prompt.tool)),
             Line::from(format!("说明: {}", pending.prompt.summary)),
-            Line::raw(""),
-            Line::from(format!("选项: {}", options.join(" / "))),
-            Line::styled(
-                "[y] 允许  [n] 拒绝  [Esc] 拒绝",
-                Style::default().fg(Color::Cyan),
-            ),
         ];
+        if !preview_lines.is_empty() {
+            text.push(Line::styled(
+                "── Diff 预览 ──",
+                Style::default().fg(Color::DarkGray),
+            ));
+            for diff_line in preview_lines {
+                let style = if diff_line.starts_with('+') && !diff_line.starts_with("+++") {
+                    Style::default().fg(Color::Green)
+                } else if diff_line.starts_with('-') && !diff_line.starts_with("---") {
+                    Style::default().fg(Color::Red)
+                } else if diff_line.starts_with("@@") {
+                    Style::default().fg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::Gray)
+                };
+                text.push(Line::styled(diff_line.to_string(), style));
+            }
+        }
+        text.push(Line::raw(""));
+        text.push(Line::from(format!("选项: {}", options.join(" / "))));
+        text.push(Line::styled(
+            "[y] 允许  [n] 拒绝  [Esc] 拒绝",
+            Style::default().fg(Color::Cyan),
+        ));
         let block = Block::default()
             .borders(Borders::ALL)
             .style(Style::default().bg(Color::Black));
@@ -1014,14 +1059,20 @@ fn option_label(opt: PromptOption) -> String {
 fn help_lines() -> Vec<String> {
     vec![
         "可用命令：".to_string(),
-        "  /help    显示此帮助".to_string(),
-        "  /clear   清空聊天区显示（会话上下文保留）".to_string(),
-        "  /tokens  本会话 token 计量".to_string(),
-        "  /status  会话状态摘要".to_string(),
-        "  /model   查看/切换模型".to_string(),
-        "  /plan    切换 Plan 模式".to_string(),
-        "  /undo    回滚文件改动".to_string(),
-        "  /summary 生成会话摘要".to_string(),
+        "  /help              显示此帮助".to_string(),
+        "  /clear             清空聊天区显示（会话上下文保留）".to_string(),
+        "  /tokens            本会话 token 计量".to_string(),
+        "  /cost              累计 token、Prompt Cache 命中率与美元花费".to_string(),
+        "  /context           上下文各部分 token 占用与高低水位透视".to_string(),
+        "  /compact [focus]   主动触发正交 V2 结构化上下文压缩".to_string(),
+        "  /steer <msg>       轮中实时纠偏（向运行中 turn 注入补充指令）".to_string(),
+        "  /status            会话状态摘要".to_string(),
+        "  /model [name]      查看/切换模型（缩小窗口自动预压缩）".to_string(),
+        "  /plan              切换 Plan 模式".to_string(),
+        "  /undo [steps]      回滚文件改动".to_string(),
+        "  /rewind [steps]    经 Shadow Git 检查点回溯代码与对话".to_string(),
+        "  /redo-rewind       撤销最近一次 /rewind".to_string(),
+        "  /summary           生成会话摘要".to_string(),
         "其他输入作为提问发送给助手。Ctrl-C 中断/退出，Ctrl-D 退出。".to_string(),
     ]
 }

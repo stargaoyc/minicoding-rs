@@ -429,6 +429,7 @@ async fn run_as_mcp_server(cmd: &ServeCommand) -> Result<()> {
         events: None,
         audit: None,
         sandbox_fail_closed: false,
+        cost_tracker: None,
     };
 
     let registry = Arc::new(tools);

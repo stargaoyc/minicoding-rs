@@ -1,11 +1,17 @@
 import { useCallback } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   cancelTurn,
+  compactSession,
+  getContextBreakdown,
   getServerConfig,
+  getSessionCost,
+  redoRewindSession,
+  rewindSession,
   setApiBase,
   setApiToken,
   setPermissionMode,
+  steerSession,
   undoSession,
 } from "../api/client";
 
@@ -76,4 +82,77 @@ export function useSetPermissionMode() {
     },
     [qc],
   );
+}
+
+/** 轮中纠偏（`POST /sessions/{id}/steer`）：向运行中 turn 注入补充指令。 */
+export function useSteerSession() {
+  return useCallback(async (sessionId: string, text: string) => {
+    return steerSession(sessionId, text);
+  }, []);
+}
+
+/** 主动触发正交 V2 结构化上下文压缩（`POST /sessions/{id}/compact`）。 */
+export function useCompactSession() {
+  const qc = useQueryClient();
+  return useCallback(
+    async (sessionId: string, focus?: string) => {
+      const r = await compactSession(sessionId, focus);
+      void qc.invalidateQueries({ queryKey: ["messages", sessionId] });
+      void qc.invalidateQueries({ queryKey: ["context", sessionId] });
+      return r;
+    },
+    [qc],
+  );
+}
+
+/** 经 Shadow Git 检查点回溯代码与对话（`POST /sessions/{id}/rewind`）。 */
+export function useRewindSession() {
+  const qc = useQueryClient();
+  return useCallback(
+    async (
+      sessionId: string,
+      steps = 1,
+      mode: "code_only" | "conversation_only" | "both" = "both",
+    ) => {
+      const r = await rewindSession(sessionId, steps, mode);
+      void qc.invalidateQueries({ queryKey: ["messages", sessionId] });
+      void qc.invalidateQueries({ queryKey: ["workspace", "diff", sessionId] });
+      return r;
+    },
+    [qc],
+  );
+}
+
+/** 撤销最近一次 `/rewind`（`POST /sessions/{id}/redo-rewind`）。 */
+export function useRedoRewindSession() {
+  const qc = useQueryClient();
+  return useCallback(
+    async (sessionId: string) => {
+      const r = await redoRewindSession(sessionId);
+      void qc.invalidateQueries({ queryKey: ["messages", sessionId] });
+      void qc.invalidateQueries({ queryKey: ["workspace", "diff", sessionId] });
+      return r;
+    },
+    [qc],
+  );
+}
+
+/** 查询会话上下文 token 占用透视（`GET /sessions/{id}/context`）。 */
+export function useContextBreakdown(sessionId: string | null) {
+  return useQuery({
+    queryKey: ["context", sessionId],
+    queryFn: () => getContextBreakdown(sessionId!),
+    enabled: !!sessionId,
+  });
+}
+
+/** 查询会话实时 token、Prompt Cache 命中率与美元花费（`GET /sessions/{id}/cost`）。 */
+export function useSessionCost(sessionId: string | null, isStreaming: boolean) {
+  return useQuery({
+    queryKey: ["cost", sessionId],
+    queryFn: () => getSessionCost(sessionId!),
+    enabled: !!sessionId,
+    refetchInterval: isStreaming ? 5_000 : false,
+    refetchIntervalInBackground: false,
+  });
 }

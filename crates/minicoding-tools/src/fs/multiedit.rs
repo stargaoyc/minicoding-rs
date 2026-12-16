@@ -113,6 +113,7 @@ impl Tool for FsMultiEdit {
         SideEffect::FileWrite
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute(
         &self,
         input: serde_json::Value,
@@ -171,7 +172,14 @@ impl Tool for FsMultiEdit {
                             args.path
                         )
                     }
-                    Err(e) => return Ok(ToolResult::err_text(e.to_string())),
+                    Err(e) => {
+                        let hint_line = h_edits.first().map(|ed| ed.start_line);
+                        return Ok(ToolResult::err_text(
+                            crate::fs::hashline::format_actionable_hashline_error(
+                                &content, &e, hint_line,
+                            ),
+                        ));
+                    }
                 }
             } else {
                 for (i, edit) in args.edits.iter().enumerate() {

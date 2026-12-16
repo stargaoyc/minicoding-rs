@@ -10,10 +10,10 @@
 设计：深青色圆角方块 + 白色 ">_" 终端提示符，呼应 minicoding 的终端 AI Coding 定位。
 """
 
+import math
+import os
 import struct
 import zlib
-import os
-import math
 
 # ─── 图像参数 ──────────────────────────────────────────────────────────────
 SIZE = 512  # 正方形画布

@@ -17,5 +17,6 @@ pub use snapshot::{
     NoopSnapshotStore, SNAPSHOT_INTERVAL, SessionSnapshot, SessionState, SnapshotStore,
 };
 pub use r#trait::{
-    AuditKind, AuditRecord, AuditSink, NoopAudit, SessionListItem, Storage, StorageError,
+    AtomicSessionOutbox, AuditKind, AuditRecord, AuditSink, NoopAudit, SessionListItem, Storage,
+    StorageError,
 };

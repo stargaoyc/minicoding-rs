@@ -55,3 +55,24 @@ pub(crate) fn lines_to_deltas(
         futures::stream::iter(items)
     }))
 }
+
+/// 将行流（SSE data payload / NDJSON 行）逐行解析为可报错的 [`Delta`] 流。
+///
+/// 相比 [`lines_to_deltas`]，允许 `parse` 将流内结构化错误事件（如 `OpenAI` Responses API
+/// `response.failed` / `error` 或 Anthropic `overloaded_error`）直接映射为 `Err(LlmError)`，
+/// 供 `RetryProvider`、`FallbackProvider` 与 `force_compress` 感知并恢复。
+pub(crate) fn lines_to_deltas_fallible(
+    lines: BoxStream<'static, Result<String, LlmError>>,
+    mut parse: impl FnMut(&serde_json::Value) -> Vec<Result<Delta, LlmError>> + Send + 'static,
+) -> BoxStream<'static, Result<Delta, LlmError>> {
+    Box::pin(lines.flat_map(move |ev| {
+        let items: Vec<Result<Delta, LlmError>> = match ev {
+            Ok(data) => match serde_json::from_str::<serde_json::Value>(&data) {
+                Ok(json) => parse(&json),
+                Err(e) => vec![Err(LlmError::Parse(e.to_string()))],
+            },
+            Err(e) => vec![Err(e)],
+        };
+        futures::stream::iter(items)
+    }))
+}

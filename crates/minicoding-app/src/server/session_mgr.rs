@@ -904,6 +904,19 @@ impl SessionManager {
         session_id: String,
         text: String,
     ) -> Result<TurnOutcome, SessionManagerError> {
+        Self::send_user_input_boxed(mgr, session_id, UserInput::from_text(text)).await
+    }
+
+    /// 发送完整多模态 [`UserInput`]（含图片/文件附件与 `context_hint`）并串行执行 turn。
+    ///
+    /// # Errors
+    /// - 会话不存在：`NotFound`；
+    /// - `run_turn` 失败：透传 `RuntimeError`。
+    pub async fn send_user_input_boxed(
+        mgr: Arc<SessionManager>,
+        session_id: String,
+        user_input: UserInput,
+    ) -> Result<TurnOutcome, SessionManagerError> {
         let session = mgr.get_or_load(&session_id).await?;
 
         // 获取 turn 锁（串行化：同一 session 同时只有一个 turn）
@@ -923,7 +936,6 @@ impl SessionManager {
             .map_err(|e| SessionManagerError::BuildFailed(e.to_string()))?;
         session.seed_cursor_from_runtime().await;
 
-        let user_input = UserInput::from_text(text);
         let result = actor.submit_turn(user_input).await;
 
         match result {
@@ -963,246 +975,5 @@ impl SessionManager {
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::pedantic)]
-    use super::*;
-    use camino::Utf8PathBuf;
-    use minicoding_core::sandbox::SandboxPolicy;
-    use minicoding_core::storage::Storage;
-    use minicoding_store::{JsonlSnapshotStore, JsonlStorage};
-
-    fn test_params() -> ServerRuntimeParams {
-        ServerRuntimeParams {
-            provider_kind: "openai".to_string(),
-            provider_name: None,
-            api_base: "http://localhost:8080/v1".to_string(),
-            api_key: "sk-test".to_string(),
-            model: "gpt-4o".to_string(),
-            workdir: Utf8PathBuf::from("."),
-            system: None,
-            permission_mode: minicoding_core::policy::PermissionMode::Default,
-            sandbox_policy: SandboxPolicy::WorkspaceWrite {
-                workdir: Utf8PathBuf::from("."),
-                writable: Vec::new(),
-            },
-            timeout_sec: 120,
-            max_retries: 3,
-            small_model: None,
-            turn_timeout_sec: 600,
-            compress: true,
-        }
-    }
-
-    #[tokio::test]
-    async fn resolve_nonexistent_permission_errors() {
-        let mgr = SessionManager::new(test_params(), Duration::from_secs(5));
-        // 会话不存在
-        let result = mgr
-            .resolve_permission("nonexistent", "perm-1", Decision::Allow)
-            .await;
-        assert!(matches!(result, Err(SessionManagerError::NotFound(_))));
-    }
-
-    #[tokio::test]
-    async fn get_nonexistent_session_returns_none() {
-        let mgr = SessionManager::new(test_params(), Duration::from_secs(5));
-        let result = mgr.get("nonexistent");
-        assert!(result.is_none());
-    }
-
-    #[tokio::test]
-    async fn list_sessions_returns_empty() {
-        let _g = ENV_LOCK.lock().await;
-        let dir = tempfile::tempdir().expect("创建临时目录");
-        let dir_str = dir
-            .path()
-            .to_str()
-            .expect("tempdir 路径应为 UTF-8")
-            .to_string();
-        let _guard = EnvGuard::set(&dir_str);
-        let mgr = SessionManager::new(test_params(), Duration::from_secs(5));
-        let list = mgr.list_sessions();
-        assert!(list.is_empty(), "expected empty: list");
-    }
-
-    // ── 磁盘会话列表合并 + 懒恢复 ────────────────────────────────────────────
-
-    // `ENV_LOCK`/`EnvGuard` 上移至 `crate::test_support`：
-    // http 端点测试同样需要 `MINICODING_HOME` 隔离，跨模块共用同一把锁防并行竞争。
-
-    use crate::server::test_support::{ENV_LOCK, EnvGuard};
-
-    /// 预写一个磁盘会话（模拟重启前的历史会话：仅有消息日志，无事件流）。
-    async fn seed_disk_session(dir: &Utf8PathBuf, id: &str, texts: &[&str]) {
-        let storage = JsonlStorage::new(dir.clone());
-        for t in texts {
-            storage
-                .append(&id.to_string(), &Message::user_text(*t))
-                .await
-                .expect("append 应成功");
-        }
-    }
-
-    #[tokio::test]
-    async fn list_sessions_merges_disk_history() {
-        let _g = ENV_LOCK.lock().await;
-        let dir = tempfile::tempdir().expect("创建临时目录");
-        let dir_str = dir
-            .path()
-            .to_str()
-            .expect("tempdir 路径应为 UTF-8")
-            .to_string();
-        let _guard = EnvGuard::set(&dir_str);
-
-        // 预写磁盘会话（重启前的历史）
-        let disk_id = "01DISKLIST".to_string();
-        seed_disk_session(
-            &Utf8PathBuf::from(&dir_str).join("sessions"),
-            &disk_id,
-            &["创建计算器项目"],
-        )
-        .await;
-
-        let mgr = SessionManager::new(test_params(), Duration::from_secs(5));
-        let list = mgr.list_sessions();
-        // 磁盘会话出现在列表中（无需内存注册）
-        let meta = list
-            .iter()
-            .find(|m| m.id == disk_id)
-            .expect("磁盘会话应被列出");
-        assert_eq!(meta.message_count, 1);
-        assert_eq!(meta.summary.as_deref(), Some("创建计算器项目"));
-        assert!(meta.tasks.is_empty());
-    }
-
-    #[tokio::test]
-    async fn get_or_load_restores_disk_session() {
-        let _g = ENV_LOCK.lock().await;
-        let dir = tempfile::tempdir().expect("创建临时目录");
-        let dir_str = dir
-            .path()
-            .to_str()
-            .expect("tempdir 路径应为 UTF-8")
-            .to_string();
-        let _guard = EnvGuard::set(&dir_str);
-
-        let disk_id = "01DISKRESTORE".to_string();
-        seed_disk_session(
-            &Utf8PathBuf::from(&dir_str).join("sessions"),
-            &disk_id,
-            &["第一条消息", "第二条消息"],
-        )
-        .await;
-
-        let mgr = SessionManager::new(test_params(), Duration::from_secs(5));
-        // 懒恢复：内存未注册，get_or_load 从磁盘恢复
-        let session = mgr.get_or_load(&disk_id).await.expect("应恢复成功");
-        assert_eq!(session.session_id(), &disk_id);
-        // 消息可读（存储文件）
-        let messages = mgr.get_messages(&disk_id).await.expect("消息应可读");
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0].text(), "第一条消息");
-        // 恢复后列表计数来自磁盘 index
-        let list = mgr.list_sessions();
-        let meta = list
-            .iter()
-            .find(|m| m.id == disk_id)
-            .expect("恢复后仍应列出");
-        assert_eq!(meta.message_count, 2);
-    }
-
-    #[tokio::test]
-    async fn get_or_load_restores_permission_mode_from_snapshot() {
-        // 快照持久化的 permission_mode 在懒恢复后还原（plan 模式跨重启保持）
-        use minicoding_core::storage::{SessionSnapshot, SessionState};
-
-        let _g = ENV_LOCK.lock().await;
-        let dir = tempfile::tempdir().expect("创建临时目录");
-        let dir_str = dir
-            .path()
-            .to_str()
-            .expect("tempdir 路径应为 UTF-8")
-            .to_string();
-        let _guard = EnvGuard::set(&dir_str);
-
-        let disk_id = "01SNAPMODE".to_string();
-        let sessions_dir = Utf8PathBuf::from(&dir_str).join("sessions");
-        seed_disk_session(&sessions_dir, &disk_id, &["快照前消息"]).await;
-        // 预写带安全上下文的快照（模拟重启前 plan 模式会话）
-        let state = SessionState {
-            id: disk_id.clone(),
-            created_at: time::OffsetDateTime::UNIX_EPOCH,
-            workdir: ".".to_string(),
-            config_hash: 0,
-            messages: vec![Message::user_text("快照内消息")],
-            permission_mode: Some("plan".to_string()),
-            sandbox_preset: Some("workspace-write".to_string()),
-        };
-        JsonlSnapshotStore::new(sessions_dir.clone())
-            .save_sync(&SessionSnapshot::new(1, state))
-            .expect("预写快照应成功");
-
-        // server 默认参数为 Default 模式；恢复后应回到快照记录的 Plan
-        assert_eq!(test_params().permission_mode, PermissionMode::Default);
-        let mgr = SessionManager::new(test_params(), Duration::from_secs(5));
-        let session = mgr.get_or_load(&disk_id).await.expect("应恢复成功");
-        let restored = session.runtime.plan_controller().snapshot().await;
-        assert_eq!(
-            restored.mode,
-            PermissionMode::Plan,
-            "恢复后权限模式应来自快照而非 server 默认"
-        );
-    }
-
-    #[tokio::test]
-    async fn get_or_load_missing_returns_notfound() {
-        let _g = ENV_LOCK.lock().await;
-        let dir = tempfile::tempdir().expect("创建临时目录");
-        let dir_str = dir
-            .path()
-            .to_str()
-            .expect("tempdir 路径应为 UTF-8")
-            .to_string();
-        let _guard = EnvGuard::set(&dir_str);
-
-        let mgr = SessionManager::new(test_params(), Duration::from_secs(5));
-        let result = mgr.get_or_load("01MISSING").await;
-        assert!(matches!(result, Err(SessionManagerError::NotFound(_))));
-    }
-
-    //  delete 置位 closed——已持会话 Arc 的排队 task 检查后不再跑 turn
-    #[tokio::test]
-    async fn delete_marks_session_closed() {
-        let _g = ENV_LOCK.lock().await;
-        let dir = tempfile::tempdir().expect("创建临时目录");
-        let dir_str = dir
-            .path()
-            .to_str()
-            .expect("tempdir 路径应为 UTF-8")
-            .to_string();
-        let _guard = EnvGuard::set(&dir_str);
-
-        let mgr = SessionManager::new(test_params(), Duration::from_secs(5));
-        let session = mgr.create_session(None).expect("创建会话应成功");
-        let sid = session.session_id().clone();
-        let arc = mgr.get(&sid).expect("已创建的会话应在内存表");
-        assert!(
-            !arc.closed.load(std::sync::atomic::Ordering::SeqCst),
-            "创建后未删除，closed 应为 false"
-        );
-        assert!(mgr.delete(&sid), "delete 应移除会话");
-        // 已持 Arc 的调用方可观察到 closed 置位（send_message_boxed 的关门检查）
-        assert!(
-            arc.closed.load(std::sync::atomic::Ordering::SeqCst),
-            "delete 后 closed 应置位"
-        );
-        let weak = Arc::downgrade(&arc);
-        drop(arc);
-        drop(session);
-        tokio::task::yield_now().await;
-        assert!(
-            weak.upgrade().is_none(),
-            "delete 后后台任务应退出并释放 ServerSession Arc"
-        );
-    }
-}
+#[path = "session_mgr_tests.rs"]
+mod tests;

@@ -1,0 +1,339 @@
+//! 多模态用户输入解析与 Harness 辅助模块（RFC-0004 Track 2 & Track 5）。
+//!
+//! 职责：
+//! - 将 [`UserInput`] 中的 `attachments`（图片 / 工作区文件）与 `context_hint` 转换为标准 [`Message`]；
+//! - 零外部依赖实现 RFC 4648 Base64 编码（严守 `minicoding-core` 白名单）；
+//! - 强校验图片 MIME 白名单与 4 MiB 上限（C-07），文件附件经 C-03 路径沙箱与 C-04 敏感脱敏保护；
+//! - 生成紧凑行级 Diff 预览（供权限审批弹窗与 CLI 红绿着色展示，避免盲点 Allow）。
+
+use crate::model::{
+    Attachment, ContentBlock, ContextHint, Message, MessageMeta, MessageSource, Role, UserInput,
+};
+use crate::policy::{redact, resolve_under};
+use camino::Utf8Path;
+use std::fmt::Write as _;
+use time::OffsetDateTime;
+
+/// 单张图片附件最大字节数（4 MiB，C-07 防 OOM / 超大请求体）。
+pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 4 * 1024 * 1024;
+/// 单个文件附件最大字节数（128 KiB）。
+pub const MAX_FILE_ATTACHMENT_BYTES: usize = 128 * 1024;
+/// 允许的图片 MIME 类型白名单。
+const ALLOWED_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+/// 零依赖纯 Rust RFC 4648 标准 Base64 编码器。
+#[must_use]
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// 将 [`UserInput`]（文本 + 多模态附件 + 上下文提示）安全转换为持久化 [`Message`]。
+#[must_use]
+pub fn build_user_message_from_input(input: UserInput, workdir: &Utf8Path) -> Message {
+    let mut blocks: Vec<ContentBlock> = Vec::with_capacity(1 + input.attachments.len());
+
+    let main_text = match input.context_hint {
+        ContextHint::Question => input.text,
+        ContextHint::Edit => format!("<context_hint mode=\"edit\" />\n{}", input.text),
+        ContextHint::Explore => format!("<context_hint mode=\"explore\" />\n{}", input.text),
+    };
+    blocks.push(ContentBlock::Text { text: main_text });
+
+    for att in input.attachments {
+        match att {
+            Attachment::Image { data, mime } => {
+                let norm_mime = mime.trim().to_ascii_lowercase();
+                if !ALLOWED_IMAGE_MIMES.contains(&norm_mime.as_str()) {
+                    blocks.push(ContentBlock::Text {
+                        text: format!("[attachment skipped: unsupported image mime `{mime}`]"),
+                    });
+                    continue;
+                }
+                if data.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+                    blocks.push(ContentBlock::Text {
+                        text: format!(
+                            "[attachment skipped: image size {} bytes exceeds 4 MiB limit]",
+                            data.len()
+                        ),
+                    });
+                    continue;
+                }
+                blocks.push(ContentBlock::Image {
+                    mime: norm_mime,
+                    data: encode_base64(&data),
+                });
+            }
+            Attachment::File(rel_path) => {
+                blocks.push(ContentBlock::Text {
+                    text: load_file_attachment(workdir, &rel_path),
+                });
+            }
+        }
+    }
+
+    Message {
+        id: ulid::Ulid::new().to_string(),
+        role: Role::User,
+        content: blocks,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        created_at: OffsetDateTime::now_utc(),
+        metadata: MessageMeta {
+            source: MessageSource::User,
+            compressed_range: None,
+            ..Default::default()
+        },
+    }
+}
+
+fn load_file_attachment(workdir: &Utf8Path, rel_path: &Utf8Path) -> String {
+    let wd_buf = workdir.to_path_buf();
+    let resolved = match resolve_under(&wd_buf, rel_path.as_str()) {
+        Ok(p) => p,
+        Err(e) => {
+            return format!("[file attachment `{rel_path}` rejected by path sandbox: {e}]");
+        }
+    };
+    let Ok(meta) = std::fs::metadata(&resolved) else {
+        return format!("[file attachment `{rel_path}` not readable]");
+    };
+    if meta.len() > MAX_FILE_ATTACHMENT_BYTES as u64 {
+        return format!(
+            "[file attachment `{rel_path}` skipped: {} bytes exceeds 128 KiB limit]",
+            meta.len()
+        );
+    }
+    let Ok(bytes) = std::fs::read(&resolved) else {
+        return format!("[file attachment `{rel_path}` read error]");
+    };
+    let Ok(raw) = String::from_utf8(bytes) else {
+        return format!("[file attachment `{rel_path}` skipped: binary content]");
+    };
+    let safe_body = if is_sensitive_filename(rel_path.as_str()) {
+        redact(&raw)
+    } else {
+        raw
+    };
+    format!("<file_attachment path=\"{rel_path}\">\n{safe_body}\n</file_attachment>")
+}
+
+fn is_sensitive_filename(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    let ext = std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str());
+    name == ".env"
+        || name.starts_with(".env.")
+        || matches!(name, "credentials" | "creds")
+        || matches!(ext, Some("pem" | "key" | "pfx" | "p12"))
+        || name.contains("secret")
+        || name.contains("password")
+        || name.contains("token")
+}
+
+/// 为文件修改类工具生成紧凑的行级 Diff 预览（最多 24 行，经 C-04 脱敏），供权限弹窗可视化确认。
+#[must_use]
+pub fn build_permission_diff_preview(
+    tool_name: &str,
+    input: &serde_json::Value,
+    workdir: &Utf8Path,
+) -> Option<String> {
+    if !matches!(tool_name, "fs.edit" | "fs.write" | "fs.multiedit") {
+        return None;
+    }
+    let rel = input.get("path").and_then(serde_json::Value::as_str)?;
+    let mut lines: Vec<String> = Vec::new();
+    let max_lines = 24usize;
+
+    match tool_name {
+        "fs.edit" => {
+            if let (Some(old), Some(new)) = (
+                input.get("old_string").and_then(serde_json::Value::as_str),
+                input.get("new_string").and_then(serde_json::Value::as_str),
+            ) {
+                lines.push(format!("--- a/{rel}"));
+                lines.push(format!("+++ b/{rel}"));
+                for l in old.lines().take(10) {
+                    lines.push(format!("-{l}"));
+                }
+                for l in new.lines().take(10) {
+                    lines.push(format!("+{l}"));
+                }
+            } else if let (Some(start), Some(new)) = (
+                input.get("start_line").and_then(serde_json::Value::as_u64),
+                input.get("new_string").and_then(serde_json::Value::as_str),
+            ) {
+                let end = input
+                    .get("end_line")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(start);
+                lines.push(format!("@@ {rel}:{start}-{end} (hashline) @@"));
+                let wd_buf = workdir.to_path_buf();
+                if let Ok(resolved) = resolve_under(&wd_buf, rel)
+                    && let Ok(disk) = std::fs::read_to_string(&resolved)
+                {
+                    let start_idx = usize::try_from(start.saturating_sub(1)).unwrap_or(0);
+                    let end_idx = usize::try_from(end).unwrap_or(start_idx);
+                    for l in disk
+                        .lines()
+                        .skip(start_idx)
+                        .take(end_idx.saturating_sub(start_idx).min(8))
+                    {
+                        lines.push(format!("-{l}"));
+                    }
+                }
+                for l in new.lines().take(10) {
+                    lines.push(format!("+{l}"));
+                }
+            }
+        }
+        "fs.write" => {
+            let content = input.get("content").and_then(serde_json::Value::as_str)?;
+            lines.push(format!("+++ b/{rel} ({} bytes)", content.len()));
+            for l in content.lines().take(14) {
+                lines.push(format!("+{l}"));
+            }
+        }
+        "fs.multiedit" => {
+            let edits = input.get("edits").and_then(serde_json::Value::as_array)?;
+            lines.push(format!("@@ {rel} ({} edits) @@", edits.len()));
+            for (idx, e) in edits.iter().take(4).enumerate() {
+                if let Some(old) = e.get("old_string").and_then(serde_json::Value::as_str) {
+                    if let Some(first) = old.lines().next() {
+                        lines.push(format!("-#{}: {first}", idx + 1));
+                    }
+                } else if let Some(s) = e.get("start_line").and_then(serde_json::Value::as_u64) {
+                    let end = e
+                        .get("end_line")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(s);
+                    lines.push(format!("@@ edit #{} lines {s}-{end} @@", idx + 1));
+                }
+                if let Some(new) = e.get("new_string").and_then(serde_json::Value::as_str)
+                    && let Some(first) = new.lines().next()
+                {
+                    lines.push(format!("+#{}: {first}", idx + 1));
+                }
+            }
+        }
+        _ => return None,
+    }
+
+    if lines.is_empty() {
+        return None;
+    }
+    let truncated = lines.len() > max_lines;
+    let mut rendered = String::new();
+    for l in lines.into_iter().take(max_lines) {
+        let _ = writeln!(rendered, "{l}");
+    }
+    if truncated {
+        rendered.push_str("... (preview truncated)\n");
+    }
+    Some(redact(rendered.trim_end()))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::pedantic)]
+    use super::*;
+    use camino::Utf8PathBuf;
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn multimodal_input_encodes_image_redacts_env_and_blocks_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wd = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        std::fs::write(tmp.path().join(".env"), "API_KEY=sk-secret-999\n").unwrap();
+
+        let input = UserInput {
+            text: "check screenshot and env".into(),
+            attachments: vec![
+                Attachment::Image {
+                    data: vec![0x89, 0x50, 0x4e, 0x47],
+                    mime: "image/png".into(),
+                },
+                Attachment::File(Utf8PathBuf::from(".env")),
+                Attachment::File(Utf8PathBuf::from("../outside.txt")),
+            ],
+            context_hint: ContextHint::Edit,
+        };
+        let msg = build_user_message_from_input(input, &wd);
+        assert_eq!(msg.content.len(), 4);
+        assert!(matches!(
+            &msg.content[0],
+            ContentBlock::Text { text } if text.starts_with("<context_hint mode=\"edit\" />")
+        ));
+        assert!(matches!(
+            &msg.content[1],
+            ContentBlock::Image { mime, data } if mime == "image/png" && data == "iVBORw=="
+        ));
+        if let ContentBlock::Text { text } = &msg.content[2] {
+            assert!(text.contains("<file_attachment path=\".env\">"));
+            assert!(!text.contains("sk-secret-999"));
+        } else {
+            panic!("expected file attachment text block");
+        }
+        if let ContentBlock::Text { text } = &msg.content[3] {
+            assert!(text.contains("rejected by path sandbox"));
+        } else {
+            panic!("expected sandbox rejection block");
+        }
+    }
+
+    #[test]
+    fn diff_preview_formats_and_redacts_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wd = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        let preview = build_permission_diff_preview(
+            "fs.edit",
+            &serde_json::json!({
+                "path": "src/lib.rs",
+                "old_string": "let a = 1;",
+                "new_string": "let a = 2;\nAPI_KEY=sk-1234567890abcdef"
+            }),
+            &wd,
+        )
+        .expect("preview");
+        assert!(preview.contains("-let a = 1;"));
+        assert!(preview.contains("+let a = 2;"));
+        assert!(!preview.contains("sk-1234567890abcdef"));
+    }
+}

@@ -70,7 +70,7 @@ pub struct ContextManagerImpl {
     /// `PromptContext` 模板（pipeline 启用时使用；支持 `set_workdir_hint` 动态更新）。
     prompt_ctx_template: std::sync::Mutex<Option<PromptContext>>,
     tokenizer: Arc<dyn Tokenizer>,
-    budget: TokenBudget,
+    budget: std::sync::RwLock<TokenBudget>,
     provider: Option<Arc<dyn LlmProvider>>,
     count: AtomicUsize,
     token_cache: AtomicUsize,
@@ -107,7 +107,7 @@ impl ContextManagerImpl {
             pipeline: None,
             prompt_ctx_template: std::sync::Mutex::new(None),
             tokenizer,
-            budget,
+            budget: std::sync::RwLock::new(budget),
             provider,
             count: AtomicUsize::new(0),
             token_cache: AtomicUsize::new(0),
@@ -177,9 +177,23 @@ impl ContextManagerImpl {
     /// `config.context.budget_ratio` 驱动——此前 `TokenBudget` 硬编码 0.85，
     /// 配置字段零消费（死配置）。`with_ratio` 内部 clamp 到 [0.1, 1.0]。
     #[must_use]
-    pub fn with_budget_ratio(mut self, ratio: f64) -> Self {
-        self.budget = self.budget.with_ratio(ratio);
+    pub fn with_budget_ratio(self, ratio: f64) -> Self {
+        let mut guard = self
+            .budget
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = guard.with_ratio(ratio);
+        drop(guard);
         self
+    }
+
+    /// 原子读取当前上下文预算快照（不跨 await 持锁）。
+    #[must_use]
+    fn current_budget(&self) -> TokenBudget {
+        *self
+            .budget
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// 注入 Hook 注册表（PreCompact/PostCompact 事件接线，`hooks.md` §2）。
@@ -364,11 +378,12 @@ impl ContextManagerImpl {
         )
         .await;
 
+        let budget_now = self.current_budget();
         let threshold = self.effective_compact_threshold();
         let fixed_overhead = self.fixed_overhead.load(Ordering::SeqCst);
         let effective_threshold = threshold.saturating_sub(fixed_overhead);
         let effective_budget =
-            if effective_threshold > 0 && effective_threshold < self.budget.compact_threshold() {
+            if effective_threshold > 0 && effective_threshold < budget_now.compact_threshold() {
                 TokenBudget {
                     context_window: effective_threshold,
                     reserved_output: 0,
@@ -376,7 +391,7 @@ impl ContextManagerImpl {
                     ratio: 1.0,
                 }
             } else {
-                self.budget
+                budget_now
             };
 
         let (outcome, new_tokens, tokens_before) = {
@@ -526,7 +541,7 @@ impl ContextManagerImpl {
     #[must_use]
     fn effective_compact_threshold(&self) -> usize {
         let streak = self.underestimate_streak.load(Ordering::SeqCst);
-        let base = self.budget.compact_threshold();
+        let base = self.current_budget().compact_threshold();
         if streak == 0 {
             return base;
         }
@@ -543,7 +558,7 @@ impl fmt::Debug for ContextManagerImpl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ContextManagerImpl")
             .field("system_prompt", &self.system_prompt)
-            .field("budget", &self.budget)
+            .field("budget", &self.current_budget())
             .field("message_count", &self.count.load(Ordering::SeqCst))
             .field("token_cache", &self.token_cache.load(Ordering::SeqCst))
             .finish_non_exhaustive()
@@ -665,7 +680,7 @@ impl ContextManager for ContextManagerImpl {
     ) -> BoxFuture<'_, Result<ChatRequest, RuntimeError>> {
         // 在 async 块外提取所需数据，避免 future 捕获 tools/config 引用
         // （其生命周期与 &self 独立，捕获会导致生命周期不匹配）。
-        let tool_schemas = tools.schemas();
+        let tool_schemas = tools.schemas_for_profile(config.tools.profile);
         let model = config.provider.model.clone();
         let compress_enabled = config.context.compress;
         let predictive_enabled = config.context.predictive_compact_enabled;
@@ -911,7 +926,15 @@ impl ContextManager for ContextManagerImpl {
     }
 
     fn context_breakdown(&self, tools: &ToolRegistry) -> BoxFuture<'_, ContextBreakdown> {
-        let tool_schemas = tools.schemas();
+        self.context_breakdown_for_profile(tools, minicoding_core::config::ToolProfile::Full)
+    }
+
+    fn context_breakdown_for_profile(
+        &self,
+        tools: &ToolRegistry,
+        profile: minicoding_core::config::ToolProfile,
+    ) -> BoxFuture<'_, ContextBreakdown> {
+        let tool_schemas = tools.schemas_for_profile(profile);
         Box::pin(async move {
             let base_system = self
                 .build_base_system_prompt(&tool_schemas)
@@ -929,10 +952,11 @@ impl ContextManager for ContextManagerImpl {
                 .sum();
             let history_tokens = self.token_count();
             let message_count = self.message_count();
+            let budget_now = self.current_budget();
             ContextBreakdown {
-                context_window: self.budget.context_window,
+                context_window: budget_now.context_window,
                 high_watermark: self.effective_compact_threshold(),
-                low_watermark: self.budget.target_threshold(),
+                low_watermark: budget_now.target_threshold(),
                 system_tokens,
                 tools_tokens,
                 history_tokens,
@@ -940,694 +964,22 @@ impl ContextManager for ContextManagerImpl {
             }
         })
     }
+
+    fn set_context_window(&self, context_window: usize, max_output: Option<usize>) {
+        if context_window == 0 {
+            return;
+        }
+        let mut guard = self
+            .budget
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.context_window = context_window;
+        if let Some(out) = max_output {
+            guard.reserved_output = out.min(context_window / 2);
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use minicoding_core::config::RuntimeConfig;
-    use minicoding_core::context::{ContextManager, ContextSnapshot};
-    use minicoding_core::hooks::{DispatchResult, Hook};
-    use minicoding_core::model::{
-        Message, RuntimeError, SideEffect, ToolError, ToolResult, ToolSchema,
-    };
-    use minicoding_core::provider::Tokenizer;
-    use minicoding_core::tool::{Tool, ToolContext, ToolRegistry};
-    use std::sync::Arc;
-    use std::sync::Mutex;
-
-    use super::super::budget::TokenBudget;
-    use camino::Utf8PathBuf;
-    use minicoding_core::model::PromptError;
-    use minicoding_core::prompt::{
-        PromptContext, PromptContributor, PromptPipeline, PromptSection, PromptSectionOrder,
-    };
-
-    /// 固定 10 token/消息 的分词器（用于简单计数测试）。
-    struct TenTokensTokenizer;
-
-    impl Tokenizer for TenTokensTokenizer {
-        fn count(&self, text: &str) -> usize {
-            text.chars().count().max(10)
-        }
-        fn count_messages(&self, msgs: &[Message]) -> usize {
-            // 每条消息固定 10 token，便于精确断言
-            msgs.len() * 10
-        }
-        fn id(&self) -> &'static str {
-            "ten-tokens-test"
-        }
-    }
-
-    /// 按字符数计数的分词器（1 字符 = 1 token，用于压缩测试）。
-    struct CharTokenizer;
-
-    impl Tokenizer for CharTokenizer {
-        fn count(&self, text: &str) -> usize {
-            text.chars().count()
-        }
-        fn count_messages(&self, msgs: &[Message]) -> usize {
-            msgs.iter().map(|m| m.text().chars().count()).sum()
-        }
-        fn id(&self) -> &'static str {
-            "char-test"
-        }
-    }
-
-    /// mock 工具：返回固定 schema，execute 不被调用。
-    struct MockTool {
-        schema: ToolSchema,
-    }
-
-    impl MockTool {
-        fn new(name: &str, description: &str) -> Self {
-            Self {
-                schema: ToolSchema {
-                    name: name.to_string(),
-                    description: description.to_string(),
-                    input_schema: serde_json::json!({"type": "object", "properties": {}}),
-                },
-            }
-        }
-    }
-
-    impl Tool for MockTool {
-        fn name(&self) -> &str {
-            &self.schema.name
-        }
-        fn schema(&self) -> &ToolSchema {
-            &self.schema
-        }
-        fn side_effect(&self) -> SideEffect {
-            SideEffect::None
-        }
-        fn execute(
-            &self,
-            _input: serde_json::Value,
-            _ctx: &ToolContext,
-        ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
-            // 测试中不会调用 execute
-            Box::pin(async { Err(ToolError::NotFound("mock tool".into())) })
-        }
-    }
-
-    // === 场景 1：new/with_default_system 创建实例，初始计数为 0 ===
-
-    #[test]
-    fn new_creates_empty_manager() {
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(TenTokensTokenizer);
-        let mgr = ContextManagerImpl::new("system prompt".into(), tokenizer, 10_000, None);
-        assert_eq!(mgr.message_count(), 0);
-        assert_eq!(mgr.token_count(), 0);
-    }
-
-    #[test]
-    fn with_default_system_creates_empty_manager() {
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(TenTokensTokenizer);
-        let mgr = ContextManagerImpl::with_default_system(tokenizer, 10_000, None);
-        assert_eq!(mgr.message_count(), 0);
-        assert_eq!(mgr.token_count(), 0);
-    }
-
-    // === 场景 2：append 单条消息后计数递增 ===
-
-    #[tokio::test]
-    async fn append_single_message_increments_counts() {
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(TenTokensTokenizer);
-        let mgr = ContextManagerImpl::new("sys".into(), tokenizer, 10_000, None);
-        mgr.append(Message::user_text("hello")).await;
-        assert_eq!(mgr.message_count(), 1);
-        assert_eq!(mgr.token_count(), 10); // TenTokensTokenizer: 1 条 × 10
-    }
-
-    // === 场景 3：append 多条消息后计数累加 ===
-
-    #[tokio::test]
-    async fn append_multiple_messages_accumulates_counts() {
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(TenTokensTokenizer);
-        let mgr = ContextManagerImpl::new("sys".into(), tokenizer, 10_000, None);
-        for i in 0..5u32 {
-            mgr.append(Message::user_text(format!("msg {i}"))).await;
-        }
-        assert_eq!(mgr.message_count(), 5);
-        assert_eq!(mgr.token_count(), 50); // 5 条 × 10
-    }
-
-    // === 场景 4：snapshot 返回当前消息列表和 token 计数 ===
-
-    #[tokio::test]
-    async fn snapshot_returns_messages_and_token_count() {
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(TenTokensTokenizer);
-        let mgr = ContextManagerImpl::new("sys".into(), tokenizer, 10_000, None);
-        mgr.append(Message::user_text("first")).await;
-        mgr.append(Message::user_text("second")).await;
-        let snap = mgr.snapshot().await;
-        assert_eq!(snap.messages.len(), 2);
-        assert_eq!(snap.token_count, 20); // 2 条 × 10
-        assert_eq!(snap.messages[0].text(), "first");
-        assert_eq!(snap.messages[1].text(), "second");
-    }
-
-    // === 场景 5：restore 恢复快照后计数与快照一致 ===
-
-    #[tokio::test]
-    async fn restore_resets_to_snapshot_state() {
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(TenTokensTokenizer);
-        let mgr = ContextManagerImpl::new("sys".into(), tokenizer, 10_000, None);
-        for i in 0..3u32 {
-            mgr.append(Message::user_text(format!("msg {i}"))).await;
-        }
-        let snap = mgr.snapshot().await;
-        // 快照后再追加 2 条
-        mgr.append(Message::user_text("extra1")).await;
-        mgr.append(Message::user_text("extra2")).await;
-        assert_eq!(mgr.message_count(), 5);
-        // 恢复快照
-        mgr.restore(snap).await;
-        assert_eq!(mgr.message_count(), 3);
-        assert_eq!(mgr.token_count(), 30); // 3 条 × 10
-    }
-
-    // === 场景 6：build_chat_request 返回 ChatRequest，含 system prompt 和 tools schema ===
-
-    #[tokio::test]
-    async fn build_chat_request_returns_system_and_tools() {
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(TenTokensTokenizer);
-        let mgr = ContextManagerImpl::new("test system prompt".into(), tokenizer, 10_000, None);
-        mgr.append(Message::user_text("hello")).await;
-
-        let mut tools = ToolRegistry::new();
-        tools.register(Arc::new(MockTool::new("mock_tool", "a mock tool")));
-
-        let config = RuntimeConfig::default();
-        let req = mgr
-            .build_chat_request(&tools, &config)
-            .await
-            .expect("build_chat_request 应成功");
-        assert_eq!(req.system, "test system prompt");
-        assert_eq!(req.messages.len(), 1);
-        assert_eq!(req.tools.len(), 1);
-        assert_eq!(req.tools[0].name, "mock_tool");
-    }
-
-    // === 场景 7：build_chat_request 在 token 超阈值时触发压缩 ===
-
-    #[tokio::test]
-    async fn build_chat_request_triggers_compression_when_over_threshold() {
-        // context_window=6000 → usable=880 → threshold=748
-        // 100 条 × 10 字符 = 1000 tokens > 748，触发压缩
-        // L3 rolling 保留 20 条 → 200 tokens < 748，压缩成功
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharTokenizer);
-        let mgr = ContextManagerImpl::new("sys".into(), tokenizer, 6_000, None);
-        for _ in 0..100 {
-            mgr.append(Message::user_text("0123456789")).await; // 10 字符 = 10 token
-        }
-        let threshold = TokenBudget::new(6_000).compact_threshold();
-        assert!(
-            mgr.token_count() > threshold,
-            "压缩前应超阈值: {} > {}",
-            mgr.token_count(),
-            threshold
-        );
-
-        let tools = ToolRegistry::new();
-        let config = RuntimeConfig::default();
-        let req = mgr
-            .build_chat_request(&tools, &config)
-            .await
-            .expect("压缩后 build_chat_request 应成功");
-        // 正交 V2 管道无 provider 时走 L3 按 token 精确前缀截断，保留所有能装入阈值的近期消息（不再按 20 条盲砍）
-        assert!(
-            req.messages.len() < 100,
-            "压缩后消息数应减少: {}",
-            req.messages.len()
-        );
-        assert!(
-            mgr.token_count() <= threshold,
-            "压缩后应降至阈值下: {}",
-            mgr.token_count()
-        );
-    }
-
-    // === 场景 8：compress 在无 provider 时走 L1→L3 降级链（L2 跳过）===
-
-    #[tokio::test]
-    async fn compress_without_provider_runs_degradation_chain() {
-        // 无 provider：L2 跳过，L1（无 tool_result 不遮罩）→ L3 按 token 精确前缀硬截断
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharTokenizer);
-        let mgr = ContextManagerImpl::new("sys".into(), tokenizer, 6_000, None);
-        for _ in 0..100 {
-            mgr.append(Message::user_text("0123456789")).await;
-        }
-        let tokens_before = mgr.token_count();
-        let threshold = TokenBudget::new(6_000).compact_threshold();
-        assert!(tokens_before > threshold);
-
-        // compress 应成功（L2 跳过，L3 按 token 精确截断至阈值下）
-        mgr.compress()
-            .await
-            .expect("无 provider 时 compress 应成功");
-
-        assert!(
-            mgr.message_count() < 100,
-            "L3 截断后消息数应减少: {}",
-            mgr.message_count()
-        );
-        assert!(
-            mgr.token_count() <= threshold,
-            "L3 截断后应降至阈值下: {} <= {threshold}",
-            mgr.token_count()
-        );
-        assert!(
-            mgr.token_count() < tokens_before,
-            "压缩后 token 应减少: before={tokens_before}, after={}",
-            mgr.token_count()
-        );
-    }
-
-    // === 场景 9：compress 成功后 token_count 下降 ===
-
-    #[tokio::test]
-    async fn compress_reduces_token_count() {
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharTokenizer);
-        let mgr = ContextManagerImpl::new("sys".into(), tokenizer, 6_000, None);
-        // 50 条 × 30 字符 = 1500 tokens > 748
-        for _ in 0..50 {
-            mgr.append(Message::user_text("012345678901234567890123456789"))
-                .await; // 30 字符
-        }
-        let tokens_before = mgr.token_count();
-        assert!(tokens_before > TokenBudget::new(6_000).compact_threshold());
-
-        mgr.compress().await.expect("compress 应成功");
-
-        let tokens_after = mgr.token_count();
-        assert!(
-            tokens_after < tokens_before,
-            "压缩后 token 应减少: before={tokens_before}, after={tokens_after}"
-        );
-    }
-
-    // === 场景 10：with_prompt_pipeline 注入后 build_chat_request 使用动态 system prompt ===
-
-    /// 静态 contributor：返回固定 section（prompt pipeline 测试用）。
-    struct StaticContributor {
-        content: &'static str,
-    }
-
-    impl PromptContributor for StaticContributor {
-        fn name(&self) -> &'static str {
-            "test-identity"
-        }
-        fn order(&self) -> PromptSectionOrder {
-            PromptSectionOrder::Identity
-        }
-        fn cacheable(&self) -> bool {
-            true
-        }
-        fn build(&self, _ctx: &PromptContext) -> BoxFuture<'_, Result<PromptSection, PromptError>> {
-            let content = self.content;
-            Box::pin(async move {
-                Ok(PromptSection {
-                    contributor_name: "test-identity".into(),
-                    content: content.into(),
-                    order: PromptSectionOrder::Identity,
-                    cacheable: true,
-                    boundary: None,
-                })
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn with_prompt_pipeline_overrides_static_system() {
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharTokenizer);
-        let mut pipeline = PromptPipeline::new();
-        pipeline.register(Arc::new(StaticContributor {
-            content: "dynamic system prompt from pipeline",
-        }));
-        let ctx = PromptContext::new("session-1".to_string(), Utf8PathBuf::from("/tmp"));
-        let mgr = ContextManagerImpl::new("static fallback".into(), tokenizer, 10_000, None)
-            .with_prompt_pipeline(Arc::new(pipeline), ctx);
-
-        mgr.append(Message::user_text("hello")).await;
-        let tools = ToolRegistry::new();
-        let config = RuntimeConfig::default();
-        let req = mgr
-            .build_chat_request(&tools, &config)
-            .await
-            .expect("build_chat_request 应成功");
-        assert!(
-            req.system.contains("dynamic system prompt from pipeline"),
-            "system 应来自 pipeline: {}",
-            req.system
-        );
-        assert!(
-            !req.system.contains("static fallback"),
-            "不应回退到静态 system_prompt: {}",
-            req.system
-        );
-    }
-
-    // === 场景 10b：压缩成功落 Compress 审计===
-
-    #[tokio::test]
-    async fn compress_records_compress_audit() {
-        use minicoding_core::provider::BoxFuture;
-        use minicoding_core::storage::{AuditKind, AuditRecord, AuditSink, StorageError};
-
-        #[derive(Default)]
-        struct InMemoryAudit(std::sync::Mutex<Vec<AuditRecord>>);
-        impl AuditSink for InMemoryAudit {
-            fn record(&self, rec: AuditRecord) -> BoxFuture<'_, Result<(), StorageError>> {
-                self.0.lock().expect("poisoned").push(rec);
-                Box::pin(async move { Ok(()) })
-            }
-        }
-
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharTokenizer);
-        let audit = Arc::new(InMemoryAudit::default());
-        // 30 条 × 200 字符 > 阈值 → L3 rolling 丢弃（无 provider 跳过 L2）
-        let mut mgr = ContextManagerImpl::new("sys".into(), tokenizer, 6_000, None);
-        mgr.set_audit(audit.clone());
-        mgr.set_session_hint("sess-compress-1");
-        for _ in 0..30 {
-            mgr.append(Message::user_text("x".repeat(200))).await;
-        }
-        assert!(mgr.token_count() > TokenBudget::new(6_000).compact_threshold());
-
-        mgr.compress().await.expect("compress 应成功");
-
-        let records = audit.0.lock().expect("poisoned").clone();
-        assert_eq!(records.len(), 1, "应落一条 Compress 审计");
-        let rec = &records[0];
-        assert!(matches!(rec.kind, AuditKind::Compress));
-        assert_eq!(rec.session, "sess-compress-1");
-        let detail: serde_json::Value =
-            serde_json::from_str(&rec.detail).expect("detail 应为 JSON");
-        assert!(
-            detail["level"].as_u64().unwrap_or(0) > 0,
-            "应记录压缩级别: {detail}"
-        );
-        assert!(
-            detail["dropped_range"]["from_seq"].as_u64().is_some(),
-            "应记录丢弃区间: {detail}"
-        );
-        assert!(
-            detail["dropped_tokens"].as_u64().unwrap_or(0) > 0,
-            "应记录掉 token 量: {detail}"
-        );
-        assert!(
-            detail["tokens_before"].as_u64().unwrap_or(0)
-                > detail["tokens_after"].as_u64().unwrap_or(0)
-        );
-    }
-
-    // === 场景 11：system 消息无法被压缩丢弃，连续 compress 触发 thrash 熔断 ===
-
-    #[tokio::test]
-    async fn compress_throws_budget_exceeded_on_thrash() {
-        // context_window=6000 → usable=880 → threshold=748
-        // append 一条 1000 字符的 system 消息（> 748，且无法被 L3/L4 丢弃）
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharTokenizer);
-        let mgr = ContextManagerImpl::new("sys".into(), tokenizer, 6_000, None);
-        mgr.append(Message::system_text("x".repeat(1_000))).await;
-        let threshold = TokenBudget::new(6_000).compact_threshold();
-        assert!(
-            mgr.token_count() > threshold,
-            "压缩前应超阈值: {} > {}",
-            mgr.token_count(),
-            threshold
-        );
-
-        // 第一次 compress：consecutive_oversize=1，is_thrashing=false，不熔断
-        mgr.compress().await.expect("第一次 compress 不应熔断");
-
-        // 第二次 compress：consecutive_oversize=2，is_thrashing=true，熔断
-        let res = mgr.compress().await;
-        assert!(
-            matches!(res, Err(RuntimeError::BudgetExceeded { .. })),
-            "第二次 compress 应触发 thrash 熔断: {res:?}"
-        );
-    }
-
-    // === 场景 12：thrash 状态下 build_chat_request 拒绝并返回 BudgetExceeded ===
-
-    #[tokio::test]
-    async fn build_chat_request_rejects_when_thrashing() {
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharTokenizer);
-        let mgr = ContextManagerImpl::new("sys".into(), tokenizer, 6_000, None);
-        mgr.append(Message::system_text("x".repeat(1_000))).await;
-
-        // 触发 thrash：连续两次 compress（第二次返回 Err）
-        let _ = mgr.compress().await;
-        let _ = mgr.compress().await;
-
-        let tools = ToolRegistry::new();
-        let config = RuntimeConfig::default();
-        let res = mgr.build_chat_request(&tools, &config).await;
-        assert!(
-            matches!(res, Err(RuntimeError::BudgetExceeded { .. })),
-            "thrash 后 build_chat_request 应返回 BudgetExceeded"
-        );
-    }
-
-    // === 场景 13：restore 空快照后消息与计数归零 ===
-
-    #[tokio::test]
-    async fn restore_empty_snapshot_clears_messages() {
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(TenTokensTokenizer);
-        let mgr = ContextManagerImpl::new("sys".into(), tokenizer, 10_000, None);
-        for i in 0..5u32 {
-            mgr.append(Message::user_text(format!("msg {i}"))).await;
-        }
-        assert_eq!(mgr.message_count(), 5);
-        assert_eq!(mgr.token_count(), 50);
-
-        let empty_snap = ContextSnapshot::default();
-        mgr.restore(empty_snap).await;
-        assert_eq!(mgr.message_count(), 0);
-        assert_eq!(mgr.token_count(), 0);
-    }
-
-    // === 场景 14：snapshot 同步更新 token_cache ===
-
-    #[tokio::test]
-    async fn snapshot_updates_token_cache() {
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(TenTokensTokenizer);
-        let mgr = ContextManagerImpl::new("sys".into(), tokenizer, 10_000, None);
-        mgr.append(Message::user_text("hello")).await;
-        mgr.append(Message::user_text("world")).await;
-        assert_eq!(mgr.token_count(), 20);
-
-        // snapshot 内部会重算 token 并同步到 token_cache
-        let snap = mgr.snapshot().await;
-        assert_eq!(snap.token_count, 20);
-        assert_eq!(mgr.token_count(), 20);
-    }
-
-    // === 场景 15：compress=false 时 build_chat_request 跳过压缩 ===
-
-    #[tokio::test]
-    async fn build_chat_request_skips_compression_when_disabled() {
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharTokenizer);
-        let mgr = ContextManagerImpl::new("sys".into(), tokenizer, 6_000, None);
-        // 100 条 × 10 字符 = 1000 tokens > 748 threshold
-        for _ in 0..100 {
-            mgr.append(Message::user_text("0123456789")).await;
-        }
-        let tokens_before = mgr.token_count();
-        let threshold = TokenBudget::new(6_000).compact_threshold();
-        assert!(tokens_before > threshold);
-
-        let tools = ToolRegistry::new();
-        let mut config = RuntimeConfig::default();
-        config.context.compress = false;
-        let req = mgr
-            .build_chat_request(&tools, &config)
-            .await
-            .expect("compress=false 时应成功");
-        // 未压缩：消息数不变，token 不变
-        assert_eq!(req.messages.len(), 100, "compress=false 时不应裁剪消息");
-        assert_eq!(
-            mgr.token_count(),
-            tokens_before,
-            "compress=false 时 token 不应变化"
-        );
-    }
-
-    // === 场景 16：build_chat_request 含多条 tool schema ===
-
-    #[tokio::test]
-    async fn build_chat_request_returns_multiple_tools() {
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(TenTokensTokenizer);
-        let mgr = ContextManagerImpl::new("sys".into(), tokenizer, 10_000, None);
-        mgr.append(Message::user_text("hi")).await;
-
-        let mut tools = ToolRegistry::new();
-        tools.register(Arc::new(MockTool::new("tool_a", "first tool")));
-        tools.register(Arc::new(MockTool::new("tool_b", "second tool")));
-        tools.register(Arc::new(MockTool::new("tool_c", "third tool")));
-
-        let config = RuntimeConfig::default();
-        let req = mgr
-            .build_chat_request(&tools, &config)
-            .await
-            .expect("build_chat_request 应成功");
-        assert_eq!(req.tools.len(), 3);
-        let names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
-        assert!(names.contains(&"tool_a"));
-        assert!(names.contains(&"tool_b"));
-        assert!(names.contains(&"tool_c"));
-    }
-
-    // === 场景 17：Debug 实现展示预算与计数 ===
-
-    #[test]
-    fn debug_format_shows_budget_and_counts() {
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(TenTokensTokenizer);
-        let mgr = ContextManagerImpl::new("my system".into(), tokenizer, 10_000, None);
-        let debug_str = format!("{mgr:?}");
-        assert!(debug_str.contains("ContextManagerImpl"));
-        assert!(debug_str.contains("my system"));
-        assert!(debug_str.contains("message_count: 0"));
-        assert!(debug_str.contains("token_cache: 0"));
-    }
-
-    // === 场景 18：append 后 restore 再 append 计数正确 ===
-
-    #[tokio::test]
-    async fn append_restore_append_maintains_correct_counts() {
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(TenTokensTokenizer);
-        let mgr = ContextManagerImpl::new("sys".into(), tokenizer, 10_000, None);
-        mgr.append(Message::user_text("first")).await;
-        mgr.append(Message::user_text("second")).await;
-        let snap = mgr.snapshot().await;
-
-        // 追加更多
-        mgr.append(Message::user_text("third")).await;
-        mgr.append(Message::user_text("fourth")).await;
-        assert_eq!(mgr.message_count(), 4);
-        assert_eq!(mgr.token_count(), 40);
-
-        // restore 到 2 条
-        mgr.restore(snap).await;
-        assert_eq!(mgr.message_count(), 2);
-        assert_eq!(mgr.token_count(), 20);
-
-        // 再追加
-        mgr.append(Message::user_text("fifth")).await;
-        assert_eq!(mgr.message_count(), 3);
-        assert_eq!(mgr.token_count(), 30);
-    }
-
-    // === ：PreCompact/PostCompact Hook 派发 ===
-
-    /// 记录事件派发的 HookRegistry（验证 PreCompact/PostCompact 触发顺序）。
-    #[derive(Default)]
-    struct RecordingRegistry {
-        events: Mutex<Vec<HookEvent>>,
-    }
-
-    impl HookRegistry for RecordingRegistry {
-        fn register(&self, _hook: Arc<dyn Hook>) {}
-        fn for_event(&self, _event: HookEvent) -> Vec<Arc<dyn Hook>> {
-            Vec::new()
-        }
-        fn count(&self) -> usize {
-            0
-        }
-        fn dispatch(
-            &self,
-            input: HookInput,
-            _config: DispatchConfig,
-        ) -> BoxFuture<'_, DispatchResult> {
-            self.events.lock().expect("lock").push(input.event);
-            Box::pin(async move { DispatchResult::default() })
-        }
-    }
-
-    #[tokio::test]
-    async fn compress_dispatches_pre_and_post_compact_hooks() {
-        // #1——注入 registry 后 compress 应依次派发 PreCompact（含
-        // tokens_before extras）与 PostCompact（含 tokens_before/after）。
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharTokenizer);
-        let registry = Arc::new(RecordingRegistry::default());
-        let mgr = ContextManagerImpl::new("sys".into(), tokenizer, 6_000, None)
-            .with_hook_registry(Some(registry.clone() as Arc<dyn HookRegistry>));
-        mgr.set_session_hint("sess-hook-1");
-        for _ in 0..30 {
-            mgr.append(Message::user_text("x".repeat(200))).await;
-        }
-        assert!(mgr.token_count() > TokenBudget::new(6_000).compact_threshold());
-
-        mgr.compress().await.expect("compress 应成功");
-
-        let events = registry.events.lock().expect("lock").clone();
-        assert!(
-            events.iter().any(|e| matches!(e, HookEvent::PreCompact)),
-            "应派发 PreCompact: {events:?}"
-        );
-        assert!(
-            events.iter().any(|e| matches!(e, HookEvent::PostCompact)),
-            "应派发 PostCompact: {events:?}"
-        );
-        let pre_idx = events
-            .iter()
-            .position(|e| matches!(e, HookEvent::PreCompact))
-            .expect("PreCompact 存在");
-        let post_idx = events
-            .iter()
-            .position(|e| matches!(e, HookEvent::PostCompact))
-            .expect("PostCompact 存在");
-        assert!(
-            pre_idx < post_idx,
-            "PreCompact 必须先于 PostCompact: {events:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn compress_without_registry_no_hook_dispatch() {
-        // 未注入 registry：compress 正常完成且无 Hook 派发（零开销路径）。
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharTokenizer);
-        let mgr = ContextManagerImpl::new("sys".into(), tokenizer, 6_000, None);
-        for _ in 0..30 {
-            mgr.append(Message::user_text("x".repeat(200))).await;
-        }
-        mgr.compress().await.expect("compress 应成功");
-    }
-
-    // =====  ：低估检测与触发阈值收紧 =====
-
-    #[test]
-    fn calibrate_tracks_underestimate_streak() {
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharTokenizer);
-        let mgr = ContextManagerImpl::new("sys".into(), tokenizer, 128_000, None);
-        // 初始估算 1000 token；provider 实际持续报 10000（远超 20% 低估）。
-        // midpoint 收敛使 current 逐次升高，actual=10000 在 cache 升至 7750
-        // 前仍 >20%，足以累计到 3 次。
-        mgr.token_cache.store(1_000, Ordering::SeqCst);
-        mgr.calibrate(10_000);
-        assert_eq!(mgr.underestimate_streak.load(Ordering::SeqCst), 1);
-        mgr.calibrate(10_000);
-        assert_eq!(mgr.underestimate_streak.load(Ordering::SeqCst), 2);
-        // 第三次触发收紧（streak >= 3）
-        mgr.calibrate(10_000);
-        assert_eq!(mgr.underestimate_streak.load(Ordering::SeqCst), 3);
-        // 有效阈值应低于 base（128000 * 0.85 = 108800，收紧 10% → ~97920）
-        let base = TokenBudget::new(128_000).compact_threshold();
-        let eff = mgr.effective_compact_threshold();
-        assert!(
-            eff < base,
-            "低估 streak 后阈值应收紧: eff={eff} base={base}"
-        );
-        // 正常用量不累计（重置 streak）
-        mgr.token_cache.store(10_000, Ordering::SeqCst);
-        mgr.calibrate(11_000);
-        assert_eq!(
-            mgr.underestimate_streak.load(Ordering::SeqCst),
-            0,
-            "正常用量应重置低估 streak"
-        );
-    }
-}
+#[path = "manager_tests.rs"]
+mod tests;

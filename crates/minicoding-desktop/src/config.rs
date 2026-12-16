@@ -250,6 +250,7 @@ mod tests {
             max_retries: 3,
             small: None,
             fallbacks: Vec::new(),
+            roles: std::collections::HashMap::new(),
         };
 
         save_provider_config(provider.clone(), None).expect("save provider config");
@@ -287,6 +288,7 @@ mod tests {
             max_retries: 3,
             small: None,
             fallbacks: Vec::new(),
+            roles: std::collections::HashMap::new(),
         };
         // 首次保存 revision 0 → 1
         save_provider_config(provider.clone(), Some(0)).expect("首写应成功");

@@ -365,12 +365,11 @@ mod s16_tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let wd =
             Utf8PathBuf::from_path_buf(tmp.path().canonicalize().expect("canon")).expect("utf8");
-        // 外部落点：用 `/tmp/` 下的真实目录（非 wd 下属）
-        let outside = std::path::Path::new("/tmp").join("fp_mkdir_escape");
-        let _ = std::fs::remove_dir_all(&outside);
-        std::fs::create_dir_all(&outside).expect("外部目录");
+        // 外部落点：用独立临时目录（非 wd 下属，跨平台安全不依赖 `/tmp`）
+        let outside_dir = tempfile::tempdir().expect("外部目录");
         let outside_utf8 =
-            Utf8PathBuf::from_path_buf(outside.canonicalize().expect("canon")).expect("utf8");
+            Utf8PathBuf::from_path_buf(outside_dir.path().canonicalize().expect("canon"))
+                .expect("utf8");
 
         // 形态 1：`nodir/../../<external>/f.txt`——`..` 弹出后落点在工作区外
         // 取外部目录相对文件系统根的路径（Windows 根为盘符，不能硬编码 `/`）
@@ -398,7 +397,5 @@ mod s16_tests {
 
         // 正常相对子路径仍放行
         assert!(assert_within_workdir(&wd, &wd.join("sub/new/file.txt")).is_ok());
-
-        let _ = std::fs::remove_dir_all(&outside);
     }
 }

@@ -97,6 +97,7 @@ impl Tool for UiAsk {
                 summary: question,
                 risk: minicoding_core::policy::Risk::Low,
                 options: vec![PromptOption::AllowOnce, PromptOption::DenyOnce],
+                preview: None,
             };
 
             Self::emit(

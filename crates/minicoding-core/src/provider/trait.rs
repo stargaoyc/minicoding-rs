@@ -69,8 +69,10 @@ pub struct ChatRequest {
 pub enum Delta {
     /// 文本增量。
     Text(String),
-    /// 思考过程增量（reasoning/thinking，与正文分开下发；不进消息正文，仅流式展示）。
+    /// 思考过程增量（reasoning/thinking，与正文分开下发；可同步持久化为 `ContentBlock::Thinking`）。
     Reasoning(String),
+    /// 思考块签名增量（Anthropic `signature_delta`，与前导思考内容共同持久化供多跳工具调用回传）。
+    ThinkingSignature(String),
     /// 工具调用增量（分片聚合）。
     ToolCall(ToolCallDelta),
     /// token 用量统计。
@@ -89,7 +91,11 @@ pub struct ToolCallDelta {
     pub args_chunk: Option<String>,
 }
 
-/// token 用量统计。
+/// token 用量统计（跨 Provider 统一口径）。
+///
+/// `input_tokens` 为本轮总输入 token（已包含 `cache_read` 与 `cache_write`，与 `OpenAI` /
+/// Responses API 口径一致；Anthropic 适配器在解析时自动将 `cache_read_input_tokens` 与
+/// `cache_creation_input_tokens` 折算入 `input_tokens`），确保上下文校准、缓存命中率与成本核算全链一致。
 #[derive(Debug, Clone, Default)]
 pub struct Usage {
     pub input_tokens: usize,

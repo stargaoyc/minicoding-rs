@@ -13,6 +13,7 @@ mod builder;
 mod denial;
 mod dispatch;
 mod event;
+pub mod harness;
 pub(crate) mod hot_config;
 mod permission;
 mod plan_handle;
@@ -26,4 +27,8 @@ pub use accumulator::DeltaAccumulator;
 pub use actor::{SessionActor, SessionCommand, SessionHandle, SessionStatus, WorkspaceSnapshot};
 pub use builder::RuntimeBuilder;
 pub use event::{Event, EventBus};
+pub use harness::{
+    MAX_FILE_ATTACHMENT_BYTES, MAX_IMAGE_ATTACHMENT_BYTES, build_permission_diff_preview,
+    build_user_message_from_input, encode_base64,
+};
 pub use rt::{Runtime, TurnPhase};

@@ -109,20 +109,23 @@ impl OpenAiProvider {
     // `message_to_openai` 等辅助保持一致。
     #[allow(clippy::unused_self)]
     fn build_request_body(&self, req: &ChatRequest) -> Value {
-        let mut messages = Vec::with_capacity(req.messages.len() + 1);
-        if !req.system.is_empty() {
-            messages.push(json!({"role": "system", "content": req.system}));
-        }
-        for m in &req.messages {
-            messages.push(message_to_openai(m));
-        }
-
-        // Fall back to provider default model when request model is empty (e.g., L2 summary).
+        // Fall back to provider default model when request model is empty (e.g., L2 summary / failover).
         let model = if req.params.model.is_empty() {
             &self.model
         } else {
             &req.params.model
         };
+        let supports_vision =
+            minicoding_core::provider::lookup_model(model).is_some_and(|spec| spec.supports_vision);
+
+        let mut messages = Vec::with_capacity(req.messages.len() + 1);
+        if !req.system.is_empty() {
+            messages.push(json!({"role": "system", "content": req.system}));
+        }
+        for m in &req.messages {
+            messages.push(message_to_openai_with_vision(m, supports_vision));
+        }
+
         let mut body = json!({
             "model": model,
             "messages": messages,
@@ -218,16 +221,15 @@ impl LlmProvider for OpenAiProvider {
     }
 
     fn capabilities(&self) -> Capabilities {
+        let catalog = minicoding_core::provider::lookup_model(&self.model);
         Capabilities {
             supports_tool_call: true,
-            supports_vision: false,
+            supports_vision: catalog.as_ref().is_some_and(|m| m.supports_vision),
             supports_streaming: true,
             supports_json_mode: true,
-            // context_window 按模型前缀探测，避免
-            // 高估小窗口模型（压缩触发过晚 → 真实 400）。已知小窗口模型收敛，
-            // 其余保持 128K 保守默认（gpt-4o/o 系列实际 ≥128K，低估方向安全）。
+            // 优先 MINICODING_CONTEXT_WINDOW → 动态模型目录（含本地 models.json 覆盖）→ 128K 保守默认
             context_window: model_context_window(&self.model),
-            max_output: 4_096,
+            max_output: catalog.map_or(4_096, |m| m.max_output),
         }
     }
 
@@ -240,13 +242,14 @@ impl LlmProvider for OpenAiProvider {
         mut req: ChatRequest,
     ) -> BoxFuture<'_, Result<BoxStream<'static, Result<Delta, LlmError>>, LlmError>> {
         Box::pin(async move {
-            // 统一请求规整：清洗超长/非法 tool_call_id 并为推理模型剥离不支持的采样参数。
+            // 统一请求规整：清洗超长/非法 tool_call_id、剥离 Anthropic thinking 块并为推理模型剥离不支持的采样参数。
             crate::common::apply_request_transforms(
                 &mut req,
                 &crate::common::TransformConfig {
                     max_tool_call_id_len: 40,
                     coalesce_same_role: false,
                     strip_reasoning_sampling: true,
+                    strip_thinking_blocks: true,
                 },
             );
             let body = self.build_request_body(&req);
@@ -294,9 +297,48 @@ impl LlmProvider for OpenAiProvider {
     }
 }
 
-/// 将 [`Message`] 映射到 `OpenAI` chat completions wire format。
+/// 将 [`Message`] 映射到 `OpenAI` chat completions wire format（默认非视觉降级兼容入口）。
+#[cfg(test)]
 fn message_to_openai(m: &Message) -> Value {
+    message_to_openai_with_vision(m, false)
+}
+
+/// 将 [`Message`] 映射到 `OpenAI` chat completions wire format；
+/// 当 `supports_vision == true` 且 `Role::User` 含图片块时输出标准 `image_url` 多模态内容数组。
+fn message_to_openai_with_vision(m: &Message, supports_vision: bool) -> Value {
     let role = role_str(&m.role);
+
+    if supports_vision
+        && m.role == Role::User
+        && m.content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Image { .. }))
+    {
+        let mut parts: Vec<Value> = Vec::with_capacity(m.content.len());
+        for block in &m.content {
+            match block {
+                ContentBlock::Text { text } => {
+                    if !text.is_empty() {
+                        parts.push(json!({ "type": "text", "text": text }));
+                    }
+                }
+                ContentBlock::Image { mime, data } => {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!("data:{mime};base64,{data}")
+                        }
+                    }));
+                }
+                ContentBlock::ToolResult { content, .. } => {
+                    parts.push(json!({ "type": "text", "text": tool_content_to_string(content) }));
+                }
+                ContentBlock::ToolUse(_) | ContentBlock::Thinking { .. } => {}
+            }
+        }
+        return json!({ "role": role, "content": parts });
+    }
+
     let text = extract_text(&m.content);
 
     // tool 响应消息：role=tool + tool_call_id + content
@@ -367,7 +409,7 @@ fn extract_text(blocks: &[ContentBlock]) -> String {
             ContentBlock::Image { .. } => {
                 parts.push(IMAGE_OMITTED_PLACEHOLDER.to_string());
             }
-            ContentBlock::ToolUse(_) => {}
+            ContentBlock::ToolUse(_) | ContentBlock::Thinking { .. } => {}
         }
     }
     parts.join("\n")
@@ -537,30 +579,7 @@ fn uses_max_completion_tokens(model: &str) -> bool {
 /// 前缀启发式并打 warn（默认值 128K 计入——若模型实际窗口更小，须用户配
 /// 置覆盖以防压缩触发过晚致真实 400）。
 fn model_context_window(model: &str) -> usize {
-    // 环境变量优先（用户可覆盖新模型/自定义部署的窗口估值）
-    if let Ok(env_val) = std::env::var("MINICODING_CONTEXT_WINDOW")
-        && let Ok(n) = env_val.trim().parse::<usize>()
-    {
-        return n;
-    }
-    let lower = model.to_ascii_lowercase();
-    if lower.starts_with("deepseek") {
-        // DeepSeek V3/R1 系列 64K
-        64_000
-    } else if lower.starts_with("qwen") && lower.contains("32b") {
-        // Qwen 本地 32B 常见 32K 部署
-        32_768
-    } else {
-        // gpt-4o / gpt-4.1 / o1/o3/o4 / gpt-5 等实际 ≥128K，保守取 128K
-        //  使用默认值时 warn（用户可设 MINICODING_CONTEXT_WINDOW 覆盖）
-        tracing::warn!(
-            model = %model,
-            window = 128_000,
-            "无已知模型上下文窗口信息，使用 128K 保守默认；若模型实际窗口更小，请设 \
-             MINICODING_CONTEXT_WINDOW 环境变量覆盖（如 `32768`）以防压缩触发过晚致真实 400"
-        );
-        128_000
-    }
+    minicoding_core::provider::resolve_context_window(model, 128_000)
 }
 
 /// 解析 `OpenAI` `usage` 对象为 [`Usage`]。
@@ -982,6 +1001,32 @@ mod tests {
         assert_eq!(v["role"], "assistant");
         assert!(v["content"].is_null());
         assert_eq!(v["tool_calls"][0]["function"]["name"], "noop");
+    }
+
+    #[test]
+    fn message_to_openai_multimodal_user_image_when_vision_supported() {
+        let mut msg = Message::user_text("inspect screenshot");
+        msg.content.push(ContentBlock::Image {
+            mime: "image/png".into(),
+            data: "iVBORw==".into(),
+        });
+        let vision_val = message_to_openai_with_vision(&msg, true);
+        let parts = vision_val["content"].as_array().expect("multimodal array");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(
+            parts[1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw=="
+        );
+
+        let non_vision_val = message_to_openai_with_vision(&msg, false);
+        assert!(
+            non_vision_val["content"]
+                .as_str()
+                .expect("text fallback")
+                .contains(IMAGE_OMITTED_PLACEHOLDER)
+        );
     }
 
     // --- build_request_body ---

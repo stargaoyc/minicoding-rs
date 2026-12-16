@@ -141,7 +141,7 @@ async fn run_interactive_inner(rt: &Runtime, memory_slot: Option<MemoryQuerySlot
             match slash::parse(trimmed) {
                 Some(SlashCommand::Help) => print_help(),
                 Some(SlashCommand::Model(Some(m))) => {
-                    rt.set_model(&m);
+                    rt.set_model_and_compact(&m).await;
                     anstream::eprintln!("{GREEN}模型已切换（会话级）：{m}{GREEN:#}");
                 }
                 Some(SlashCommand::Model(None)) => {
@@ -240,6 +240,18 @@ async fn run_interactive_inner(rt: &Runtime, memory_slot: Option<MemoryQuerySlot
                     }
                     Err(e) => anstream::eprintln!("{RED}/redo-rewind 失败: {e}{RED:#}"),
                 },
+                Some(SlashCommand::Cost) => {
+                    let s = rt.cost_stats();
+                    anstream::eprintln!(
+                        "{DIM}会话成本: ${:.4} | calls={} in={} out={} cache_read={} (命中率 {:.1}%){DIM:#}",
+                        s.total_cost_usd,
+                        s.llm_calls,
+                        s.input_tokens,
+                        s.output_tokens,
+                        s.cache_read_tokens,
+                        s.cache_hit_ratio_pct()
+                    );
+                }
                 None => {}
             }
             continue;
@@ -389,8 +401,18 @@ fn print_help() {
     anstream::eprintln!("{DIM}  /quit              退出会话（同 /exit、Ctrl-D）{DIM:#}");
     anstream::eprintln!("{DIM}  /exit              退出会话{DIM:#}");
     anstream::eprintln!("{DIM}  /plan [on|off|status]  切换 Plan 模式（只读强制）{DIM:#}");
-    anstream::eprintln!("{DIM}  /undo              回滚最近一次文件改动 operation{DIM:#}");
-    anstream::eprintln!("{DIM}  /model [name]      查看/切换模型（会话级生效）{DIM:#}");
+    anstream::eprintln!("{DIM}  /undo [steps]      回滚最近一次文件改动 operation{DIM:#}");
+    anstream::eprintln!("{DIM}  /rewind [steps]    经 Shadow Git 检查点回溯代码与对话{DIM:#}");
+    anstream::eprintln!("{DIM}  /redo-rewind       撤销最近一次 /rewind{DIM:#}");
+    anstream::eprintln!("{DIM}  /compact [focus]   主动触发正交 V2 结构化上下文压缩{DIM:#}");
+    anstream::eprintln!("{DIM}  /context           查看上下文各部分 token 占用与高低水位{DIM:#}");
+    anstream::eprintln!("{DIM}  /steer <msg>       轮中实时纠偏，注入补充用户指令{DIM:#}");
+    anstream::eprintln!(
+        "{DIM}  /cost              查看累计 token、Prompt Cache 命中率与美元成本{DIM:#}"
+    );
+    anstream::eprintln!(
+        "{DIM}  /model [name]      查看/切换模型（会话级生效，缩小窗口自动预压缩）{DIM:#}"
+    );
     anstream::eprintln!("{DIM}  /status            会话状态摘要{DIM:#}");
     anstream::eprintln!("{DIM}  /tokens            本会话 token 计量{DIM:#}");
     anstream::eprintln!("{DIM}  /clear             清屏（上下文保留）{DIM:#}");

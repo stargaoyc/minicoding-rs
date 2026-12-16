@@ -1,0 +1,7 @@
+{
+  "id": "L4-011",
+  "layer": "L4",
+  "name": "回归缺陷定位与测试补齐（UTF-8 截断 panic 与行窗口越界）",
+  "prompt": "仓库 src/lib.rs 中的 truncate_utf8 和 slice_lines 存在两处隐蔽缺陷：truncate_utf8 对中文多字节字符切片可能触发 char boundary panic，slice_lines 在 1-based 行号区间计算存在 off-by-one 错误。请修复并补齐针对中文截断与边界行号的单元测试，使 cargo test 全部通过。任务 L4-011",
+  "attempts": 2
+}

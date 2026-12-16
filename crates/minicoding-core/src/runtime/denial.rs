@@ -104,6 +104,7 @@ impl Runtime {
                 crate::policy::PromptOption::AllowOnce,
                 crate::policy::PromptOption::DenyOnce,
             ],
+            preview: None,
         };
         let prompt_id = prompt.id.clone();
         self.events.emit(Event::PermissionRequested {

@@ -199,7 +199,9 @@ mod tests {
                                     total += t.chars().count();
                                 }
                             }
-                            ContentBlock::Image { .. } | ContentBlock::ToolUse(_) => {}
+                            ContentBlock::Image { .. }
+                            | ContentBlock::ToolUse(_)
+                            | ContentBlock::Thinking { .. } => {}
                         }
                     }
                     total

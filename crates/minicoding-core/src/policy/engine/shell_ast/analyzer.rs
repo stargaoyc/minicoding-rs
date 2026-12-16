@@ -1,7 +1,7 @@
 //! Security analyzer walking the Shell AST for C-02/C-23 blacklists,
 //! read-only harmless command checks, and `plan.exit` pre-approved prompt matching.
 
-use super::super::patch_rules::{in_vcs_metadata, targets_project_doc};
+use super::super::patch_rules::{in_harness_config_dir, in_vcs_metadata, targets_project_doc};
 use super::ast::{
     AndOrList, CommandNode, ListItem, Pipeline, Program, Redirect, RedirectOp, SimpleCommand, Word,
 };
@@ -331,7 +331,7 @@ fn redirect_hits_blacklist(redir: &Redirect, eval_depth: usize) -> bool {
     }
     if redir.op.writes_file() {
         let target = redir.target.unquoted.as_str();
-        if targets_project_doc(target) || in_vcs_metadata(target) {
+        if targets_project_doc(target) || in_vcs_metadata(target) || in_harness_config_dir(target) {
             return true;
         }
     }
@@ -397,7 +397,7 @@ fn simple_hits_blacklist(cmd: &SimpleCommand, eval_depth: usize) -> bool {
         return analyze_command_text(&joined, eval_depth + 1);
     }
     if INTERPRETER_BINARIES.contains(&verb_base)
-        && inline_interpreter_args_dangerous(&lowered[verb_idx + 1..])
+        && inline_interpreter_args_dangerous(verb_base, &lowered[verb_idx + 1..])
     {
         return true;
     }
@@ -452,8 +452,11 @@ fn write_verb_targets_protected(
             .unwrap_or("");
         targets_project_doc(raw_arg)
             || in_vcs_metadata(raw_arg)
+            || in_harness_config_dir(raw_arg)
             || (!param_target.is_empty()
-                && (targets_project_doc(param_target) || in_vcs_metadata(param_target)))
+                && (targets_project_doc(param_target)
+                    || in_vcs_metadata(param_target)
+                    || in_harness_config_dir(param_target)))
     })
 }
 
@@ -517,11 +520,17 @@ fn here_string_hits_blacklist(verb_base: &str, redirects: &[Redirect], eval_dept
     false
 }
 
+const DECODER_BINARIES: &[&str] = &[
+    "base64", "base32", "xxd", "od", "rev", "openssl", "gzip", "gunzip", "zcat", "xz", "bzip2",
+    "bzcat", "unxz",
+];
+
 fn pipeline_feeds_payload_to_shell(pipeline: &Pipeline, eval_depth: usize) -> bool {
     if pipeline.commands.len() < 2 {
         return false;
     }
     let mut payloads: Vec<String> = Vec::new();
+    let mut saw_decoder = false;
     for node in &pipeline.commands {
         let CommandNode::Simple(simple) = node else {
             continue;
@@ -536,6 +545,11 @@ fn pipeline_feeds_payload_to_shell(pipeline: &Pipeline, eval_depth: usize) -> bo
             continue;
         };
         let base = verb.rsplit('/').next().unwrap_or(verb);
+
+        if DECODER_BINARIES.contains(&base) {
+            saw_decoder = true;
+            continue;
+        }
 
         if matches!(base, "echo" | "printf") {
             let mut arg_idx = start + 1;
@@ -567,6 +581,15 @@ fn pipeline_feeds_payload_to_shell(pipeline: &Pipeline, eval_depth: usize) -> bo
                 }
             }
             continue;
+        }
+
+        // 任何经解码/解压管道（如 `base64 -d | sh` / `xxd -r | bash`）送入 shell 或解释器的混淆执行，
+        // 均按 L0 fail-closed 直接拦截（防范 CVE-2026-1337 编码绕过）。
+        if saw_decoder
+            && (SHELL_BINARIES.contains(&base)
+                || (INTERPRETER_BINARIES.contains(&base) && lowered.len() == start + 1))
+        {
+            return true;
         }
 
         if payloads.is_empty() {
@@ -683,11 +706,17 @@ fn code_snippet_is_dangerous(code: &str) -> bool {
         || code.contains("agents.md")
         || code.contains("claude.md")
         || code.contains(".git/")
+        || code.contains(".minicoding/")
 }
 
-fn inline_interpreter_args_dangerous(args: &[String]) -> bool {
-    const INLINE_FLAGS: &[&str] = &["-e", "-c", "-pe", "-ne"];
+fn inline_interpreter_args_dangerous(verb_base: &str, args: &[String]) -> bool {
+    const INLINE_FLAGS: &[&str] = &["-e", "-c", "-pe", "-ne", "-command", "--command"];
+    let is_powershell = matches!(verb_base, "pwsh" | "powershell" | "powershell.exe");
     for (idx, arg) in args.iter().enumerate() {
+        // PowerShell Base64 编码命令（-enc / -encodedcommand / -ec）直接绕过静态审计，L0 fail-closed 拦截。
+        if is_powershell && matches!(arg.as_str(), "-enc" | "-encodedcommand" | "-ec" | "-e") {
+            return true;
+        }
         if INLINE_FLAGS.contains(&arg.as_str())
             && let Some(code) = args.get(idx + 1)
             && code_snippet_is_dangerous(code)
@@ -766,7 +795,9 @@ fn find_args_hit_blacklist(arg_words: &[Word], eval_depth: usize) -> bool {
             }
             "-fprintf" | "-fprint" | "-fprint0" | "-fls" => {
                 if let Some(target) = arg_words.get(i + 1)
-                    && (targets_project_doc(&target.unquoted) || in_vcs_metadata(&target.unquoted))
+                    && (targets_project_doc(&target.unquoted)
+                        || in_vcs_metadata(&target.unquoted)
+                        || in_harness_config_dir(&target.unquoted))
                 {
                     return true;
                 }
@@ -782,9 +813,11 @@ fn find_args_hit_blacklist(arg_words: &[Word], eval_depth: usize) -> bool {
             .iter()
             .take_while(|w| !w.unquoted.starts_with('-'))
             .any(|w| is_root_or_system_target(&w.unquoted.to_ascii_lowercase()));
-        let touches_protected = arg_words
-            .iter()
-            .any(|w| targets_project_doc(&w.unquoted) || in_vcs_metadata(&w.unquoted));
+        let touches_protected = arg_words.iter().any(|w| {
+            targets_project_doc(&w.unquoted)
+                || in_vcs_metadata(&w.unquoted)
+                || in_harness_config_dir(&w.unquoted)
+        });
         if touches_root || touches_protected {
             return true;
         }
@@ -866,6 +899,7 @@ fn malformed_command_fallback_blacklist(cmd: &str) -> bool {
         || lower.contains("agents.md")
         || lower.contains("claude.md")
         || lower.contains(".git/")
+        || lower.contains(".minicoding/")
 }
 
 /// Legacy single-segment helper retained for unit/property test compatibility.

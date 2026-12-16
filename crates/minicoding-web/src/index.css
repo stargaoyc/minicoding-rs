@@ -282,12 +282,12 @@ html.dark ::selection {
   -webkit-text-fill-color: transparent;
 }
 
-/* ── 樱花霓虹 glow ── */
-.anime-glow {
-  box-shadow: 0 0 18px rgba(255, 143, 171, 0.35), 0 0 36px rgba(255, 163, 181, 0.25);
+/* ── 主按钮克制光晕 ── */
+.accent-glow {
+  box-shadow: 0 0 14px color-mix(in srgb, var(--color-accent) 26%, transparent);
 }
-.anime-glow:hover {
-  box-shadow: 0 0 24px rgba(255, 143, 171, 0.5), 0 0 48px rgba(255, 163, 181, 0.35);
+.accent-glow:hover {
+  box-shadow: 0 0 20px color-mix(in srgb, var(--color-accent) 40%, transparent);
 }
 
 /* ── 渐变描边（AI 气泡）：border-box 方案，内容直填无需包装层 ── */
@@ -302,110 +302,21 @@ html.dark ::selection {
     inset 0 0 24px color-mix(in srgb, var(--color-accent-grad-mid) 5%, transparent);
 }
 
-/* ── 网格点阵（浅色：樱花粉点；深色：白色星点） ── */
+/* ── 工程微网格点阵（浅色：中性石板点；深色：低对比度白点） ── */
 .dot-grid {
-  background-image: radial-gradient(circle, #ff8fab 1px, transparent 1px);
+  background-image: radial-gradient(circle, rgba(100, 116, 139, 0.22) 1px, transparent 1px);
 }
 html.dark .dot-grid {
   background-image: radial-gradient(circle, rgba(255, 255, 255, 0.35) 1px, transparent 1px);
-  opacity: 0.03;
+  opacity: 0.035;
 }
 
-/* ── 花瓣飘落（CSS 多层，仅浅色二次元主题；深色科技感下隐藏） ── */
-.petal {
-  position: fixed;
-  top: -10vh;
-  width: 10px;
-  height: 10px;
-  border-radius: 50% 0 50% 50%;
-  background: linear-gradient(135deg, rgba(255, 163, 181, 0.8), rgba(255, 122, 148, 0.55));
-  pointer-events: none;
-  z-index: -1;
-  animation: petal-fall linear infinite;
-  filter: blur(0.5px);
+/* 深色模式光晕与卡片层次 */
+html.dark .accent-glow {
+  box-shadow: 0 0 14px rgba(255, 255, 255, 0.14), 0 0 28px rgba(226, 226, 236, 0.08);
 }
-.petal::after {
-  content: "";
-  position: absolute;
-  inset: 2px;
-  border-radius: 50% 0 50% 50%;
-  background: linear-gradient(135deg, rgba(255, 232, 239, 0.6), transparent);
-}
-
-.petal:nth-child(1) {
-  left: 5%;
-  animation-duration: 16s;
-  animation-delay: 0s;
-  transform: scale(0.8);
-}
-.petal:nth-child(2) {
-  left: 14%;
-  animation-duration: 20s;
-  animation-delay: 3s;
-  transform: scale(1.1);
-  background: linear-gradient(135deg, rgba(255, 163, 181, 0.8), rgba(255, 122, 148, 0.55));
-}
-.petal:nth-child(3) {
-  left: 24%;
-  animation-duration: 18s;
-  animation-delay: 6s;
-  transform: scale(0.9);
-}
-.petal:nth-child(4) {
-  left: 34%;
-  animation-duration: 22s;
-  animation-delay: 1.5s;
-  transform: scale(1.15);
-  background: linear-gradient(135deg, rgba(255, 179, 193, 0.8), rgba(255, 122, 148, 0.55));
-}
-.petal:nth-child(5) {
-  left: 44%;
-  animation-duration: 17s;
-  animation-delay: 8s;
-  transform: scale(0.7);
-}
-.petal:nth-child(6) {
-  left: 54%;
-  animation-duration: 21s;
-  animation-delay: 4.5s;
-  transform: scale(1);
-}
-.petal:nth-child(7) {
-  left: 64%;
-  animation-duration: 19s;
-  animation-delay: 7s;
-  transform: scale(0.85);
-  background: linear-gradient(135deg, rgba(255, 179, 193, 0.8), rgba(255, 163, 181, 0.55));
-}
-.petal:nth-child(8) {
-  left: 74%;
-  animation-duration: 23s;
-  animation-delay: 5.5s;
-  transform: scale(1.1);
-}
-.petal:nth-child(9) {
-  left: 84%;
-  animation-duration: 15s;
-  animation-delay: 9s;
-  transform: scale(0.75);
-  background: linear-gradient(135deg, rgba(255, 237, 243, 0.8), rgba(255, 122, 148, 0.5));
-}
-.petal:nth-child(10) {
-  left: 93%;
-  animation-duration: 20s;
-  animation-delay: 2.5s;
-  transform: scale(1.05);
-}
-
-/* 深色星光主题：隐藏花瓣，glow / 气泡光晕切换为星光白 */
-html.dark .petal {
-  display: none;
-}
-html.dark .anime-glow {
-  box-shadow: 0 0 16px rgba(255, 255, 255, 0.18), 0 0 32px rgba(226, 226, 236, 0.1);
-}
-html.dark .anime-glow:hover {
-  box-shadow: 0 0 22px rgba(255, 255, 255, 0.28), 0 0 44px rgba(226, 226, 236, 0.16);
+html.dark .accent-glow:hover {
+  box-shadow: 0 0 20px rgba(255, 255, 255, 0.22), 0 0 36px rgba(226, 226, 236, 0.14);
 }
 html.dark .bubble-ai {
   box-shadow: 0 0 16px rgba(255, 255, 255, 0.07),

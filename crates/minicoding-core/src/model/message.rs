@@ -33,6 +33,13 @@ pub enum ContentBlock {
     Text {
         text: String,
     },
+    /// 思考过程持久化块（支持 Anthropic extended thinking + `tool_use` 交错多跳回传；
+    /// 非 Anthropic 通道由 `ProviderTransform` 自动剥离）。
+    Thinking {
+        thinking: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
     Image {
         mime: String,
         /// base64 编码（传输态），运行态可解为 `Vec<u8>`。
@@ -206,7 +213,9 @@ impl Message {
                         }
                     }
                 },
-                ContentBlock::ToolUse(_) | ContentBlock::Image { .. } => {}
+                ContentBlock::ToolUse(_)
+                | ContentBlock::Image { .. }
+                | ContentBlock::Thinking { .. } => {}
             }
         }
         for tc in &self.tool_calls {

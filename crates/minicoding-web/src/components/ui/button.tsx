@@ -9,7 +9,7 @@ const buttonVariants = cva(
     variants: {
       variant: {
         default:
-          "gradient-accent anime-glow text-white hover:opacity-90 dark:text-[#141418]",
+          "gradient-accent accent-glow text-white hover:opacity-90 dark:text-[#141418]",
         secondary:
           "bg-[var(--color-surface-2)] text-[var(--color-text)] hover:bg-[var(--color-border)]",
         ghost:

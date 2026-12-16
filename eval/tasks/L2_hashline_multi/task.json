@@ -1,0 +1,7 @@
+{
+  "id": "L2-010",
+  "layer": "L2",
+  "name": "多点 Hashline 精确编辑（令牌桶限流器 3 处逻辑修复）",
+  "prompt": "项目 src/lib.rs 中的 TokenBucket 限流器存在 3 处独立逻辑缺陷：初始容量初始化错误、补充速率截断计算错误以及消费扣减条件边界错误。请用 fs.read(with_hashes=true) 与 fs.multiedit 精准修复全部缺陷，使 cargo test 全部通过。任务 L2-010",
+  "attempts": 2
+}

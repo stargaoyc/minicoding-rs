@@ -3,6 +3,8 @@
 //! 负责：
 //! - VCS 元数据目录（`.git`/`.hg`/`.svn`）识别；
 //! - 项目约束文件（`AGENTS.md`/`CLAUDE.md`/`.cursorrules`/`.clinerules`）识别；
+//! - Harness 目录（`.minicoding/`）与宿主机隐式执行配置（`.cargo/config*`/`.vscode/tasks.json`/
+//!   `.github/workflows/*`/`.envrc`/`.pre-commit-config.yaml`）识别（防 Host-Side Handoff / 规则篡改）；
 //! - unified diff 补丁目标提取与 symlink mode `120000` / VCS 黑名单拦截。
 
 use camino::Utf8Path;
@@ -16,6 +18,61 @@ pub(crate) fn in_vcs_metadata(path: &str) -> bool {
         let lower = lower.trim_end_matches(['.', ' ']);
         matches!(lower, ".git" | ".hg" | ".svn")
     })
+}
+
+/// 判断路径是否位于项目级 Harness 配置目录 `.minicoding/` 内（含 hooks / mcp.json / worktree-setup / recipes）。
+#[must_use]
+pub(crate) fn in_harness_config_dir(path: &str) -> bool {
+    Utf8Path::new(path).components().any(|c| {
+        let lower = c.as_str().to_ascii_lowercase();
+        lower.trim_end_matches(['.', ' ']) == ".minicoding"
+    })
+}
+
+/// 判断路径是否指向宿主机或 CI/IDE 会自动消费的隐式执行配置文件（防 Host-Side Handoff 攻击）。
+///
+/// 命中后写操作始终要求人工单次审批（`project_doc_options`，无 `AllowAlways`），
+/// 即使处于 `AcceptEdits` 或 `BypassPermissions` 模式也不自动放行。
+#[must_use]
+pub(crate) fn targets_host_exec_config(path: &str) -> bool {
+    let norm = path.trim().replace('\\', "/").to_ascii_lowercase();
+    let comps: Vec<&str> = norm
+        .split('/')
+        .map(|s| s.trim_end_matches(['.', ' ']))
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if comps.is_empty() {
+        return false;
+    }
+    let last = comps[comps.len() - 1];
+    if matches!(
+        last,
+        ".envrc"
+            | ".pre-commit-config.yaml"
+            | ".pre-commit-config.yml"
+            | ".gitmodules"
+            | ".npmrc"
+            | ".yarnrc.yml"
+            | ".pypirc"
+            | "pip.conf"
+    ) {
+        return true;
+    }
+    if comps.iter().any(|c| matches!(*c, ".husky" | ".direnv")) {
+        return true;
+    }
+    for win in comps.windows(2) {
+        if win[0] == ".cargo" && matches!(win[1], "config" | "config.toml") {
+            return true;
+        }
+        if win[0] == ".vscode" && matches!(win[1], "tasks.json" | "settings.json") {
+            return true;
+        }
+        if win[0] == ".github" && win[1] == "workflows" {
+            return true;
+        }
+    }
+    false
 }
 
 /// 判断路径是否指向项目约束文件（忽略大小写与 Win32 尾随点/空格）。

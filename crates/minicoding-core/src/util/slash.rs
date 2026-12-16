@@ -36,6 +36,8 @@ pub enum SlashCommand {
     Rewind { steps: usize },
     /// `/redo-rewind`：撤销最近一次 `/rewind`，恢复回溯前状态。
     RedoRewind,
+    /// `/cost`：展示本会话累计 token、Prompt Cache 命中率与实时估算美元成本。
+    Cost,
     /// 未识别的斜杠命令，携带命令名（`"/"` 单独输入时为空串）。
     Unknown(String),
 }
@@ -60,6 +62,7 @@ impl fmt::Display for SlashCommand {
             Self::Steer(msg) => write!(f, "/steer {msg}"),
             Self::Rewind { steps } => write!(f, "/rewind {steps}"),
             Self::RedoRewind => f.write_str("/redo-rewind"),
+            Self::Cost => f.write_str("/cost"),
             Self::Unknown(name) => write!(f, "/{name}"),
         }
     }
@@ -118,6 +121,7 @@ pub fn parse(input: &str) -> Option<SlashCommand> {
             Some(SlashCommand::Rewind { steps })
         }
         Some("redo-rewind") => Some(SlashCommand::RedoRewind),
+        Some("cost") => Some(SlashCommand::Cost),
         Some(name) => Some(SlashCommand::Unknown(name.to_owned())),
     }
 }

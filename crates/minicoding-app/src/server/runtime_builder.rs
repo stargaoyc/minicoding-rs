@@ -176,6 +176,12 @@ pub fn build_runtime_with_storage(
     };
     let main_provider: Arc<dyn LlmProvider> =
         Arc::new(RetryProvider::new(main_provider, retry_config.clone()));
+    let role_router = crate::sdk::provider_setup::build_role_router(
+        &provider_kind,
+        &config.provider,
+        main_provider.clone(),
+        &retry_config,
+    );
 
     // 3b. 构造 small provider（[provider.small] 独立小 LLM 配置，与 CLI 一致）
     //     未配置时退化为 `None`，由后续逻辑回退到主 provider。
@@ -200,10 +206,18 @@ pub fn build_runtime_with_storage(
         }
         None => None,
     };
-    // 摘要用 provider：small 优先，回退主 provider（保证 L2 摘要始终可用）。
-    let summary_provider: Arc<dyn LlmProvider> = small_provider
-        .clone()
-        .map_or_else(|| main_provider.clone(), |p| p);
+    // 摘要用 provider：优先 `[provider.roles.summarizer]`，次选 `[provider.small]`，最后回退主 provider。
+    let summary_provider: Arc<dyn LlmProvider> = if config
+        .provider
+        .roles
+        .contains_key(&minicoding_core::config::ModelRole::Summarizer)
+    {
+        role_router.resolve(minicoding_core::config::ModelRole::Summarizer)
+    } else {
+        small_provider
+            .clone()
+            .map_or_else(|| main_provider.clone(), |p| p)
+    };
 
     // 4. 复用共享存储包或按 config.storage.backend 构造统一存储包（JSONL 或 SQLite WAL）
     let storage_bundle = match shared_storage {
@@ -345,9 +359,11 @@ pub fn build_runtime_with_storage(
         config.clone(),
         workdir.clone(),
         permission_mode,
-    );
+    )
+    .with_role_router(role_router);
     let subagent_runner: Arc<dyn minicoding_core::agent::SubagentRunner> = Arc::new(
-        minicoding_tools::WorktreeSubagentRunner::new(Arc::new(subagent_inner), workdir.clone()),
+        minicoding_tools::WorktreeSubagentRunner::new(Arc::new(subagent_inner), workdir.clone())
+            .with_setup_hook(config.tools.allow_worktree_setup_hook),
     );
 
     // 10. 组装 RuntimeBuilder
@@ -378,6 +394,10 @@ pub fn build_runtime_with_storage(
         .with_tool_middleware(Arc::new(
             minicoding_core::tool::ToolOutputSpillMiddleware::default(),
         ));
+
+    if let Some(outbox) = storage_bundle.atomic_outbox() {
+        builder = builder.atomic_outbox(outbox);
+    }
 
     #[cfg(feature = "lsp-client")]
     {

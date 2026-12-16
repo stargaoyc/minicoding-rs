@@ -34,3 +34,9 @@ pub use redact::redact;
 pub use replay::ReplayPolicy;
 pub use ssrf::{SsrfError, SsrfOptions, check_host, check_ip, check_url};
 pub use tui::TuiPrompter;
+
+/// 判断一条 shell 命令文本或脚本内容是否命中 L0 Shell AST 安全黑名单（供跨 crate 钩子守卫复用）。
+#[must_use]
+pub fn is_shell_command_blacklisted(command: &str) -> bool {
+    shell_ast::shell_hits_blacklist(&serde_json::json!({ "command": command }))
+}

@@ -56,7 +56,8 @@ impl Runtime {
             .with_prompter_opt(Some(self.prompter.clone()))
             .with_events_opt(Some(self.events.clone()))
             .with_audit_opt(Some(self.audit.clone()))
-            .with_sandbox_fail_closed(self.sandbox_fail_closed);
+            .with_sandbox_fail_closed(self.sandbox_fail_closed)
+            .with_cost_tracker_opt(Some(self.cost_stats.clone()));
 
         // 未知工具归入副作用桶（fail-closed），走权限链后再由 dispatch 报 NotFound。
         let readonly_of = |c: &ToolCall| {

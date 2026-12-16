@@ -116,7 +116,8 @@ mod tests {
     }
 
     fn make_ctx() -> ToolContext {
-        ToolContext::new("/tmp".into(), "test".to_string())
+        let wd = std::env::temp_dir().to_string_lossy().into_owned();
+        ToolContext::new(wd.into(), "test".to_string())
     }
 
     #[tokio::test]

@@ -15,8 +15,7 @@ EVAL_DIR = Path(__file__).resolve().parent
 if str(EVAL_DIR) not in sys.path:
     sys.path.insert(0, str(EVAL_DIR))
 
-import arch_metrics  # noqa: E402
-
+import arch_metrics
 
 REPORT = arch_metrics.build_report()
 INVARIANT_CHECKS = REPORT["invariants"]["checks"]
@@ -40,11 +39,12 @@ def test_eval_readme_matches_actual_tasks() -> None:
     assert "interview/coding-agent-benchmarks.md" not in readme, (
         "eval/README.md references non-existent interview/coding-agent-benchmarks.md"
     )
-    actual_dirs = {
+    actual_dirs = sorted(
         p.name for p in (EVAL_DIR / "tasks").iterdir() if p.is_dir() and not p.name.startswith("_")
-    }
-    assert len(actual_dirs) >= 4
-    # Ensure phantom task IDs are not listed in README table
+    )
+    assert len(actual_dirs) >= 8, f"expected >= 8 real eval tasks, got {actual_dirs}"
+    for d in actual_dirs:
+        assert f"tasks/{d}" in readme, f"eval/README.md missing task directory tasks/{d}"
     for phantom in ("L1-002", "L2-002", "L3-002", "L3-003"):
         assert phantom not in readme, f"eval/README.md lists non-existent task {phantom}"
 

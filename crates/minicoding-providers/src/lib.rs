@@ -20,6 +20,7 @@ mod anthropic;
 mod common;
 mod ollama;
 mod openai;
+mod openai_responses;
 mod tokenizer;
 
 pub use anthropic::{AnthropicProvider, ApproxTokenizer, PROVIDER_ID as ANTHROPIC_PROVIDER_ID};
@@ -33,4 +34,5 @@ pub use ollama::{
     DEFAULT_API_BASE as OLLAMA_DEFAULT_API_BASE, OllamaProvider, PROVIDER_ID as OLLAMA_PROVIDER_ID,
 };
 pub use openai::{OpenAiProvider, PROVIDER_ID};
+pub use openai_responses::{OpenAiResponsesProvider, PROVIDER_ID as OPENAI_RESPONSES_PROVIDER_ID};
 pub use tokenizer::{TiktokenKind, TiktokenTokenizer};

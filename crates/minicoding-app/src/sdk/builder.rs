@@ -220,11 +220,16 @@ fn inner_build_runtime(
         request_timeout: std::time::Duration::from_secs(config.provider.timeout_sec),
     };
     let main_provider: Arc<dyn LlmProvider> =
-        Arc::new(RetryProvider::new(main_provider, retry_config));
+        Arc::new(RetryProvider::new(main_provider, retry_config.clone()));
 
-    // 主 provider 的 `Arc<dyn LlmProvider>` 视图：供 SessionSummarizer 作为
-    // secondary（降级兜底用），以及在 small 未配置时作 primary。
+    // 主 provider 的 `Arc<dyn LlmProvider>` 视图：供 RoleRouter、SessionSummarizer 与 Subagent 复用。
     let main_provider_view: Arc<dyn LlmProvider> = main_provider.clone();
+    let role_router = crate::sdk::provider_setup::build_role_router(
+        provider_kind,
+        &config.provider,
+        main_provider_view.clone(),
+        &retry_config,
+    );
 
     // 3b. 构造 small provider（[provider.small] 独立小 LLM 配置）
     //     未配置时退化为 `None`，由后续逻辑回退到主 provider。
@@ -259,10 +264,18 @@ fn inner_build_runtime(
         },
         None => None,
     };
-    // 摘要用 provider：small 优先，回退主 provider（保证 L2 摘要始终可用）。
-    let summary_provider: Arc<dyn LlmProvider> = small_provider
-        .clone()
-        .map_or_else(|| main_provider_view.clone(), |p| p);
+    // 摘要用 provider：优先 `[provider.roles.summarizer]`，次选 `[provider.small]`，最后回退主 provider。
+    let summary_provider: Arc<dyn LlmProvider> = if config
+        .provider
+        .roles
+        .contains_key(&minicoding_core::config::ModelRole::Summarizer)
+    {
+        role_router.resolve(minicoding_core::config::ModelRole::Summarizer)
+    } else {
+        small_provider
+            .clone()
+            .map_or_else(|| main_provider_view.clone(), |p| p)
+    };
 
     // 4. 解析 workdir（提前到 context manager 之前，供 ProjectDocLoader 使用）
     //    canonicalize 失败时（目录不存在或相对路径无法规范化）回退到
@@ -554,12 +567,15 @@ fn inner_build_runtime(
         workdir_path.clone(),
         // 子 Agent 继承父权限模式（Plan 模式下子级保持只读硬门）。
         initial_mode,
-    );
-    let subagent_runner: Arc<dyn minicoding_core::agent::SubagentRunner> =
-        Arc::new(minicoding_tools::WorktreeSubagentRunner::new(
+    )
+    .with_role_router(role_router);
+    let subagent_runner: Arc<dyn minicoding_core::agent::SubagentRunner> = Arc::new(
+        minicoding_tools::WorktreeSubagentRunner::new(
             Arc::new(subagent_inner),
             workdir_path.clone(),
-        ));
+        )
+        .with_setup_hook(config.tools.allow_worktree_setup_hook),
+    );
 
     let mut builder = RuntimeBuilder::new()
         .provider(main_provider)
@@ -599,6 +615,10 @@ fn inner_build_runtime(
         .with_tool_middleware(Arc::new(
             minicoding_core::tool::ToolOutputSpillMiddleware::default(),
         ));
+
+    if let Some(outbox) = storage_bundle.atomic_outbox() {
+        builder = builder.atomic_outbox(outbox);
+    }
 
     #[cfg(feature = "lsp-client")]
     {

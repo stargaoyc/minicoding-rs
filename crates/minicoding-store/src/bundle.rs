@@ -7,8 +7,8 @@ use camino::Utf8PathBuf;
 use minicoding_core::config::StorageBackend;
 use minicoding_core::model::{Message, SessionId};
 use minicoding_core::storage::{
-    AuditSink, EventRecord, EventStore, SessionListItem, SessionSnapshot, SnapshotStore, Storage,
-    StorageError,
+    AtomicSessionOutbox, AuditSink, EventRecord, EventStore, SessionListItem, SessionSnapshot,
+    SnapshotStore, Storage, StorageError,
 };
 use std::sync::Arc;
 
@@ -133,6 +133,16 @@ impl StorageBundle {
             BackendKind::Jsonl { audit, .. } => Arc::clone(audit) as Arc<dyn AuditSink>,
             #[cfg(feature = "sqlite")]
             BackendKind::Sqlite(s) => Arc::clone(s) as Arc<dyn AuditSink>,
+        }
+    }
+
+    /// 返回单事务原子 Outbox（仅 SQLite 后端支持；JSONL 后端返回 `None`）。
+    #[must_use]
+    pub fn atomic_outbox(&self) -> Option<Arc<dyn AtomicSessionOutbox>> {
+        match self.inner.as_ref() {
+            BackendKind::Jsonl { .. } => None,
+            #[cfg(feature = "sqlite")]
+            BackendKind::Sqlite(s) => Some(Arc::clone(s) as Arc<dyn AtomicSessionOutbox>),
         }
     }
 
