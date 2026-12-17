@@ -97,6 +97,25 @@ pub async fn rewind_session(
         .rewind(req.steps.max(1), req.mode)
         .await
         .map_err(map_runtime_err)?;
+    // C-28：/rewind 反向恢复同样落审计日志（摘要级别，与 /undo 保持一致）
+    let rec = minicoding_core::storage::AuditRecord {
+        ts: time::OffsetDateTime::now_utc(),
+        session: session.runtime.session().id.clone(),
+        kind: minicoding_core::storage::AuditKind::ToolCall,
+        tool: Some("rewind".to_string()),
+        decision: None,
+        detail: format!(
+            "http rewind: steps={} mode={:?} checkpoint={} tree_sha={} restored_messages={}",
+            req.steps.max(1),
+            report.mode,
+            report.checkpoint_id,
+            report.tree_sha,
+            report.restored_message_count,
+        ),
+    };
+    if let Err(e) = session.runtime.audit().record(rec).await {
+        tracing::warn!(error = %e, "rewind audit record failed");
+    }
     Ok(Json(serde_json::json!({
         "checkpoint_id": report.checkpoint_id,
         "tree_sha": report.tree_sha,
@@ -116,6 +135,20 @@ pub async fn redo_rewind_session(
 ) -> Result<Json<serde_json::Value>, HttpError> {
     let session = state.mgr.get_or_load(&session_id).await?;
     let report = session.actor.redo_rewind().await.map_err(map_runtime_err)?;
+    let rec = minicoding_core::storage::AuditRecord {
+        ts: time::OffsetDateTime::now_utc(),
+        session: session.runtime.session().id.clone(),
+        kind: minicoding_core::storage::AuditKind::ToolCall,
+        tool: Some("redo_rewind".to_string()),
+        decision: None,
+        detail: format!(
+            "http redo-rewind: mode={:?} checkpoint={} tree_sha={} restored_messages={}",
+            report.mode, report.checkpoint_id, report.tree_sha, report.restored_message_count,
+        ),
+    };
+    if let Err(e) = session.runtime.audit().record(rec).await {
+        tracing::warn!(error = %e, "redo-rewind audit record failed");
+    }
     Ok(Json(serde_json::json!({
         "checkpoint_id": report.checkpoint_id,
         "tree_sha": report.tree_sha,

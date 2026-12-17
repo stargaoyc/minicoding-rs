@@ -51,7 +51,7 @@ export function TracePanel() {
           className="fixed right-0 top-0 z-40 flex h-screen w-[420px] max-w-[90vw] flex-col border-l border-[var(--color-border)] bg-[var(--color-surface)]"
         >
       {/* Header */}
-      <div className="flex items-center  border-b border-[var(--color-border)] px-4 py-3">
+      <div className="flex items-center gap-2 border-b border-[var(--color-border)] px-4 py-3">
         <Activity className="h-4 w-4 text-[var(--color-accent-hover)]" />
         <span className="text-sm font-semibold">运行流程（Agent Loop 回放）</span>
         <span className="ml-auto text-[10px] text-[var(--color-text-muted)]">
@@ -66,7 +66,7 @@ export function TracePanel() {
       </div>
 
       {/* Type filter */}
-      <div className="flex flex-wrap  border-b border-[var(--color-border)] px-4 py-2">
+      <div className="flex flex-wrap gap-1.5 border-b border-[var(--color-border)] px-4 py-2">
         {types.slice(0, 12).map((t) => (
           <button
             key={t}
@@ -105,10 +105,10 @@ export function TracePanel() {
                   )}
                   onClick={() => setExpanded(isExpanded ? null : e.seq)}
                 >
-                  <div className="flex items-center .5 text-[11px] leading-tight">
+                  <div className="flex items-center gap-1.5 text-[11px] leading-tight">
                     <span className="font-medium text-[var(--color-text)]">{e.summary}</span>
                   </div>
-                  <div className="flex items-center  text-[9px] text-[var(--color-text-muted)]/70">
+                  <div className="flex items-center gap-2 text-[9px] text-[var(--color-text-muted)]/70">
                     <span>#{e.seq}</span>
                     <span>{new Date(e.ts).toLocaleTimeString()}</span>
                     <span className="font-mono">{e.type}</span>

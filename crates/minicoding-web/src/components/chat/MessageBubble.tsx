@@ -4,7 +4,14 @@ import { ChevronDown, ChevronUp, User, Bot, Wrench } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import type { Message, ToolCall } from "../../api/generated";
 import { cn, formatTime } from "../../lib/utils";
-import { extractText, extractThinking, extractToolResultSummary, formatToolResultSummary, sandboxDenyLabel } from "../../lib/message";
+import {
+  extractImages,
+  extractText,
+  extractThinking,
+  extractToolResultSummary,
+  formatToolResultSummary,
+  sandboxDenyLabel,
+} from "../../lib/message";
 
 /** 工具结果超过该长度默认折叠（用户反馈"工具调用结果太长占屏"，可展开查看全文）。 */
 const TOOL_RESULT_COLLAPSE_THRESHOLD = 300;
@@ -46,7 +53,7 @@ function CollapsibleText({ text, error }: { text: string; error?: boolean }) {
           type="button"
           onClick={() => setExpanded((v) => !v)}
           className={cn(
-            "mt-1 inline-flex items-center  text-[11px] font-medium",
+            "mt-1 inline-flex items-center gap-1 text-[11px] font-medium",
             error ? "text-[var(--color-risk-high)]" : "text-[var(--color-accent)]",
             "hover:underline",
           )}
@@ -110,7 +117,7 @@ function ToolCallList({ calls }: { calls: ToolCall[] }) {
       {calls.map((tc) => (
         <div
           key={tc.id}
-          className="flex items-start  rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2"
+          className="flex items-start gap-2 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2"
         >
           <Wrench className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--color-accent)]" />
           <div className="min-w-0">
@@ -135,18 +142,24 @@ function MessageBubbleInner({
   const config = ROLE_CONFIG[message.role] ?? ROLE_CONFIG.assistant;
   const Icon = config.icon;
   const text = extractText(message);
+  const images = extractImages(message);
   const persistedThinking = message.role === "assistant" ? extractThinking(message) : "";
-  //  AI 消息空白修复：合并 `message.tool_calls` 顶层字段 + `content` 中的
-  // `tool_use` 块。后端可能只把工具调用放在 content 的 `tool_use` 块中而顶层
-  // `tool_calls` 为空（曾导致 assistant 纯工具调用消息完全空白）。
-  const toolCalls = [
-    ...(message.tool_calls ?? []),
-    ...message.content
-      .filter((b): b is Extract<typeof b, { type: "tool_use" }> & { id: string; name: string; input: unknown } =>
-        b.type === "tool_use",
-      )
-      .map((b) => ({ id: b.id, name: b.name, input: b.input })),
-  ];
+  // 合并 `message.tool_calls` 顶层字段 + `content` 中的 `tool_use` 块并按 id 去重，
+  // 既修复纯 content `tool_use` 空白问题，又避免双写场景下重复渲染与 React key 冲突。
+  const seenToolIds = new Set<string>();
+  const toolCalls: ToolCall[] = [];
+  for (const tc of message.tool_calls ?? []) {
+    if (!seenToolIds.has(tc.id)) {
+      seenToolIds.add(tc.id);
+      toolCalls.push(tc);
+    }
+  }
+  for (const b of message.content) {
+    if (b.type === "tool_use" && !seenToolIds.has(b.id)) {
+      seenToolIds.add(b.id);
+      toolCalls.push({ id: b.id, name: b.name, input: b.input });
+    }
+  }
 
   // 工具结果消息（role=tool）：无任何可显示内容（如纯 JSON `{}`）时不渲染
   // 空白气泡（用户反馈"工具调用输出是空的，不如不显示"）
@@ -167,7 +180,7 @@ function MessageBubbleInner({
       initial={{ opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.15 }}
-      className={cn("flex  rounded-xl px-4 py-3", config.bg)}
+      className={cn("flex gap-3 rounded-xl px-4 py-3", config.bg)}
     >
       {/* Avatar */}
       <div
@@ -181,7 +194,7 @@ function MessageBubbleInner({
 
       {/* Content */}
       <div className="flex-1 space-y-1 overflow-hidden">
-        <div className="flex items-center ">
+        <div className="flex items-center gap-2">
           <span className="text-xs font-medium text-[var(--color-text-muted)]">{config.label}</span>
           <span className="text-[10px] text-[var(--color-text-muted)]/60">
             {formatTime(message.created_at)}
@@ -197,6 +210,18 @@ function MessageBubbleInner({
                 {persistedThinking}
               </pre>
             </details>
+          )}
+          {images.length > 0 && (
+            <div className="mb-2 flex flex-wrap gap-2">
+              {images.map((img, idx) => (
+                <img
+                  key={`${message.id}-img-${idx}`}
+                  src={`data:${img.mime};base64,${img.data}`}
+                  alt={`附件图片 ${idx + 1}`}
+                  className="max-h-48 max-w-xs rounded-lg border border-[var(--color-border)] object-contain"
+                />
+              ))}
+            </div>
           )}
           {sandboxDenied ? (
             <div className="rounded-md border border-[var(--color-risk-high)]/40 bg-[var(--color-risk-high)]/5 px-2.5 py-2 text-xs">
@@ -261,7 +286,7 @@ function MessageBubbleInner({
             </div>
           ) : toolCalls.length > 0 ? (
             <ToolCallList calls={toolCalls} />
-          ) : (
+          ) : images.length > 0 ? null : (
             <span className="text-[var(--color-text-muted)] italic">
               {message.role === "assistant"
                 ? "（无文本内容：工具请求被拒或模型未输出）"

@@ -44,7 +44,7 @@ export function WorkspacePanel({ sessionId }: { sessionId: string | null }) {
     <div className="border-t border-[var(--color-border)]">
       <button
         onClick={() => setOpen((o) => !o)}
-        className="flex w-full items-center  px-4 py-2.5 text-left text-xs font-medium text-[var(--color-text-muted)] hover:bg-[var(--color-surface-2)] transition-colors"
+        className="flex w-full items-center gap-2 px-4 py-2.5 text-left text-xs font-medium text-[var(--color-text-muted)] hover:bg-[var(--color-surface-2)] transition-colors"
       >
         {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
         <FolderGit2 className="h-3.5 w-3.5" />
@@ -96,11 +96,11 @@ function WorkspaceBody({ sessionId }: { sessionId: string }) {
     }
   };
   return (
-    <div className="flex flex-col  px-3 pb-3">
+    <div className="flex flex-col gap-2 px-3 pb-3">
       {rootLoading ? (
         <p className="px-1 py-2 text-xs text-[var(--color-text-muted)]">加载中…</p>
       ) : root ? (
-        <div className="flex items-center  px-1">
+        <div className="flex items-center gap-1.5 px-1">
           <span
             className="flex-1 truncate font-mono text-[10px] text-[var(--color-text-muted)]"
             title={displayPath(root.path)}
@@ -120,7 +120,7 @@ function WorkspaceBody({ sessionId }: { sessionId: string }) {
       ) : null}
 
       {/* 切换工作区 */}
-      <div className="flex items-center ">
+      <div className="flex items-center gap-1.5">
         <input
           value={target}
           onChange={(e) => setTarget(e.target.value)}
@@ -238,7 +238,7 @@ function TreeNode({
     <div>
       <button
         onClick={() => (isDir ? onToggle(entry.name) : onOpenFile(rel))}
-        className="flex w-full items-center  rounded px-1 py-0.5 text-left text-[11px] text-[var(--color-text)] hover:bg-[var(--color-surface-2)] transition-colors"
+        className="flex w-full items-center gap-1.5 rounded px-1 py-0.5 text-left text-[11px] text-[var(--color-text)] hover:bg-[var(--color-surface-2)] transition-colors"
       >
         {isDir ? (
           <>
@@ -332,7 +332,7 @@ function DiffDialog({
                 <button
                   key={i}
                   onClick={() => setSelected(changeToPair(c))}
-                  className="flex w-full items-center  px-3 py-2 text-left text-xs hover:bg-[var(--color-surface-2)]"
+                  className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs hover:bg-[var(--color-surface-2)]"
                 >
                   <ChangeBadge kind={c.kind} />
                   <span className="truncate">{fileShortName(c)}</span>

@@ -316,6 +316,8 @@ async fn dispatch_command(
                         params.workdir
                     )))
                 })?;
+                // 规范化 workdir 后同步重锚定 OS 沙箱根，避免符号链接路径下 Landlock/Seatbelt 与 C-03 失配。
+                params.sandbox_policy = params.sandbox_policy.with_workdir(&params.workdir);
             }
             let session = mgr.create_session(Some(params))?;
             let session_id = session.session_id().clone();
@@ -334,12 +336,31 @@ async fn dispatch_command(
         Command::SendUserMessage {
             session_id,
             text,
-            attachments: _,
+            attachments,
         } => {
+            if attachments.len() > 4 {
+                return Err(NdjsonError::Command(
+                    "单条消息最多允许 4 个附件".to_string(),
+                ));
+            }
+            for att in &attachments {
+                if let minicoding_core::model::Attachment::Image { data, .. } = att
+                    && data.len() > minicoding_core::runtime::MAX_IMAGE_ATTACHMENT_BYTES
+                {
+                    return Err(NdjsonError::Command(
+                        "单张图片附件不能超过 4 MiB".to_string(),
+                    ));
+                }
+            }
             //  并发 SendUserMessage 串行化（锁在 turn 全程持有，
             // 防双份事件转发）
             let _gate = turn_gate.lock().await;
-            handle_send_user_message(mgr, stdout, cmd_rx, session_id, text).await
+            let user_input = minicoding_core::model::UserInput {
+                text,
+                attachments,
+                context_hint: minicoding_core::model::ContextHint::default(),
+            };
+            handle_send_user_message(mgr, stdout, cmd_rx, session_id, user_input).await
         }
         Command::Cancel { session_id } => {
             mgr.cancel(&session_id).await?;
@@ -349,7 +370,7 @@ async fn dispatch_command(
             Ok(())
         }
         Command::ListSessions => {
-            let sessions = mgr.list_sessions();
+            let sessions = mgr.list_sessions_async().await;
             write_command(stdout, 0, &NdjsonCommandKind::SessionsListed { sessions }).await
         }
         Command::GetSession { session_id } => {
@@ -502,7 +523,7 @@ async fn handle_send_user_message(
     stdout: &SharedStdout,
     cmd_rx: &mut tokio::sync::mpsc::Receiver<Command>,
     session_id: String,
-    text: String,
+    user_input: minicoding_core::model::UserInput,
 ) -> Result<(), NdjsonError> {
     let session = mgr
         .get_or_load(&session_id)
@@ -512,12 +533,11 @@ async fn handle_send_user_message(
     // Subscribe to the session-wide sequenced stream before spawning the turn task so early events are never missed.
     let mut rx = session.subscribe_sequenced();
 
-    // 后台 task 执行 send_message_boxed（持有 turn_lock，串行化）
+    // 后台 task 执行 send_user_input_boxed（持有 turn_lock，串行化）
     let mgr_clone = mgr.clone();
     let sid_clone = session_id.clone();
-    let text_clone = text.clone();
     let mut turn_task = tokio::spawn(async move {
-        SessionManager::send_message_boxed(mgr_clone, sid_clone, text_clone).await
+        SessionManager::send_user_input_boxed(mgr_clone, sid_clone, user_input).await
     });
 
     // 转发事件，直到 turn_task 完成；turn 期间继续消费 stdin 命令

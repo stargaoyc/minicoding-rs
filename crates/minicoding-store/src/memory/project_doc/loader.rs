@@ -50,6 +50,12 @@ const IMPORT_SKIP_OUTSIDE: &str = "<!-- import skipped: outside base dir -->";
 const IMPORT_SKIP_LIMIT: &str = "<!-- import skipped: import limit -->";
 /// 单次 `load`/`load_sync` 允许的 `@import` 展开总数。
 const MAX_IMPORTS: usize = 64;
+/// 单个项目文档或 `@import` 目标文件的最大读取字节数（256 KiB，防恶意超大文件 OOM，C-07）。
+const MAX_DOC_FILE_BYTES: u64 = 256 * 1024;
+/// `@import` 目标为敏感文件（`.env*`/`credentials`/`*.pem` 等）时的跳过标注（C-04）。
+const IMPORT_SKIP_SENSITIVE: &str = "<!-- import skipped: sensitive file -->";
+/// `@import` 目标超过单文件上限时的跳过标注（C-07）。
+const IMPORT_SKIP_TOO_LARGE: &str = "<!-- import skipped: file too large -->";
 /// @import 目标缺失/不可读跳过标注。
 fn import_skip_unreadable(path: &Utf8Path) -> String {
     format!("<!-- import skipped: not found ({path}) -->")
@@ -252,24 +258,32 @@ impl ProjectDocLoaderImpl {
 
         // B4 全局层：链头注入（root 之前），来源标注固定为 `<global>`。
         if let Some(global_path) = &self.global_layer {
-            match std::fs::read_to_string(global_path) {
-                Ok(content) => {
-                    let mut visited = HashSet::new();
-                    visited.insert(canonical_key(global_path));
-                    let global_dir = global_path.parent().unwrap_or_else(|| Utf8Path::new("."));
-                    let mut remaining = MAX_IMPORTS;
-                    let expanded = expand_imports_sync(
-                        &content,
-                        global_dir,
-                        0,
-                        &mut visited,
-                        global_dir,
-                        &mut remaining,
-                    );
-                    push_part(&mut parts, &expanded, "<global>", self.repo_root.as_str());
+            let over_limit =
+                std::fs::metadata(global_path).is_ok_and(|m| m.len() > MAX_DOC_FILE_BYTES);
+            if over_limit {
+                tracing::warn!("skip oversized global AGENTS.md {}", global_path);
+            } else {
+                match std::fs::read_to_string(global_path) {
+                    Ok(content) => {
+                        let mut visited = HashSet::new();
+                        visited.insert(canonical_key(global_path));
+                        let global_dir = global_path.parent().unwrap_or_else(|| Utf8Path::new("."));
+                        let mut remaining = MAX_IMPORTS;
+                        let expanded = expand_imports_sync(
+                            &content,
+                            global_dir,
+                            0,
+                            &mut visited,
+                            global_dir,
+                            &mut remaining,
+                        );
+                        push_part(&mut parts, &expanded, "<global>", self.repo_root.as_str());
+                    }
+                    // 全局层不可读不阻塞项目层加载（best effort）。
+                    Err(e) => {
+                        tracing::warn!("skip unreadable global AGENTS.md {}: {e}", global_path)
+                    }
                 }
-                // 全局层不可读不阻塞项目层加载（best effort）。
-                Err(e) => tracing::warn!("skip unreadable global AGENTS.md {}: {e}", global_path),
             }
         }
 
@@ -277,6 +291,10 @@ impl ProjectDocLoaderImpl {
             let Some(path) = find_project_doc(&dir) else {
                 continue;
             };
+            if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_DOC_FILE_BYTES) {
+                tracing::warn!("skip oversized project doc {}", path);
+                continue;
+            }
             let content = match std::fs::read_to_string(&path) {
                 Ok(c) => c,
                 Err(e) => {
@@ -409,6 +427,16 @@ pub fn expand_imports_sync<S: std::hash::BuildHasher>(
                     out.push('\n');
                     continue;
                 };
+                if minicoding_core::policy::is_sensitive_path(&resolved) {
+                    out.push_str(IMPORT_SKIP_SENSITIVE);
+                    out.push('\n');
+                    continue;
+                }
+                if std::fs::metadata(&resolved).is_ok_and(|m| m.len() > MAX_DOC_FILE_BYTES) {
+                    out.push_str(IMPORT_SKIP_TOO_LARGE);
+                    out.push('\n');
+                    continue;
+                }
                 let key = canonical_key(&resolved);
                 if !visited.insert(key) {
                     out.push_str(IMPORT_SKIP_CYCLE);
@@ -483,6 +511,19 @@ async fn expand_imports_async<S: std::hash::BuildHasher>(
                     out.push('\n');
                     continue;
                 };
+                if minicoding_core::policy::is_sensitive_path(&resolved) {
+                    out.push_str(IMPORT_SKIP_SENSITIVE);
+                    out.push('\n');
+                    continue;
+                }
+                if fs::metadata(&resolved)
+                    .await
+                    .is_ok_and(|m| m.len() > MAX_DOC_FILE_BYTES)
+                {
+                    out.push_str(IMPORT_SKIP_TOO_LARGE);
+                    out.push('\n');
+                    continue;
+                }
                 let key = canonical_key(&resolved);
                 if !visited.insert(key) {
                     out.push_str(IMPORT_SKIP_CYCLE);
@@ -526,25 +567,33 @@ impl ProjectDocLoader for ProjectDocLoaderImpl {
 
             // B4 全局层：链头注入（与 load_sync 同语义）。
             if let Some(global_path) = &self.global_layer {
-                match fs::read_to_string(global_path).await {
-                    Ok(content) => {
-                        let mut visited = HashSet::new();
-                        visited.insert(canonical_key(global_path));
-                        let global_dir = global_path.parent().unwrap_or_else(|| Utf8Path::new("."));
-                        let mut remaining = MAX_IMPORTS;
-                        let expanded = expand_imports_async(
-                            &content,
-                            global_dir,
-                            0,
-                            &mut visited,
-                            global_dir,
-                            &mut remaining,
-                        )
-                        .await;
-                        push_part(&mut parts, &expanded, "<global>", self.repo_root.as_str());
-                    }
-                    Err(e) => {
-                        tracing::warn!("skip unreadable global AGENTS.md {}: {e}", global_path);
+                let over_limit = fs::metadata(global_path)
+                    .await
+                    .is_ok_and(|m| m.len() > MAX_DOC_FILE_BYTES);
+                if over_limit {
+                    tracing::warn!("skip oversized global AGENTS.md {}", global_path);
+                } else {
+                    match fs::read_to_string(global_path).await {
+                        Ok(content) => {
+                            let mut visited = HashSet::new();
+                            visited.insert(canonical_key(global_path));
+                            let global_dir =
+                                global_path.parent().unwrap_or_else(|| Utf8Path::new("."));
+                            let mut remaining = MAX_IMPORTS;
+                            let expanded = expand_imports_async(
+                                &content,
+                                global_dir,
+                                0,
+                                &mut visited,
+                                global_dir,
+                                &mut remaining,
+                            )
+                            .await;
+                            push_part(&mut parts, &expanded, "<global>", self.repo_root.as_str());
+                        }
+                        Err(e) => {
+                            tracing::warn!("skip unreadable global AGENTS.md {}: {e}", global_path);
+                        }
                     }
                 }
             }
@@ -553,6 +602,13 @@ impl ProjectDocLoader for ProjectDocLoaderImpl {
                 let Some(path) = find_project_doc(&dir) else {
                     continue;
                 };
+                if fs::metadata(&path)
+                    .await
+                    .is_ok_and(|m| m.len() > MAX_DOC_FILE_BYTES)
+                {
+                    tracing::warn!("skip oversized project doc {}", path);
+                    continue;
+                }
                 // 单个不可读文件 warn+跳过，
                 // 与 `load_sync` 同语义——此前 async 版 `?` 向上传播使整条
                 // 分层链失败，doc comment 却声称两版一致。

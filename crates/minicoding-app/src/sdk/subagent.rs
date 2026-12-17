@@ -185,6 +185,8 @@ fn build_child_registry() -> ToolRegistry {
     minicoding_tools::register_git_tools(&mut tools);
     #[cfg(feature = "web")]
     minicoding_tools::register_web_tools(&mut tools);
+    // 注册会话沙箱只读回读工具（配合 ToolOutputSpillMiddleware 防止子代理大输出撑爆上下文）。
+    tools.register(Arc::new(minicoding_core::tool::SpillRead::new()));
     tools
 }
 
@@ -261,7 +263,10 @@ impl SubagentRunner for InProcessSubagentRunner {
                 .policy(policy)
                 .prompter(prompter)
                 .audit(audit)
-                .permission_mode(self.permission_mode);
+                .permission_mode(self.permission_mode)
+                .with_tool_middleware(Arc::new(
+                    minicoding_core::tool::ToolOutputSpillMiddleware::default(),
+                ));
             if let Some((driver, sandbox_policy)) = sandbox {
                 // Re-anchor OS sandbox to the subagent's effective workdir (e.g., isolated worktree).
                 let anchored_policy = sandbox_policy.with_workdir(&workdir);
@@ -269,32 +274,15 @@ impl SubagentRunner for InProcessSubagentRunner {
                     .sandbox_driver(driver)
                     .sandbox_policy(anchored_policy);
             }
-            let rt = builder.build()?;
+            let rt = Arc::new(builder.build()?);
 
             // Event Sourcing 初始化：新会话落 SessionCreated 事件（审计可回溯）。
             rt.init_event_stream().await?;
 
-            // 单次子 Agent 执行超时（spec.timeout）：超时映射为 completed=false
-            // 的结果而非 Err——超时是执行状态而非编程错误，父 Agent 应能拿到
-            // 已消耗 token 并决定是否降级重试。
-            let turn_fut = rt.run_turn(minicoding_core::model::UserInput::from_text(input));
-            let outcome = tokio::time::timeout(spec.timeout, turn_fut).await;
-
-            let (text, completed) = match outcome {
-                // 正常结束 / 中断 / 失败三分映射：
-                // - Finished → completed=true；
-                // - Interrupted → completed=false（部分产出仍回传，C-05 只回传摘要）；
-                // - Failed(e)/Err(e) → Err 上抛（LLM/存储等故障应让 task.spawn 报错可）。
-                Ok(Ok(minicoding_core::model::TurnOutcome::Finished(msg))) => (msg.text(), true),
-                Ok(Ok(minicoding_core::model::TurnOutcome::Interrupted(msg))) => {
-                    (msg.text(), false)
-                }
-                Ok(Ok(minicoding_core::model::TurnOutcome::Failed(e)) | Err(e)) => return Err(e),
-                Err(_elapsed) => (
-                    format!("子代理执行超时（{:?}），已中止", spec.timeout),
-                    false,
-                ),
-            };
+            // 单次子 Agent 执行超时（spec.timeout）：超时先触发 rt.cancel() 优雅回收子进程树并回填悬空调用，
+            // 再映射为 completed=false 的结果而非 Err，使父 Agent 能拿到已消耗 token/成本并决定降级重试。
+            let (text, completed) =
+                run_child_turn_with_timeout(Arc::clone(&rt), input, spec.timeout).await?;
 
             // usage & cost 累计：同步提取子 Runtime 的实时成本与缓存统计，冒泡汇总至父会话与预算护栏。
             let token_used = child_ctx.token_count();
@@ -306,6 +294,40 @@ impl SubagentRunner for InProcessSubagentRunner {
             };
             Ok(res.with_cost_stats(child_cost))
         })
+    }
+}
+
+/// 在给定超时上限内执行子 Agent 单轮 turn；超时先协作式 `cancel()` 再等待优雅收尾，超时兜底 `abort()`。
+async fn run_child_turn_with_timeout(
+    rt: Arc<minicoding_core::runtime::Runtime>,
+    input: String,
+    timeout: std::time::Duration,
+) -> Result<(String, bool), RuntimeError> {
+    let rt_for_turn = Arc::clone(&rt);
+    let mut turn_handle = tokio::spawn(async move {
+        rt_for_turn
+            .run_turn(minicoding_core::model::UserInput::from_text(input))
+            .await
+    });
+    tokio::select! {
+        res = &mut turn_handle => match res {
+            Ok(Ok(minicoding_core::model::TurnOutcome::Finished(msg))) => Ok((msg.text(), true)),
+            Ok(Ok(minicoding_core::model::TurnOutcome::Interrupted(msg))) => Ok((msg.text(), false)),
+            Ok(Ok(minicoding_core::model::TurnOutcome::Failed(e)) | Err(e)) => Err(e),
+            Err(join_err) => Err(RuntimeError::Config(format!(
+                "subagent task panicked: {join_err}"
+            ))),
+        },
+        () = tokio::time::sleep(timeout) => {
+            rt.cancel();
+            if tokio::time::timeout(std::time::Duration::from_secs(2), &mut turn_handle)
+                .await
+                .is_err()
+            {
+                turn_handle.abort();
+            }
+            Ok((format!("子代理执行超时（{timeout:?}），已中止"), false))
+        }
     }
 }
 

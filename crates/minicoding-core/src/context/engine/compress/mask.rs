@@ -149,7 +149,8 @@ pub fn mask_old_observations(
         }
     }
 
-    if tokenizer.count_messages(messages) <= target_threshold {
+    let mut current_tokens = tokenizer.count_messages(messages);
+    if current_tokens <= target_threshold {
         return;
     }
 
@@ -169,13 +170,20 @@ pub fn mask_old_observations(
     let maskable_end = non_system_indices.len().saturating_sub(protect_count);
     let maskable_indices = &non_system_indices[..maskable_end];
 
+    // 增量扣减单条消息被遮罩前后的 token 差值，避免每轮对整段历史做 O(N^2) 全量重分词。
     for &mi in maskable_indices {
-        if tokenizer.count_messages(messages) <= target_threshold {
+        if current_tokens <= target_threshold {
             break;
         }
-        if messages[mi].metadata.pinned {
+        if messages[mi].metadata.pinned
+            || !messages[mi]
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+        {
             continue;
         }
+        let before_msg = tokenizer.count_messages(std::slice::from_ref(&messages[mi]));
         let mut msg_masked = false;
         for block in &mut messages[mi].content {
             if let ContentBlock::ToolResult {
@@ -191,8 +199,12 @@ pub fn mask_old_observations(
                 msg_masked = true;
             }
         }
-        if msg_masked && tokenizer.count_messages(messages) <= target_threshold {
-            break;
+        if msg_masked {
+            let after_msg = tokenizer.count_messages(std::slice::from_ref(&messages[mi]));
+            current_tokens = current_tokens.saturating_sub(before_msg.saturating_sub(after_msg));
+            if current_tokens <= target_threshold {
+                break;
+            }
         }
     }
 }

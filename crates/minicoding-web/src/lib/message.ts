@@ -17,6 +17,18 @@ export function extractThinking(message: Pick<Message, "content">): string {
     .join("\n\n");
 }
 
+/** 从消息 content 块提取内联图片块（`ContentBlock::Image`，data URI 渲染用）。 */
+export function extractImages(
+  message: Pick<Message, "content">,
+): { mime: string; data: string }[] {
+  return message.content
+    .filter(
+      (b): b is Extract<ContentBlock, { type: "image" }> =>
+        b.type === "image" && b.mime.startsWith("image/") && b.data.length > 0,
+    )
+    .map((b) => ({ mime: b.mime, data: b.data }));
+}
+
 /** 从 `ToolContent` 提取摘要文本（text/mixed/json 分支，截断 200 字符）。 */
 export function summarizeToolContent(content: ToolContent | undefined): string {
   if (!content) return "";

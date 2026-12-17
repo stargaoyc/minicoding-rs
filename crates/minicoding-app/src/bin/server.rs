@@ -135,33 +135,29 @@ async fn main() -> Result<()> {
         }
     });
 
-    // 鉴权 token——显式指定 > env 下传 > 自动生成（打印 SERVER_TOKEN=）> --no-auth 关闭
-    let token_from_env = if cli.auth_token.is_none() {
-        std::env::var("MINICODING_AUTH_TOKEN").ok()
-    } else {
-        None
-    };
+    // 鉴权 token——显式指定 > env 下传 > 自动生成（打印 SERVER_TOKEN=）> --no-auth 关闭。
+    // 注：clap 已通过 `env = "MINICODING_AUTH_TOKEN"` 填充 `cli.auth_token`，需比对原始环境变量
+    // 识别是否由 sidecar/环境传入，避免将 desktop sidecar 的 token 明文回显到 stdout 日志（C-04）。
+    let env_token = std::env::var("MINICODING_AUTH_TOKEN")
+        .ok()
+        .filter(|v| !v.is_empty());
     let auth_token = if cli.no_auth {
         eprintln!(
             "WARNING: API 鉴权已禁用（--no-auth）：本机任意进程可读取会话、代答权限、执行命令"
         );
         None
-    } else if let Some(t) = token_from_env {
-        // token 经 env 下传（desktop sidecar 场景）
-        // 时不回显明文到 stdout——desktop 会把每行 stdout 写入日志文件，原样
-        // 记录等于把鉴权 token 落盘（C-04）。打印掩码供人工核对；完整值由
-        // 下传方自持。 ：掩码统一走 core `mask_token`（前 4 字符）。
-        println!(
-            "SERVER_TOKEN={} (from MINICODING_AUTH_TOKEN)",
-            minicoding_core::util::mask_token(&t)
-        );
+    } else if let Some(t) = cli.auth_token {
+        if env_token.as_deref() == Some(t.as_str()) {
+            println!(
+                "SERVER_TOKEN={} (from MINICODING_AUTH_TOKEN)",
+                minicoding_core::util::mask_token(&t)
+            );
+        } else {
+            println!("SERVER_TOKEN={t}");
+        }
         Some(t)
     } else {
-        let t = cli
-            .auth_token
-            .unwrap_or_else(minicoding_app::server::generate_auth_token);
-        // CLI 直连场景：本进程生成或 --auth-token 显式指定，打印明文供用户
-        // 复制配置 Web 前端（终端输出不落盘）。
+        let t = minicoding_app::server::generate_auth_token();
         println!("SERVER_TOKEN={t}");
         Some(t)
     };

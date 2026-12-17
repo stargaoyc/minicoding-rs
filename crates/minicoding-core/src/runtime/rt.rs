@@ -204,6 +204,8 @@ pub struct Runtime {
     pub(crate) event_seq: Arc<TokioMutex<u64>>,
     /// 自上次 snapshot 后的 `MessageAppended` 事件计数（用于触发周期 snapshot）。
     pub(crate) message_since_snapshot: AtomicU64,
+    /// `init_event_stream` 是否已完成首轮初始化（确保重复调用为 O(1) 幂等，不重置快照计数或回退 `durable_seq`）。
+    pub(crate) event_stream_initialized: std::sync::atomic::AtomicBool,
     /// 已持久化的最大 seq（`EventStore::append` 成功后更新，供 SSE cursor 协同）。
     ///
     /// `Arc<TokioMutex>` 因 `--replay`/SSE handler 需读取此值判断 `durable_seq`。
@@ -249,8 +251,8 @@ pub struct Runtime {
     pub(crate) steering_queue: std::sync::Mutex<VecDeque<UserInput>>,
     /// 独立 Shadow Git 工作区检查点存储（RFC-0003 Stage 4：支持撤销含 shell.run 改动）。
     pub(crate) checkpoints: Arc<dyn crate::journal::CheckpointStore>,
-    /// `/rewind` 前保存的对话历史快照栈（供 `/redo-rewind` 同步恢复对话）。
-    pub(crate) redo_messages_stack: std::sync::Mutex<Vec<Vec<Message>>>,
+    /// `/rewind` 前保存的对话历史快照栈（`None` 对应 `CodeOnly` 回溯，与 `checkpoints.redo_stack` 1:1 对齐）。
+    pub(crate) redo_messages_stack: std::sync::Mutex<Vec<Option<Vec<Message>>>>,
     /// 会话级实时 token 用量、Prompt Cache 命中率与美元花费统计（RFC-0004 Track 2）。
     pub(crate) cost_stats: Arc<std::sync::Mutex<crate::provider::SessionCostStats>>,
 }
@@ -433,13 +435,18 @@ impl Runtime {
             self.redo_messages_stack
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(current_snap.messages);
+                .push(Some(current_snap.messages));
             self.ctx
                 .restore(crate::context::ContextSnapshot {
                     messages: restored,
                     token_count: 0,
                 })
                 .await;
+        } else {
+            self.redo_messages_stack
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(None);
         }
         Ok(report)
     }
@@ -461,7 +468,8 @@ impl Runtime {
             .redo_messages_stack
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop();
+            .pop()
+            .flatten();
         if let Some(messages) = saved_msgs {
             report.restored_message_count = messages.len();
             report.mode = crate::journal::RewindMode::Both;
@@ -816,12 +824,22 @@ impl Runtime {
                 let ws_dir = self.workspace_snapshot().workdir;
                 let turn_idx = self.current_turn.load(std::sync::atomic::Ordering::Relaxed);
                 let msg_count = self.ctx.message_count();
-                if let Err(e) = self
+                match self
                     .checkpoints
                     .capture(&self.session.id, &ws_dir, turn_idx, msg_count)
                     .await
                 {
-                    tracing::debug!(error = %e, "shadow checkpoint capture skipped");
+                    Ok(Some(_)) => {
+                        // 新检查点落盘会清空 Shadow Git 的 redo 栈，同步清空对话 redo 栈防错位
+                        self.redo_messages_stack
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clear();
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::debug!(error = %e, "shadow checkpoint capture skipped");
+                    }
                 }
             }
 
@@ -886,7 +904,10 @@ impl Runtime {
                     // 3. 流式调用 LLM
                     // Hook 注入上下文消费：包裹 `<hook_context>` 边界并追加到瞬态尾段
                     // （保持稳定 system 前缀字节不变，避免击穿 Anthropic/OpenAI Prompt Cache）。
-                    Self::append_pending_hook_contexts(&self.pending_hook_contexts, &mut req.system);
+                    // 保留本步排空的 hook 上下文，避免紧急 ContextLength 压缩重建请求时丢失。
+                    let mut step_hook_contexts =
+                        Self::drain_pending_hook_contexts(&self.pending_hook_contexts);
+                    Self::append_hook_contexts_to_system(&step_hook_contexts, &mut req.system);
 
                     // 配对完整性最后防线：压缩管道丢弃边界可能切断
                     // tool_use/tool_result 配对 → 严格 provider 400 死局。幂等
@@ -933,8 +954,11 @@ impl Runtime {
                                         return Ok(TurnOutcome::Failed(ce));
                                     }
                                 }
-                                Self::append_pending_hook_contexts(
+                                step_hook_contexts.extend(Self::drain_pending_hook_contexts(
                                     &self.pending_hook_contexts,
+                                ));
+                                Self::append_hook_contexts_to_system(
+                                    &step_hook_contexts,
                                     &mut req.system,
                                 );
                                 // 紧急压缩可能切断配对或产生 assistant 首消息，重试前必须执行配对修复
@@ -1292,22 +1316,26 @@ impl Runtime {
         }
     }
 
-    /// 将缓冲的 `<hook_context>` / `<repeat_warning>` 追加到 `system` 的瞬态尾段，
-    /// 保持稳定前缀字节不变以保护 Prompt Cache 命中率。
-    fn append_pending_hook_contexts(pending: &std::sync::Mutex<Vec<String>>, system: &mut String) {
-        use std::fmt::Write as _;
-        let drained: Vec<String> = pending
+    /// 排空当前缓冲的 `<hook_context>` / `<repeat_warning>` 列表。
+    fn drain_pending_hook_contexts(pending: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+        pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain(..)
-            .collect();
-        if drained.is_empty() {
+            .collect()
+    }
+
+    /// 将 `<hook_context>` / `<repeat_warning>` 追加到 `system` 的瞬态尾段，
+    /// 保持稳定前缀字节不变以保护 Prompt Cache 命中率。
+    fn append_hook_contexts_to_system(contexts: &[String], system: &mut String) {
+        use std::fmt::Write as _;
+        if contexts.is_empty() {
             return;
         }
         if !system.contains(crate::prompt::EPHEMERAL_SYSTEM_DELIMITER) {
             system.push_str(crate::prompt::EPHEMERAL_SYSTEM_DELIMITER);
         }
-        for c in drained {
+        for c in contexts {
             let _ = writeln!(system, "<hook_context>\n{c}\n</hook_context>");
         }
     }

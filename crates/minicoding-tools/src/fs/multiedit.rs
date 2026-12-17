@@ -121,11 +121,22 @@ impl Tool for FsMultiEdit {
     ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
         let workdir = ctx.workdir.clone();
         let journal = ctx.journal.clone();
+        let max_read_bytes = ctx.max_read_bytes;
         Box::pin(async move {
             let args: MultiEditInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
 
             let path = resolve_path(&workdir, &args.path)?;
+
+            if let Ok(meta) = tokio::fs::metadata(&path).await
+                && meta.len() > max_read_bytes as u64
+            {
+                return Err(ToolError::Io(std::io::Error::other(format!(
+                    "file too large to edit in memory: {} bytes > limit {} bytes",
+                    meta.len(),
+                    max_read_bytes
+                ))));
+            }
 
             // 原子性：所有替换在内存中进行，任一失败直接返回且不写回，
             // 文件保持原状（磁盘上的内容始终未被修改）。
@@ -174,11 +185,17 @@ impl Tool for FsMultiEdit {
                     }
                     Err(e) => {
                         let hint_line = h_edits.first().map(|ed| ed.start_line);
-                        return Ok(ToolResult::err_text(
+                        let actionable = if crate::fs::is_sensitive_path(&path) {
+                            let redacted = minicoding_core::policy::redact(&content);
+                            crate::fs::hashline::format_actionable_hashline_error(
+                                &redacted, &e, hint_line,
+                            )
+                        } else {
                             crate::fs::hashline::format_actionable_hashline_error(
                                 &content, &e, hint_line,
-                            ),
-                        ));
+                            )
+                        };
+                        return Ok(ToolResult::err_text(actionable));
                     }
                 }
             } else {

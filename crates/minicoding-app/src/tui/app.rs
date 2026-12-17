@@ -165,9 +165,13 @@ impl InputState {
         let text = std::mem::take(&mut self.buffer);
         self.cursor = 0;
         self.history_idx = None;
-        // 避免连续重复历史
+        // 避免连续重复历史，并裁剪至 HISTORY_LIMIT（与持久化约定一致）
         if self.history.last().is_none_or(|h| h != &text) {
             self.history.push(text.clone());
+            if self.history.len() > HISTORY_LIMIT {
+                let overflow = self.history.len() - HISTORY_LIMIT;
+                self.history.drain(0..overflow);
+            }
         }
         Some(text)
     }
@@ -659,7 +663,7 @@ impl App {
         // （C-23：受保护文件的 restricted ask 不含该选项，`a` 退化为一次性 Allow）
         let always_offered = p.prompt.options.contains(&PromptOption::AllowAlways);
         let decision = match (key.code, always_offered) {
-            (KeyCode::Char('a'), true) => Decision::AllowAlways,
+            (KeyCode::Char('a' | 'A'), true) => Decision::AllowAlways,
             (KeyCode::Char('y' | 'Y'), _) | (KeyCode::Char('a' | 'A'), false) => Decision::Allow,
             (KeyCode::Char('n' | 'N') | KeyCode::Esc, _) => Decision::Deny("用户拒绝".to_string()),
             _ => {
@@ -679,9 +683,27 @@ impl App {
     /// 改动范围）诚实降级为 System 提示行。
     fn submit_input(&mut self) {
         if self.is_turning {
-            //  运行中提交静默忽略——用户反馈"卡死后再输入无反馈"。
-            // 改为提示（而非静默 return），有 Ctrl-C 中断路径。
-            self.status_msg = "正在运行…Ctrl-C 中断后可发送".to_string();
+            // 运行中放行轮中纠偏（/steer）与只读查询命令（/status /cost /tokens /context /help），
+            // 其余普通消息与写操作仍阻止并提示，防止与进行中 turn 冲突。
+            let mid_turn_allowed = slash::parse(&self.input.buffer).is_some_and(|cmd| {
+                matches!(
+                    cmd,
+                    SlashCommand::Steer(_)
+                        | SlashCommand::Status
+                        | SlashCommand::Cost
+                        | SlashCommand::Tokens
+                        | SlashCommand::Context
+                        | SlashCommand::Help
+                )
+            });
+            if mid_turn_allowed
+                && let Some(text) = self.input.submit()
+                && let Some(cmd) = slash::parse(&text)
+            {
+                self.handle_slash(cmd, &text);
+                return;
+            }
+            self.status_msg = "正在运行…可输入 /steer <指令> 轮中纠偏，或 Ctrl-C 中断".to_string();
             return;
         }
         if let Some(text) = self.input.submit() {
@@ -711,9 +733,10 @@ impl App {
         if history.is_empty() {
             return;
         }
-        // 写全部历史（覆盖写，保持最新 200 条）
+        // 写全部历史（0600 私有权限，覆盖写，保持最新 200 条）
         let content = history.join("\n") + "\n";
-        if let Err(e) = std::fs::write(path.as_std_path(), &content) {
+        if let Err(e) = minicoding_core::util::write_private(path.as_std_path(), content.as_bytes())
+        {
             tracing::warn!("保存输入历史失败: {e}");
         }
     }

@@ -139,8 +139,33 @@ If the transcript already contains a previous `[compacted checkpoint]` summary, 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map_or_default(|f| format!("\nSpecial focus requested by user: {f}\n"));
+    // 按目标摘要模型上下文窗口留出系统提示与摘要输出余量，防止超长前缀直接触发 400 ContextLength。
+    let window_tokens = provider.capabilities().context_window;
+    let max_input_chars = window_tokens
+        .saturating_sub(config.max_summary_tokens.saturating_add(1024))
+        .max(2048)
+        .saturating_mul(3);
+    let bounded_input: std::borrow::Cow<'_, str> = if escaped_input.len() > max_input_chars {
+        let head_budget = max_input_chars * 2 / 5;
+        let tail_budget = max_input_chars.saturating_sub(head_budget);
+        let mut h = head_budget.min(escaped_input.len());
+        while h > 0 && !escaped_input.is_char_boundary(h) {
+            h -= 1;
+        }
+        let mut t = escaped_input.len().saturating_sub(tail_budget);
+        while t < escaped_input.len() && !escaped_input.is_char_boundary(t) {
+            t += 1;
+        }
+        std::borrow::Cow::Owned(format!(
+            "{}\n\n... [middle transcript omitted to fit summarizer context window] ...\n\n{}",
+            &escaped_input[..h],
+            &escaped_input[t..]
+        ))
+    } else {
+        std::borrow::Cow::Borrowed(escaped_input)
+    };
     let user_msg = Message::user_text(format!(
-        "Compact the following conversation prefix into a structured handoff checkpoint.{focus_line}\n<transcript_data>\n{escaped_input}\n</transcript_data>"
+        "Compact the following conversation prefix into a structured handoff checkpoint.{focus_line}\n<transcript_data>\n{bounded_input}\n</transcript_data>"
     ));
 
     let req = ChatRequest {

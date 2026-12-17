@@ -458,7 +458,8 @@ fn build_router(
         Router::new().merge(api_routes)
     };
 
-    app.layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
+    // 请求体上限 24 MiB（C-07 防 OOM，同时容纳前端经 JSON byte array 提交的 4 MiB 单张图片附件 ~16 MiB）
+    app.layer(axum::extract::DefaultBodyLimit::max(24 * 1024 * 1024))
         .layer(cors)
         .with_state(state)
 }
@@ -847,9 +848,9 @@ async fn prometheus_metrics() -> impl IntoResponse {
     )
 }
 
-/// `GET /sessions` — 列出所有会话（内存活跃 + 磁盘历史合并）。
+/// `GET /sessions` — 列出所有会话（内存活跃 + 磁盘历史合并，异步非阻塞）。
 async fn list_sessions(State(state): State<AppState>) -> Json<ListSessionsResponse> {
-    let sessions = state.mgr.list_sessions();
+    let sessions = state.mgr.list_sessions_async().await;
     Json(ListSessionsResponse { sessions })
 }
 
@@ -858,8 +859,13 @@ async fn get_session(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> Result<Json<GetSessionResponse>, HttpError> {
-    let messages = state.mgr.get_messages(&session_id).await?;
     let session = state.mgr.get_or_load(&session_id).await?;
+    let messages = session
+        .runtime
+        .storage()
+        .load(&session.runtime.session().id)
+        .await
+        .map_err(|e| SessionManagerError::BuildFailed(e.to_string()))?;
     let tasks = session
         .task_state
         .lock()

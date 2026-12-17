@@ -12,6 +12,7 @@
 use anyhow::{Context, Result};
 use minicoding_core::config::{ProviderConfig, load_config};
 use minicoding_core::paths;
+use minicoding_core::util::fs_private::write_private;
 
 // keyring service/account 常量下沉 core 单一
 // 事实来源（desktop/CLI/server/sdk 四端读写同一 entry）。
@@ -68,13 +69,15 @@ pub fn save_provider_config(
     provider.api_key.clear();
     config.provider = provider;
 
-    if let Some(parent) = config_path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("创建配置目录失败: {parent}"))?;
+    if let Some(parent) = config_path.parent()
+        && !parent.as_str().is_empty()
+    {
+        paths::ensure_private_dir(parent).with_context(|| format!("创建配置目录失败: {parent}"))?;
     }
     let serialized = toml::to_string_pretty(&config).context("序列化配置失败")?;
-    // 原子写入：tmp + rename
+    // 原子写入（0600 权限）：tmp + rename
     let tmp = config_path.with_extension("toml.tmp");
-    std::fs::write(&tmp, serialized.as_bytes())
+    write_private(tmp.as_std_path(), serialized.as_bytes())
         .with_context(|| format!("写入配置临时文件失败: {tmp}"))?;
     std::fs::rename(&tmp, &config_path)
         .with_context(|| format!("rename 配置文件失败: {tmp} -> {config_path}"))?;
@@ -122,35 +125,64 @@ pub fn load_api_key() -> Result<Option<String>> {
     Ok(Some(key))
 }
 
-/// 写入 API key 到 OS keyring。
+/// 写入 API key 到 OS keyring；若系统钥匙串不可用则降级写入 `~/.minicoding/credentials`（0600）。
 ///
-/// 与 CLI `minicoding cred store` 写入同一 entry，两边共享凭证。
+/// 与 CLI `minicoding cred store` 及 `sdk/cred.rs` 共享同一存储协议与路径。
 ///
 /// # Errors
-/// keyring 写入失败时返回错误。
+/// keyring 与 0600 凭证文件降级写入均失败时返回错误。
 #[cfg(feature = "desktop")]
 pub fn store_api_key(key: &str) -> Result<()> {
-    let entry =
-        keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT).context("创建 keyring entry 失败")?;
-    entry
-        .set_password(key)
-        .map_err(|e| anyhow::anyhow!("keyring set 失败: {e}"))?;
-    log::info!("api key 已写入 OS keyring");
-    Ok(())
+    match keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+        .map_err(|e| anyhow::anyhow!("创建 keyring entry 失败: {e}"))
+        .and_then(|entry| {
+            entry
+                .set_password(key)
+                .map_err(|e| anyhow::anyhow!("keyring set 失败: {e}"))
+        }) {
+        Ok(()) => {
+            log::info!("api key 已写入 OS keyring");
+            Ok(())
+        }
+        Err(e) => {
+            log::warn!("OS keyring 写入不可用（{e}），降级写入 0600 credentials 文件（C-04）");
+            let home = paths::minicoding_home().context("定位 MINICODING_HOME 失败")?;
+            paths::ensure_private_dir(&home)
+                .with_context(|| format!("创建配置目录失败: {home}"))?;
+            let path = home.join("credentials");
+            let tmp = path.with_extension("tmp");
+            write_private(tmp.as_std_path(), key.as_bytes())
+                .with_context(|| format!("写入 credentials 临时文件失败: {tmp}"))?;
+            std::fs::rename(&tmp, &path)
+                .with_context(|| format!("rename credentials 文件失败: {tmp} -> {path}"))?;
+            log::info!("api key 已写入文件 fallback（0600）");
+            Ok(())
+        }
+    }
 }
 
-/// 删除 keyring 中的 API key。
+/// 删除 keyring 与文件 fallback（`~/.minicoding/credentials`）中的 API key。
 ///
 /// # Errors
-/// keyring 删除失败（非 `NoEntry`）时返回错误。
+/// 删除已存在的 credentials 文件失败时返回错误。
 #[cfg(feature = "desktop")]
 pub fn delete_api_key() -> Result<()> {
-    let entry =
-        keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT).context("创建 keyring entry 失败")?;
-    match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(anyhow::anyhow!("keyring delete 失败: {e}")),
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => {}
+            Err(e) => {
+                log::warn!("OS keyring 删除失败（继续清理文件 fallback）: {e}");
+            }
+        }
     }
+    let path = paths::minicoding_home()
+        .context("定位 MINICODING_HOME 失败")?
+        .join("credentials");
+    if path.exists() {
+        std::fs::remove_file(path.as_std_path())
+            .with_context(|| format!("删除 credentials 文件失败: {path}"))?;
+    }
+    Ok(())
 }
 
 /// 返回配置文件路径（供前端"打开配置文件"功能用）。
@@ -208,12 +240,14 @@ pub fn save_context_config(
     config.revision = config.revision.saturating_add(1);
     config.context = context;
 
-    if let Some(parent) = config_path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("创建配置目录失败: {parent}"))?;
+    if let Some(parent) = config_path.parent()
+        && !parent.as_str().is_empty()
+    {
+        paths::ensure_private_dir(parent).with_context(|| format!("创建配置目录失败: {parent}"))?;
     }
     let serialized = toml::to_string_pretty(&config).context("序列化配置失败")?;
     let tmp = config_path.with_extension("toml.tmp");
-    std::fs::write(&tmp, serialized.as_bytes())
+    write_private(tmp.as_std_path(), serialized.as_bytes())
         .with_context(|| format!("写入配置临时文件失败: {tmp}"))?;
     std::fs::rename(&tmp, &config_path)
         .with_context(|| format!("rename 配置文件失败: {tmp} -> {config_path}"))?;

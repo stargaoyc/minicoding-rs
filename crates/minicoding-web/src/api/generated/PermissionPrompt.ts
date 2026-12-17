@@ -5,14 +5,8 @@ import type { Risk } from "./Risk";
 /**
  * 权限请求提示（点对点交互）。
  */
-export type PermissionPrompt = {
-  id: string;
-  tool: string;
-  summary: string;
-  risk: Risk;
-  options: Array<PromptOption>;
-  /**
-   * 可选紧凑行级 Diff 预览（`fs.edit` / `fs.write` / `fs.multiedit`，经 C-04 脱敏，供 CLI/TUI/Web 审批可视化）。
-   */
-  preview: string | null;
-};
+export type PermissionPrompt = { id: string, tool: string, summary: string, risk: Risk, options: Array<PromptOption>, 
+/**
+ * 可选紧凑行级 Diff 预览（`fs.edit` / `fs.write` / `fs.multiedit`，经 C-04 脱敏，供 CLI/TUI/Web 审批可视化）。
+ */
+preview: string | null, };

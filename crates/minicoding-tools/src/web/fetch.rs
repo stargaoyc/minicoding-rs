@@ -150,7 +150,10 @@ async fn fetch_and_convert_with_ssrf(
 
         let resp = client
             .get(&current)
-            .header("User-Agent", "minicoding/0.1")
+            .header(
+                "User-Agent",
+                concat!("minicoding/", env!("CARGO_PKG_VERSION")),
+            )
             .send()
             .await
             .map_err(|e| ToolError::Exec(format!("HTTP 请求失败: {e}")))?;
@@ -192,7 +195,16 @@ async fn fetch_and_convert_with_ssrf(
         read_body_capped_with_limit(resp, max_bytes.max(MIN_BODY_CAP_BYTES)).await?;
 
     let markdown = if content_type.contains("text/html") {
-        match htmd::convert(&body) {
+        // 大页面 HTML→Markdown 解析属 CPU 密集任务，移出 async worker 防阻塞事件循环。
+        let convert_res = if body.len() > 64 * 1024 {
+            let body_for_blocking = body.clone();
+            tokio::task::spawn_blocking(move || htmd::convert(&body_for_blocking))
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+        } else {
+            htmd::convert(&body)
+        };
+        match convert_res {
             Ok(md) => md,
             Err(e) => {
                 tracing::warn!(error = %e, "htmd convert failed, returning raw body");
@@ -216,7 +228,7 @@ async fn fetch_and_convert(url: &str, max_bytes: usize) -> Result<ToolResult, To
 }
 
 /// Extract `(host, port)` with IPv6 brackets stripped so literal IP parsing works uniformly.
-fn host_port_of(url_str: &str) -> Result<(String, u16), ToolError> {
+pub(crate) fn host_port_of(url_str: &str) -> Result<(String, u16), ToolError> {
     let parsed = url::Url::parse(url_str)
         .map_err(|e| ToolError::InvalidInput(format!("URL 解析失败: {e}")))?;
     let host = match parsed.host() {
@@ -237,7 +249,7 @@ fn host_port_of(url_str: &str) -> Result<(String, u16), ToolError> {
 ///
 /// 调用方把返回的 IP 经 `Client::resolve()` 钉住，保证实际连接的就是校验时
 /// 见过的那次解析结果。
-fn pin_decision(host: &str, resolved_ips: &[IpAddr]) -> Result<IpAddr, ToolError> {
+pub(crate) fn pin_decision(host: &str, resolved_ips: &[IpAddr]) -> Result<IpAddr, ToolError> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(ip);
     }

@@ -87,12 +87,7 @@ impl OllamaProvider {
     ) -> Result<Self, LlmError> {
         let model_str = model.into();
         let tokenizer = TiktokenTokenizer::new_for_model(&model_str).map_err(LlmError::Parse)?;
-        // Idle read timeout guards against half-open streams while allowing long local inference.
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(30))
-            .read_timeout(std::time::Duration::from_secs(300))
-            .build()
-            .map_err(|e| LlmError::Network(e.to_string()))?;
+        let client = crate::common::shared_http_client()?;
         // Snapshot Ollama environment options at construction time for deterministic behavior.
         let keep_alive = std::env::var("OLLAMA_KEEP_ALIVE")
             .ok()

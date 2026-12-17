@@ -68,28 +68,45 @@ impl Tool for FsDelete {
     ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
         let workdir = ctx.workdir.clone();
         let journal = ctx.journal.clone();
+        let max_read_bytes = ctx.max_read_bytes;
         Box::pin(async move {
             let args: DeleteInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
             let path = resolve_path(&workdir, &args.path)?;
 
-            // 读取待删除文件内容用于 journal 撤销恢复（C-28）
-            let content = tokio::fs::read(&path).await.map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => ToolError::NotFound(args.path.clone()),
-                _ => ToolError::Io(e),
-            })?;
+            let meta = tokio::fs::metadata(&path)
+                .await
+                .map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => ToolError::NotFound(args.path.clone()),
+                    _ => ToolError::Io(e),
+                })?;
+            if meta.is_dir() {
+                return Err(ToolError::Io(std::io::Error::other(format!(
+                    "cannot delete directory with fs.delete: {}",
+                    args.path
+                ))));
+            }
+
+            // 仅在启用 journal 且文件不超过 max_read_bytes 时读取备份内容（防删除大文件 OOM，C-07）。
+            let content_for_journal = if journal.is_some() && meta.len() <= max_read_bytes as u64 {
+                Some(tokio::fs::read(&path).await.map_err(ToolError::Io)?)
+            } else {
+                None
+            };
 
             tokio::fs::remove_file(&path).await.map_err(ToolError::Io)?;
 
-            // 记入 journal（若注入；C-28）
-            record_change(
-                journal.as_ref(),
-                FileChange::Deleted {
-                    path: path.clone(),
-                    content,
-                },
-            )
-            .await;
+            // 记入 journal（若注入且未超单文件上限；C-28）
+            if let Some(content) = content_for_journal {
+                record_change(
+                    journal.as_ref(),
+                    FileChange::Deleted {
+                        path: path.clone(),
+                        content,
+                    },
+                )
+                .await;
+            }
 
             Ok(ToolResult::ok_text(format!("deleted {}", args.path)))
         })

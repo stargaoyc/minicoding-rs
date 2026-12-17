@@ -40,16 +40,21 @@ pub enum PolicyPersistError {
     Io(#[from] std::io::Error),
 }
 
+#[derive(Debug, Clone)]
+struct CachedPolicyFile {
+    mtime: Option<std::time::SystemTime>,
+    len: u64,
+    file: std::sync::Arc<PolicyFile>,
+}
+
 /// 持久化策略存储（tool / `tool@path-prefix` → 决策）。
 ///
-/// 支持 workdir 作用域——构造时传入 `workdir` 后，写入键带
-/// `<workdir>:` 前缀（如 `"/proj/a:fs.write@src"`），查询仅匹配当前 workdir
-/// 的键（跨项目同名路径不再误放行）。旧的无前缀键（历史数据）仍按全局规则
-/// 匹配，保证向后兼容。
+/// 支持 workdir 作用域与 `(mtime, len)` 内存缓存，避免高频工具调用重复读取与解析 TOML。
 #[derive(Debug, Clone)]
 pub struct PolicyPersist {
     path: Utf8PathBuf,
     workdir: std::sync::Arc<std::sync::RwLock<Option<Utf8PathBuf>>>,
+    cache: std::sync::Arc<std::sync::RwLock<Option<CachedPolicyFile>>>,
 }
 
 /// policy.toml 磁盘结构。
@@ -75,6 +80,7 @@ impl PolicyPersist {
         Self {
             path,
             workdir: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            cache: std::sync::Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
@@ -88,7 +94,35 @@ impl PolicyPersist {
         Self {
             path,
             workdir: std::sync::Arc::new(std::sync::RwLock::new(Some(workdir))),
+            cache: std::sync::Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    /// 读取并按 `(mtime, len)` 缓存 `policy.toml`，文件未变化时直接命中内存副本。
+    fn load_cached_file(&self) -> Option<std::sync::Arc<PolicyFile>> {
+        let meta = std::fs::metadata(self.path.as_std_path()).ok()?;
+        let mtime = meta.modified().ok();
+        let len = meta.len();
+        if let Some(hit) = self
+            .cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|c| c.len == len && c.mtime == mtime && mtime.is_some())
+        {
+            return Some(std::sync::Arc::clone(&hit.file));
+        }
+        let text = std::fs::read_to_string(&self.path).ok()?;
+        let parsed = std::sync::Arc::new(toml::from_str::<PolicyFile>(&text).ok()?);
+        *self
+            .cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CachedPolicyFile {
+            mtime,
+            len,
+            file: std::sync::Arc::clone(&parsed),
+        });
+        Some(parsed)
     }
 
     /// 更新当前权限作用域工作目录（供 `Runtime::switch_workdir` 同步锚点）。
@@ -174,7 +208,7 @@ impl PolicyPersist {
         // 闭包参数在调用处绑定。
         fn longest<'a>(
             keys: impl Iterator<Item = &'a String> + Clone,
-            tool: &str,
+            tool_prefix: &str,
             p: &'a str,
             policy: &PolicyPersist,
             file: &PolicyFile,
@@ -183,7 +217,7 @@ impl PolicyPersist {
                 .filter_map(|k| {
                     policy
                         .strip_scope_prefix(k.as_str())?
-                        .strip_prefix(&format!("{tool}@"))
+                        .strip_prefix(tool_prefix)
                 })
                 .filter(|prefix| {
                     p.starts_with(*prefix)
@@ -195,12 +229,12 @@ impl PolicyPersist {
                 .max()
         }
 
-        let text = std::fs::read_to_string(&self.path).ok()?;
-        let file: PolicyFile = toml::from_str(&text).ok()?;
+        let file = self.load_cached_file()?;
 
         if let Some(p) = path {
-            let deny_hit = longest(file.deny.keys(), tool, p, self, &file);
-            let allow_hit = longest(file.allow.keys(), tool, p, self, &file);
+            let tool_prefix = format!("{tool}@");
+            let deny_hit = longest(file.deny.keys(), &tool_prefix, p, self, &file);
+            let allow_hit = longest(file.allow.keys(), &tool_prefix, p, self, &file);
             match (deny_hit, allow_hit) {
                 (Some(d), Some(a)) => return Some(d < a),
                 (Some(_), None) => return Some(false),
@@ -321,6 +355,11 @@ impl PolicyPersist {
         if write_result.is_err() {
             // 清理残留 tmp（best effort）
             drop(std::fs::remove_file(tmp.as_std_path()));
+        } else {
+            *self
+                .cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
         write_result
     }

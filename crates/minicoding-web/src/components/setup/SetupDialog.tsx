@@ -94,9 +94,9 @@ export function SetupDialog() {
     setFormError(null);
   };
 
-  // 编辑模式（settingsOpen）下，弹窗显示时加载当前配置作为初始值
+  // 弹窗显示时（编辑模式或首次配置）加载当前已有配置作为初始值
   useEffect(() => {
-    if (!settingsOpen) return;
+    if (!visible) return;
 
     // Web 模式：localStorage 为主，参数缺失时用 server 默认兜底
     if (!isTauri()) {
@@ -143,7 +143,7 @@ export function SetupDialog() {
         setFormError(`加载当前配置失败: ${e instanceof Error ? e.message : String(e)}`);
       })
       .finally(() => setLoading(false));
-  }, [settingsOpen]);
+  }, [visible, fetchServerConfig]);
 
   // 切换 provider 时同步默认 api_base / model（用户可后续手动修改）
   const handleProviderChange = (value: string) => {
@@ -172,15 +172,23 @@ export function SetupDialog() {
 
     setFormError(null);
     setSaving(true);
+    const safeTimeoutSec =
+      Number.isFinite(timeoutSec) && timeoutSec >= 10 ? Math.round(timeoutSec) : PARAM_DEFAULTS.timeout_sec;
+    const safeMaxRetries =
+      Number.isFinite(maxRetries) && maxRetries >= 0 ? Math.round(maxRetries) : PARAM_DEFAULTS.max_retries;
+    const safeTurnTimeoutSec =
+      Number.isFinite(turnTimeoutSec) && turnTimeoutSec >= 30
+        ? Math.round(turnTimeoutSec)
+        : PARAM_DEFAULTS.turn_timeout_sec;
     const input: ProviderInput = {
       default: provider,
       api_base: apiBase.trim(),
       model: model.trim(),
       apiKey: webMode ? "" : apiKey.trim(),
-      timeout_sec: timeoutSec,
-      max_retries: maxRetries,
+      timeout_sec: safeTimeoutSec,
+      max_retries: safeMaxRetries,
       small_model: smallModel,
-      turn_timeout_sec: turnTimeoutSec,
+      turn_timeout_sec: safeTurnTimeoutSec,
       compress: compress,
     };
     try {
@@ -219,12 +227,12 @@ export function SetupDialog() {
             animate={{ scale: 1, opacity: 1, y: 0 }}
             exit={{ scale: 0.95, opacity: 0, y: 10 }}
             transition={{ type: "spring", damping: 20, stiffness: 300 }}
-            className="glass w-full max-w-lg rounded-2xl p-6 shadow-2xl"
+            className="glass max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl p-6 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <form onSubmit={handleSubmit} className="space-y-4">
               {/* Header */}
-              <div className="flex items-center ">
+              <div className="flex items-center gap-3">
                 <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--color-surface-2)]">
                   <Settings className="h-5 w-5 text-[var(--color-accent-hover)]" />
                 </div>
@@ -245,7 +253,7 @@ export function SetupDialog() {
               {/* 编辑模式保存成功：提示重启 */}
               {restartRequired ? (
                 <div className="space-y-4">
-                  <div className="flex items-center  rounded-lg bg-[var(--color-accent)]/10 px-4 py-3">
+                  <div className="flex items-center gap-3 rounded-lg bg-[var(--color-accent)]/10 px-4 py-3">
                     <CheckCircle2 className="h-5 w-5 flex-shrink-0 text-[var(--color-accent-hover)]" />
                     <div className="text-sm">
                       <p className="font-medium">配置已保存</p>
@@ -254,7 +262,7 @@ export function SetupDialog() {
                       </p>
                     </div>
                   </div>
-                  <div className="flex ">
+                  <div className="flex gap-2">
                     <Button
                       type="button"
                       variant="secondary"
@@ -372,7 +380,7 @@ export function SetupDialog() {
 
                   {/* 模型参数（请求超时 / 最大重试 / 小 LLM） */}
                   <SectionTitle>模型参数</SectionTitle>
-                  <div className="grid grid-cols-2 ">
+                  <div className="grid grid-cols-2 gap-3">
                     <Field
                       label="请求超时（秒）"
                       hint="LLM 请求超时上限（默认 120s，C-07）"
@@ -415,7 +423,7 @@ export function SetupDialog() {
 
                   {/* 上下文参数（turn 超时 / 压缩开关） */}
                   <SectionTitle>上下文</SectionTitle>
-                  <div className="grid grid-cols-2  items-start">
+                  <div className="grid grid-cols-2 items-start gap-3">
                     <Field label="Turn 超时（秒）" hint="单轮任务超时（默认 600s）">
                       <input
                         type="number"
@@ -455,7 +463,7 @@ export function SetupDialog() {
                   )}
 
                   {/* Actions */}
-                  <div className="flex ">
+                  <div className="flex gap-2">
                     {isEditMode && (
                       <Button
                         type="button"

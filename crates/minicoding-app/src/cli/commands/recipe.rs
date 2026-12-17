@@ -96,6 +96,9 @@ pub fn load_recipes(workdir: &Utf8Path) -> Vec<RecipeSpec> {
     by_name.into_values().collect()
 }
 
+/// 单个配方文件最大读取字节数（64 KiB，防恶意超大配方文件 `DoS`）。
+const MAX_RECIPE_FILE_BYTES: u64 = 64 * 1024;
+
 fn load_recipes_from_dir(dir: &Utf8Path, out: &mut BTreeMap<String, RecipeSpec>) {
     let Ok(entries) = std::fs::read_dir(dir.as_std_path()) else {
         return;
@@ -103,6 +106,12 @@ fn load_recipes_from_dir(dir: &Utf8Path, out: &mut BTreeMap<String, RecipeSpec>)
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_RECIPE_FILE_BYTES {
             continue;
         }
         let Ok(raw) = std::fs::read_to_string(&path) else {
@@ -147,10 +156,28 @@ pub fn render_recipe_prompt(
         values.entry(k.clone()).or_insert_with(|| v.clone());
     }
 
-    let mut rendered = spec.prompt_template.clone();
-    for (k, v) in &values {
-        rendered = rendered.replace(&format!("{{{{{k}}}}}"), v);
+    // 单遍扫描替换 `{{key}}`：确定性且避免参数值中包含 `{{other_key}}` 触发二阶模板注入。
+    let mut rendered = String::with_capacity(spec.prompt_template.len());
+    let mut rest = spec.prompt_template.as_str();
+    while let Some(open) = rest.find("{{") {
+        rendered.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("}}") {
+            let key = &after_open[..close];
+            if let Some(val) = values.get(key) {
+                rendered.push_str(val);
+            } else {
+                rendered.push_str("{{");
+                rendered.push_str(key);
+                rendered.push_str("}}");
+            }
+            rest = &after_open[close + 2..];
+        } else {
+            rendered.push_str("{{");
+            rest = after_open;
+        }
     }
+    rendered.push_str(rest);
     if let Some(ref verify_cmd) = spec.verify_command
         && !verify_cmd.trim().is_empty()
     {

@@ -140,8 +140,26 @@ impl SnapshotStore for JsonlSnapshotStore {
         &self,
         session: &SessionId,
     ) -> BoxFuture<'_, Result<Option<SessionSnapshot>, StorageError>> {
+        let path = self.snapshot_path(session);
         let session = session.clone();
-        Box::pin(async move { self.load_sync(&session) })
+        Box::pin(async move {
+            let content = match tokio::fs::read_to_string(path.as_std_path()).await {
+                Ok(c) => c,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            match serde_json::from_str::<SessionSnapshot>(&content) {
+                Ok(snapshot) => Ok(Some(snapshot)),
+                Err(e) => {
+                    tracing::warn!(
+                        session = %session,
+                        error = %e,
+                        "snapshot 损坏，回退 None（事件重放兜底）"
+                    );
+                    Ok(None)
+                }
+            }
+        })
     }
 
     fn save(&self, snapshot: SessionSnapshot) -> BoxFuture<'_, Result<(), StorageError>> {
@@ -172,8 +190,14 @@ impl SnapshotStore for JsonlSnapshotStore {
     }
 
     fn delete(&self, session: &SessionId) -> BoxFuture<'_, Result<(), StorageError>> {
-        let session = session.clone();
-        Box::pin(async move { self.delete_sync(&session) })
+        let path = self.snapshot_path(session);
+        Box::pin(async move {
+            match tokio::fs::remove_file(path.as_std_path()).await {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.into()),
+            }
+        })
     }
 }
 

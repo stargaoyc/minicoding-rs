@@ -15,6 +15,7 @@ use minicoding_core::mcp::{McpClient, ToolHint};
 use minicoding_core::model::{McpError, SideEffect, ToolError, ToolResult, ToolSchema};
 use minicoding_core::provider::BoxFuture;
 use minicoding_core::tool::{Tool, ToolContext};
+use tracing::Instrument;
 
 /// 远程 MCP 工具的本地包装（注册进 `ToolRegistry`）。
 ///
@@ -29,6 +30,8 @@ pub struct McpToolWrapper {
     tool: String,
     /// 工具 schema（`name` 字段为 `mcp__<server>__<tool>` 全名）。
     schema: ToolSchema,
+    /// 构造期预编译的 JSON Schema 校验器（避免每次工具调用重复编译 schema；失败时 fail-closed）。
+    validator: Arc<Result<jsonschema::Validator, String>>,
     /// 副作用分类（据 `readOnlyHint`/`destructiveHint` 映射，C-25）。
     side_effect: SideEffect,
     /// 是否只读（据 `readOnlyHint`，与 `side_effect` 独立，见 `Tool::is_read_only`）。
@@ -57,11 +60,14 @@ impl McpToolWrapper {
                 (SideEffect::Command, false)
             }
         };
+        let validator =
+            Arc::new(jsonschema::validator_for(&schema.input_schema).map_err(|e| e.to_string()));
         Self {
             client,
             server,
             tool,
             schema,
+            validator,
             side_effect,
             read_only,
         }
@@ -93,160 +99,160 @@ impl Tool for McpToolWrapper {
         let client = self.client.clone();
         let server = self.server.clone();
         let tool = self.tool.clone();
-        let input_schema = self.schema.input_schema.clone();
-        // MCP 工具调用结果此前无审计记录——
-        // 模块头注释声称"审计落 audit.log 标注 mcp_server"但 execute 不调
-        // `AuditSink`（ToolContext.audit 被 `_ctx` 忽略）。副作用 MCP 工具
-        // （或任何 MCP 工具）的调用结果是安全取证的关键路径，补齐审计。
+        let validator = Arc::clone(&self.validator);
         let audit = ctx.audit.clone();
         let session_id = ctx.session_id.clone();
-        //  远端工具结果无输出上限（恶意 server 可返回无上限 payload
-        // 灌爆上下文窗口）。套用 `max_output_bytes` 截断（默认 1 MiB），
-        // 与内置工具 `shell.run`/`web.fetch` 同口径。
         let max_output_bytes = ctx.max_output_bytes;
-        Box::pin(async move {
-            // JSON Schema 全量校验
-            // 此前仅 required 键预检，type/enum/pattern 等约束不生效。
-            // 校验失败 → InvalidInput（LLM 可自行修正参数重试）。
-            //
-            // schema 编译失败此前 fail-open 静默跳过
-            // 校验直接转发参数——远端 schema 异常（畸形/超复杂度）时校验防线整体
-            // 旁路。改 fail-closed：编译失败报 InvalidInput（不调用远端），把"无法
-            // 校验"当成"校验不通过"处理，与 C-01 最小权限方向一致。退化代价：
-            // 偶发 schema 编译失败的 server 工具不可用，需 server 侧修复——可预期、
-            // 可诊断（错误信息含编译原因），优于静默转发。
-            match jsonschema::validator_for(&input_schema) {
-                Ok(compiled) => {
-                    let errors: Vec<String> = compiled
-                        .iter_errors(&input)
-                        .map(|e| format!("  {}: {}", e.instance_path(), e))
-                        .collect();
-                    if !errors.is_empty() {
+        let span = tracing::info_span!(
+            "mcp.call",
+            mcp.server = %server,
+            mcp.tool = %tool,
+            otel.name = "mcp.call",
+        );
+        Box::pin(
+            async move {
+                match validator.as_ref() {
+                    Ok(compiled) => {
+                        let errors: Vec<String> = compiled
+                            .iter_errors(&input)
+                            .map(|e| format!("  {}: {}", e.instance_path(), e))
+                            .collect();
+                        if !errors.is_empty() {
+                            return Err(ToolError::InvalidInput(format!(
+                                "mcp {server}__{tool}: 入参不符合 schema:\n{}",
+                                errors.join("\n")
+                            )));
+                        }
+                    }
+                    Err(e) => {
                         return Err(ToolError::InvalidInput(format!(
-                            "mcp {server}__{tool}: 入参不符合 schema:\n{}",
-                            errors.join("\n")
+                            "mcp {server}__{tool}: 远端 schema 编译失败（fail-closed，不转发参数）: {e}"
                         )));
                     }
                 }
-                Err(e) => {
-                    return Err(ToolError::InvalidInput(format!(
-                        "mcp {server}__{tool}: 远端 schema 编译失败（fail-closed，不转发参数）: {e}"
-                    )));
-                }
-            }
-            // OTel `mcp.call` span：记录 server/tool，elapsed 由 span 自动携带。
-            // 与 `hook.run` span 同构（见 `core::hooks::HookRegistry::dispatch`），
-            // 便于在 collector 侧按 otel.name 聚合 MCP 调用延迟。
-            let span = tracing::info_span!(
-                "mcp.call",
-                mcp.server = %server,
-                mcp.tool = %tool,
-                otel.name = "mcp.call",
-            );
-            let _enter = span.enter();
-            let result = match client.call(&server, &tool, input.clone()).await {
-                Ok(r) => Ok(r),
-                // 仅连接级错误启动重启——业务错误（`ToolNotFound`、
-                // `CallFailed` 含 Schema 不匹配/参数错等）不触发全池重建，
-                // 此前任何调用失败都触 `client.restart()`（杀死并重启所有子进程），
-                // 且并发多路失败时竞争重建、中断期间 call 持 read 锁排队。
-                Err(e @ (McpError::NotReady(_) | McpError::StartFailed { .. })) => {
-                    match client.restart().await {
-                        Ok(()) => client.call(&server, &tool, input).await.map_err(|e2| {
-                            ToolError::Exec(format!(
-                                "mcp {server}__{tool}: 重启后仍失败: {e2}（首次: {e}）"
-                            ))
-                        }),
-                        Err(restart_err) => Err(ToolError::Exec(format!(
-                            "mcp {server}__{tool}: {e}（重启失败: {restart_err}）"
-                        ))),
+                let result = match client.call(&server, &tool, input.clone()).await {
+                    Ok(r) => Ok(r),
+                    Err(e @ (McpError::NotReady(_) | McpError::StartFailed { .. })) => {
+                        match client.restart().await {
+                            Ok(()) => client.call(&server, &tool, input).await.map_err(|e2| {
+                                ToolError::Exec(format!(
+                                    "mcp {server}__{tool}: 重启后仍失败: {e2}（首次: {e}）"
+                                ))
+                            }),
+                            Err(restart_err) => Err(ToolError::Exec(format!(
+                                "mcp {server}__{tool}: {e}（重启失败: {restart_err}）"
+                            ))),
+                        }
+                    }
+                    Err(e) => Err(ToolError::Exec(format!("mcp {server}__{tool}: {e}"))),
+                };
+                let result = result.map(|r| cap_result_output(r, max_output_bytes));
+                if let Some(audit) = audit {
+                    use minicoding_core::storage::{AuditKind, AuditRecord};
+                    let (is_error, bytes) = match &result {
+                        Ok(r) => (r.is_error, r.metadata.bytes),
+                        Err(e) => (true, e.to_string().len()),
+                    };
+                    let rec = AuditRecord {
+                        ts: time::OffsetDateTime::now_utc(),
+                        session: session_id,
+                        kind: AuditKind::ToolResult,
+                        tool: Some(format!("mcp__{server}__{tool}")),
+                        decision: Some(if is_error { "error" } else { "ok" }.to_string()),
+                        detail: serde_json::json!({
+                            "mcp_server": server,
+                            "mcp_tool": tool,
+                            "result_bytes": bytes,
+                        })
+                        .to_string(),
+                    };
+                    if let Err(e) = audit.record(rec).await {
+                        tracing::warn!(error = %e, "mcp tool audit record failed (best-effort)");
                     }
                 }
-                Err(e) => Err(ToolError::Exec(format!("mcp {server}__{tool}: {e}"))),
-            };
-            // 调用结果（成功/失败）落 `audit.log`，标注 mcp_server/tool，
-            // 与内置工具 `kind=tool_result` 同格式（best-effort，不阻塞工具结果）。
-            if let Some(audit) = audit {
-                use minicoding_core::storage::{AuditKind, AuditRecord};
-                let (is_error, bytes) = match &result {
-                    Ok(r) => (r.is_error, r.metadata.bytes),
-                    Err(e) => (true, e.to_string().len()),
-                };
-                let rec = AuditRecord {
-                    ts: time::OffsetDateTime::now_utc(),
-                    session: session_id,
-                    kind: AuditKind::ToolResult,
-                    tool: Some(format!("mcp__{server}__{tool}")),
-                    decision: Some(if is_error { "error" } else { "ok" }.to_string()),
-                    detail: serde_json::json!({
-                        "mcp_server": server,
-                        "mcp_tool": tool,
-                        "result_bytes": bytes,
-                    })
-                    .to_string(),
-                };
-                if let Err(e) = audit.record(rec).await {
-                    tracing::warn!(error = %e, "mcp tool audit record failed (best-effort)");
-                }
+                result
             }
-            //  远端工具结果输出上限——`client.call` 返回的 `ToolResult`
-            // 可能远超 `max_output_bytes`（恶意 server 可灌爆上下文窗口）。
-            // 与内置工具（shell/web）同口径：超限截断并置 `metadata.truncated`。
-            result.map(|r| cap_result_output(r, max_output_bytes))
-        })
+            .instrument(span),
+        )
     }
 }
 
-///  按字节上限截断 `ToolResult` 文本内容，超限置 `truncated`。
+/// 按全局字节预算递归截断 `ToolResult`（覆盖 `Text`/`Json`/`Image`/`Mixed`），防多段 `Mixed` 放大绕过 C-07。
 fn cap_result_output(mut result: ToolResult, cap: usize) -> ToolResult {
     fn truncate_text(text: &mut String, cap: usize) -> bool {
         if text.len() <= cap {
             return false;
         }
-        // 按字符边界截断（防切断 UTF-8），保留上限内前缀
-        let mut budget = cap.saturating_sub("…[output truncated]".len());
-        let mut prefix = String::new();
-        for c in text.chars() {
+        let marker = "…[output truncated]";
+        let mut budget = cap.saturating_sub(marker.len());
+        let mut end = 0usize;
+        for (idx, c) in text.char_indices() {
             if budget < c.len_utf8() {
                 break;
             }
-            prefix.push(c);
             budget -= c.len_utf8();
+            end = idx + c.len_utf8();
         }
-        prefix.push_str("…[output truncated]");
-        *text = prefix;
+        text.truncate(end);
+        text.push_str(marker);
         true
     }
 
-    let mut truncated = false;
-    match &mut result.content {
-        minicoding_core::model::ToolContent::Text(s) => truncated = truncate_text(s, cap),
-        minicoding_core::model::ToolContent::Json(v) => {
-            let mut s = v.to_string();
-            truncated = truncate_text(&mut s, cap);
-            if truncated {
-                // 序列化超限：把 JSON 内容替换为截断文本（`_truncated` 标记），
-                // 避免原 Value 在回灌 LLM 时仍全量序列化
-                result.content = minicoding_core::model::ToolContent::Text(s);
+    fn cap_content(
+        content: &mut minicoding_core::model::ToolContent,
+        remaining: &mut usize,
+    ) -> bool {
+        use minicoding_core::model::ToolContent;
+        match content {
+            ToolContent::Text(s) => {
+                let did = truncate_text(s, *remaining);
+                *remaining = remaining.saturating_sub(s.len());
+                did
             }
-        }
-        minicoding_core::model::ToolContent::Mixed(parts) => {
-            for part in parts {
-                if let minicoding_core::model::ToolContent::Text(s) = part {
-                    truncated |= truncate_text(s, cap);
+            ToolContent::Json(v) => {
+                let mut s = v.to_string();
+                let did = truncate_text(&mut s, *remaining);
+                *remaining = remaining.saturating_sub(s.len());
+                if did {
+                    *content = ToolContent::Text(s);
                 }
+                did
             }
-        }
-        minicoding_core::model::ToolContent::Image { data, .. } => {
-            if data.len() > cap {
-                data.truncate(cap);
-                truncated = true;
+            ToolContent::Image { data, .. } => {
+                let did = if data.len() > *remaining {
+                    data.truncate(*remaining);
+                    true
+                } else {
+                    false
+                };
+                *remaining = remaining.saturating_sub(data.len());
+                did
+            }
+            ToolContent::Mixed(parts) => {
+                let mut did = false;
+                let mut kept = 0usize;
+                for part in parts.iter_mut() {
+                    if *remaining == 0 {
+                        did = true;
+                        break;
+                    }
+                    did |= cap_content(part, remaining);
+                    kept += 1;
+                }
+                if kept < parts.len() {
+                    parts.truncate(kept);
+                    did = true;
+                }
+                did
             }
         }
     }
+
+    let mut remaining = cap;
+    let truncated = cap_content(&mut result.content, &mut remaining);
+    result.metadata.bytes = cap.saturating_sub(remaining);
     if truncated {
         result.metadata.truncated = true;
-        result.metadata.bytes = cap;
     }
     result
 }

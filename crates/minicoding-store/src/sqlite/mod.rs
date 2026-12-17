@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     message_count   INTEGER NOT NULL DEFAULT 0,
     summary         TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_sessions_last_message ON sessions (last_message_ns DESC);
 
 CREATE TABLE IF NOT EXISTS messages (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -726,6 +727,16 @@ impl Storage for SqliteStore {
                 let tx = guard.transaction().map_err(sqlite_io_err)?;
                 tx.execute(
                     "DELETE FROM messages WHERE session_id = ?1",
+                    params![session_id],
+                )
+                .map_err(sqlite_io_err)?;
+                tx.execute(
+                    "DELETE FROM events WHERE session_id = ?1",
+                    params![session_id],
+                )
+                .map_err(sqlite_io_err)?;
+                tx.execute(
+                    "DELETE FROM snapshots WHERE session_id = ?1",
                     params![session_id],
                 )
                 .map_err(sqlite_io_err)?;

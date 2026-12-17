@@ -81,24 +81,36 @@ impl Tool for WebSearch {
                 .and_then(serde_json::Value::as_u64)
                 .map_or(5, |n| n as usize);
 
-            // Disable automatic redirects and validate every redirect hop against SSRF rules.
-            let client = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(timeout)
-                .connect_timeout(std::time::Duration::from_secs(15))
-                .build()
-                .map_err(|e| ToolError::Exec(format!("HTTP client 构建失败: {e}")))?;
-
+            // Disable automatic redirects; validate and IP-pin every hop (including initial and
+            // redirect targets) via `Client::resolve()` to close DNS-rebinding TOCTOU windows.
             let mut current = DDG_HTML_ENDPOINT.to_string();
             let resp = {
                 let mut hops = 0usize;
                 loop {
+                    let validated_ips = super::ssrf::validate_url_resolved(&current).await?;
+                    let (host, port) = super::fetch::host_port_of(&current)?;
+                    let pinned_ip = super::fetch::pin_decision(&host, &validated_ips)?;
+                    let mut builder = reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .timeout(timeout)
+                        .connect_timeout(std::time::Duration::from_secs(15));
+                    if host.parse::<std::net::IpAddr>().is_err() {
+                        builder =
+                            builder.resolve(&host, std::net::SocketAddr::new(pinned_ip, port));
+                    }
+                    let client = builder
+                        .build()
+                        .map_err(|e| ToolError::Exec(format!("HTTP client 构建失败: {e}")))?;
+
                     let r = tokio::time::timeout(
                         timeout,
                         client
                             .post(&current)
                             .form(&[("q", query.as_str())])
-                            .header("User-Agent", "minicoding/0.1")
+                            .header(
+                                "User-Agent",
+                                concat!("minicoding/", env!("CARGO_PKG_VERSION")),
+                            )
                             .send(),
                     )
                     .await
@@ -122,10 +134,7 @@ impl Tool for WebSearch {
                     else {
                         return Err(ToolError::Exec("搜索重定向缺少 Location 头".into()));
                     };
-                    let next = super::fetch::join_redirect_url(&current, next)?;
-                    // 每跳 SSRF 复检：拒绝内网/元数据/loopback 目标
-                    super::ssrf::validate_url(&next).await?;
-                    current = next;
+                    current = super::fetch::join_redirect_url(&current, next)?;
                 }
             };
 
@@ -225,7 +234,13 @@ fn parse_ddg_results(html: &str, max: usize) -> Vec<SearchResult> {
 /// Strip HTML tags and decode basic entities.
 fn strip_tags(html: &str) -> String {
     let text = HTML_TAG_RE.replace_all(html, "");
-    text.trim().replace("&amp;", "&").replace("&lt;", "<")
+    text.trim()
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
 }
 
 #[cfg(test)]

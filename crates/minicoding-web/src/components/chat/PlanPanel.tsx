@@ -10,7 +10,7 @@ export function PlanPanel({ active }: { active: boolean }) {
   if (!active) return null;
   return (
     <div className="rounded-lg border border-yellow-500/50 bg-yellow-500/5 p-3">
-      <div className="flex items-center  text-sm font-medium">
+      <div className="flex items-center gap-2 text-sm font-medium">
         <Badge variant="warning">Plan</Badge>
         只读模式已激活
       </div>

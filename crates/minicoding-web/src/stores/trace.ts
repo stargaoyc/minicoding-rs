@@ -37,6 +37,48 @@ interface TraceState {
   setOpen: (v: boolean) => void;
 }
 
+/** Trace 面板保留的最大事件条数（防止长会话内存无界累积与高频展开克隆卡顿）。 */
+const MAX_TRACE_ENTRIES = 500;
+/** 单条事件详情最大字符数（防止超大工具结果或 Base64 图片冻结主线程）。 */
+const MAX_TRACE_DETAIL_CHARS = 4_000;
+/** 单轮思考过程累积预览上限。 */
+const MAX_REASONING_ACCUM_CHARS = 16_000;
+
+/** 截断超长 trace 详情字符串。 */
+function clipDetail(text: string): string {
+  return text.length > MAX_TRACE_DETAIL_CHARS
+    ? `${text.slice(0, MAX_TRACE_DETAIL_CHARS)}\n…[truncated ${text.length - MAX_TRACE_DETAIL_CHARS} chars]`
+    : text;
+}
+
+/** 安全序列化消息载荷：跳过 Base64 图片正文，防止多模态消息冻结主线程并泄露兆字节内存。 */
+function formatMessageDetail(message: unknown): string {
+  try {
+    const raw = JSON.stringify(
+      message,
+      (key, value: unknown) => {
+        if (key === "data" && typeof value === "string" && value.length > 256) {
+          return `[base64 data: ${value.length} chars]`;
+        }
+        return value;
+      },
+      2,
+    );
+    return clipDetail(raw ?? "");
+  } catch {
+    return "[unserializable message]";
+  }
+}
+
+/** 追加条目并按环形上限裁头。 */
+function appendCapped(entries: TraceEntry[], entry: TraceEntry): TraceEntry[] {
+  const next = entries.length >= MAX_TRACE_ENTRIES
+    ? entries.slice(entries.length - MAX_TRACE_ENTRIES + 1)
+    : entries.slice();
+  next.push(entry);
+  return next;
+}
+
 /** 高频事件节流计数器（token/reasoning_delta 等）。 */
 let tokenCount = 0;
 /** 本 turn 累积的思考文本（reasoning_delta 逐 token 到达，合并为一段）。 */
@@ -79,28 +121,28 @@ export const useTraceStore = create<TraceState>((set, get) => ({
         detail = `${tokenCount} 个 token`;
       }
     } else if (type === "reasoning_delta") {
-      //  可读性：reasoning_delta 逐 token 到达，合并为一段完整思考（避免
-      // 一个字母一条日志）。累积到 reasoningAccum，替换最近一条 reasoning 条目。
-      //  性能：面板关闭时不 set（token 节流同款）——推理时每秒几十个 delta，
-      // 每次 set 都触发 TracePanel 重渲染（即便不可），是流式卡顿的来源之一。
-      reasoningAccum += event.text;
+      if (reasoningAccum.length < MAX_REASONING_ACCUM_CHARS) {
+        reasoningAccum += event.text.slice(0, MAX_REASONING_ACCUM_CHARS - reasoningAccum.length);
+      }
       if (!get().open) return;
       const summary = `💭 思考: "${reasoningAccum.slice(0, 80)}${reasoningAccum.length > 80 ? "…" : ""}"`;
-      const detail = reasoningAccum;
-      const next = [...entries];
-      if (reasoningSeq >= 0 && next.some((e) => e.seq === reasoningSeq)) {
-        const idx = next.findIndex((e) => e.seq === reasoningSeq);
-        next[idx] = { seq: event.seq, type: "reasoning_delta", ts, summary, detail };
-        reasoningSeq = event.seq;
-      } else {
-        next.push({ seq: event.seq, type: "reasoning_delta", ts, summary, detail });
-        reasoningSeq = event.seq;
+      const detail = clipDetail(reasoningAccum);
+      if (reasoningSeq >= 0) {
+        const idx = entries.findIndex((e) => e.seq === reasoningSeq);
+        if (idx >= 0) {
+          const next = entries.slice();
+          next[idx] = { seq: event.seq, type: "reasoning_delta", ts, summary, detail };
+          reasoningSeq = event.seq;
+          set({ entries: next });
+          return;
+        }
       }
-      set({ entries: next });
+      reasoningSeq = event.seq;
+      set({ entries: appendCapped(entries, { seq: event.seq, type: "reasoning_delta", ts, summary, detail }) });
       return;
     } else if (type === "message_appended") {
       summary = `📝 消息已落盘: ${event.message.role}[${event.message.id.slice(-8)}]`;
-      detail = JSON.stringify(event.message, null, 2);
+      detail = formatMessageDetail(event.message);
       tokenCount = 0; // 新 turn 重置 token 计数
       reasoningAccum = ""; // 新 turn 重置思考累积
       reasoningSeq = -1;
@@ -150,10 +192,10 @@ export const useTraceStore = create<TraceState>((set, get) => ({
       detail = event.id;
     } else {
       summary = `❓ ${type}`;
-      detail = JSON.stringify(event);
+      detail = clipDetail(JSON.stringify(event));
     }
 
-    set({ entries: [...entries, { seq: event.seq, type, ts, summary, detail }] });
+    set({ entries: appendCapped(entries, { seq: event.seq, type, ts, summary, detail }) });
   },
   toggle: () => set((s) => ({ open: !s.open })),
   clear: () => {

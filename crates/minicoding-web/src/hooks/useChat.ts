@@ -54,6 +54,18 @@ export function useTurnRunning(sessionId: string | null) {
   });
 }
 
+/** 将字节数组分块编码为 Base64，避免对 4 MiB 图片逐字节拼接字符串卡顿主线程。 */
+function bytesToBase64(bytes: number[]): string {
+  if (typeof btoa !== "function" || bytes.length === 0) return "";
+  const CHUNK_SIZE = 8192;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+    const slice = bytes.slice(i, i + CHUNK_SIZE);
+    parts.push(String.fromCharCode(...slice));
+  }
+  return btoa(parts.join(""));
+}
+
 export type SendMessagePayload =
   | string
   | { text: string; attachments?: import("../api/generated").Attachment[] };
@@ -69,19 +81,38 @@ export function useSendMessage(sessionId: string | null) {
       const attachments = typeof payload === "string" ? undefined : payload.attachments;
       return sendMessage(sessionId!, text, attachments);
     },
-    // 乐观更新：发送时立即在 UI 显示用户消息（不等 POST 完成）
+    // 乐观更新：发送时立即在 UI 显示用户消息（含图片附件预览，不等 POST 完成）
     onMutate: async (payload: SendMessagePayload) => {
       if (!sessionId) return {};
       const text = typeof payload === "string" ? payload : payload.text;
+      const attachments = typeof payload === "string" ? undefined : payload.attachments;
       // 取消进行中的 refetch，避免覆盖乐观更新
       await qc.cancelQueries({ queryKey: ["messages", sessionId] });
       const prev = qc.getQueryData<Message[]>(["messages", sessionId]);
+      const contentBlocks: import("../api/generated").ContentBlock[] = [];
+      if (text) {
+        contentBlocks.push({ type: "text", text });
+      }
+      if (attachments) {
+        for (const att of attachments) {
+          if (att.type === "image") {
+            contentBlocks.push({
+              type: "image",
+              mime: att.mime,
+              data: bytesToBase64(att.data),
+            });
+          }
+        }
+      }
+      if (contentBlocks.length === 0) {
+        contentBlocks.push({ type: "text", text });
+      }
       //  `optimistic-${Date.now()}` 同毫秒双发会 key 冲突（乐观占位
       // 被 message_appended 剥除时按 id 前缀过滤）——追加单调计数保证唯一。
       const optimistic: Message = {
         id: `optimistic-${Date.now()}-${optimisticSeq.current++}`,
         role: "user",
-        content: [{ type: "text", text }],
+        content: contentBlocks,
         tool_calls: [],
         tool_call_id: null,
         created_at: new Date().toISOString(),
@@ -316,6 +347,7 @@ export function useSSEStream(
               summary: p.summary,
               risk: p.risk,
               options: p.options,
+              preview: p.preview,
             });
           }
         })

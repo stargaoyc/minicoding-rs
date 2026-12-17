@@ -29,9 +29,26 @@ use crate::model::ToolCall;
 use crate::policy::{Decision, PreApprovedPrompt};
 use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
+use std::time::SystemTime;
 
 /// 单个项目权限文件最大读取字节数（64 KiB，防 `DoS`）。
 const MAX_PERMISSIONS_FILE_BYTES: u64 = 64 * 1024;
+/// 项目权限缓存最大条目数（防多仓库长驻服务无限增长）。
+const MAX_CACHE_ENTRIES: usize = 64;
+
+#[derive(Debug, Clone)]
+struct CachedProjectRules {
+    mtime: Option<SystemTime>,
+    len: u64,
+    rules: Option<ProjectPermissions>,
+}
+
+fn rules_cache() -> &'static RwLock<HashMap<String, CachedProjectRules>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, CachedProjectRules>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
 
 /// `<workdir>/.minicoding/permissions.toml` 磁盘结构。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -44,7 +61,7 @@ pub struct ProjectPermissions {
 }
 
 impl ProjectPermissions {
-    /// 从 `<workdir>/.minicoding/permissions.toml` 加载项目级声明式权限规则。
+    /// 从 `<workdir>/.minicoding/permissions.toml` 加载项目级声明式权限规则（带 `(mtime, len)` 缓存）。
     ///
     /// 文件缺失、为符号链接、超 64 KiB 或解析失败时返回 `None`（fail-safe 回退交互式询问）。
     #[must_use]
@@ -57,14 +74,40 @@ impl ProjectPermissions {
         {
             return None;
         }
+        let mtime = meta.modified().ok();
+        let len = meta.len();
+        let cache_key = path.as_str();
+        if let Some(hit) = rules_cache()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(cache_key)
+            .filter(|c| c.len == len && c.mtime == mtime && mtime.is_some())
+        {
+            return hit.rules.clone();
+        }
         let raw = std::fs::read_to_string(path.as_std_path()).ok()?;
-        match toml::from_str::<Self>(&raw) {
+        let parsed = match toml::from_str::<Self>(&raw) {
             Ok(rules) => Some(rules),
             Err(e) => {
                 tracing::warn!(path = %path, error = %e, "failed to parse .minicoding/permissions.toml");
                 None
             }
+        };
+        let mut guard = rules_cache()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_CACHE_ENTRIES {
+            guard.clear();
         }
+        guard.insert(
+            cache_key.to_string(),
+            CachedProjectRules {
+                mtime,
+                len,
+                rules: parsed.clone(),
+            },
+        );
+        parsed
     }
 
     /// 对当前工具调用求值：

@@ -150,7 +150,14 @@ impl Tool for GitApply {
             validate_patch_paths(&patch)?;
             let mut cmd = Command::new("git");
             cmd.current_dir(workdir.as_std_path());
-            cmd.arg("apply").arg("--whitespace=nowarn");
+            cmd.args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "apply",
+                "--whitespace=nowarn",
+            ]);
             cmd.env_clear();
             cmd.envs(&env);
 

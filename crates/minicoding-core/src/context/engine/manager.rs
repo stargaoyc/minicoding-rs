@@ -83,6 +83,10 @@ pub struct ContextManagerImpl {
     summarize_config: SummarizeConfig,
     /// system prompt 与 tool schemas 的固定 token 开销缓存。
     fixed_overhead: AtomicUsize,
+    /// 工具 Schema 列表 token 计数指纹缓存（避免每轮重复 JSON 序列化 + BPE 分词）。
+    tools_token_cache: std::sync::Mutex<Option<(u64, usize)>>,
+    /// 稳定 system prompt token 计数指纹缓存。
+    system_token_cache: std::sync::Mutex<Option<(u64, usize)>>,
     hook_registry: Option<Arc<dyn HookRegistry>>,
 }
 
@@ -119,8 +123,91 @@ impl ContextManagerImpl {
             session_id: std::sync::Mutex::new(None),
             summarize_config: SummarizeConfig::default(),
             fixed_overhead: AtomicUsize::new(0),
+            tools_token_cache: std::sync::Mutex::new(None),
+            system_token_cache: std::sync::Mutex::new(None),
             hook_registry: None,
         }
+    }
+
+    /// 缓存计算工具 Schema 列表的 token 数（同指纹命中 O(1)，避免每步全量 BPE 分词）。
+    fn count_tools_cached(&self, tool_schemas: &[minicoding_core::model::ToolSchema]) -> usize {
+        use std::hash::{Hash, Hasher};
+        fn hash_json_value(v: &serde_json::Value, h: &mut impl Hasher) {
+            std::mem::discriminant(v).hash(h);
+            match v {
+                serde_json::Value::Null => {}
+                serde_json::Value::Bool(b) => b.hash(h),
+                serde_json::Value::Number(n) => n.to_string().hash(h),
+                serde_json::Value::String(s) => s.hash(h),
+                serde_json::Value::Array(arr) => {
+                    arr.len().hash(h);
+                    for item in arr {
+                        hash_json_value(item, h);
+                    }
+                }
+                serde_json::Value::Object(map) => {
+                    map.len().hash(h);
+                    for (k, val) in map {
+                        k.hash(h);
+                        hash_json_value(val, h);
+                    }
+                }
+            }
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        tool_schemas.len().hash(&mut hasher);
+        for t in tool_schemas {
+            t.name.hash(&mut hasher);
+            t.description.len().hash(&mut hasher);
+            t.description.hash(&mut hasher);
+            hash_json_value(&t.input_schema, &mut hasher);
+        }
+        let fingerprint = hasher.finish();
+        if let Some((cached_fp, cached_tokens)) = *self
+            .tools_token_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            && cached_fp == fingerprint
+        {
+            return cached_tokens;
+        }
+        let tokens = tool_schemas
+            .iter()
+            .map(|t| {
+                self.tokenizer.count(&t.name)
+                    + self.tokenizer.count(&t.description)
+                    + serde_json::to_string(&t.input_schema)
+                        .map_or_default(|j| self.tokenizer.count(&j))
+            })
+            .sum::<usize>();
+        *self
+            .tools_token_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((fingerprint, tokens));
+        tokens
+    }
+
+    /// 缓存计算 system prompt 的 token 数（按内容哈希命中，避免每步重复 BPE 编码）。
+    fn count_system_cached(&self, base_system: &str) -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        base_system.len().hash(&mut hasher);
+        base_system.hash(&mut hasher);
+        let fingerprint = hasher.finish();
+        if let Some((cached_fp, cached_tokens)) = *self
+            .system_token_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            && cached_fp == fingerprint
+        {
+            return cached_tokens;
+        }
+        let tokens = self.tokenizer.count(base_system);
+        *self
+            .system_token_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((fingerprint, tokens));
+        tokens
     }
 
     /// 注入压缩审计 sink。
@@ -708,16 +795,8 @@ impl ContextManager for ContextManagerImpl {
             // 多工具 schemas 数千 token，此前只统计 messages，小窗口模型即使
             // 压到"阈值下"实际请求仍超窗。system 构建提前到触发判定之前。
             let base_system = self.build_base_system_prompt(&tool_schemas).await?;
-            let tools_fixed = tool_schemas
-                .iter()
-                .map(|t| {
-                    self.tokenizer.count(&t.name)
-                        + self.tokenizer.count(&t.description)
-                        + serde_json::to_string(&t.input_schema)
-                            .map_or_default(|j| self.tokenizer.count(&j))
-                })
-                .sum::<usize>();
-            let fixed_overhead = self.tokenizer.count(&base_system) + tools_fixed;
+            let tools_fixed = self.count_tools_cached(&tool_schemas);
+            let fixed_overhead = self.count_system_cached(&base_system) + tools_fixed;
             // 缓存固定开销供 compress 成功判据复用（见字段注释）
             self.fixed_overhead.store(fixed_overhead, Ordering::SeqCst);
             let effective_tokens = current_tokens + fixed_overhead;
@@ -940,16 +1019,8 @@ impl ContextManager for ContextManagerImpl {
                 .build_base_system_prompt(&tool_schemas)
                 .await
                 .unwrap_or_else(|_| self.system_prompt.clone());
-            let system_tokens = self.tokenizer.count(&base_system);
-            let tools_tokens = tool_schemas
-                .iter()
-                .map(|t| {
-                    self.tokenizer.count(&t.name)
-                        + self.tokenizer.count(&t.description)
-                        + serde_json::to_string(&t.input_schema)
-                            .map_or_default(|j| self.tokenizer.count(&j))
-                })
-                .sum();
+            let system_tokens = self.count_system_cached(&base_system);
+            let tools_tokens = self.count_tools_cached(&tool_schemas);
             let history_tokens = self.token_count();
             let message_count = self.message_count();
             let budget_now = self.current_budget();

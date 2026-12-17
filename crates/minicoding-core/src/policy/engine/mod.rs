@@ -30,7 +30,7 @@ pub use path_sandbox::{PathSandboxError, is_under, resolve_under};
 pub use prompter::{
     AutoApprovePrompter, CallbackPrompter, InteractivePrompter, NonInteractivePrompter,
 };
-pub use redact::redact;
+pub use redact::{is_sensitive_path, redact};
 pub use replay::ReplayPolicy;
 pub use ssrf::{SsrfError, SsrfOptions, check_host, check_ip, check_url};
 pub use tui::TuiPrompter;

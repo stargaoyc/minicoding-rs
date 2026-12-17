@@ -40,22 +40,22 @@ impl Runtime {
     /// `EventStore::next_seq`/`SnapshotStore::load`/`EventStore::append` 失败时
     /// 返回 `RuntimeError::Storage`。
     pub async fn init_event_stream(&self) -> Result<(), RuntimeError> {
+        if self.event_stream_initialized.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let next_seq = self
             .event_store
             .next_seq(&self.session.id)
             .await
             .map_err(RuntimeError::Storage)?;
 
-        // 加载最近 snapshot（设置 durable_seq + 重置 message_since_snapshot）
+        // 加载最近 snapshot（设置初始 durable 基线 + 重置 message_since_snapshot）
         let snapshot = self
             .snapshot_store
             .load(&self.session.id)
             .await
             .map_err(RuntimeError::Storage)?;
-        if let Some(snap) = &snapshot {
-            *self.durable_seq.lock().await = snap.seq;
-            self.message_since_snapshot.store(0, Ordering::SeqCst);
-        }
+        let snap_seq = snapshot.as_ref().map_or(0, |s| s.seq);
 
         if next_seq == 1 && snapshot.is_none() {
             // 新会话：持久化 SessionCreated 事件（携带完整字段，供 replay 重建）
@@ -72,28 +72,37 @@ impl Runtime {
                 .await
                 .map_err(RuntimeError::Storage)?;
             *self.event_seq.lock().await = seq + 1;
-            *self.durable_seq.lock().await = seq;
+            {
+                let mut guard = self.durable_seq.lock().await;
+                *guard = (*guard).max(seq);
+            }
             tracing::info!(
                 session = %self.session.id,
                 seq,
                 "SessionCreated event persisted (event sourcing init)"
             );
         } else {
-            *self.event_seq.lock().await = next_seq;
-            // 无 snapshot 的恢复会话此前 durable_seq
-            // 保持 0——事件实际已持久化到 `next_seq-1`，SSE durable 恢复判断
-            // `last_seq <= durable_seq` 永假，断线重连退化为全量 RehydrateRequired。
-            // 以已持久化最大 seq 为基线。
-            if snapshot.is_none() && next_seq > 1 {
-                *self.durable_seq.lock().await = next_seq - 1;
+            let target_next = next_seq.max(snap_seq.saturating_add(1));
+            *self.event_seq.lock().await = target_next;
+            // 单调推进 durable_seq 至 `max(snapshot.seq, next_seq - 1)`，绝不因存在旧 snapshot
+            // 而把已持久化的更新事件序号回退。
+            let durable_baseline = snap_seq.max(next_seq.saturating_sub(1));
+            {
+                let mut guard = self.durable_seq.lock().await;
+                *guard = (*guard).max(durable_baseline);
+            }
+            if snapshot.is_some() {
+                self.message_since_snapshot.store(0, Ordering::SeqCst);
             }
             tracing::info!(
                 session = %self.session.id,
-                next_seq,
-                snapshot_seq = snapshot.as_ref().map_or(0, |s| s.seq),
+                next_seq = target_next,
+                snapshot_seq = snap_seq,
+                durable_baseline,
                 "event stream initialized (resumed session)"
             );
         }
+        self.event_stream_initialized.store(true, Ordering::Release);
         Ok(())
     }
 

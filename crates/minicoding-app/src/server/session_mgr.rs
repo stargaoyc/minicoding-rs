@@ -563,6 +563,26 @@ impl SessionManager {
             .as_ref()
             .and_then(|d| d.bundle.list_sessions_sync().ok())
             .unwrap_or_default();
+        self.merge_session_metas(disk_metas)
+    }
+
+    /// 异步列出所有会话（HTTP handler 专用：避免在 Tokio async worker 线程上同步阻塞 SQLite/磁盘 IO）。
+    pub async fn list_sessions_async(&self) -> Vec<SessionMeta> {
+        self.evict_idle_sessions();
+        let disk_metas = match &self.disk {
+            Some(d) => d.bundle.storage().list_sessions().await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        self.merge_session_metas(disk_metas)
+    }
+
+    /// 以 O(N + M) `HashMap` 合并内存活跃会话与磁盘历史会话元数据。
+    fn merge_session_metas(
+        &self,
+        disk_metas: Vec<minicoding_core::storage::SessionListItem>,
+    ) -> Vec<SessionMeta> {
+        let mut disk_map: HashMap<SessionId, minicoding_core::storage::SessionListItem> =
+            disk_metas.into_iter().map(|m| (m.id.clone(), m)).collect();
 
         let mut metas = Vec::new();
         let guard = self
@@ -572,13 +592,15 @@ impl SessionManager {
         for session in guard.values() {
             let runtime = &session.runtime;
             let session_model = runtime.session();
-            let disk = disk_metas.iter().find(|m| m.id == session_model.id);
+            let disk = disk_map.remove(&session_model.id);
             metas.push(SessionMeta {
                 id: session_model.id.clone(),
                 created_at: session_model.created_at,
-                message_count: disk.map_or(0, |m| m.message_count),
-                last_message_at: disk.map_or(session_model.created_at, |m| m.last_message_at),
-                summary: disk.and_then(|m| m.summary.clone()),
+                message_count: disk.as_ref().map_or(0, |m| m.message_count),
+                last_message_at: disk
+                    .as_ref()
+                    .map_or(session_model.created_at, |m| m.last_message_at),
+                summary: disk.and_then(|m| m.summary),
                 // 任务快照来自 `task_state`（TaskUpdated 订阅镜像，见 `ServerSession`）
                 tasks: session
                     .task_state
@@ -590,17 +612,15 @@ impl SessionManager {
         drop(guard);
 
         // 磁盘历史会话（内存未加载）
-        for m in disk_metas {
-            if !metas.iter().any(|x| x.id == m.id) {
-                metas.push(SessionMeta {
-                    id: m.id,
-                    created_at: m.created_at,
-                    message_count: m.message_count,
-                    last_message_at: m.last_message_at,
-                    summary: m.summary,
-                    tasks: Vec::new(),
-                });
-            }
+        for (_, m) in disk_map {
+            metas.push(SessionMeta {
+                id: m.id,
+                created_at: m.created_at,
+                message_count: m.message_count,
+                last_message_at: m.last_message_at,
+                summary: m.summary,
+                tasks: Vec::new(),
+            });
         }
 
         // 按最后消息时间倒序（与 CLI `session list` 一致）
@@ -818,6 +838,11 @@ impl SessionManager {
             // Metrics：活跃会话数 gauge
             metrics::set_active_sessions(guard.len() as u64);
         }
+        drop(guard);
+        self.last_activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
         removed
     }
 

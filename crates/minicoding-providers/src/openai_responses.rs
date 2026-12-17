@@ -70,11 +70,7 @@ impl OpenAiResponsesProvider {
     ) -> Result<Self, LlmError> {
         let model_str = model.into();
         let tokenizer = TiktokenTokenizer::new_for_model(&model_str).map_err(LlmError::Parse)?;
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(30))
-            .read_timeout(std::time::Duration::from_secs(300))
-            .build()
-            .map_err(|e| LlmError::Network(e.to_string()))?;
+        let client = crate::common::shared_http_client()?;
         let key = api_key.into();
         let resolver = if key.is_empty() {
             crate::common::CredentialResolver::from_env()

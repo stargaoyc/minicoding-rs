@@ -75,6 +75,7 @@ impl Tool for FsWrite {
     ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
         let workdir = ctx.workdir.clone();
         let journal = ctx.journal.clone();
+        let max_read_bytes = ctx.max_read_bytes;
         Box::pin(async move {
             let args: WriteInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
@@ -102,33 +103,42 @@ impl Tool for FsWrite {
                 Err(e) => return Err(e),
             };
 
-            // 读取 before 内容（若存在）用于 journal 撤销恢复（C-28）
-            let before = tokio::fs::read(&path).await.ok();
+            // 仅在启用 journal 且原文件不超过 max_read_bytes 时读取 before 快照（防覆盖大文件 OOM，C-07）。
+            let (should_record, before) = if journal.is_some() {
+                match tokio::fs::metadata(&path).await {
+                    Ok(meta) if meta.len() > max_read_bytes as u64 => (false, None),
+                    Ok(_) => (true, tokio::fs::read(&path).await.ok()),
+                    Err(_) => (true, None),
+                }
+            } else {
+                (false, None)
+            };
 
-            let after = args.content.clone().into_bytes();
-            // 原子写（tmp + rename）——
-            // 直接 `tokio::fs::write` 覆盖在崩溃时文件截断，破坏数据完整性。
+            let written_len = args.content.len();
+            // 原子写（tmp + rename）——直接覆盖在崩溃时可能截断文件。
             crate::util::atomic_write(&path, args.content.as_bytes())
                 .await
                 .map_err(ToolError::Io)?;
 
-            // 记入 journal（若注入；file-undo feature 启用时由 Runtime 注入）
-            let change = match &before {
-                None => FileChange::Created {
-                    path: path.clone(),
-                    content: after.clone(),
-                },
-                Some(b) => FileChange::Written {
-                    path: path.clone(),
-                    before: Some(b.clone()),
-                    after: after.clone(),
-                },
-            };
-            record_change(journal.as_ref(), change).await;
+            // 记入 journal（若注入且未超单文件上限；C-28）
+            if should_record {
+                let after = args.content.into_bytes();
+                let change = match before {
+                    None => FileChange::Created {
+                        path: path.clone(),
+                        content: after,
+                    },
+                    Some(b) => FileChange::Written {
+                        path: path.clone(),
+                        before: Some(b),
+                        after,
+                    },
+                };
+                record_change(journal.as_ref(), change).await;
+            }
 
             Ok(ToolResult::ok_text(format!(
-                "wrote {} bytes to {}",
-                args.content.len(),
+                "wrote {written_len} bytes to {}",
                 args.path
             )))
         })

@@ -75,7 +75,10 @@ export function saveProviderConfig(
   provider: ProviderConfig,
   expected_revision: number | null = null,
 ): Promise<void> {
-  return invoke<void>("save_provider_config", { provider, expected_revision });
+  return invoke<void>("save_provider_config", {
+    provider,
+    expectedRevision: expected_revision,
+  });
 }
 
 /** 读取当前配置修订号（防陈旧写：保存前锁定基准）。 */
@@ -83,10 +86,11 @@ export function getConfigRevision(): Promise<number> {
   return invoke<number>("get_config_revision");
 }
 
-/** 上下文配置（对应 Rust `ContextConfig` 子集，`[context]` 段）。 */
+/** 上下文配置（对应 Rust `ContextConfig`，透传未知高级字段避免覆写丢失）。 */
 export interface ContextConfig {
   turn_timeout_sec: number;
   compress: boolean;
+  [key: string]: unknown;
 }
 
 /** 读取 `config.toml` 中的上下文配置（`[context]` 段，无配置文件时返回默认值）。 */
@@ -94,14 +98,15 @@ export function getContextConfig(): Promise<ContextConfig> {
   return invoke<ContextConfig>("get_context_config");
 }
 
-/** 保存上下文配置到 `config.toml`（原子写入，保留 provider/tools/hooks 等其他段）。
- * ：`expected_revision` 与 `saveProviderConfig` 同
- * 语义——并发客户端已保存（revision 不匹配）则 StaleWrite 拒绝，防互相覆盖。 */
+/** 保存上下文配置到 `config.toml`（原子写入，保留 provider/tools/hooks 等其他段）。 */
 export function saveContextConfig(
   context: ContextConfig,
   expected_revision: number | null = null,
 ): Promise<void> {
-  return invoke<void>("save_context_config", { context, expected_revision });
+  return invoke<void>("save_context_config", {
+    context,
+    expectedRevision: expected_revision,
+  });
 }
 
 /** 写入 API key 到 OS keyring（与 CLI 共享 entry，C-04）。 */

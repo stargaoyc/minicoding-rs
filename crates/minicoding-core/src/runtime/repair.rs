@@ -16,47 +16,54 @@ use time::OffsetDateTime;
 /// 合成结果标 `is_error` 且文本为占位符，不作为指令（C-05）。
 #[must_use]
 pub fn repair_dangling_tool_calls(msgs: Vec<Message>) -> Vec<Message> {
+    // 收集所有已应答的 call_id（flat_map 遍历每条消息的全部 ToolResult 块，避免多结果消息漏检）。
     let answered: HashSet<String> = msgs
         .iter()
-        .filter_map(|m| {
-            m.content.iter().find_map(|b| {
-                if let ContentBlock::ToolResult { call_id, .. } = b {
-                    Some(call_id.clone())
-                } else {
-                    None
-                }
-            })
+        .flat_map(|m| {
+            m.content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::ToolResult { call_id, .. } => Some(call_id.clone()),
+                    _ => None,
+                })
+                .chain(m.tool_call_id.clone())
         })
         .collect();
     let mut out = Vec::with_capacity(msgs.len());
     for msg in msgs {
-        out.push(msg.clone());
-        if msg.role == Role::Assistant && !msg.tool_calls.is_empty() {
-            for call in &msg.tool_calls {
-                if answered.contains(&call.id) {
-                    continue;
-                }
-                out.push(Message {
-                    id: ulid::Ulid::new().to_string(),
-                    role: Role::Tool,
-                    content: vec![ContentBlock::ToolResult {
-                        call_id: call.id.clone(),
-                        content: ToolContent::text(
-                            "[interrupted] 工具调用未执行（turn 被取消/超时/崩溃）",
-                        ),
-                        is_error: true,
-                        metadata: crate::model::ToolResultMeta::default(),
-                    }],
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                    created_at: OffsetDateTime::now_utc(),
-                    metadata: MessageMeta {
-                        source: MessageSource::Tool,
-                        compressed_range: None,
-                        ..Default::default()
-                    },
-                });
-            }
+        let missing_ids: Vec<String> = if msg.role == Role::Assistant && !msg.tool_calls.is_empty()
+        {
+            msg.tool_calls
+                .iter()
+                .filter(|c| !answered.contains(&c.id))
+                .map(|c| c.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // 零拷贝移动消息，避免每轮 LLM 调用克隆包含大输出/Base64 图片的完整历史。
+        out.push(msg);
+        for call_id in missing_ids {
+            out.push(Message {
+                id: ulid::Ulid::new().to_string(),
+                role: Role::Tool,
+                content: vec![ContentBlock::ToolResult {
+                    call_id,
+                    content: ToolContent::text(
+                        "[interrupted] 工具调用未执行（turn 被取消/超时/崩溃）",
+                    ),
+                    is_error: true,
+                    metadata: crate::model::ToolResultMeta::default(),
+                }],
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                created_at: OffsetDateTime::now_utc(),
+                metadata: MessageMeta {
+                    source: MessageSource::Tool,
+                    compressed_range: None,
+                    ..Default::default()
+                },
+            });
         }
     }
     out

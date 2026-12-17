@@ -427,6 +427,17 @@ fn validate_mcp_http_url(server: &str, url: &str) -> Result<(), McpError> {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(raw_host);
+    let lower_host = host.to_ascii_lowercase();
+    if matches!(
+        lower_host.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "instance-data"
+    ) || lower_host.ends_with(".metadata.google.internal")
+    {
+        return Err(McpError::StartFailed {
+            server: server.to_string(),
+            reason: format!("SSRF blocked for MCP HTTP URL `{url}` (cloud metadata host)"),
+        });
+    }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         let blocked = match ip {
             std::net::IpAddr::V4(v4) => {
@@ -436,7 +447,10 @@ fn validate_mcp_http_url(server: &str, url: &str) -> Result<(), McpError> {
                 if let Some(v4) = v6.to_ipv4_mapped() {
                     v4.is_link_local() || v4.is_unspecified() || v4.octets()[0] == 0
                 } else {
-                    v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    // 阻止未指定地址、链路本地（fe80::/10）及 AWS IMDSv2 IPv6 元数据端点（fd00:ec2::254）。
+                    let segs = v6.segments();
+                    let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+                    v6.is_unspecified() || (segs[0] & 0xffc0) == 0xfe80 || is_aws_imds_v6
                 }
             }
         };
@@ -593,11 +607,9 @@ impl McpClient for RmcpClient {
                         server = %server, tool = %tool,
                         "mcp inflight merge: reusing existing request"
                     );
-                    return shared.await.map_err(|e| McpError::CallFailed {
-                        server: server.clone(),
-                        tool: tool.clone(),
-                        reason: e,
-                    });
+                    return shared
+                        .await
+                        .map_err(|e| map_call_failure(&server, &tool, e));
                 }
             }
 
@@ -609,8 +621,13 @@ impl McpClient for RmcpClient {
             let dispatch_fut: CallFuture = Box::pin(async move {
                 let guard = connections.read().await;
                 let Some(conn) = guard.get(&server_for_fut) else {
-                    return Err(McpError::NotReady(server_for_fut.clone()).to_string());
+                    return Err(format!("__NOT_READY__:{server_for_fut}"));
                 };
+                if conn.service.is_closed() {
+                    return Err(format!(
+                        "__NOT_READY__:{server_for_fut} (connection closed)"
+                    ));
+                }
                 // 校验工具存在（C-09：工具名必须已注册）
                 let tool_exists = conn.tools.iter().any(|s| {
                     crate::mcp::naming::parse_mcp_tool_name(&s.name)
@@ -640,7 +657,13 @@ impl McpClient for RmcpClient {
                     tokio::time::timeout(conn.tool_timeout, conn.service.call_tool(params))
                         .await
                         .map_err(|_| format!("tool timeout after {:?}", conn.tool_timeout))?
-                        .map_err(|e| format!("call failed: {e}"))?;
+                        .map_err(|e| {
+                            if conn.service.is_closed() {
+                                format!("__NOT_READY__:{server_for_fut} ({e})")
+                            } else {
+                                format!("call failed: {e}")
+                            }
+                        })?;
 
                 // 转换 CallToolResult → ToolResult
                 let is_error = result.is_error.unwrap_or(false);
@@ -664,22 +687,26 @@ impl McpClient for RmcpClient {
                         server = %server, tool = %tool,
                         "mcp inflight merge: lost race, reusing existing request"
                     );
-                    return existing.await.map_err(|e| McpError::CallFailed {
-                        server: server.clone(),
-                        tool: tool.clone(),
-                        reason: e,
-                    });
+                    return existing
+                        .await
+                        .map_err(|e| map_call_failure(&server, &tool, e));
                 }
                 inflight_guard.insert(key.clone(), shared_fut.clone());
             }
 
+            // RAII 清理守卫：即使调用方 future 在 await 期间被取消/panic，也确保移除 inflight 条目防永久泄漏。
+            let mut cleanup = InflightRemoveGuard {
+                inflight: Arc::clone(&inflight),
+                key: Some(key),
+            };
+
             // 4. 等待结果
             let result = shared_fut.await;
 
-            // 5. 清理 inflight（防止 HashMap 无限增长；后续同 key 请求重新发起）
-            {
+            // 5. 正常路径同步清理 inflight，释放守卫不再额外 spawn
+            if let Some(k) = cleanup.key.take() {
                 let mut inflight_guard = inflight.write().await;
-                inflight_guard.remove(&key);
+                inflight_guard.remove(&k);
             }
 
             // Metrics：MCP 工具调用计数 + 错误计数
@@ -693,11 +720,7 @@ impl McpClient for RmcpClient {
                 metrics::record_error("mcp");
             }
 
-            result.map_err(|e| McpError::CallFailed {
-                server,
-                tool,
-                reason: e,
-            })
+            result.map_err(|e| map_call_failure(&server, &tool, e))
         })
     }
 
@@ -809,6 +832,39 @@ impl McpClient for RmcpClient {
             tracing::info!(count, "all mcp servers shut down");
             Ok(())
         })
+    }
+}
+
+/// 将内部错误字符串还原为结构化 `McpError`，保留 `NotReady` 供 `McpToolWrapper` 触发自动重启恢复。
+fn map_call_failure(server: &str, tool: &str, err: String) -> McpError {
+    if let Some(detail) = err.strip_prefix("__NOT_READY__:") {
+        return McpError::NotReady(detail.to_string());
+    }
+    McpError::CallFailed {
+        server: server.to_string(),
+        tool: tool.to_string(),
+        reason: err,
+    }
+}
+
+/// 取消安全的 `inflight` 表清理守卫：当调用方 future 在 await 途中被 drop 时确保移除过期条目。
+struct InflightRemoveGuard {
+    inflight: Arc<RwLock<HashMap<RequestKey, SharedCallFuture>>>,
+    key: Option<RequestKey>,
+}
+
+impl Drop for InflightRemoveGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            if let Ok(mut guard) = self.inflight.try_write() {
+                guard.remove(&key);
+            } else {
+                let inflight = Arc::clone(&self.inflight);
+                tokio::spawn(async move {
+                    inflight.write().await.remove(&key);
+                });
+            }
+        }
     }
 }
 

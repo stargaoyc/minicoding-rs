@@ -31,7 +31,7 @@
 //! SSE 订阅端统一消费 `subscribe_sequenced()` 与 `replay_after()`。
 
 use crate::server::session_mgr::ServerSession;
-use minicoding_protocol::event::EventKind;
+use minicoding_protocol::event::{EventDto, EventKind};
 use minicoding_protocol::rehydrate::RehydrateRequired;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -59,8 +59,15 @@ pub fn parse_last_event_id(header: Option<&str>) -> Option<u64> {
 /// `undefined`，与生成类型契约漂移）。`id:` 仍保留（浏览器 `EventSource`
 /// 用 `Last-Event-ID` 自动重连恢复），`data:` 补 seq 使载荷与 `EventDto`
 /// 序列化形态一致，前端可直接消费 cursor。
-fn format_sse_event(seq: u64, kind_json: &serde_json::Value) -> String {
-    let mut data = kind_json.clone();
+/// 直接序列化 `EventDto { seq, kind }` 为单条 SSE 事件块（单遍序列化，无中间 `Value` 克隆）。
+fn format_sse_dto(seq: u64, kind: EventKind) -> String {
+    let dto = EventDto { seq, kind };
+    let data = serde_json::to_string(&dto).unwrap_or_default();
+    format!("id: {seq}\ndata: {data}\n\n")
+}
+
+/// 构造单条 SSE 事件块（重放路径复用已有 `serde_json::Value`，避免额外克隆）。
+fn format_sse_event(seq: u64, mut data: serde_json::Value) -> String {
     if let Some(obj) = data.as_object_mut() {
         obj.insert("seq".to_string(), serde_json::json!(seq));
     }
@@ -144,7 +151,7 @@ pub fn sse_stream(
                 let mut floor = last_seq;
                 for (seq, kind_json) in events {
                     floor = floor.max(seq);
-                    let sse = format_sse_event(seq, &kind_json);
+                    let sse = format_sse_event(seq, kind_json);
                     if tx.send(Ok(sse)).await.is_err() {
                         // 客户端断连，停止推送
                         return;
@@ -192,8 +199,7 @@ async fn forward_live_events(
                     continue; // 重放窗口重叠，幂等去重
                 }
                 floor = seq;
-                let kind_json = serde_json::to_value(&kind).unwrap_or(serde_json::Value::Null);
-                let sse = format_sse_event(seq, &kind_json);
+                let sse = format_sse_dto(seq, kind);
                 if tx.send(Ok(sse)).await.is_err() {
                     // 客户端断连
                     break;
@@ -221,7 +227,7 @@ mod tests {
         //  data 载荷须含 seq（EventDto 契约），id: 字段保留供
         // EventSource Last-Event-ID 重连。
         let kind = serde_json::json!({"type": "token", "text": "hi"});
-        let block = format_sse_event(42, &kind);
+        let block = format_sse_event(42, kind);
         assert!(block.starts_with("id: 42\n"), "{block}");
         let data_line = block.lines().find(|l| l.starts_with("data: ")).unwrap();
         let payload: serde_json::Value =

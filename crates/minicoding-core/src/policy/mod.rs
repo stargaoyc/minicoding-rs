@@ -8,8 +8,8 @@ mod r#trait;
 pub use engine::{
     ApprovalMode, AutoApprovePrompter, BuiltinPolicy, CallbackPrompter, InteractivePrompter,
     NonInteractivePrompter, PathSandboxError, Preset, ReplayPolicy, SsrfError, SsrfOptions,
-    TuiPrompter, check_host, check_ip, check_url, is_shell_command_blacklisted, is_under, redact,
-    resolve_under,
+    TuiPrompter, check_host, check_ip, check_url, is_sensitive_path, is_shell_command_blacklisted,
+    is_under, redact, resolve_under,
 };
 pub use persist::PolicyPersist;
 pub use project_rules::ProjectPermissions;

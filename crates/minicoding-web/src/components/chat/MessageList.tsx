@@ -4,7 +4,7 @@ import { MessageBubble } from "./MessageBubble";
 import { ScrollArea } from "../ui/scroll-area";
 import type { Message, ToolResult, ToolContent, SandboxDenyInfo as SandboxDenyInfoDto } from "../../api/generated";
 import type { ActiveTool } from "../../hooks/useChat";
-import { sandboxDenyLabel, summarizeToolContent, formatToolResultSummary } from "../../lib/message";
+import { extractThinking, sandboxDenyLabel, summarizeToolContent, formatToolResultSummary } from "../../lib/message";
 import type { JsonValue } from "../../api/generated/bindings/serde_json/JsonValue";
 
 interface MessageListProps {
@@ -86,7 +86,7 @@ export function MessageList({
 
   if (!hasMessages && !hasStreaming && activeTools.length === 0) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center  text-center">
+      <div className="flex flex-1 flex-col items-center justify-center gap-4 text-center">
         <div className="gradient-accent flex h-16 w-16 items-center justify-center rounded-2xl text-2xl font-bold text-white">
           m
         </div>
@@ -104,9 +104,8 @@ export function MessageList({
         <AnimatePresence initial={false}>
           {messages?.map((msg) => (
             <div key={msg.id} className="space-y-3">
-              {/* ：思考过程内联显示——按消息 id 关联，渲染在对应
-                   assistant 消息的实际位置（而非堆到对话末尾） */}
-              {reasoningByMessageId?.[msg.id] && (
+              {/* 思考过程内联显示：若消息已持久化 ContentBlock::Thinking（由 MessageBubble 渲染），此处不再重复 */}
+              {reasoningByMessageId?.[msg.id] && !extractThinking(msg) && (
                 <ReasoningBlock text={reasoningByMessageId[msg.id]} defaultOpen={false} />
               )}
               <MessageBubble message={msg} />
@@ -125,7 +124,7 @@ export function MessageList({
           streamingText.length === 0 &&
           streamingReasoning.length === 0 &&
           activeTools.length === 0 && (
-            <div className="flex items-center  px-1 text-xs text-[var(--color-text-muted)]">
+            <div className="flex items-center gap-2 px-1 text-xs text-[var(--color-text-muted)]">
               <span className="streaming-cursor" />🤔 思考中…
             </div>
           )}
@@ -264,7 +263,7 @@ function ToolCallCard({ tool }: { tool: ActiveTool }) {
           : "border-[var(--color-border)] bg-[var(--color-surface)]/60"
       }`}
     >
-      <div className="flex items-center  text-xs">
+      <div className="flex items-center gap-2 text-xs">
         <span className={`${iconClass} text-sm leading-none`}>{icon}</span>
         <span className="font-mono text-[var(--color-text)]">{name}</span>
         <span className="text-[10px] text-[var(--color-text-muted)]">{callId.slice(-6)}</span>

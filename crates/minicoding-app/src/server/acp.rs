@@ -358,7 +358,7 @@ async fn dispatch_message(
             msg_rx,
             turn_gate.clone(),
             method,
-            id,
+            id.clone(),
             params,
         )
         .await
@@ -367,7 +367,11 @@ async fn dispatch_message(
             if matches!(e, AcpError::Shutdown) {
                 return Err(e);
             }
-            // 其他错误：已写 error response，吞掉继续主循环
+            // 参数校验 / 协议错误尚未写出 JSON-RPC 响应：补发 -32602 错误响应，避免客户端永久挂起等待。
+            if matches!(e, AcpError::Protocol(_) | AcpError::Json(_)) {
+                let _ =
+                    write_error_response(stdout, id, RpcError::new(-32602, e.to_string())).await;
+            }
             tracing::warn!(method = %method, error = %e, "request handler errored");
         }
     } else {
@@ -484,9 +488,20 @@ async fn handle_new_conversation(
         serde_json::from_value(params)?
     };
     let default = mgr.default_params().clone();
-    let workdir = p
+    let raw_workdir = p
         .workdir
         .map_or_else(|| default.workdir.clone(), camino::Utf8PathBuf::from);
+    let workdir = if raw_workdir.as_str().trim().is_empty() {
+        default.workdir.clone()
+    } else {
+        let canonical = tokio::fs::canonicalize(raw_workdir.as_std_path())
+            .await
+            .map_err(|e| {
+                AcpError::Protocol(format!("工作目录不存在或不可访问：{raw_workdir}（{e}）"))
+            })?;
+        camino::Utf8PathBuf::from_path_buf(canonical)
+            .map_err(|_| AcpError::Protocol(format!("工作目录非 UTF-8：{raw_workdir}")))?
+    };
     //   C-22 二次确认补口——ACP（stdio）此前无 confirm_danger
     // 门控，per-session 可直建 bypass_permissions 会话（HTTP 侧已修）。
     if p.permission_mode == Some(minicoding_core::policy::PermissionMode::BypassPermissions)

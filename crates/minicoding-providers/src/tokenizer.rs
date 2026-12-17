@@ -6,7 +6,31 @@
 
 use minicoding_core::model::{Message, Role};
 use minicoding_core::provider::Tokenizer;
+use std::sync::{Arc, OnceLock};
 use tiktoken_rs::CoreBPE;
+
+static CL100K_BPE: OnceLock<Result<Arc<CoreBPE>, String>> = OnceLock::new();
+static O200K_BPE: OnceLock<Result<Arc<CoreBPE>, String>> = OnceLock::new();
+
+fn shared_cl100k_bpe() -> Result<Arc<CoreBPE>, String> {
+    CL100K_BPE
+        .get_or_init(|| {
+            tiktoken_rs::cl100k_base()
+                .map(Arc::new)
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+}
+
+fn shared_o200k_bpe() -> Result<Arc<CoreBPE>, String> {
+    O200K_BPE
+        .get_or_init(|| {
+            tiktoken_rs::o200k_base()
+                .map(Arc::new)
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+}
 
 /// `tiktoken` 编码器种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,9 +52,9 @@ impl TiktokenKind {
     }
 }
 
-/// 基于 `tiktoken-rs` 的分词器实现。
+/// 基于 `tiktoken-rs` 的分词器实现（进程内共享词表实例，避免跨会话/子代理重复解析 BPE 词表）。
 pub struct TiktokenTokenizer {
-    bpe: CoreBPE,
+    bpe: Arc<CoreBPE>,
     kind: TiktokenKind,
 }
 
@@ -57,7 +81,7 @@ impl TiktokenTokenizer {
     /// # Errors
     /// 当 `tiktoken_rs::cl100k_base()` 内部加载词表失败时返回错误描述。
     pub fn new_cl100k() -> Result<Self, String> {
-        let bpe = tiktoken_rs::cl100k_base().map_err(|e| e.to_string())?;
+        let bpe = shared_cl100k_bpe()?;
         Ok(Self {
             bpe,
             kind: TiktokenKind::Cl100k,
@@ -69,7 +93,7 @@ impl TiktokenTokenizer {
     /// # Errors
     /// 当 `tiktoken_rs::o200k_base()` 内部加载词表失败时返回错误描述。
     pub fn new_o200k() -> Result<Self, String> {
-        let bpe = tiktoken_rs::o200k_base().map_err(|e| e.to_string())?;
+        let bpe = shared_o200k_bpe()?;
         Ok(Self {
             bpe,
             kind: TiktokenKind::O200k,

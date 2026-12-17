@@ -9,18 +9,15 @@
 use minicoding_core::model::ToolError;
 use std::net::IpAddr;
 
-/// 校验 URL 是否安全（SSRF 防护）。
-///
-/// 拒绝：
-/// - 非 http/https scheme；
-/// - hostname 解析到 loopback/private/link-local/unspecified IP。
+/// 校验 URL 是否安全（SSRF 防护，仅测试便捷包装；生产路径一律使用 [`validate_url_resolved`] + IP pinning）。
+#[cfg(test)]
 pub async fn validate_url(url: &str) -> Result<(), ToolError> {
     validate_url_resolved(url).await.map(|_| ())
 }
 
 /// 校验 URL 并返回 hostname 解析出的**全部已校验 IP**（pinning 用）。
 ///
-/// 与 [`validate_url`] 同一套判定；返回值供调用方从中选取钉住 IP——保证
+/// 返回值供调用方从中选取钉住 IP——保证
 /// "校验所见的解析结果"与"实际连接目标"来自同一次解析，消除 TOCTOU 窗口。
 pub(crate) async fn validate_url_resolved(url: &str) -> Result<Vec<IpAddr>, ToolError> {
     let parsed =

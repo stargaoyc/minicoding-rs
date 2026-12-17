@@ -9,16 +9,22 @@ export const PROVIDER_OPTIONS: {
 }[] = [
   { value: "openai", label: "OpenAI", api_base: "https://api.openai.com/v1", model: "gpt-4o" },
   {
+    value: "openai-responses",
+    label: "OpenAI Responses API",
+    api_base: "https://api.openai.com/v1",
+    model: "gpt-5",
+  },
+  {
     value: "anthropic",
     label: "Anthropic",
     api_base: "https://api.anthropic.com",
-    model: "claude-sonnet-4-5-20250929",
+    model: "claude-sonnet-4-20250514",
   },
   {
     value: "ollama",
     label: "Ollama（本地）",
-    api_base: "http://localhost:11434/v1",
-    model: "llama3",
+    api_base: "http://localhost:11434",
+    model: "qwen2.5-coder:14b",
   },
 ];
 

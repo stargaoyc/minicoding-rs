@@ -29,7 +29,7 @@ export function useWorkspaceList(sessionId: string | null, path: string | null) 
   return useQuery({
     queryKey: ["workspace", "list", sessionId, path ?? ""],
     queryFn: () => listWorkspace(sessionId!, path ?? undefined),
-    enabled: !!sessionId && !!path,
+    enabled: !!sessionId && path !== null,
   });
 }
 

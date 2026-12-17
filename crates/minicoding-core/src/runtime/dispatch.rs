@@ -248,6 +248,21 @@ impl Runtime {
                                             .unwrap_or_else(|| "blocked by hook".to_string()),
                                     )
                                 }
+                                Ok(crate::policy::Verdict::Ask(prompt))
+                                    if !matches!(
+                                        out.decision,
+                                        crate::hooks::HookDecision::Allow
+                                    ) =>
+                                {
+                                    match prompter.prompt(prompt).await {
+                                        crate::policy::Decision::Allow
+                                        | crate::policy::Decision::AllowAlways => None,
+                                        crate::policy::Decision::Deny(reason)
+                                        | crate::policy::Decision::DenyAlways(reason) => {
+                                            Some(reason)
+                                        }
+                                    }
+                                }
                                 _ => None,
                             }
                         } else if matches!(out.decision, crate::hooks::HookDecision::Deny) {

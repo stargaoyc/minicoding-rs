@@ -68,7 +68,7 @@ fn create_backup(home: &Utf8Path, output: Option<Utf8PathBuf>) -> Result<()> {
         p
     } else {
         let backups_dir = home.join("backups");
-        std::fs::create_dir_all(&backups_dir)
+        minicoding_core::paths::ensure_private_dir(&backups_dir)
             .with_context(|| format!("创建备份目录失败: {backups_dir}"))?;
         let timestamp = OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
@@ -92,11 +92,18 @@ fn create_backup(home: &Utf8Path, output: Option<Utf8PathBuf>) -> Result<()> {
     // 以 0600 权限创建备份归档，防止多用户主机上同机其他用户读取会话与审计数据
     let file = create_private_archive(&output_path)
         .with_context(|| format!("创建备份文件失败: {output_path}"))?;
+    let canonical_output = std::fs::canonicalize(output_path.as_std_path()).ok();
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = tar::Builder::new(encoder);
 
-    // 排除 backups/（避免递归）与 credentials（明文凭证文件不得打包）
-    add_dir_to_tar(&mut builder, home, home, &["backups", "credentials"])?;
+    // 排除 backups/（避免递归）、credentials（明文凭证不入归档）、tmp/logs（瞬态溢出与日志）及输出归档自身
+    add_dir_to_tar(
+        &mut builder,
+        home,
+        home,
+        &["backups", "credentials", "tmp", "logs"],
+        canonical_output.as_deref(),
+    )?;
 
     builder.finish()?;
     builder.into_inner()?.finish()?;
@@ -115,6 +122,7 @@ fn add_dir_to_tar(
     base: &Utf8Path,
     dir: &Utf8Path,
     exclude: &[&str],
+    skip_canonical: Option<&std::path::Path>,
 ) -> Result<()> {
     let entries = std::fs::read_dir(dir).with_context(|| format!("读取目录失败: {dir}"))?;
     for entry in entries {
@@ -123,6 +131,13 @@ fn add_dir_to_tar(
             .map_err(|e| anyhow::anyhow!("路径非 UTF-8: {}", e.display()))?;
         let path_ref: &Utf8Path = &path;
         let name = path_ref.strip_prefix(base).unwrap_or(path_ref);
+
+        // 若输出归档路径位于 home 目录内，跳过自身防止自递归写爆磁盘
+        if let Some(skip) = skip_canonical
+            && std::fs::canonicalize(path.as_std_path()).is_ok_and(|c| c == skip)
+        {
+            continue;
+        }
 
         // 排除项、临时锁文件与 SQLite 瞬态 WAL/SHM 文件不入归档
         let file_name = path.file_name().unwrap_or("");
@@ -139,7 +154,7 @@ fn add_dir_to_tar(
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
             builder.append_dir(name, &path)?;
-            add_dir_to_tar(builder, base, path_ref, exclude)?;
+            add_dir_to_tar(builder, base, path_ref, exclude, skip_canonical)?;
         } else if file_type.is_file() {
             let mut f = File::open(&path)?;
             builder.append_file(name, &mut f)?;
@@ -183,7 +198,7 @@ fn list_backups(home: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
-/// 创建私有权限归档文件（Unix 0600）。
+/// 创建私有权限归档文件（Unix 0600，覆盖已存在宽权限文件时主动收紧）。
 fn create_private_archive(path: &Utf8Path) -> std::io::Result<File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -192,7 +207,18 @@ fn create_private_archive(path: &Utf8Path) -> std::io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path.as_std_path())
+    let file = opts.open(path.as_std_path())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = file.metadata()?;
+        if meta.permissions().mode() & 0o777 != 0o600 {
+            let mut perm = meta.permissions();
+            perm.set_mode(0o600);
+            file.set_permissions(perm)?;
+        }
+    }
+    Ok(file)
 }
 
 /// 格式化文件大小为人类可读字符串。

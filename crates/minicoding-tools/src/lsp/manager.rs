@@ -15,11 +15,11 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 use tokio::io::BufReader;
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, Notify, oneshot};
 
 /// 单条 LSP 诊断记录（面向模型与工具输出）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,12 +88,18 @@ struct RunningServer {
     stdin: Arc<Mutex<ChildStdin>>,
     pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>>,
     diagnostics: Arc<Mutex<HashMap<String, Vec<LspDiagnostic>>>>,
+    diag_notify: Arc<Notify>,
+    alive: Arc<AtomicBool>,
     doc_versions: Mutex<HashMap<String, i32>>,
     next_id: AtomicI64,
     _child: Mutex<Child>,
 }
 
 impl RunningServer {
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
     async fn spawn(spec: &LspServerSpec, workdir: &Utf8Path) -> std::io::Result<Arc<Self>> {
         let mut cmd = Command::new(spec.program);
         cmd.args(spec.args)
@@ -122,9 +128,13 @@ impl RunningServer {
             Arc::new(Mutex::new(HashMap::new()));
         let diagnostics: Arc<Mutex<HashMap<String, Vec<LspDiagnostic>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let diag_notify = Arc::new(Notify::new());
+        let alive = Arc::new(AtomicBool::new(true));
 
         let pending_bg = Arc::clone(&pending);
         let diag_bg = Arc::clone(&diagnostics);
+        let notify_bg = Arc::clone(&diag_notify);
+        let alive_bg = Arc::clone(&alive);
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             while let Ok(Some(msg)) = read_lsp_frame(&mut reader).await {
@@ -141,14 +151,21 @@ impl RunningServer {
                 {
                     let parsed = parse_diagnostics(params.get("diagnostics"));
                     diag_bg.lock().await.insert(uri.to_string(), parsed);
+                    notify_bg.notify_waiters();
                 }
             }
+            // 子进程退出或管道中断：标记失活并唤醒所有等待中的请求，防止僵尸实例永久驻留缓存。
+            alive_bg.store(false, Ordering::Release);
+            pending_bg.lock().await.clear();
+            notify_bg.notify_waiters();
         });
 
         let server = Arc::new(Self {
             stdin: Arc::new(Mutex::new(stdin)),
             pending,
             diagnostics,
+            diag_notify,
+            alive,
             doc_versions: Mutex::new(HashMap::new()),
             next_id: AtomicI64::new(1),
             _child: Mutex::new(child),
@@ -324,15 +341,21 @@ impl LspClientManager {
     ) -> Option<Arc<RunningServer>> {
         let key = (workdir.to_owned(), spec.language_id);
         {
-            let guard = self.servers.lock().await;
+            let mut guard = self.servers.lock().await;
             if let Some(existing) = guard.get(&key) {
-                return Some(Arc::clone(existing));
+                if existing.is_alive() {
+                    return Some(Arc::clone(existing));
+                }
+                guard.remove(&key);
             }
         }
         match RunningServer::spawn(spec, workdir).await {
             Ok(srv) => {
                 let mut guard = self.servers.lock().await;
                 let entry = guard.entry(key).or_insert_with(|| Arc::clone(&srv));
+                if !entry.is_alive() {
+                    *entry = Arc::clone(&srv);
+                }
                 Some(Arc::clone(entry))
             }
             Err(e) => {
@@ -359,11 +382,14 @@ impl LspClientManager {
         let Some(server) = self.get_or_spawn(workdir, &spec).await else {
             return Vec::new();
         };
+        // 先注册通知等待再同步文档，避免诊断在 sync 与等待之间抢先到达而盲等完整超时窗口。
+        let notified = server.diag_notify.notified();
         let Ok(uri) = server.sync_document(path, spec.language_id).await else {
+            server.alive.store(false, Ordering::Release);
             return Vec::new();
         };
         if !wait.is_zero() {
-            tokio::time::sleep(wait.min(Duration::from_millis(500))).await;
+            let _ = tokio::time::timeout(wait.min(Duration::from_millis(500)), notified).await;
         }
         server
             .diagnostics

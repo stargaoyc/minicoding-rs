@@ -28,11 +28,12 @@ use time::OffsetDateTime;
 /// 单会话保留的最大检查点数（C-07 防无界增长）。
 const MAX_CHECKPOINTS_PER_SESSION: usize = 64;
 
-/// Shadow Git 排除路径规范（永不纳入用户 `.git` 或大型构建产物）。
+/// Shadow Git 排除路径规范（永不纳入用户 `.git`、嵌套子代理 worktree 或大型构建产物）。
 const SHADOW_EXCLUDES: &[&str] = &[
     ":!.git",
     ":!.hg",
     ":!.svn",
+    ":!.minicoding/worktrees",
     ":!target",
     ":!node_modules",
     ":!.venv",
@@ -399,45 +400,63 @@ impl CheckpointStore for ShadowGitCheckpointStore {
         let sid = session_id.clone();
         let sessions = Arc::clone(&self.sessions);
         Box::pin(async move {
+            let repo_for_capture = repo_dir.clone();
             let (tree_sha, branch) = tokio::task::spawn_blocking(move || {
-                let sha = capture_tree_sha(&repo_dir, &wd)?;
+                let sha = capture_tree_sha(&repo_for_capture, &wd)?;
                 let branch = detect_user_branch(&wd);
                 Ok::<_, JournalError>((sha, branch))
             })
             .await
             .map_err(|e| JournalError::Io(std::io::Error::other(e.to_string())))??;
 
-            let mut guard = sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = guard
-                .entry(sid.clone())
-                .or_insert_with(|| load_persisted_state(&index_path));
-            if entry
-                .history
-                .last()
-                .is_some_and(|prev| prev.tree_sha == tree_sha)
-            {
-                return Ok(None);
-            }
-            let rec = CheckpointRecord {
-                id: ulid::Ulid::new().to_string(),
-                session_id: sid,
-                turn_index,
-                branch,
-                tree_sha,
-                message_count,
-                created_at: OffsetDateTime::now_utc(),
+            let maybe_save = {
+                let mut guard = sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let entry = guard
+                    .entry(sid.clone())
+                    .or_insert_with(|| load_persisted_state(&index_path));
+                if entry
+                    .history
+                    .last()
+                    .is_some_and(|prev| prev.tree_sha == tree_sha)
+                {
+                    None
+                } else {
+                    let rec = CheckpointRecord {
+                        id: ulid::Ulid::new().to_string(),
+                        session_id: sid,
+                        turn_index,
+                        branch,
+                        tree_sha,
+                        message_count,
+                        created_at: OffsetDateTime::now_utc(),
+                    };
+                    entry.history.push(rec.clone());
+                    entry.redo_stack.clear();
+                    let pruned = if entry.history.len() > MAX_CHECKPOINTS_PER_SESSION {
+                        let overflow = entry.history.len() - MAX_CHECKPOINTS_PER_SESSION;
+                        entry.history.drain(0..overflow);
+                        true
+                    } else {
+                        false
+                    };
+                    Some((rec, entry.clone(), pruned))
+                }
             };
-            entry.history.push(rec.clone());
-            entry.redo_stack.clear();
-            if entry.history.len() > MAX_CHECKPOINTS_PER_SESSION {
-                let overflow = entry.history.len() - MAX_CHECKPOINTS_PER_SESSION;
-                entry.history.drain(0..overflow);
-            }
-            let snapshot_to_save = entry.clone();
-            drop(guard);
-            save_persisted_state(&index_path, &snapshot_to_save);
+            let Some((rec, snapshot_to_save, pruned)) = maybe_save else {
+                return Ok(None);
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                save_persisted_state(&index_path, &snapshot_to_save);
+                if pruned {
+                    let _ = sanitized_git_command()
+                        .env("GIT_DIR", repo_dir.as_std_path())
+                        .args(["gc", "--auto", "--quiet"])
+                        .output();
+                }
+            })
+            .await;
             Ok(Some(rec))
         })
     }
@@ -508,7 +527,10 @@ impl CheckpointStore for ShadowGitCheckpointStore {
                 state.history.truncate(keep_len);
                 (!state.redo_stack.is_empty(), state.clone())
             };
-            save_persisted_state(&index_path, &snapshot_to_save);
+            let _ = tokio::task::spawn_blocking(move || {
+                save_persisted_state(&index_path, &snapshot_to_save);
+            })
+            .await;
 
             Ok(RewindReport {
                 checkpoint_id: target.id,
@@ -531,6 +553,7 @@ impl CheckpointStore for ShadowGitCheckpointStore {
         let sid = session_id.clone();
         let sessions = Arc::clone(&self.sessions);
         Box::pin(async move {
+            // 先 peek 而非 pop：若分支守卫或恢复失败，不丢失 redo 栈条目。
             let redo_target = {
                 let mut guard = sessions
                     .lock()
@@ -538,7 +561,11 @@ impl CheckpointStore for ShadowGitCheckpointStore {
                 let state = guard
                     .entry(sid.clone())
                     .or_insert_with(|| load_persisted_state(&index_path));
-                state.redo_stack.pop().ok_or(JournalError::NoEntries)?
+                state
+                    .redo_stack
+                    .last()
+                    .cloned()
+                    .ok_or(JournalError::NoEntries)?
             };
 
             let repo_clone = repo_dir.clone();
@@ -558,10 +585,17 @@ impl CheckpointStore for ShadowGitCheckpointStore {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let state = guard.entry(sid).or_default();
-                state.history.push(redo_target.clone());
+                let popped = state
+                    .redo_stack
+                    .pop()
+                    .unwrap_or_else(|| redo_target.clone());
+                state.history.push(popped);
                 (!state.redo_stack.is_empty(), state.clone())
             };
-            save_persisted_state(&index_path, &snapshot_to_save);
+            let _ = tokio::task::spawn_blocking(move || {
+                save_persisted_state(&index_path, &snapshot_to_save);
+            })
+            .await;
             Ok(RewindReport {
                 checkpoint_id: redo_target.id,
                 tree_sha: redo_target.tree_sha,

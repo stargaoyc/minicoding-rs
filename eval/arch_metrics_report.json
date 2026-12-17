@@ -2,12 +2,12 @@
   "schema_version": 1,
   "hygiene": {
     "rust_file_count": 336,
-    "total_rust_loc": 107746,
-    "god_files_gt_1000_loc": 16,
-    "large_files_501_1000_loc": 43,
+    "total_rust_loc": 108805,
+    "god_files_gt_1000_loc": 18,
+    "large_files_501_1000_loc": 42,
     "max_file": {
       "path": "crates/minicoding-providers/src/anthropic.rs",
-      "loc": 1985
+      "loc": 1980
     },
     "ai_diary_comment_lines": 0,
     "top_ai_diary_files": [],
@@ -15,8 +15,8 @@
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 90,
-    "total": 90,
+    "passed": 91,
+    "total": 91,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -378,6 +378,10 @@
       "zero_trust_encoded_pipe_dns_rebinding_silent_success_and_project_rules": {
         "passed": true,
         "detail": "Zero-trust & harness ergonomics: encoded pipeline AST guard, HTTP Host DNS-rebinding guard, .husky/.gitmodules protection, RetryProvider remote-compaction forwarding, Silent-Success test compaction, and .minicoding/permissions.toml"
+      },
+      "deep_redaction_and_runtime_hardening_closure": {
+        "passed": true,
+        "detail": "Deep hardening: C-04 redaction in post_compact/Hashline/git.diff/@import, bounded file sizes, async fs.list, TUI mid-turn /steer, MCP inflight guard, and Shell AST input cap"
       }
     }
   }

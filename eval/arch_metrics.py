@@ -1199,6 +1199,35 @@ def evaluate_invariants() -> dict[str, dict]:
         "Zero-trust & harness ergonomics: encoded pipeline AST guard, HTTP Host DNS-rebinding guard, .husky/.gitmodules protection, RetryProvider remote-compaction forwarding, Silent-Success test compaction, and .minicoding/permissions.toml",
     )
 
+    # 91. Deep Security, Redaction, Performance & Protocol Hardening Closure:
+    # C-04 redaction across post_compact / Hashline error slices / git.diff / project_doc @import,
+    # non-blocking fs.list(recursive), TUI mid-turn /steer, MCP InflightRemoveGuard & NotReady recovery,
+    # and bounded Shell AST lexer input size
+    post_compact_rs = strip_test_module(read_text("crates/minicoding-core/src/context/engine/compress/post_compact.rs"))
+    fs_multi_rs = strip_test_module(read_text("crates/minicoding-tools/src/fs/multiedit.rs"))
+    git_diff_rs = strip_test_module(read_text("crates/minicoding-tools/src/git/diff.rs"))
+    proj_doc_rs = strip_test_module(read_text("crates/minicoding-store/src/memory/project_doc/loader.rs"))
+    fs_list_rs = strip_test_module(read_text("crates/minicoding-tools/src/fs/list.rs"))
+    tui_app_rs = strip_test_module(read_text("crates/minicoding-app/src/tui/app.rs"))
+    shell_lexer_rs = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/lexer.rs"))
+    record(
+        "deep_redaction_and_runtime_hardening_closure",
+        "crate::policy::redact(" in post_compact_rs
+        and "MAX_POST_COMPACT_FILE_BYTES" in post_compact_rs
+        and "minicoding_core::policy::redact(" in fs_edit_rs
+        and "minicoding_core::policy::redact(" in fs_multi_rs
+        and "--no-ext-diff" in git_diff_rs
+        and "--no-textconv" in git_diff_rs
+        and "minicoding_core::policy::redact(" in git_diff_rs
+        and "IMPORT_SKIP_SENSITIVE" in proj_doc_rs
+        and "MAX_DOC_FILE_BYTES" in proj_doc_rs
+        and "spawn_blocking" in fs_list_rs
+        and "mid_turn_allowed" in tui_app_rs
+        and "struct InflightRemoveGuard" in mcp_rmcp
+        and "MAX_COMMAND_BYTES" in shell_lexer_rs,
+        "Deep hardening: C-04 redaction in post_compact/Hashline/git.diff/@import, bounded file sizes, async fs.list, TUI mid-turn /steer, MCP inflight guard, and Shell AST input cap",
+    )
+
     return checks
 
 

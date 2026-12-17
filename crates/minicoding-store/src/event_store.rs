@@ -110,11 +110,12 @@ impl JsonlEventStore {
     }
 }
 
-/// 以 O(1) 内存窗口倒序读取文件最后一条完整非空行（跳过无换行结尾的崩溃残留半行）。
-/// 文件不存在或无完整行时返回 `None`。
+/// 以指数扩窗倒序读取文件最后一条完整非空行（跳过无换行结尾的崩溃残留半行）。
+/// 文件不存在或无完整行时返回 `None`；窗口从 8 KiB 起每次翻倍，避免超长单行（如含图片附件的
+/// `MessageAppended`）退化为 O(N^2 / 8KiB) 反复重读。
 fn read_tail_line(path: &std::path::Path) -> std::io::Result<Option<String>> {
     use std::io::{Read, Seek, SeekFrom};
-    const WINDOW: usize = 8 * 1024;
+    const INITIAL_WINDOW: u64 = 8 * 1024;
     let mut file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -124,46 +125,38 @@ fn read_tail_line(path: &std::path::Path) -> std::io::Result<Option<String>> {
     if len == 0 {
         return Ok(None);
     }
-    let mut start = len.saturating_sub(WINDOW as u64);
+    let mut window = INITIAL_WINDOW;
     loop {
+        let start = len.saturating_sub(window);
         file.seek(SeekFrom::Start(start))?;
-        let mut buf = Vec::with_capacity(WINDOW);
+        let expected = usize::try_from(len.saturating_sub(start)).unwrap_or(8 * 1024);
+        let mut buf = Vec::with_capacity(expected);
         file.read_to_end(&mut buf)?;
         let text = String::from_utf8_lossy(&buf);
-        // 去尾部空白后找最后一个换行：换行后的内容即最后一行（必然完整，
-        // 因为缓冲区读到 EOF）；无换行说明整块是同一条行的片段——起点不是
-        // 文件头则回退扩展，起点是文件头则整块即末行。
         let trimmed = text.trim_end();
         if trimmed.is_empty() {
             if start == 0 {
                 return Ok(None);
             }
-            start = start.saturating_sub(WINDOW as u64);
+            window = window.saturating_mul(2);
             continue;
         }
-        //  文件未以 `\n` 结尾 = 尾部半行（崩溃残留），跳过它——
-        // 从最后一个换行前的完整行返回。窗口内找不到更早换行则回退扩展。
         if !text.ends_with('\n') {
             let Some(nl_pos) = text.rfind('\n') else {
-                // 整窗口无换行：可能是超长半行/超长完整行跨窗口，回退扩展
                 if start == 0 {
-                    // 整个文件仅一条半行（无任何完整行）→ 视为无末行
                     return Ok(None);
                 }
-                start = start.saturating_sub(WINDOW as u64);
+                window = window.saturating_mul(2);
                 continue;
             };
-            // 半行之前有换行：取换行前的最后一个完整行（`..nl_pos` 段内）。
             let before = &text[..nl_pos];
             match before.rfind('\n') {
                 Some(prev_nl) => return Ok(Some(before[prev_nl + 1..].to_string())),
                 None if start == 0 => {
-                    // 窗口即文件头：半行前仅一条完整行（整文件就这一行 + 半行）
                     return Ok(Some(before.to_string()));
                 }
                 None => {
-                    // 完整行跨窗口起点，回退扩展
-                    start = start.saturating_sub(WINDOW as u64);
+                    window = window.saturating_mul(2);
                     continue;
                 }
             }
@@ -174,7 +167,7 @@ fn read_tail_line(path: &std::path::Path) -> std::io::Result<Option<String>> {
         if start == 0 {
             return Ok(Some(trimmed.to_string()));
         }
-        start = start.saturating_sub(WINDOW as u64);
+        window = window.saturating_mul(2);
     }
 }
 
@@ -210,11 +203,13 @@ fn truncate_partial_tail(path: &std::path::Path) -> std::io::Result<()> {
     if file.read_exact(&mut last).is_ok() && last[0] == b'\n' {
         return Ok(());
     }
-    // 从文件尾向前找最后一个 `\n`（块回退，O(1) 内存）
-    let mut start = len.saturating_sub(WINDOW as u64);
+    // 从文件尾向前找最后一个 `\n`（指数扩窗，避免超长半行退化为平方级重读）
+    let mut window = WINDOW as u64;
     loop {
+        let start = len.saturating_sub(window);
         file.seek(SeekFrom::Start(start))?;
-        let mut buf = Vec::with_capacity(WINDOW);
+        let expected = usize::try_from(len.saturating_sub(start)).unwrap_or(WINDOW);
+        let mut buf = Vec::with_capacity(expected);
         file.read_to_end(&mut buf)?;
         if let Some(nl_pos) = buf.iter().rposition(|&b| b == b'\n') {
             file.set_len(start + (nl_pos as u64) + 1)?;
@@ -225,7 +220,7 @@ fn truncate_partial_tail(path: &std::path::Path) -> std::io::Result<()> {
             file.set_len(0)?;
             return Ok(());
         }
-        start = start.saturating_sub(WINDOW as u64);
+        window = window.saturating_mul(2);
     }
 }
 

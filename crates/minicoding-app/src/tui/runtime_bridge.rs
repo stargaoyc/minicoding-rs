@@ -111,6 +111,14 @@ pub fn spawn_runtime_bridge(
                     }
                 });
 
+                // 先初始化事件流（持久化 SessionCreated / 推进 resumed 会话的 event_seq，防止 SQLite seq=1 主键冲突）
+                if let Err(e) = handle.init_event_stream().await {
+                    tracing::error!("初始化事件流失败: {e}");
+                    let _ = rt_tx
+                        .send(AppEvent::TurnResult(Err(format!("初始化事件流失败: {e}"))))
+                        .await;
+                }
+
                 // resume/fork 模式：首个 turn 前通过 Actor 恢复历史上下文
                 if let Err(e) = handle.restore_history().await {
                     tracing::error!("恢复会话历史失败: {e}");

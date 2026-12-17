@@ -114,7 +114,16 @@ impl Tool for GitDiff {
             }
             let mut cmd = Command::new("git");
             cmd.current_dir(workdir.as_std_path());
-            cmd.arg("diff");
+            // 禁用仓库外部 diff/textconv/fsmonitor/hooks，防止恶意仓库借只读 git.diff 触发命令执行。
+            cmd.args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+            ]);
             cmd.arg(git_ref.as_deref().unwrap_or("HEAD"));
             // 路径沙箱（C-03）：校验 path 在 workdir 内
             if let Some(p) = &path {
@@ -140,8 +149,9 @@ impl Tool for GitDiff {
                             String::from_utf8_lossy(&output.stderr)
                         )));
                     }
-                    // C-07 输出字节上限（与 fs.read/web.fetch 同款）
-                    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+                    // C-04 脱敏 + C-07 输出字节上限（防止已跟踪敏感文件 diff 泄露密钥）
+                    let text =
+                        minicoding_core::policy::redact(&String::from_utf8_lossy(&output.stdout));
                     let (text, truncated) = crate::util::truncate_output(text, max_bytes);
                     let mut result = ToolResult::ok_text(text);
                     result.metadata.truncated = truncated;

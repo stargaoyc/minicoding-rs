@@ -137,27 +137,12 @@ fn load_file_attachment(workdir: &Utf8Path, rel_path: &Utf8Path) -> String {
     let Ok(raw) = String::from_utf8(bytes) else {
         return format!("[file attachment `{rel_path}` skipped: binary content]");
     };
-    let safe_body = if is_sensitive_filename(rel_path.as_str()) {
+    let safe_body = if crate::policy::is_sensitive_path(camino::Utf8Path::new(rel_path.as_str())) {
         redact(&raw)
     } else {
         raw
     };
     format!("<file_attachment path=\"{rel_path}\">\n{safe_body}\n</file_attachment>")
-}
-
-fn is_sensitive_filename(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    let name = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
-    let ext = std::path::Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str());
-    name == ".env"
-        || name.starts_with(".env.")
-        || matches!(name, "credentials" | "creds")
-        || matches!(ext, Some("pem" | "key" | "pfx" | "p12"))
-        || name.contains("secret")
-        || name.contains("password")
-        || name.contains("token")
 }
 
 /// 为文件修改类工具生成紧凑的行级 Diff 预览（最多 24 行，经 C-04 脱敏），供权限弹窗可视化确认。

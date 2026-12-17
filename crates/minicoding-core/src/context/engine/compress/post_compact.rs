@@ -71,6 +71,9 @@ pub fn extract_read_files(messages: &[Message], max_files: usize) -> Vec<String>
     result
 }
 
+/// post-compact 单文件最大读取字节数（1 MiB，防超大日志/生成文件撑爆压缩路径内存，C-07）。
+const MAX_POST_COMPACT_FILE_BYTES: u64 = 1024 * 1024;
+
 /// 将 post-compact 上下文注入 system 段。
 ///
 /// 读取 `file_paths` 中的文件内容（按 `max_tokens_per_file` 截断），
@@ -141,8 +144,18 @@ pub async fn inject_post_compact(
             );
             continue;
         }
+        if let Ok(meta) = tokio::fs::metadata(&canonical).await
+            && (!meta.is_file() || meta.len() > MAX_POST_COMPACT_FILE_BYTES)
+        {
+            tracing::debug!(
+                file = %canonical.display(),
+                bytes = meta.len(),
+                "post-compact: 跳过非普通文件或超 1 MiB 大文件"
+            );
+            continue;
+        }
 
-        let content = match tokio::fs::read_to_string(&canonical).await {
+        let raw_content = match tokio::fs::read_to_string(&canonical).await {
             Ok(c) => c,
             Err(e) => {
                 tracing::debug!(
@@ -153,6 +166,8 @@ pub async fn inject_post_compact(
                 continue;
             }
         };
+        // C-04：post-compact 重新从磁盘读取历史文件时必须脱敏，防止 `.env`/凭证文件明文回灌 system 段。
+        let content = crate::policy::redact(&raw_content);
 
         // 按 token 截断
         let truncated = truncate_to_tokens(&content, config.max_tokens_per_file, tokenizer);
@@ -247,27 +262,29 @@ fn truncate_to_tokens(text: &str, max_tokens: usize, tokenizer: &dyn Tokenizer) 
     if tokenizer.count(text) <= max_tokens {
         return text.to_string();
     }
-    // 二分查找截断点：找到 token 数 <= max_tokens 的最大字符数
-    let chars: Vec<char> = text.chars().collect();
+    // 沿 UTF-8 字符边界字节偏移二分查找，零 Vec<char> 与零迭代期 String 分配。
+    let mut boundaries: Vec<usize> = text.char_indices().map(|(idx, _)| idx).collect();
+    boundaries.push(text.len());
     let mut lo = 0usize;
-    let mut hi = chars.len();
+    let mut hi = boundaries.len().saturating_sub(1);
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
-        let candidate: String = chars[..mid].iter().collect();
-        if tokenizer.count(&candidate) <= max_tokens {
+        let candidate = &text[..boundaries[mid]];
+        if tokenizer.count(candidate) <= max_tokens {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    let truncated: String = chars[..lo].iter().collect();
-    if lo < chars.len() {
+    let byte_end = boundaries[lo];
+    let truncated = &text[..byte_end];
+    if byte_end < text.len() {
         format!(
             "{truncated}\n... (truncated, {} tokens)",
-            tokenizer.count(&truncated)
+            tokenizer.count(truncated)
         )
     } else {
-        truncated
+        truncated.to_string()
     }
 }
 
@@ -432,5 +449,30 @@ mod tests {
         let result = truncate_to_tokens("abcdefghij", 5, &tokenizer);
         assert!(result.contains("abcde"));
         assert!(result.contains("truncated"));
+    }
+
+    #[tokio::test]
+    async fn inject_post_compact_redacts_secrets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(".env"),
+            "OPENAI_API_KEY=sk-1234567890abcdef1234567890\n",
+        )
+        .expect("write");
+        let tokenizer = CharTokenizer;
+        let config = PostCompactConfig::default();
+        let result = inject_post_compact(
+            "system",
+            &[".env".to_string()],
+            &config,
+            &tokenizer,
+            dir.path(),
+        )
+        .await;
+        assert!(result.contains("<post_compact_context>"));
+        assert!(
+            !result.contains("sk-1234567890abcdef1234567890"),
+            "post-compact must redact secrets (C-04): {result}"
+        );
     }
 }

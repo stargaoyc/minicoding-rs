@@ -103,7 +103,7 @@ function PermissionContent({
   return (
     <>
       {/* Header */}
-      <div className="mb-4 flex items-center ">
+      <div className="mb-4 flex items-center gap-3">
         <div
           className={cn(
             "flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--color-surface-2)]",
@@ -119,7 +119,7 @@ function PermissionContent({
 
       {/* Tool & summary */}
       <div className="mb-4 space-y-2">
-        <div className="flex items-center  text-sm">
+        <div className="flex items-center gap-2 text-sm">
           <span className="text-[var(--color-text-muted)]">工具：</span>
           <code className="rounded bg-[var(--color-surface-2)] px-1.5 py-0.5 text-xs text-[var(--color-accent-hover)]">
             {pending.tool}
@@ -153,7 +153,7 @@ function PermissionContent({
       </div>
 
       {/* Actions */}
-      <div className="grid grid-cols-2 ">
+      <div className="grid grid-cols-2 gap-2">
         {choices.map((c) => (
           <Button
             key={c.value}

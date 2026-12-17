@@ -25,6 +25,26 @@ pub use transform::{
     sanitize_single_tool_call_id, sanitize_tool_call_ids, strip_unsupported_reasoning_params,
 };
 
+/// 进程级共享 `reqwest::Client`：避免每次构造 Provider（新会话 / 子 Agent / 角色路由 / 故障转移）
+/// 重复加载系统 TLS 根证书并重建连接池；30s 建链超时 + 300s 流式空闲读超时。
+///
+/// # Errors
+/// `reqwest::Client` 初始化失败时返回 [`minicoding_core::model::LlmError::Network`]。
+pub(crate) fn shared_http_client() -> Result<reqwest::Client, minicoding_core::model::LlmError> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(30))
+                .read_timeout(std::time::Duration::from_secs(300))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(minicoding_core::model::LlmError::Network)
+}
+
 /// 提取 tool 结果消息的 call id（`Role::Tool` 消息回灌 LLM 前的 `tool_call_id` 取值）。
 ///
 /// 运行时构造的 tool 结果消息只在内容块中携带 call id，而消息自带的 `tool_call_id` 字段

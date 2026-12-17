@@ -99,18 +99,18 @@ export function NewSessionDialog({
       <motion.div
         initial={{ scale: 0.95, opacity: 0, y: 10 }}
         animate={{ scale: 1, opacity: 1, y: 0 }}
-        className="flex w-[480px] max-w-[90vw] flex-col  overflow-hidden rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)] p-5 shadow-2xl"
+        className="flex w-[480px] max-w-[90vw] flex-col gap-4 overflow-hidden rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)] p-5 shadow-2xl"
       >
-        <div className="flex items-center ">
+        <div className="flex items-center gap-2">
           <FolderOpen className="h-4 w-4 text-[var(--color-accent)]" />
           <span className="text-sm font-medium">新建会话</span>
         </div>
 
-        <div className="flex flex-col ">
+        <div className="flex flex-col gap-1.5">
           <label className="text-xs text-[var(--color-text-muted)]">
             工作目录（留空使用默认目录）
           </label>
-          <div className="flex items-center ">
+          <div className="flex items-center gap-2">
             <input
               value={workdir}
               onChange={(e) => setWorkdir(e.target.value)}
@@ -151,16 +151,16 @@ export function NewSessionDialog({
           )}
         </div>
 
-        <div className="flex flex-col ">
+        <div className="flex flex-col gap-2">
           <label className="text-xs text-[var(--color-text-muted)]">权限模式</label>
-          <div className="grid grid-cols-2 .5">
+          <div className="grid grid-cols-2 gap-1.5">
             {MODE_OPTIONS.map((opt) => (
               <button
                 key={opt.key}
                 type="button"
                 onClick={() => setMode(opt.key)}
                 className={cn(
-                  "flex flex-col .5 rounded-md border px-2 py-1.5 text-left transition-all",
+                  "flex flex-col gap-0.5 rounded-md border px-2 py-1.5 text-left transition-all",
                   mode === opt.key
                     ? opt.danger
                       ? "border-[var(--color-risk-high)]/60 bg-[var(--color-risk-high)]/10"
@@ -170,7 +170,7 @@ export function NewSessionDialog({
               >
                 <span
                   className={cn(
-                    "flex items-center  text-[11px] font-medium",
+                    "flex items-center gap-1 text-[11px] font-medium",
                     opt.danger ? "text-[var(--color-risk-high)]" : "text-[var(--color-text)]",
                   )}
                 >
@@ -188,7 +188,7 @@ export function NewSessionDialog({
             ))}
           </div>
           {dangerMode && (
-            <div className="flex flex-col  rounded-md border border-[var(--color-risk-high)]/40 bg-[var(--color-risk-high)]/5 px-2.5 py-2">
+            <div className="flex flex-col gap-1.5 rounded-md border border-[var(--color-risk-high)]/40 bg-[var(--color-risk-high)]/5 px-2.5 py-2">
               <p className="text-[11px] font-medium text-[var(--color-risk-high)]">
                 ⚠ 沙箱外全自动运行：AI 可直接修改文件、执行命令、访问网络，不弹任何确认。
               </p>
@@ -196,7 +196,7 @@ export function NewSessionDialog({
                 请仅在受信任的隔离容器（如专用
                 VM/Docker）内启用（C-22）。桌面应用请使用"编辑自动"模式。
               </p>
-              <label className="flex items-center .5 text-[11px] text-[var(--color-text)]">
+              <label className="flex items-center gap-1.5 text-[11px] text-[var(--color-text)]">
                 <input
                   type="checkbox"
                   checked={ackDanger}
@@ -209,7 +209,7 @@ export function NewSessionDialog({
           )}
         </div>
 
-        <div className="flex justify-end ">
+        <div className="flex justify-end gap-2">
           <Button variant="ghost" size="sm" disabled={creating} onClick={onClose}>
             取消
           </Button>

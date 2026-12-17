@@ -10,6 +10,35 @@ use minicoding_core::model::LlmError;
 use minicoding_core::provider::{BoxStream, Delta};
 use reqwest::header::HeaderMap;
 
+/// 非 2xx 错误响应体最大读取字节数（64 KiB，防上游反代返回巨型 HTML 错误页撑爆内存，C-07）。
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// 有界读取错误响应体，超出上限立即停止消费。
+async fn read_error_body_capped(resp: reqwest::Response) -> String {
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    while let Some(chunk) = stream.next().await {
+        let Ok(bytes) = chunk else { break };
+        let remain = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
+        if remain == 0 {
+            truncated = true;
+            break;
+        }
+        let take = remain.min(bytes.len());
+        buf.extend_from_slice(&bytes[..take]);
+        if take < bytes.len() {
+            truncated = true;
+            break;
+        }
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        text.push_str("...[error body truncated]");
+    }
+    text
+}
+
 /// 发送流式请求并做状态检查。
 ///
 /// 非 2xx 响应统一走 `on_error(status, body, headers)` 构造错误
@@ -25,9 +54,8 @@ pub(crate) async fn send_and_check(
 
     let status = resp.status();
     if !status.is_success() {
-        // headers 先取（resp.text() 消耗所有权，与原 provider 实现一致）
         let headers = resp.headers().clone();
-        let body_text = resp.text().await.unwrap_or_default();
+        let body_text = read_error_body_capped(resp).await;
         return Err(on_error(status.as_u16(), body_text, &headers));
     }
     Ok(resp)

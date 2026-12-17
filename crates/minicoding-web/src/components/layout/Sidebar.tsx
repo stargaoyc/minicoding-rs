@@ -94,7 +94,7 @@ export function Sidebar() {
 
   if (sidebarCollapsed) {
     return (
-      <div className="flex w-14 flex-col items-center  border-r border-[var(--color-border)] py-3">
+      <div className="flex w-14 flex-col items-center gap-2 border-r border-[var(--color-border)] py-3">
         <Button variant="ghost" size="icon" onClick={toggleSidebar} title="展开侧栏">
           <PanelLeft className="h-4 w-4" />
         </Button>
@@ -117,13 +117,13 @@ export function Sidebar() {
     <div className="flex w-72 flex-col border-r border-[var(--color-border)] glass">
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-3">
-        <div className="flex items-center ">
+        <div className="flex items-center gap-2">
           <div className="gradient-accent accent-glow flex h-7 w-7 items-center justify-center rounded-lg text-xs font-bold text-white dark:text-[#141418]">
             m
           </div>
           <span className="gradient-text text-sm font-semibold">minicoding</span>
         </div>
-        <div className="flex items-center ">
+        <div className="flex items-center gap-1">
           <Button
             variant="ghost"
             size="icon"
@@ -221,13 +221,13 @@ function SessionItem({
       exit={{ opacity: 0 }}
       onClick={onClick}
       className={cn(
-        "group flex w-full flex-col  rounded-lg px-3 py-2.5 text-left transition-all",
+        "group flex w-full flex-col gap-1 rounded-lg px-3 py-2.5 text-left transition-all",
         active
           ? "bg-[var(--color-accent)]/15 ring-1 ring-[var(--color-accent)]/40 shadow-[0_0_16px_color-mix(in_srgb,var(--color-accent-grad-mid)_15%,transparent)]"
           : "hover:bg-[var(--color-surface-2)]",
       )}
     >
-      <div className="flex items-center ">
+      <div className="flex items-center gap-2">
         <MessageSquare
           className={cn(
             "h-3.5 w-3.5 shrink-0",
@@ -241,7 +241,7 @@ function SessionItem({
           {formatTime(session.last_message_at)}
         </span>
       </div>
-      <div className="flex items-center  pl-5">
+      <div className="flex items-center gap-1.5 pl-5">
         {session.tasks.length > 0 && <Badge variant="default">{session.tasks.length} 任务</Badge>}
       </div>
     </motion.button>
@@ -287,7 +287,7 @@ function PermissionModeSwitcher({ sessionId }: { sessionId: string | null }) {
   return (
     <div className="border-t border-[var(--color-border)] px-3 py-2">
       <div className="mb-1.5 text-[10px] font-medium text-[var(--color-text-muted)]">权限模式</div>
-      <div className="grid grid-cols-4 ">
+      <div className="grid grid-cols-4 gap-1">
         {PERMISSION_MODE_OPTIONS.map((opt) => {
           const active = opt.key === permissionMode;
           return (

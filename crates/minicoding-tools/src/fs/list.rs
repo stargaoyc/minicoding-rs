@@ -77,9 +77,12 @@ impl Tool for FsList {
             let path = resolve_path(&workdir, &args.path)?;
 
             let entries: Vec<Value> = if args.recursive.unwrap_or(false) {
-                list_recursive(&path)?
+                let p = path.clone();
+                tokio::task::spawn_blocking(move || list_recursive(&p, max_output_bytes))
+                    .await
+                    .map_err(|e| ToolError::Exec(format!("fs.list task join failed: {e}")))??
             } else {
-                list_flat(&path).await?
+                list_flat(&path, max_output_bytes).await?
             };
 
             let out = serde_json::to_string_pretty(&entries)
@@ -126,8 +129,14 @@ impl Tool for FsList {
     }
 }
 
-async fn list_flat(path: &Utf8PathBuf) -> Result<Vec<Value>, ToolError> {
+/// 预估单条 JSON 条目序列化后的近似字节数（用于提前截断，防止巨型目录 OOM）。
+fn approx_entry_bytes(name_len: usize) -> usize {
+    name_len.saturating_add(64)
+}
+
+async fn list_flat(path: &Utf8PathBuf, max_output_bytes: usize) -> Result<Vec<Value>, ToolError> {
     let mut entries = Vec::new();
+    let mut approx_bytes = 2usize;
     let mut reader = tokio::fs::read_dir(path)
         .await
         .map_err(|e| match e.kind() {
@@ -135,9 +144,15 @@ async fn list_flat(path: &Utf8PathBuf) -> Result<Vec<Value>, ToolError> {
             _ => ToolError::Io(e),
         })?;
     while let Some(entry) = reader.next_entry().await? {
+        if approx_bytes > max_output_bytes {
+            break;
+        }
         let name = entry.file_name().to_string_lossy().to_string();
-        let metadata = entry.metadata().await?;
+        let Ok(metadata) = entry.metadata().await else {
+            continue;
+        };
         let entry_type = entry_type_of(&metadata);
+        approx_bytes = approx_bytes.saturating_add(approx_entry_bytes(name.len()));
         entries.push(json!({
             "name": name,
             "type": entry_type,
@@ -153,29 +168,40 @@ async fn list_flat(path: &Utf8PathBuf) -> Result<Vec<Value>, ToolError> {
     Ok(entries)
 }
 
-fn list_recursive(path: &Utf8PathBuf) -> Result<Vec<Value>, ToolError> {
+fn list_recursive(path: &Utf8PathBuf, max_output_bytes: usize) -> Result<Vec<Value>, ToolError> {
     let mut entries = Vec::new();
+    let mut approx_bytes = 2usize;
     let walker = ignore::WalkBuilder::new(path).build();
     for entry in walker {
+        if approx_bytes > max_output_bytes {
+            break;
+        }
         let entry = entry.map_err(|e| ToolError::Io(std::io::Error::other(e.to_string())))?;
         // 跳过根目录本身
         if entry.depth() == 0 {
             continue;
         }
-        let metadata = entry
-            .metadata()
-            .map_err(|e| ToolError::Io(std::io::Error::other(e.to_string())))?;
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
         let entry_type = entry_type_of(&metadata);
         let rel = match entry.path().strip_prefix(path.as_std_path()) {
-            Ok(p) => p.to_string_lossy().to_string(),
-            Err(_) => entry.path().to_string_lossy().to_string(),
+            Ok(p) => p.to_string_lossy().replace('\\', "/"),
+            Err(_) => entry.path().to_string_lossy().replace('\\', "/"),
         };
+        approx_bytes = approx_bytes.saturating_add(approx_entry_bytes(rel.len()));
         entries.push(json!({
             "name": rel,
             "type": entry_type,
             "size": metadata.len(),
         }));
     }
+    entries.sort_by(|a, b| {
+        a["name"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["name"].as_str().unwrap_or(""))
+    });
     Ok(entries)
 }
 

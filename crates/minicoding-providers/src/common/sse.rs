@@ -29,6 +29,8 @@ pub struct SseStream {
     /// 字节缓冲区（非 String）：避免 chunk 边界切断 UTF-8 字符导致 `from_utf8_lossy` 产生乱码。
     /// 仅在事件边界（空行）进行 UTF-8 解码，保证跨 chunk 的多字节字符正确拼接。
     buffer: Vec<u8>,
+    /// 增量边界扫描游标（避免大事件分片到达时反复从头扫描导致 O(N²) 退化）。
+    scan_offset: usize,
     done: bool,
     /// 缓冲超限熔断标记（fail-closed：置位后后续 poll 一律终止流，
     /// 防止消费端继续 poll 时缓冲继续增长）。
@@ -42,43 +44,61 @@ impl SseStream {
         Self {
             inner,
             buffer: Vec::new(),
+            scan_offset: 0,
             done: false,
             overflowed: false,
         }
     }
 
-    /// 从 buffer 取出一个完整事件（以空行分隔， 支持三种行尾），返回原始事件文本。
+    /// 从 buffer 取出一个完整事件（以空行分隔，支持三种行尾），返回原始事件文本。
     fn take_event(&mut self) -> Option<String> {
-        let pos = self.find_event_boundary()?;
-        // 边界字节数：`\r\n\r\n` 为 4，`\n\n` / `\r\r` 为 2。
-        // 先匹配 `\r\n\r\n` 是必要的——其中间不含 `\n\n`，但需整体消费避免残留 `\r\n`。
-        let end = if self.buffer[pos..].starts_with(b"\r\n\r\n") {
-            pos + 4
-        } else {
-            pos + 2
+        let Some((pos, sep_len)) = self.find_event_boundary() else {
+            // 下次 chunk 到达时只需回退最多 3 字节即可覆盖跨 chunk 的 `\r\n\r\n` 边界。
+            self.scan_offset = self.buffer.len().saturating_sub(3);
+            return None;
         };
+        let end = pos + sep_len;
         let event_bytes: Vec<u8> = self.buffer.drain(..end).collect();
+        self.scan_offset = 0;
         // 事件边界解码：完整事件的字节序列应是有效 UTF-8
         Some(String::from_utf8_lossy(&event_bytes).into_owned())
     }
 
-    /// 查找事件边界（空行）位置：`\n\n` / `\r\r` / `\r\n\r\n` 三种中**最早**出现者。
-    ///
-    /// 不能简单地"先查长模式再查短模式"：`\r\n\r\n` 可能出现在缓冲区较晚位置，
-    /// 而前面已有 `\n\n` 边界（如 `data: one\n\ndata: two\r\n\r\n`）。三者互不
-    /// 重叠（`\r\n\r\n` 的字节对是 `\r\n`+`\n\r`+`\r\n`），取最小位置即最早边界。
-    fn find_event_boundary(&self) -> Option<usize> {
-        let lf = self.buffer.windows(2).position(|w| w == b"\n\n");
-        let cr = self.buffer.windows(2).position(|w| w == b"\r\r");
-        let crlf = self.buffer.windows(4).position(|w| w == b"\r\n\r\n");
-        [lf, cr, crlf].into_iter().flatten().min()
+    /// 单遍查找事件边界（空行）位置与分隔符长度：`\n\n` / `\r\r` / `\r\n\r\n` 中最早出现者。
+    fn find_event_boundary(&self) -> Option<(usize, usize)> {
+        let buf = &self.buffer;
+        let mut i = self.scan_offset;
+        while i + 1 < buf.len() {
+            match buf[i] {
+                b'\n' if buf[i + 1] == b'\n' => return Some((i, 2)),
+                b'\r' => {
+                    if buf[i + 1] == b'\r' {
+                        return Some((i, 2));
+                    }
+                    if i + 3 < buf.len()
+                        && buf[i + 1] == b'\n'
+                        && buf[i + 2] == b'\r'
+                        && buf[i + 3] == b'\n'
+                    {
+                        return Some((i, 4));
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
     }
 
     /// 从单个事件提取 `data:` payload（多行 `data:` 拼接为 `\n`）。
     /// 无 `data:` 行返回 `None`（如纯 `event:` 行或心跳）。
     fn extract_data(event: &str) -> Option<String> {
-        // 行分隔符归一化：CRLF / 裸 CR 统一为 LF，避免 `\r` 残留进 payload
-        let normalized = event.replace("\r\n", "\n").replace('\r', "\n");
+        // 快速路径：不含 `\r` 时零拷贝直扫，避免为每条事件额外分配 2 份 String。
+        let normalized: std::borrow::Cow<'_, str> = if event.contains('\r') {
+            std::borrow::Cow::Owned(event.replace("\r\n", "\n").replace('\r', "\n"))
+        } else {
+            std::borrow::Cow::Borrowed(event)
+        };
         let mut data_lines: Vec<&str> = Vec::new();
         for line in normalized.lines() {
             if let Some(rest) = line.strip_prefix("data:") {

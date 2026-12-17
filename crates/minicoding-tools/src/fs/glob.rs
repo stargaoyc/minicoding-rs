@@ -90,8 +90,12 @@ impl Tool for FsGlob {
             // 占用 executor 线程饿死其他 task。
             let out = tokio::task::spawn_blocking(move || -> Result<String, ToolError> {
                 let mut matched_paths = Vec::new();
+                let mut approx_bytes = 0usize;
                 let walker = ignore::WalkBuilder::new(&base).build();
                 for entry in walker {
+                    if approx_bytes > max_output_bytes {
+                        break;
+                    }
                     let entry =
                         entry.map_err(|e| ToolError::Io(std::io::Error::other(e.to_string())))?;
                     let Some(ft) = entry.file_type() else {
@@ -111,6 +115,7 @@ impl Tool for FsGlob {
                     // 也以 `/` 为准，此归一化无害）。
                     let rel = rel.replace('\\', "/");
                     if matcher.is_match(&rel) {
+                        approx_bytes = approx_bytes.saturating_add(rel.len() + 1);
                         matched_paths.push(rel);
                     }
                 }

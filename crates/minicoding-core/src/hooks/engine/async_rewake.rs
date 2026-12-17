@@ -24,6 +24,25 @@ pub const DEFAULT_MAX_CONCURRENT: usize = 3;
 /// Maximum allowed asyncRewake timeout (1 hour) to bound resource retention.
 const MAX_REWAKE_TIMEOUT_SECS: u64 = 3600;
 
+/// 已完成待消费结果队列上限（C-07 防长驻未轮询场景无界累积）。
+const MAX_COMPLETED_RESULTS: usize = 64;
+
+/// 单条 asyncRewake 注入上下文最大字节数（32 KiB，防单次后台 Hook 输出撑爆 prompt）。
+const MAX_REWAKE_CONTEXT_BYTES: usize = 32 * 1024;
+
+fn truncate_rewake_context(mut text: String) -> String {
+    if text.len() <= MAX_REWAKE_CONTEXT_BYTES {
+        return text;
+    }
+    let mut end = MAX_REWAKE_CONTEXT_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str("\n...[asyncRewake output truncated]");
+    text
+}
+
 /// RAII guard that releases an inflight slot and active-task entry even on panic or cancellation.
 struct InflightGuard {
     inflight: Arc<AtomicUsize>,
@@ -220,10 +239,10 @@ impl AsyncRewakeManager {
         let hook_name_clone = hook_name.to_string();
         let description = spec.description.clone();
 
-        // Timeout = estimated_duration * 2, capped at MAX_REWAKE_TIMEOUT_SECS.
+        // Timeout = estimated_duration * 2, clamped to [1s, MAX_REWAKE_TIMEOUT_SECS] so 0s never causes instant timeout.
         let timeout_secs = u64::from(spec.estimated_duration_sec)
             .saturating_mul(2)
-            .min(MAX_REWAKE_TIMEOUT_SECS);
+            .clamp(1, MAX_REWAKE_TIMEOUT_SECS);
         let timeout = Duration::from_secs(timeout_secs);
 
         tokio::spawn(async move {
@@ -233,12 +252,21 @@ impl AsyncRewakeManager {
                 task_id,
             };
             let result = match tokio::time::timeout(timeout, future).await {
-                Ok(Ok(ctx)) => RewakeResult::success(hook_name_clone, description, ctx, task_id),
+                Ok(Ok(ctx)) => RewakeResult::success(
+                    hook_name_clone,
+                    description,
+                    truncate_rewake_context(ctx),
+                    task_id,
+                ),
                 Ok(Err(e)) => RewakeResult::error(hook_name_clone, description, &e, task_id),
                 Err(_) => RewakeResult::timeout(hook_name_clone, description, task_id),
             };
 
             let mut guard = completed.lock().await;
+            if guard.len() >= MAX_COMPLETED_RESULTS {
+                let overflow = guard.len() + 1 - MAX_COMPLETED_RESULTS;
+                guard.drain(0..overflow);
+            }
             guard.push(result);
         });
 

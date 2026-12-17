@@ -104,6 +104,7 @@ impl Tool for FsGrep {
     ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
         let workdir = ctx.workdir.clone();
         let max_output_bytes = ctx.max_output_bytes;
+        let max_read_bytes = ctx.max_read_bytes;
         Box::pin(async move {
             let args: GrepInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
@@ -135,14 +136,22 @@ impl Tool for FsGrep {
             let out = tokio::task::spawn_blocking(move || -> Result<String, ToolError> {
                 let mut out = String::new();
                 let mut matches_emitted = 0usize;
+                let max_file_bytes = u64::try_from(max_read_bytes).unwrap_or(u64::MAX);
                 let walker = ignore::WalkBuilder::new(&base).build();
                 for entry in walker {
+                    if out.len() > max_output_bytes {
+                        break;
+                    }
                     let entry =
                         entry.map_err(|e| ToolError::Io(std::io::Error::other(e.to_string())))?;
                     let Some(ft) = entry.file_type() else {
                         continue;
                     };
                     if !ft.is_file() {
+                        continue;
+                    }
+                    // 跳过超大文件（如未忽略的数百 MB 日志/数据文件），防止整文件读入内存 OOM（C-07）。
+                    if entry.metadata().is_ok_and(|m| m.len() > max_file_bytes) {
                         continue;
                     }
                     let rel = match entry.path().strip_prefix(base.as_std_path()) {
@@ -184,15 +193,20 @@ impl Tool for FsGrep {
                                 }
                                 let _ = writeln!(out, "{rel}:{}:{}", i + 1, line);
                                 matches_emitted += 1;
+                                if out.len() > max_output_bytes {
+                                    return Ok(out);
+                                }
                             }
                         }
                     } else {
-                        // 带上下文行（grep -C 语义）：收集命中行号 → 合并区间 → 输出
+                        // 带上下文行（grep -C 语义）：单遍收集命中行号 → 合并区间 → 输出
                         // 命中行 + 前后各 ctx 行，区间间以 `--` 分隔（同文件内）。
                         let lines: Vec<&str> = content.lines().collect();
+                        let mut matched_lines: Vec<bool> = vec![false; lines.len()];
                         let mut ranges: Vec<(usize, usize)> = Vec::new();
                         for (i, line) in lines.iter().enumerate() {
                             if re.is_match(line) {
+                                matched_lines[i] = true;
                                 let start = i.saturating_sub(ctx_lines);
                                 let end = (i + ctx_lines).min(lines.len().saturating_sub(1));
                                 if let Some(last) = ranges.last_mut()
@@ -212,10 +226,14 @@ impl Tool for FsGrep {
                                     Some(limit) if matches_emitted >= limit => break 'outer,
                                     _ => {}
                                 }
-                                let marker = if re.is_match(line) { ':' } else { '-' };
+                                let is_hit = matched_lines[i];
+                                let marker = if is_hit { ':' } else { '-' };
                                 let _ = writeln!(out, "{rel}:{}{marker}{}", i + 1, line);
-                                if marker == ':' {
+                                if is_hit {
                                     matches_emitted += 1;
+                                }
+                                if out.len() > max_output_bytes {
+                                    return Ok(out);
                                 }
                             }
                             if end < lines.len().saturating_sub(1) {

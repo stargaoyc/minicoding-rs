@@ -662,7 +662,13 @@ impl Lexer {
     }
 }
 
+/// 单条 Shell 命令最大解析字节数（128 KiB，防超长命令在同步 AST 词法分析阶段引发 CPU/内存 `DoS`，C-07）。
+const MAX_COMMAND_BYTES: usize = 128 * 1024;
+
 /// Tokenize shell source text into structured [`Token`] items.
 pub(crate) fn tokenize(src: &str) -> Result<Vec<Token>, ParseError> {
+    if src.len() > MAX_COMMAND_BYTES {
+        return Err(ParseError::MaxDepthExceeded);
+    }
     Lexer::new(src).lex_all()
 }

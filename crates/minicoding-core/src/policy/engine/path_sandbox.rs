@@ -70,7 +70,7 @@ pub fn resolve_under(workdir: &Utf8PathBuf, input: &str) -> Result<Utf8PathBuf, 
         workdir.join(input_path)
     };
 
-    let resolved = canonicalize_or_parent(&candidate)?;
+    let resolved = canonicalize_or_parent(&candidate, workdir)?;
 
     if !is_under(&resolved, &canon_workdir) {
         return Err(PathSandboxError::Escaped {
@@ -129,15 +129,28 @@ fn normalize_components(path: &Utf8Path) -> Vec<camino::Utf8Component<'_>> {
 /// 存在祖先规范化，再按原序拼接不存在的尾部组件。
 ///
 /// 这样既能消解已存在部分的符号链接与 `..`，又能保留待创建文件名。
-fn canonicalize_or_parent(path: &Utf8Path) -> Result<Utf8PathBuf, PathSandboxError> {
+fn canonicalize_or_parent(
+    path: &Utf8Path,
+    workdir: &Utf8Path,
+) -> Result<Utf8PathBuf, PathSandboxError> {
     if let Ok(canon) = canonicalize_utf8(path.as_std_path()) {
         return Ok(canon);
     }
 
     // 自底向上收集不存在的尾部组件，直到命中存在的祖先。
+    // 若任意节点本身为悬空符号链接（symlink_metadata 存在且 is_symlink，但 exists() 为 false），
+    // fail-closed 拒绝，杜绝指向 workdir 外部的悬空符号链接绕过路径沙箱。
     let mut existing = path.to_path_buf();
     let mut tail: Vec<String> = Vec::new();
     while !existing.exists() {
+        if let Ok(meta) = std::fs::symlink_metadata(existing.as_std_path())
+            && meta.file_type().is_symlink()
+        {
+            return Err(PathSandboxError::Escaped {
+                path: path.to_string(),
+                workdir: workdir.to_string(),
+            });
+        }
         let name = existing
             .file_name()
             .ok_or_else(|| PathSandboxError::NotFound {
@@ -270,6 +283,23 @@ mod tests {
         // 父目录自身 + 直接子路径
         assert!(is_under(Utf8Path::new("/tmp/wd"), parent));
         assert!(is_under(Utf8Path::new("/tmp/wd/x/y.txt"), parent));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_dangling_symlink_escape() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let workdir =
+            Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("tempdir path is utf8");
+        symlink(
+            "/nonexistent_outside_target_xyz",
+            tmp.path().join("dangling_link"),
+        )
+        .expect("create dangling symlink");
+        let err = resolve_under(&workdir, "dangling_link")
+            .expect_err("dangling symlink must be rejected");
+        assert!(matches!(err, PathSandboxError::Escaped { .. }));
     }
 }
 

@@ -31,8 +31,9 @@ const SECRET_KEYWORDS: &[&str] = &[
 /// AWS access key id 前缀（用于兜底匹配无明显字段名的密钥）。
 const AWS_AKIA_PATTERN: &str = r"AKIA[0-9A-Z]{16}";
 
-/// 已知凭证前缀：OpenAI (`sk-`)、GitHub (`ghp_`/`github_pat_`)、Slack (`xoxb-`)。
-const CREDENTIAL_PREFIX_PATTERN: &str = r"(?i)(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xoxb-[A-Za-z0-9-]{8,})";
+/// 已知凭证前缀：OpenAI/Anthropic (`sk-`)、GitHub (`ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`/`github_pat_`)、
+/// GitLab (`glpat-`)、Slack (`xox[bpasr]-`/`xapp-`)、Google (`AIza`)、HuggingFace (`hf_`)、npm (`npm_`)、PyPI (`pypi-`)。
+const CREDENTIAL_PREFIX_PATTERN: &str = r"(?i)(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[bpasr]-[A-Za-z0-9-]{8,}|xapp-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{35}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,})";
 
 /// `Authorization: Bearer xxx` / `Bearer xxx` 头部脱敏。
 const BEARER_PATTERN: &str = r"(?i)(Bearer\s+)([A-Za-z0-9_\-.=:/+]+)";
@@ -50,6 +51,47 @@ const BEARER_PATTERN: &str = r"(?i)(Bearer\s+)([A-Za-z0-9_\-.=:/+]+)";
 /// 密码可含 `@`/`/`，整段 userinfo 一并脱敏。仍排除 `:`（端口分隔，避免
 /// 吞入 host:port）与空白（避免跨 token）。
 const URL_USERINFO_PATTERN: &str = r"(?i)([a-z][a-z0-9+.-]*://)([^/@:\s]+):([^:\s]+)(@)";
+
+/// 判定路径是否指向敏感文件（`.env*`/`credentials`/私钥/云凭证配置等，单一事实源，C-04）。
+///
+/// 大小写不敏感并剥离 Windows 尾随 `.`/空格，供 `fs.read`/`fs.edit`/`fs.multiedit`/
+/// `fs.grep`/`git.diff`/`workspace_read` 与附件加载统一调用。
+#[must_use]
+pub fn is_sensitive_path(path: &camino::Utf8Path) -> bool {
+    const EXACT: &[&str] = &[
+        "credentials",
+        "creds",
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        "_netrc",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+    ];
+    const SENSITIVE_EXT: &[&str] = &["pem", "key", "pfx", "p12"];
+    const KEYWORDS: &[&str] = &["secret", "password", "token"];
+
+    let Some(file_name) = path.file_name() else {
+        return false;
+    };
+    let lower = file_name.to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches(['.', ' ']);
+
+    if trimmed == ".env" || trimmed.starts_with(".env.") {
+        return true;
+    }
+    if EXACT.contains(&trimmed) {
+        return true;
+    }
+    if let Some((_, ext)) = trimmed.rsplit_once('.')
+        && SENSITIVE_EXT.contains(&ext)
+    {
+        return true;
+    }
+    KEYWORDS.iter().any(|kw| trimmed.contains(kw))
+}
 
 /// 将敏感字段值替换为 `***`。
 ///
@@ -96,30 +138,35 @@ static CREDENTIAL_PREFIX_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::n
     Regex::new(CREDENTIAL_PREFIX_PATTERN).expect("credential prefix regex is valid")
 });
 
-/// 脱敏单行：依次应用所有规则，不早退。
-fn redact_line(line: &str) -> String {
+/// 脱敏单行：依次应用所有规则，不早退；未命中任何敏感模式时零堆分配返回借用切片。
+fn redact_line(line: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
     let assignments = find_secret_assignments(line);
-    let mut current = if assignments.is_empty() {
-        line.to_string()
+    let mut current: Cow<'_, str> = if assignments.is_empty() {
+        Cow::Borrowed(line)
     } else {
-        redact_assignments(line, &assignments)
+        Cow::Owned(redact_assignments(line, &assignments))
     };
 
     if BEARER_RE.is_match(&current) {
-        current = BEARER_RE.replace_all(&current, "${1}***").into_owned();
+        current = Cow::Owned(BEARER_RE.replace_all(&current, "${1}***").into_owned());
     }
     if URL_USERINFO_RE.is_match(&current) {
-        current = URL_USERINFO_RE
-            .replace_all(&current, "${1}${2}:***${4}")
-            .into_owned();
+        current = Cow::Owned(
+            URL_USERINFO_RE
+                .replace_all(&current, "${1}${2}:***${4}")
+                .into_owned(),
+        );
     }
     if AWS_AKIA_RE.is_match(&current) {
-        current = AWS_AKIA_RE.replace_all(&current, "***").into_owned();
+        current = Cow::Owned(AWS_AKIA_RE.replace_all(&current, "***").into_owned());
     }
     if CREDENTIAL_PREFIX_RE.is_match(&current) {
-        current = CREDENTIAL_PREFIX_RE
-            .replace_all(&current, "***")
-            .into_owned();
+        current = Cow::Owned(
+            CREDENTIAL_PREFIX_RE
+                .replace_all(&current, "***")
+                .into_owned(),
+        );
     }
 
     current
@@ -194,10 +241,24 @@ fn redact_assignments(line: &str, assigns: &[(usize, bool)]) -> String {
 /// 字段名是否含敏感关键词。
 ///
 /// 把字段名中的 `-`/空白归一化为 `_` 后再匹配（如 `Api-Key` → `api_key`），
-/// 避免因命名风格差异（`kebab-case` vs `snake_case`）漏检。
+/// 常见 ASCII 短键走栈缓冲零堆分配，避免大文件逐行扫描产生百万次 `String` 分配。
 fn is_secret_key(key: &str) -> bool {
-    let lower = key.to_lowercase();
-    let normalized: String = lower
+    if key.len() < 5 {
+        return false;
+    }
+    if key.is_ascii() && key.len() <= 128 {
+        let mut buf = [0u8; 128];
+        for (dst, &b) in buf.iter_mut().zip(key.as_bytes()) {
+            *dst = match b {
+                b'-' | b' ' | b'\t' => b'_',
+                other => other.to_ascii_lowercase(),
+            };
+        }
+        let normalized = std::str::from_utf8(&buf[..key.len()]).unwrap_or("");
+        return SECRET_KEYWORDS.iter().any(|kw| normalized.contains(kw));
+    }
+    let normalized: String = key
+        .to_lowercase()
         .chars()
         .map(|c| {
             if c == '-' || c.is_whitespace() {

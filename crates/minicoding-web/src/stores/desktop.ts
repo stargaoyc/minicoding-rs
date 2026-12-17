@@ -4,6 +4,7 @@ import {
   isTauri,
   startSession,
   getProviderConfig,
+  getContextConfig,
   saveProviderConfig,
   getConfigRevision,
   storeApiKey,
@@ -112,11 +113,16 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
   initPromise: null as Promise<void> | null,
 
   init: async () => {
-    if (get().initPromise) {
-      return get().initPromise as Promise<void>;
+    const existing = get().initPromise;
+    if (existing) {
+      return existing;
     }
     const p = (async () => {
-      await get().initInner();
+      try {
+        await get().initInner();
+      } finally {
+        set({ initPromise: null });
+      }
     })();
     set({ initPromise: p });
     return p;
@@ -132,6 +138,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       return;
     }
 
+    set({ phase: "loading", error: null });
     try {
       const provider = await getProviderConfig();
       const apiKey = await loadApiKey();
@@ -195,53 +202,53 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
 
     const wasReady = get().phase === "ready";
 
-    try {
-      // 构造完整 ProviderConfig（C-04：api_key 留空，凭证走 keyring）
-      const provider: ProviderConfig = {
-        ...DEFAULT_PROVIDER,
-        default: input.default,
-        api_base: input.api_base,
-        model: input.model,
-        api_key: "",
-        timeout_sec: input.timeout_sec,
-        max_retries: input.max_retries,
-        small: input.small_model.trim()
-          ? { model: input.small_model.trim(), api_base: null, api_key: null }
-          : null,
-      };
-      // 保存前锁定 revision 基准（防陈旧写：并发的另一客户端已保存则 StaleWrite 拒绝）
-      const revision = await getConfigRevision();
-      await saveProviderConfig(provider, revision);
-      // [context] 段：turn 超时 / 压缩开关（sidecar 启动时 `minicoding serve` 读取生效）
-      // saveProviderConfig 已把 revision 自增，重新锁定基准后再写 context 段
-      const contextRevision = await getConfigRevision();
-      await saveContextConfig(
-        {
-          turn_timeout_sec: input.turn_timeout_sec,
-          compress: input.compress,
-        },
-        contextRevision,
-      );
+    // 读取现有配置以保留未被表单编辑的高级字段（如 fallbacks / roles / max_budget_usd）
+    const existingProvider = await getProviderConfig().catch(() => DEFAULT_PROVIDER);
+    const existingContext = await getContextConfig().catch(() => ({
+      turn_timeout_sec: input.turn_timeout_sec,
+      compress: input.compress,
+    }));
 
-      // API key 单独走 keyring（ollama 无 key 时跳过）
-      if (input.apiKey.length > 0) {
-        await storeApiKey(input.apiKey);
-      }
+    // 构造完整 ProviderConfig（C-04：api_key 留空，凭证走 keyring / 0600 credentials）
+    const provider: ProviderConfig = {
+      ...DEFAULT_PROVIDER,
+      ...existingProvider,
+      default: input.default,
+      api_base: input.api_base,
+      model: input.model,
+      api_key: "",
+      timeout_sec: input.timeout_sec,
+      max_retries: input.max_retries,
+      small: input.small_model.trim()
+        ? { model: input.small_model.trim(), api_base: null, api_key: null }
+        : null,
+    };
+    // 保存前锁定 revision 基准（防陈旧写：并发的另一客户端已保存则 StaleWrite 拒绝）
+    const revision = await getConfigRevision();
+    await saveProviderConfig(provider, revision);
+    // [context] 段：turn 超时 / 压缩开关（sidecar 启动时 `minicoding serve` 读取生效）
+    // saveProviderConfig 已把 revision 自增，重新锁定基准后再写 context 段
+    const contextRevision = await getConfigRevision();
+    await saveContextConfig(
+      {
+        ...existingContext,
+        turn_timeout_sec: input.turn_timeout_sec,
+        compress: input.compress,
+      },
+      contextRevision,
+    );
 
-      if (wasReady) {
-        // 编辑模式：sidecar 已在运行，旧进程无法安全杀死。
-        // 标记 restartRequired，提示用户重启应用以应用新配置。
-        // 直接调用 init() 会启动第二个 sidecar（资源泄漏），故不调用。
-        set({ restartRequired: true });
-      } else {
-        // 首次启动：配置就绪，启动 sidecar
-        await get().init();
-      }
-    } catch (e) {
-      set({
-        phase: "error",
-        error: e instanceof Error ? e.message : String(e),
-      });
+    // API key 单独走 keyring / 0600 credentials（ollama 无 key 时跳过）
+    if (input.apiKey.length > 0) {
+      await storeApiKey(input.apiKey);
+    }
+
+    if (wasReady) {
+      // 编辑模式：sidecar 已在运行，标记 restartRequired 提示重启应用生效。
+      set({ restartRequired: true });
+    } else {
+      // 首次启动：配置已落盘，重新初始化并拉起 sidecar
+      await get().init();
     }
   },
 }));

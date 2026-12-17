@@ -35,6 +35,7 @@ import { useUIStore } from "./stores/ui";
 import { useDesktopStore } from "./stores/desktop";
 import { useTraceStore } from "./stores/trace";
 import { useSessions } from "./hooks/useSessions";
+import { isTauri } from "./api/tauri";
 import { loadServerToken } from "./stores/webSettings";
 import {
   useCancelTurn,
@@ -95,11 +96,12 @@ function DesktopGate() {
     setApiBaseClient(apiBase);
   }, [apiBase, setApiBaseClient]);
 
-  // Web 直连模式从 localStorage 恢复鉴权 token（Tauri 模式由 sidecar
-  // 经 env 注入 `setApiToken`，此处为空串不影响）——此前 Web 形态开箱 401 且
-  // 无任何 token 输入口，用户只能重建前端或 `--no-auth`。
+  // 仅 Web 直连模式从 localStorage 恢复鉴权 token；Tauri 模式由 sidecar 启动后注入随机 token，
+  // 避免残留的 localStorage token 覆盖桌面端 sidecar 令牌引发 401。
   useEffect(() => {
-    setApiTokenClient(loadServerToken());
+    if (!isTauri()) {
+      setApiTokenClient(loadServerToken());
+    }
   }, [setApiTokenClient]);
 
   if (phase === "loading") {
@@ -122,7 +124,7 @@ function DesktopGate() {
 /** 加载屏（初始化 sidecar 期间显示）。 */
 function LoadingScreen() {
   return (
-    <div className="flex h-screen w-screen flex-col items-center justify-center ">
+    <div className="flex h-screen w-screen flex-col items-center justify-center gap-3">
       <Loader2 className="h-8 w-8 animate-spin text-[var(--color-accent-hover)]" />
       <p className="text-sm text-[var(--color-text-muted)]">正在初始化…</p>
     </div>
@@ -132,7 +134,7 @@ function LoadingScreen() {
 /** 错误屏（初始化失败时显示，提供重试按钮）。 */
 function ErrorScreen({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
-    <div className="flex h-screen w-screen flex-col items-center justify-center  px-6 text-center">
+    <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 px-6 text-center">
       <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[var(--color-risk-high)]/15">
         <AlertCircle className="h-6 w-6 text-[var(--color-risk-high)]" />
       </div>
@@ -288,79 +290,81 @@ function AppInner() {
               </span>
             )}
           </div>
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={handleCompact}
-            disabled={!activeSessionId || turnBusy}
-            title="主动压缩上下文（V2 Compaction）"
-          >
-            <Minimize2 className="h-4 w-4" />
-            压缩
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={handleRewind}
-            disabled={!activeSessionId || turnBusy}
-            title="Shadow Git 检查点回溯代码与对话（/rewind）"
-          >
-            <History className="h-4 w-4" />
-            回溯
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={handleUndo}
-            disabled={!activeSessionId}
-            title="回滚最近一步文件改动（undo）"
-          >
-            <Undo2 className="h-4 w-4" />
-            回滚
-          </Button>
-          {/*  ：结束对话——运行中显式停止当前 turn。此前只能靠输入框
-              停止按钮（isStreaming 时），用户对"前一个对话未结束就发送下一个
-              是否卡死"有疑虑：后端 send_message 已预占取消卡死 turn，此处
-              提供显式入口，确认状态后再发送下一条。 */}
-          {turnBusy && (
+          <div className="flex items-center gap-1">
             <Button
-              variant="danger"
+              variant="ghost"
               size="sm"
-              onClick={handleCancel}
-              disabled={!activeSessionId}
-              title="结束当前对话（停止正在运行的 turn）"
+              onClick={handleCompact}
+              disabled={!activeSessionId || turnBusy}
+              title="主动压缩上下文（V2 Compaction）"
             >
-              <Square className="h-4 w-4" />
-              结束对话
+              <Minimize2 className="h-4 w-4" />
+              压缩
             </Button>
-          )}
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={toggleTaskPanel}
-            disabled={!activeSessionId || tasks.length === 0}
-          >
-            <ListTodo className="h-4 w-4" />
-            任务
-            {tasks.length > 0 && (
-              <span className="ml-1 text-xs text-[var(--color-accent-hover)]">{tasks.length}</span>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={handleRewind}
+              disabled={!activeSessionId || turnBusy}
+              title="Shadow Git 检查点回溯代码与对话（/rewind）"
+            >
+              <History className="h-4 w-4" />
+              回溯
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={handleUndo}
+              disabled={!activeSessionId}
+              title="回滚最近一步文件改动（undo）"
+            >
+              <Undo2 className="h-4 w-4" />
+              回滚
+            </Button>
+            {/*  ：结束对话——运行中显式停止当前 turn。此前只能靠输入框
+                停止按钮（isStreaming 时），用户对"前一个对话未结束就发送下一个
+                是否卡死"有疑虑：后端 send_message 已预占取消卡死 turn，此处
+                提供显式入口，确认状态后再发送下一条。 */}
+            {turnBusy && (
+              <Button
+                variant="danger"
+                size="sm"
+                onClick={handleCancel}
+                disabled={!activeSessionId}
+                title="结束当前对话（停止正在运行的 turn）"
+              >
+                <Square className="h-4 w-4" />
+                结束对话
+              </Button>
             )}
-          </Button>
-          {/* ：可观测性——运行流程按钮（打开 TracePanel 时间线） */}
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => traceSetOpen(!traceOpen)}
-            disabled={!activeSessionId}
-            title="Agent Loop 运行流程（可观测性 / 回放）"
-          >
-            <Activity className="h-4 w-4" />
-            运行流程
-          </Button>
-          {/* 设置按钮：Tauri 模式修改 config.toml + keyring；Web 模式修改 localStorage */}
-          <Button variant="ghost" size="sm" onClick={() => setSettingsOpen(true)} title="设置">
-            <Settings className="h-4 w-4" />
-          </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={toggleTaskPanel}
+              disabled={!activeSessionId || tasks.length === 0}
+            >
+              <ListTodo className="h-4 w-4" />
+              任务
+              {tasks.length > 0 && (
+                <span className="ml-1 text-xs text-[var(--color-accent-hover)]">{tasks.length}</span>
+              )}
+            </Button>
+            {/* ：可观测性——运行流程按钮（打开 TracePanel 时间线） */}
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => traceSetOpen(!traceOpen)}
+              disabled={!activeSessionId}
+              title="Agent Loop 运行流程（可观测性 / 回放）"
+            >
+              <Activity className="h-4 w-4" />
+              运行流程
+            </Button>
+            {/* 设置按钮：Tauri 模式修改 config.toml + keyring；Web 模式修改 localStorage */}
+            <Button variant="ghost" size="sm" onClick={() => setSettingsOpen(true)} title="设置">
+              <Settings className="h-4 w-4" />
+            </Button>
+          </div>
         </div>
 
         {/* Messages */}
@@ -388,7 +392,7 @@ function AppInner() {
             )}
             {/* 权限等待横幅：工具正在等待用户在弹窗中确认（替代笼统的"正在思考"） */}
             {waitingPermission && (
-              <div className="flex items-center  border-t border-[var(--color-risk-medium)]/40 bg-[var(--color-risk-medium)]/10 px-4 py-2 text-sm text-[var(--color-risk-medium)]">
+              <div className="flex items-center gap-2 border-t border-[var(--color-risk-medium)]/40 bg-[var(--color-risk-medium)]/10 px-4 py-2 text-sm text-[var(--color-risk-medium)]">
                 <ShieldAlert className="h-4 w-4 shrink-0" />
                 <span>
                   等待权限确认：
@@ -401,14 +405,14 @@ function AppInner() {
             )}
             {/* 权限被拒提示（用户拒绝或超时自动拒绝，turn 结束时判定） */}
             {permissionDeniedMsg && !waitingPermission && (
-              <div className="flex items-center  border-t border-[var(--color-risk-high)]/30 bg-[var(--color-risk-high)]/10 px-4 py-2 text-sm text-[var(--color-risk-high)]">
+              <div className="flex items-center gap-2 border-t border-[var(--color-risk-high)]/30 bg-[var(--color-risk-high)]/10 px-4 py-2 text-sm text-[var(--color-risk-high)]">
                 <ShieldX className="h-4 w-4 shrink-0" />
                 <span>{permissionDeniedMsg}</span>
               </div>
             )}
             {/* "运行中" 指示器：POST 请求进行中但 SSE 还未开始流式输出 */}
             {sendMessage.isPending && !isStreaming && (
-              <div className="flex items-center  border-t border-[var(--color-border)] px-4 py-2 text-sm text-[var(--color-text-muted)]">
+              <div className="flex items-center gap-2 border-t border-[var(--color-border)] px-4 py-2 text-sm text-[var(--color-text-muted)]">
                 <Loader2 className="h-4 w-4 animate-spin" />
                 <span>正在思考…</span>
                 {elapsedSec > 0 && <span className="text-xs">已等待 {elapsedSec}s</span>}
@@ -450,7 +454,7 @@ function AppInner() {
 
 function EmptyState() {
   return (
-    <div className="flex flex-1 flex-col items-center justify-center ">
+    <div className="flex flex-1 flex-col items-center justify-center gap-4">
       <div className="gradient-accent accent-glow flex h-20 w-20 items-center justify-center rounded-3xl text-3xl font-bold text-white dark:text-[#141418]">
         m
       </div>
@@ -460,7 +464,7 @@ function EmptyState() {
           AI 编程助手 · Rust 实现 · 终端 / Web / 桌面
         </p>
       </div>
-      <div className="flex flex-col .5 text-center text-xs text-[var(--color-text-muted)]">
+      <div className="flex flex-col gap-1.5 text-center text-xs text-[var(--color-text-muted)]">
         <p>点击左侧"新建会话"开始对话</p>
         <p>支持流式输出、权限确认、任务管理</p>
       </div>

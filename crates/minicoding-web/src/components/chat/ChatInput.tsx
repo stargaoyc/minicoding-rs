@@ -213,13 +213,14 @@ export function ChatInput({
     if (e.key === "ArrowDown") {
       if (histIndex === null) return;
       e.preventDefault();
-      if (histIndex === 0) {
-        // 回到最早一条以下：恢复编辑中草稿
+      if (histIndex >= historyRef.current.length - 1) {
+        // 回到最新一条以下：恢复编辑中草稿
         setHistIndex(null);
         setText(draft);
       } else {
-        setHistIndex(histIndex - 1);
-        setText(historyRef.current[histIndex - 1]);
+        const next = histIndex + 1;
+        setHistIndex(next);
+        setText(historyRef.current[next]);
       }
     }
   };
@@ -227,7 +228,7 @@ export function ChatInput({
   return (
     <div className="border-t border-[var(--color-border)] p-4">
       {blockedHint && (
-        <div className="mb-2 flex items-center .5 rounded-md border border-[var(--color-risk-medium)]/40 bg-[var(--color-risk-medium)]/10 px-2.5 py-1.5 text-[11px] text-[var(--color-risk-medium)]">
+        <div className="mb-2 flex items-center gap-1.5 rounded-md border border-[var(--color-risk-medium)]/40 bg-[var(--color-risk-medium)]/10 px-2.5 py-1.5 text-[11px] text-[var(--color-risk-medium)]">
           <TriangleAlert className="h-3 w-3 shrink-0" />
           {blockedHint}
         </div>

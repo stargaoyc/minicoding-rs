@@ -618,6 +618,7 @@ impl RuntimeBuilder {
             // 默认值：新会话起始 seq=1；`init_event_stream` 会按 EventStore 实际情况修正。
             event_seq: Arc::new(TokioMutex::new(1)),
             message_since_snapshot: AtomicU64::new(0),
+            event_stream_initialized: std::sync::atomic::AtomicBool::new(false),
             durable_seq: Arc::new(TokioMutex::new(0)),
             tool_pipeline: self.tool_pipeline,
             atomic_outbox: self.atomic_outbox,

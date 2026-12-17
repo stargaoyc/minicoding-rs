@@ -1,7 +1,7 @@
 import { useCallback } from "react";
 import { motion } from "framer-motion";
 import { ExternalLink, Trash2 } from "lucide-react";
-import { useWorkspaceFile } from "../../hooks/useWorkspace";
+import { useWorkspaceFile, useWorkspaceRoot } from "../../hooks/useWorkspace";
 import { useUIStore } from "../../stores/ui";
 import { isTauri, openWorkspaceFile } from "../../api/tauri";
 import { Button } from "../ui/button";
@@ -16,14 +16,18 @@ import { Button } from "../ui/button";
  */
 export function FilePreview({ sessionId }: { sessionId: string | null }) {
   const { previewPath, previewOpen, setPreview } = useUIStore();
+  const { data: root } = useWorkspaceRoot(sessionId);
   const { data, isLoading, isError } = useWorkspaceFile(sessionId, previewPath);
 
   const handleOpenExternal = useCallback(() => {
     if (!isTauri() || !previewPath) return;
-    void openWorkspaceFile(previewPath as string).catch((e: unknown) => {
+    const absPath = root?.path
+      ? `${root.path.replace(/[\\/]+$/, "")}/${previewPath.replace(/^[\\/]+/, "")}`
+      : previewPath;
+    void openWorkspaceFile(absPath).catch((e: unknown) => {
       console.warn("open workspace file failed", e);
     });
-  }, [previewPath]);
+  }, [previewPath, root?.path]);
 
   if (!sessionId || !previewOpen || !previewPath) return null;
 
@@ -36,7 +40,7 @@ export function FilePreview({ sessionId }: { sessionId: string | null }) {
       className="flex h-72 flex-col border-t border-[var(--color-border)] bg-[var(--color-surface)]"
     >
       {/* 头部：文件名 + 操作 */}
-      <div className="flex items-center  border-b border-[var(--color-border)] px-4 py-2">
+      <div className="flex items-center gap-2 border-b border-[var(--color-border)] px-4 py-2">
         <span className="flex-1 truncate font-mono text-xs text-[var(--color-text)]">
           {previewPath}
         </span>

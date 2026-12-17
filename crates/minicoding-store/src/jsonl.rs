@@ -30,11 +30,9 @@ use tokio::io::AsyncWriteExt;
 /// 消息流格式版本。旧文件（无 header）视为 v1。
 const MESSAGE_FORMAT_VERSION: u32 = 1;
 
-///  单行消息长度上限（4 MiB）。此前 JSONL 全量 `read_to_string` 且
-/// 单行无长度检查——异常/损坏文件中的超长行可撑爆内存（读取已全量到内存，
-/// 解析阶段再限制已晚，但可阻止畸形行被当作消息解析）。正常消息行受工具
-/// `max_output_bytes`（默认 1 MiB）约束，4 MiB 上限覆盖正常范围且防异常膨胀。
-const MAX_MESSAGE_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// 单行消息长度上限（24 MiB）：与 HTTP 24 MiB 请求体上限对齐，容纳最多 4 张 4 MiB Base64 图片附件（~22 MiB），
+/// 同时防范异常/损坏超长行撑爆解析内存（C-07）。
+const MAX_MESSAGE_LINE_BYTES: usize = 24 * 1024 * 1024;
 
 /// 消息流 header 行的 JSON 前缀（用于 load/scan 跳过 header 行）。
 const HEADER_PREFIX: &str = "{\"_header\"";
