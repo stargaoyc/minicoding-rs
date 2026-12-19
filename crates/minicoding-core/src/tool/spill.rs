@@ -80,6 +80,21 @@ impl ToolOutputSpillMiddleware {
         paths::ensure_private_dir(&session_dir)?;
         Ok(session_dir.join(format!("{safe_call}.log")))
     }
+    async fn write_spilled_log(
+        &self,
+        session_id: String,
+        safe_call: String,
+        payload: Vec<u8>,
+    ) -> std::io::Result<Utf8PathBuf> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let spill_path = this.resolve_spill_path(&session_id, &safe_call)?;
+            write_private(spill_path.as_std_path(), &payload)?;
+            Ok(spill_path)
+        })
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?
+    }
 }
 
 impl ToolMiddleware for ToolOutputSpillMiddleware {
@@ -110,9 +125,14 @@ impl ToolMiddleware for ToolOutputSpillMiddleware {
                 && let Some(compact_summary) = try_compact_passing_test_output(full_text)
             {
                 let safe_call = sanitize_component(&call_id);
-                let spill_hint = if let Ok(spill_path) =
-                    self.resolve_spill_path(&session_id, &safe_call)
-                    && write_private(spill_path.as_std_path(), full_text.as_bytes()).is_ok()
+                let spill_hint = if self
+                    .write_spilled_log(
+                        session_id.clone(),
+                        safe_call.clone(),
+                        full_text.as_bytes().to_vec(),
+                    )
+                    .await
+                    .is_ok()
                 {
                     format!(
                         "\n[full passing test log saved for call_id={safe_call} — use spill.read to inspect individual tests]"
@@ -130,13 +150,20 @@ impl ToolMiddleware for ToolOutputSpillMiddleware {
             }
 
             let safe_call = sanitize_component(&call_id);
-            let Ok(spill_path) = self.resolve_spill_path(&session_id, &safe_call) else {
-                return Ok(result);
+            let spill_path = match self
+                .write_spilled_log(
+                    session_id.clone(),
+                    safe_call.clone(),
+                    full_text.as_bytes().to_vec(),
+                )
+                .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(error = %e, call_id = %safe_call, "tool output spill write failed");
+                    return Ok(result);
+                }
             };
-            if let Err(e) = write_private(spill_path.as_std_path(), full_text.as_bytes()) {
-                tracing::warn!(error = %e, path = %spill_path, "tool output spill write failed");
-                return Ok(result);
-            }
             tracing::debug!(
                 path = %spill_path,
                 call_id = %safe_call,
@@ -315,21 +342,25 @@ fn format_spilled_page(
     limit: usize,
     byte_cap: usize,
 ) -> ToolResult {
-    let lines: Vec<&str> = raw.lines().collect();
-    let total_lines = lines.len();
-    let start_idx = offset.saturating_sub(1).min(total_lines);
-    let end_idx = start_idx.saturating_add(limit).min(total_lines);
+    use std::fmt::Write as _;
+    let start_idx = offset.saturating_sub(1);
+    let end_idx = start_idx.saturating_add(limit);
 
+    // 单遍遍历：统计总行数同时流式拼装目标窗口，避免为 16 MiB 日志构造完整 Vec<&str>。
     let mut out = String::new();
     let mut emitted_lines = 0usize;
     let mut truncated = false;
-    for (idx, line) in lines[start_idx..end_idx].iter().enumerate() {
-        use std::fmt::Write as _;
-        let line_no = start_idx + idx + 1;
+    let mut total_lines = 0usize;
+    for (idx, line) in raw.lines().enumerate() {
+        total_lines = idx + 1;
+        if idx < start_idx || idx >= end_idx || truncated {
+            continue;
+        }
+        let line_no = idx + 1;
         let formatted = format!("L{line_no}: {line}\n");
         if out.len().saturating_add(formatted.len()) > byte_cap {
             truncated = true;
-            break;
+            continue;
         }
         let _ = write!(out, "{formatted}");
         emitted_lines += 1;
@@ -389,7 +420,12 @@ pub fn try_compact_passing_test_output(raw: &str) -> Option<String> {
             passing_lines += 1;
             continue;
         }
-        if trimmed.contains("FAILED")
+        if trimmed.starts_with("[exit code:")
+            || trimmed.starts_with("[terminated by signal]")
+            || trimmed.contains("FAILED")
+            || trimmed.starts_with("FAIL ")
+            || trimmed.starts_with("failures:")
+            || trimmed.contains("panicked at")
             || trimmed.starts_with("error[")
             || trimmed.starts_with("error:")
         {
@@ -627,5 +663,9 @@ mod tests {
         assert!(
             matches!(res2.content, ToolContent::Text(t) if t.contains("suite::bad ... FAILED"))
         );
+
+        // Non-zero exit code prefix from shell.run (`is_error == false`) must NEVER be compacted
+        let nonzero_log = format!("[exit code: 1]\n{pass_log}");
+        assert!(try_compact_passing_test_output(&nonzero_log).is_none());
     }
 }

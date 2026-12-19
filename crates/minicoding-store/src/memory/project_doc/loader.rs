@@ -281,7 +281,7 @@ impl ProjectDocLoaderImpl {
                     }
                     // 全局层不可读不阻塞项目层加载（best effort）。
                     Err(e) => {
-                        tracing::warn!("skip unreadable global AGENTS.md {}: {e}", global_path)
+                        tracing::warn!("skip unreadable global AGENTS.md {}: {e}", global_path);
                     }
                 }
             }

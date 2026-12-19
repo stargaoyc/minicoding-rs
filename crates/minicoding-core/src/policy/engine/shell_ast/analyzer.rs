@@ -92,6 +92,28 @@ pub(crate) fn extract_command_text(input: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+const READONLY_PATH_VERBS: &[&str] = &["ls", "cat", "head", "tail", "grep", "wc", "dir", "type"];
+
+/// 检查只读文件命令的参数是否试图访问工作区外路径（绝对路径、`..`、`~`）或敏感凭证文件（C-03/C-04）。
+///
+/// 命中任一高风险路径特征时返回 `true`，调用方应拒绝免审批放行并回落至 `Ask`。
+fn arg_targets_outside_or_sensitive(arg: &str) -> bool {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return false;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let has_drive = normalized.as_bytes().get(1) == Some(&b':');
+    if normalized.starts_with('/')
+        || normalized.starts_with('~')
+        || has_drive
+        || normalized.split('/').any(|seg| seg == "..")
+    {
+        return true;
+    }
+    crate::policy::is_sensitive_path(camino::Utf8Path::new(&normalized))
+}
+
 /// AST-driven conservative read-only / harmless command check (fail-closed on parse errors).
 #[must_use]
 pub(crate) fn is_harmless_command(tool: &str, input: &Value) -> bool {
@@ -122,48 +144,106 @@ pub(crate) fn is_harmless_command(tool: &str, input: &Value) -> bool {
         return false;
     };
     if READONLY_VERBS.contains(&verb) {
+        if READONLY_PATH_VERBS.contains(&verb)
+            && cmd
+                .words
+                .iter()
+                .skip(1)
+                .any(|w| arg_targets_outside_or_sensitive(&w.unquoted))
+        {
+            return false;
+        }
         return true;
     }
-    if verb == "git"
-        && let Some(sub) = cmd.words.get(1).map(|w| w.unquoted.as_str())
-    {
+    if verb == "git" {
         let args: Vec<&str> = cmd
             .words
             .iter()
             .skip(1)
             .map(|w| w.unquoted.as_str())
             .collect();
-        let has_unsafe_git_flag = args.iter().any(|t| {
-            *t == "--output"
-                || t.starts_with("--output=")
-                || *t == "--ext-diff"
-                || *t == "--textconv"
-                || *t == "-c"
-                || t.starts_with("--config-env")
-        });
-        if has_unsafe_git_flag {
-            return false;
-        }
-        return match sub {
-            "status" | "diff" | "log" | "show" => true,
-            "branch" => args
-                .get(1)
-                .is_none_or(|a| matches!(*a, "-a" | "-v" | "--list" | "-r")),
-            "remote" => {
-                args.get(1)
-                    .is_none_or(|a| matches!(*a, "-v" | "--verbose" | "show"))
-                    && !args
-                        .iter()
-                        .skip(2)
-                        .any(|a| a.contains("://") || a.contains('@'))
-            }
-            "config" => args.get(1).is_some_and(|a| {
-                matches!(*a, "--get" | "--list" | "-l" | "--get-all" | "--get-regexp")
-            }),
-            _ => false,
-        };
+        return is_harmless_git_command(&args);
     }
     false
+}
+
+/// 严格校验只读 `git` 子命令参数：拒绝所有外部执行/写配置/跨目录 flag 及写子操作。
+fn is_harmless_git_command(args: &[&str]) -> bool {
+    let Some(&sub) = args.first() else {
+        return false;
+    };
+    let has_unsafe_git_flag = args.iter().any(|t| {
+        *t == "--output"
+            || t.starts_with("--output=")
+            || *t == "--ext-diff"
+            || *t == "--textconv"
+            || *t == "--no-index"
+            || *t == "-c"
+            || *t == "-C"
+            || *t == "--git-dir"
+            || t.starts_with("--git-dir=")
+            || *t == "--work-tree"
+            || t.starts_with("--work-tree=")
+            || *t == "--exec-path"
+            || t.starts_with("--exec-path=")
+            || t.starts_with("--config-env")
+    });
+    if has_unsafe_git_flag {
+        return false;
+    }
+    let rest = &args[1..];
+    match sub {
+        "status" | "diff" | "log" | "show" => true,
+        "branch" => rest.iter().all(|a| {
+            matches!(
+                *a,
+                "-a" | "--all"
+                    | "-r"
+                    | "--remotes"
+                    | "-v"
+                    | "-vv"
+                    | "--verbose"
+                    | "--list"
+                    | "--show-current"
+                    | "--no-color"
+                    | "--color"
+            )
+        }),
+        "remote" => match rest {
+            [] | ["-v" | "--verbose"] => true,
+            ["show", target] => !target.contains("://") && !target.contains('@'),
+            _ => false,
+        },
+        "config" => {
+            let mut saw_read_flag = false;
+            let mut saw_list = false;
+            let mut positional = 0usize;
+            for a in rest {
+                match *a {
+                    "--list" | "-l" => {
+                        saw_read_flag = true;
+                        saw_list = true;
+                    }
+                    "--get" | "--get-all" | "--get-regexp" => {
+                        saw_read_flag = true;
+                    }
+                    "--show-origin" | "--show-scope" | "--local" | "--global" | "--system"
+                    | "--null" | "-z" => {}
+                    flag if flag.starts_with('-') => return false,
+                    _ => positional += 1,
+                }
+            }
+            if !saw_read_flag {
+                return false;
+            }
+            if saw_list {
+                positional == 0
+            } else {
+                positional == 1
+            }
+        }
+        _ => false,
+    }
 }
 
 /// AST-driven pre-approved prompt matcher (`plan.exit` cache, strict single simple command).

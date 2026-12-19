@@ -46,7 +46,7 @@ static GO_DEF_RE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap_or_else(|_| unreachable!())
 });
 static IDENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]{2,})\b").unwrap_or_else(|_| unreachable!())
+    Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b").unwrap_or_else(|_| unreachable!())
 });
 
 #[derive(Debug, Clone)]
@@ -288,10 +288,13 @@ fn collect_source_entries(workdir: &Utf8Path) -> Vec<FileEntry> {
                 Some((kind, name))
             })
             .collect();
-        let idents: HashSet<String> = IDENT_RE
-            .captures_iter(&content)
-            .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_string()))
-            .collect();
+        let mut idents: HashSet<String> = HashSet::new();
+        for m in IDENT_RE.find_iter(&content) {
+            let s = m.as_str();
+            if !idents.contains(s) {
+                idents.insert(s.to_string());
+            }
+        }
         by_path.insert(
             rel.clone(),
             FileEntry {

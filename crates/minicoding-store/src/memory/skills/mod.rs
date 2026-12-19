@@ -17,6 +17,8 @@ use time::OffsetDateTime;
 const SKILL_DIR: &str = "skills";
 /// 技能清单文件名。
 const SKILL_FILE: &str = "SKILL.md";
+/// 单个 `SKILL.md` 最大读取字节数（128 KiB，防恶意超大技能文件撑爆内存/上下文，C-07）。
+const MAX_SKILL_FILE_BYTES: u64 = 128 * 1024;
 
 /// 单个技能的缓存（内容 + mtime）。
 #[derive(Debug)]
@@ -137,6 +139,15 @@ fn peek_when_to_use(dir: &Utf8PathBuf) -> Option<String> {
 /// 读取单个技能（带缓存）：mtime 未变直接返回缓存。
 fn load_skill(dir: &Utf8PathBuf) -> Result<Option<Skill>, SkillError> {
     let file = dir.join(SKILL_FILE);
+    match std::fs::metadata(&file) {
+        Ok(m) if m.len() > MAX_SKILL_FILE_BYTES => {
+            tracing::warn!(path = %file, bytes = m.len(), "skip oversized SKILL.md");
+            return Ok(None);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
+    }
     let raw = match std::fs::read_to_string(&file) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -180,11 +191,22 @@ impl SkillStore for DiskSkillStore {
     }
 
     fn get_skill(&self, name: &str) -> Result<Option<Skill>, SkillError> {
-        let dir = {
-            let mut dirs = self.scan_dirs();
-            dirs.retain(|d| d.name == name);
-            dirs.last().map(|d| d.source.clone())
-        };
+        // 拒绝含路径分隔符或相对穿越的技能名，防止拼接 `<root>/<name>/SKILL.md` 越界。
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+        {
+            return Ok(None);
+        }
+        // O(1) 精确查找（项目级优先覆盖全局级），避免为查找单个技能全量扫描并解析所有 SKILL.md。
+        let dir = self
+            .root_dirs()
+            .into_iter()
+            .rev()
+            .map(|root| root.join(name))
+            .find(|candidate| candidate.join(SKILL_FILE).is_file());
         let Some(dir) = dir else {
             return Ok(None);
         };

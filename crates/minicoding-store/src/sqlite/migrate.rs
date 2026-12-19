@@ -192,9 +192,16 @@ fn migrate_audit_log(
     if existing_audit != 0 {
         return Ok(());
     }
-    let raw = std::fs::read_to_string(audit.as_std_path())?;
-    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
-        match serde_json::from_str::<AuditRecord>(line) {
+    use std::io::BufRead as _;
+    let file = std::fs::File::open(audit.as_std_path())?;
+    let reader = std::io::BufReader::new(file);
+    for line in reader.lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<AuditRecord>(trimmed) {
             Ok(rec) => {
                 let kind = serde_json::to_string(&rec.kind)
                     .map_err(|e| StorageError::Serialize(e.to_string()))?;

@@ -159,9 +159,19 @@ impl LlmProvider for RetryProvider {
         req: ChatRequest,
     ) -> BoxFuture<'_, Result<BoxStream<'static, Result<Delta, LlmError>>, LlmError>> {
         Box::pin(async move {
+            if self.config.max_retries == 0 {
+                return self.attempt(req).await;
+            }
+            let mut req_slot = Some(req);
             let mut last_err: Option<LlmError> = None;
             for attempt in 0..=self.config.max_retries {
-                let attempt_req = req.clone();
+                let Some(attempt_req) = (if attempt == self.config.max_retries {
+                    req_slot.take()
+                } else {
+                    req_slot.clone()
+                }) else {
+                    break;
+                };
                 match self.attempt(attempt_req).await {
                     Ok(stream) => {
                         if attempt > 0 {

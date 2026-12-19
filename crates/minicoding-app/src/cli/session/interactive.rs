@@ -76,7 +76,9 @@ pub async fn run_interactive_session(rt: &Runtime) -> i32 {
 async fn run_interactive_inner(rt: &Runtime, memory_slot: Option<MemoryQuerySlot>) -> i32 {
     let mut rl = match Editor::<AtFileHelper, DefaultHistory>::new() {
         Ok(mut rl) => {
-            rl.set_helper(Some(AtFileHelper::default()));
+            rl.set_helper(Some(AtFileHelper {
+                workdir: rt.workspace_snapshot().workdir,
+            }));
             rl
         }
         Err(e) => {
@@ -561,10 +563,9 @@ fn print_tokens(session_tokens: usize, turn_count: usize) {
 // ==================== @文件引用（遗留：对标 CC @path）====================
 
 /// `@路径` 自动补全 Helper（Tab 触发）：补全光标前最后一个未闭合的
-/// `@` token 之后的相对路径（工作目录内，含目录并追加 `/`）。
-#[derive(Default)]
+/// `@` token 之后的相对路径（基于会话真实工作目录，含目录并追加 `/`）。
 struct AtFileHelper {
-    _priv: (),
+    workdir: camino::Utf8PathBuf,
 }
 
 impl Completer for AtFileHelper {
@@ -585,7 +586,7 @@ impl Completer for AtFileHelper {
         if prefix.contains(char::is_whitespace) {
             return Ok((pos, Vec::new()));
         }
-        let workdir = std::env::current_dir().unwrap_or_default();
+        let workdir = self.workdir.as_std_path();
 
         // prefix 拆 (目录部分, 文件名前缀)
         let (dir_rel, name_prefix) = match prefix.rfind('/') {
@@ -593,7 +594,7 @@ impl Completer for AtFileHelper {
             None => ("", prefix),
         };
         let scan_dir = if dir_rel.is_empty() {
-            workdir.clone()
+            workdir.to_path_buf()
         } else {
             workdir.join(dir_rel)
         };
@@ -659,17 +660,18 @@ fn expand_at_refs(line: &str, workdir: &camino::Utf8PathBuf) -> String {
                 continue;
             }
             match resolve_under(workdir, &path_ref) {
-                Ok(abs) => match std::fs::read(abs.as_std_path()) {
-                    Ok(bytes_raw) => {
-                        let content = if bytes_raw.len() > MAX_FILE_BYTES {
-                            let cut = &bytes_raw[..MAX_FILE_BYTES];
-                            format!(
-                                "{}\n…[截断，共 {} 字节]",
-                                String::from_utf8_lossy(cut),
-                                bytes_raw.len()
-                            )
+                Ok(abs) => match read_at_ref_bounded(abs.as_std_path(), MAX_FILE_BYTES) {
+                    Ok((raw_text, total_bytes, truncated)) => {
+                        // C-04：敏感文件经统一脱敏再注入提示与会话转录。
+                        let safe_text = if minicoding_core::policy::is_sensitive_path(&abs) {
+                            minicoding_core::policy::redact(&raw_text)
                         } else {
-                            String::from_utf8_lossy(&bytes_raw).into_owned()
+                            raw_text
+                        };
+                        let content = if truncated {
+                            format!("{safe_text}\n…[截断，共 {total_bytes} 字节]")
+                        } else {
+                            safe_text
                         };
                         let _ = write!(
                             attachments,
@@ -702,4 +704,38 @@ fn expand_at_refs(line: &str, workdir: &camino::Utf8PathBuf) -> String {
     } else {
         format!("{body}\n{attachments}")
     }
+}
+
+/// 有界流式读取 `@path` 目标文件（最多读取 `max_bytes + 1` 字节，防大文件 OOM），
+/// 并在 UTF-8 字符边界处安全截断，避免多字节中文末尾出现乱码。
+fn read_at_ref_bounded(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> std::io::Result<(String, u64, bool)> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    let total_bytes = file.metadata().map_or(0, |m| m.len());
+    let mut buf = Vec::with_capacity(max_bytes.min(32 * 1024) + 1);
+    file.take(max_bytes as u64 + 1).read_to_end(&mut buf)?;
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+        // 回退最多 3 字节避免在多字节 UTF-8 字符中间截断产生替换符
+        while !buf.is_empty() && std::str::from_utf8(&buf).is_err() {
+            let Some(&last) = buf.last() else { break };
+            if (last & 0b1100_0000) == 0b1000_0000 {
+                buf.pop();
+            } else if last >= 0x80 {
+                buf.pop();
+                break;
+            } else {
+                break;
+            }
+        }
+    }
+    Ok((
+        String::from_utf8_lossy(&buf).into_owned(),
+        total_bytes.max(buf.len() as u64),
+        truncated,
+    ))
 }

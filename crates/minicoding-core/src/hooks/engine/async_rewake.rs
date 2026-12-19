@@ -239,10 +239,10 @@ impl AsyncRewakeManager {
         let hook_name_clone = hook_name.to_string();
         let description = spec.description.clone();
 
-        // Timeout = estimated_duration * 2, clamped to [1s, MAX_REWAKE_TIMEOUT_SECS] so 0s never causes instant timeout.
+        // Timeout = estimated_duration * 2, capped at MAX_REWAKE_TIMEOUT_SECS.
         let timeout_secs = u64::from(spec.estimated_duration_sec)
             .saturating_mul(2)
-            .clamp(1, MAX_REWAKE_TIMEOUT_SECS);
+            .min(MAX_REWAKE_TIMEOUT_SECS);
         let timeout = Duration::from_secs(timeout_secs);
 
         tokio::spawn(async move {

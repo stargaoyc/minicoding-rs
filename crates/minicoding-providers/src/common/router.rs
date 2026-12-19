@@ -6,6 +6,7 @@
 //!   将故障后端置入冷却窗口并自动无缝切换至下一可用备选；若全部处于冷却态则按序兜底探测；
 //! - [`RoleRouter`]：维护 `ModelRole -> Arc<dyn LlmProvider>` 映射，未显式配置的角色回退到 `Default`。
 
+use futures::StreamExt;
 use minicoding_core::config::ModelRole;
 use minicoding_core::model::{LlmError, Message};
 use minicoding_core::provider::{
@@ -122,17 +123,39 @@ impl LlmProvider for FallbackProvider {
     ) -> BoxFuture<'_, Result<BoxStream<'static, Result<Delta, LlmError>>, LlmError>> {
         Box::pin(async move {
             let order = self.candidate_order(Instant::now());
+            let total = order.len();
+            let mut req_slot = Some(req);
             let mut last_err: Option<LlmError> = None;
 
-            for idx in order {
+            for (pos, idx) in order.into_iter().enumerate() {
                 let backend = &self.backends[idx];
-                let mut candidate_req = req.clone();
+                let Some(mut candidate_req) = (if pos + 1 == total {
+                    req_slot.take()
+                } else {
+                    req_slot.clone()
+                }) else {
+                    break;
+                };
                 // 故障转移至备选 backend 时清空主模型名覆盖，让备选 backend 使用自身配置的模型
                 // （避免将主模型名如 `gpt-4o` 发往 Anthropic/DeepSeek 引发 400）。
                 if idx != 0 {
                     candidate_req.params.model.clear();
                 }
-                match backend.chat_stream(candidate_req).await {
+                // 探测流式首帧错误（如 Anthropic overloaded_error / Responses API response.failed），
+                // 确保 HTTP 200 后的立即流内故障也能触发冷却并切换至备选后端。
+                let probed = match backend.chat_stream(candidate_req).await {
+                    Ok(mut stream) => match stream.next().await {
+                        None => Ok(Box::pin(futures::stream::empty()) as BoxStream<'static, _>),
+                        Some(Ok(first_delta)) => Ok(Box::pin(
+                            futures::stream::once(std::future::ready(Ok(first_delta)))
+                                .chain(stream),
+                        )
+                            as BoxStream<'static, _>),
+                        Some(Err(first_err)) => Err(first_err),
+                    },
+                    Err(e) => Err(e),
+                };
+                match probed {
                     Ok(stream) => {
                         self.clear_cooldown(idx);
                         return Ok(stream);

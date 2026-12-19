@@ -66,7 +66,7 @@ pub fn run_migrate_storage_command(cmd: &MigrateStorageCommand) -> Result<()> {
     {
         let _ = (sessions_dir, audit_log, db_path);
         anyhow::bail!(
-            "当前二进制未启用 `sqlite` feature。请使用 `cargo build -p minicoding-cli --features sqlite` 重新编译后执行迁移。"
+            "当前二进制未启用 `sqlite` feature。请使用 `cargo build -p minicoding-app --features sqlite` 重新编译后执行迁移。"
         );
     }
 }

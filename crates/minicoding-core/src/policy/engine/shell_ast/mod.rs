@@ -184,4 +184,42 @@ mod tests {
             "command": r#"echo "hello world" | grep hello"#
         })));
     }
+
+    #[test]
+    fn ast_harmless_rejects_mutating_git_flags_and_sensitive_or_outside_paths() {
+        for unsafe_cmd in [
+            "git branch -a -D main",
+            "git branch -v evil-branch",
+            "git remote -v remove origin",
+            "git config --list --global user.name evil",
+            "git config --get user.name newval",
+            "git diff --no-index /etc/passwd /dev/null",
+            "git -C /etc status",
+            "cat /etc/passwd",
+            "cat ~/.ssh/id_rsa",
+            "cat ../secret.txt",
+            "cat .env",
+            "grep KEY .env.local",
+        ] {
+            assert!(
+                !is_harmless_command("shell.run", &json!({ "command": unsafe_cmd })),
+                "command must require Ask and NOT be classified harmless: {unsafe_cmd}"
+            );
+        }
+        for safe_cmd in [
+            "git status",
+            "git branch -a -v",
+            "git remote -v",
+            "git remote show origin",
+            "git config --list",
+            "git config --get user.name",
+            "cat src/main.rs",
+            "ls -la",
+        ] {
+            assert!(
+                is_harmless_command("shell.run", &json!({ "command": safe_cmd })),
+                "benign read-only command should remain harmless: {safe_cmd}"
+            );
+        }
+    }
 }

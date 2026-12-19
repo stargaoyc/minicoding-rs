@@ -32,7 +32,7 @@ const SECRET_KEYWORDS: &[&str] = &[
 const AWS_AKIA_PATTERN: &str = r"AKIA[0-9A-Z]{16}";
 
 /// 已知凭证前缀：OpenAI/Anthropic (`sk-`)、GitHub (`ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`/`github_pat_`)、
-/// GitLab (`glpat-`)、Slack (`xox[bpasr]-`/`xapp-`)、Google (`AIza`)、HuggingFace (`hf_`)、npm (`npm_`)、PyPI (`pypi-`)。
+/// GitLab (`glpat-`)、Slack (`xox[bpasr]-`/`xapp-`)、Google (`AIza`)、`HuggingFace` (`hf_`)、npm (`npm_`)、`PyPI` (`pypi-`)。
 const CREDENTIAL_PREFIX_PATTERN: &str = r"(?i)(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[bpasr]-[A-Za-z0-9-]{8,}|xapp-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{35}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,})";
 
 /// `Authorization: Bearer xxx` / `Bearer xxx` 头部脱敏。

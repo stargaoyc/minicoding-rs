@@ -28,7 +28,7 @@ required-features = ["tui"]
 
 [dependencies]
 minicoding-core = { workspace = true }
-minicoding-protocol = { workspace = true }
+minicoding-protocol = { workspace = true, optional = true }
 minicoding-providers = { workspace = true }
 minicoding-store = { workspace = true }
 minicoding-tools = { workspace = true }
@@ -43,7 +43,7 @@ serde_json = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "registry"] }
-tracing-appender = { workspace = true }
+tracing-appender = { workspace = true, optional = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 camino = { workspace = true }
@@ -109,6 +109,8 @@ web = ["minicoding-tools/web"]
 lsp-client = ["minicoding-tools/lsp-client"]
 sqlite = ["minicoding-store/sqlite"]
 serve = [
+    "dep:minicoding-protocol",
+    "dep:tracing-appender",
     "dep:axum",
     "dep:tower",
     "dep:tower-http",
@@ -119,7 +121,16 @@ serve = [
     "extensions",
     "cred-keyring",
 ]
-tui = ["dep:ratatui", "dep:crossterm", "sandbox", "hooks", "file-undo", "web", "extensions"]
+tui = [
+    "dep:tracing-appender",
+    "dep:ratatui",
+    "dep:crossterm",
+    "sandbox",
+    "hooks",
+    "file-undo",
+    "web",
+    "extensions",
+]
 lsp = ["serve", "dep:tower-lsp"]
 otel = [
     "dep:tracing-opentelemetry",
