@@ -982,34 +982,6 @@ fn malformed_command_fallback_blacklist(cmd: &str) -> bool {
         || lower.contains(".minicoding/")
 }
 
-/// Legacy single-segment helper retained for unit/property test compatibility.
-#[allow(dead_code)]
-#[must_use]
-pub(crate) fn hits_dangerous_patterns(_segment: &str, tokens: &[String]) -> bool {
-    let lower: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
-    let start = strip_wrapper_prefix(&lower);
-    let verb_idx = lower
-        .iter()
-        .enumerate()
-        .skip(start)
-        .find(|(_, t)| !t.starts_with('-'))
-        .map_or(start, |(i, _)| i);
-    let verb = lower.get(verb_idx).map_or_default(String::as_str);
-    let verb_base = verb.rsplit('/').next().unwrap_or(verb);
-    if SHELL_BINARIES.contains(&verb_base)
-        && let Some(c_pos) = lower
-            .iter()
-            .enumerate()
-            .skip(verb_idx + 1)
-            .find(|(_, t)| is_shell_c_flag(t))
-            .map(|(i, _)| i)
-        && let Some(payload) = tokens.get(c_pos + 1)
-    {
-        return analyze_command_text(payload, 1);
-    }
-    dangerous_tokens_match(verb_base, &lower[verb_idx..])
-}
-
 /// Compatibility word tokenizer backed by the AST lexer (falls back gracefully on malformed quotes).
 #[cfg_attr(not(test), allow(dead_code))]
 #[must_use]

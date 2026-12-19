@@ -72,6 +72,10 @@ struct Cli {
     #[arg(long, default_value = "auto")]
     preset: String,
 
+    /// `--preset full-access` 的二次确认旗标（C-22），缺失时拒绝进入沙箱外全自动模式。
+    #[arg(long, default_value_t = false)]
+    i_understand_full_access: bool,
+
     /// API 鉴权 token（支持通过 `MINICODING_AUTH_TOKEN` 环境变量传入，避免暴露在 argv）。
     /// 省略时自动生成并以 `SERVER_TOKEN=<t>` 打印到 stdout。
     #[arg(long, env = "MINICODING_AUTH_TOKEN")]
@@ -104,6 +108,14 @@ async fn main() -> Result<()> {
         );
     }
 
+    // C-22：独立二进制入口同样对 `--preset full-access` 强制二次确认。
+    if cli.preset == "full-access" && !cli.i_understand_full_access {
+        anyhow::bail!(
+            "拒绝启动：`--preset full-access` 属高危配置（C-22：沙箱外全自动）。\
+             请显式附加 `--i-understand-full-access` 确认仅在受信隔离容器内使用。"
+        );
+    }
+
     // 解析 provider 配置（CLI > env > config.toml > 默认，与 `minicoding serve` 一致）
     let file_config = match minicoding_core::config::load_config() {
         Ok(c) => c,
@@ -128,7 +140,7 @@ async fn main() -> Result<()> {
             match provider_kind.as_str() {
                 "ollama" => "http://localhost:11434".to_string(),
                 "anthropic" => "https://api.anthropic.com".to_string(),
-                _ => "https://api.openai.com".to_string(),
+                _ => "https://api.openai.com/v1".to_string(),
             }
         } else {
             file_provider.api_base.clone()

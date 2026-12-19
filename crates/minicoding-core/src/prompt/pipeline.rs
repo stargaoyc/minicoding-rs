@@ -117,11 +117,16 @@ impl PromptPipeline {
             }
         }
 
-        // 2. 按 (order as u8, contributor_name) 排序：保证稳定段在前、同段内按 name 稳定。
-        sections.sort_by_key(|s| (s.order as u8, s.contributor_name.clone()));
+        // 2. 按 (order as u8, contributor_name) 排序：零堆分配稳定排序，保证稳定段在前。
+        sections.sort_by(|a, b| {
+            (a.order as u8)
+                .cmp(&(b.order as u8))
+                .then_with(|| a.contributor_name.cmp(&b.contributor_name))
+        });
 
         // 3. 拼接：带 boundary 的段包裹标签，段间空行分隔。
-        let mut buf = String::new();
+        let est_cap: usize = sections.iter().map(|s| s.content.len() + 32).sum();
+        let mut buf = String::with_capacity(est_cap);
         for s in &sections {
             if let Some(b) = s.boundary {
                 use std::fmt::Write as _;

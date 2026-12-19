@@ -15,8 +15,8 @@
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 92,
-    "total": 92,
+    "passed": 93,
+    "total": 93,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -386,6 +386,10 @@
       "harmless_path_guard_spill_nonzero_safety_and_base64_attachments": {
         "passed": true,
         "detail": "Shell harmless guard must reject outside/sensitive paths & mutating git flags, spill.rs must never compact non-zero exits and write off-thread, and Attachment::Image must use Base64 wire encoding with byte-array compatibility"
+      },
+      "lsp_windows_uri_worktree_hooks_sidecar_retention_and_desktop_guard": {
+        "passed": true,
+        "detail": "LSP must strip Windows \\\\?\\ prefix and reply to server requests, worktree must disable git hooks, bin/server must default to /v1 and confirm full-access, sidecar must retain standalone child, desktop must block opening executables, and Web must gate pending poll"
       }
     }
   }

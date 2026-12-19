@@ -258,6 +258,10 @@ impl SessionActor {
                 if self.active_turn.is_some() {
                     self.runtime.push_steering(input);
                 } else {
+                    if let Err(e) = self.runtime.init_event_stream().await {
+                        let _ = reply.send(Err(e));
+                        return true;
+                    }
                     let (detached_tx, _detached_rx) = oneshot::channel();
                     self.start_turn(input, detached_tx);
                 }
@@ -291,7 +295,12 @@ impl SessionActor {
                 }
             }
             SessionCommand::SetModel { model, reply } => {
-                self.runtime.set_model_and_compact(&model).await;
+                if self.active_turn.is_some() {
+                    // 运行中仅更新模型配置，避免并发触发长耗时 ModelSwitch 压缩阻塞 Actor 响应 CancelTurn。
+                    self.runtime.set_model(&model);
+                } else {
+                    self.runtime.set_model_and_compact(&model).await;
+                }
                 self.publish_status().await;
                 let _ = reply.send(());
             }

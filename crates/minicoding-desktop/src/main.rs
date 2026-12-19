@@ -185,11 +185,11 @@ fn show_error_dialog(title: &str, message: &str) {
 
     #[cfg(target_os = "macos")]
     {
-        // macOS: 用 osascript 弹出对话框（阻塞等待用户确认）
+        // macOS: 用 osascript 弹出对话框（阻塞等待用户确认），先转义反斜杠再转义双引号。
         let script = format!(
             "display dialog \"{message}\" with title \"{title}\" buttons {{\"OK\"}} default button \"OK\" with icon stop",
-            message = message.replace('"', "\\\""),
-            title = title.replace('"', "\\\"")
+            message = message.replace('\\', "\\\\").replace('"', "\\\""),
+            title = title.replace('\\', "\\\\").replace('"', "\\\"")
         );
         let _ = std::process::Command::new("osascript")
             .args(["-e", &script])
@@ -317,9 +317,32 @@ fn open_config_file(app: tauri::AppHandle) -> Result<String, String> {
 #[allow(clippy::needless_pass_by_value)] // Tauri command 签名要求 AppHandle 按值传递
 fn open_workspace_file(app: tauri::AppHandle, path: String) -> Result<(), String> {
     use tauri_plugin_shell::ShellExt;
+    const BLOCKED_EXEC_EXTS: &[&str] = &[
+        "exe", "bat", "cmd", "com", "msi", "ps1", "vbs", "vbe", "jse", "wsf", "wsh", "scr", "pif",
+        "lnk", "sh", "command", "app", "dmg", "pkg", "dll",
+    ];
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains("://") || trimmed.starts_with("\\\\") {
+        return Err("拒绝打开非本地文件路径或 URL scheme".to_string());
+    }
+    let pb = std::path::Path::new(trimmed);
+    if !pb.is_absolute() {
+        return Err("路径必须是绝对路径".to_string());
+    }
+    let canonical = std::fs::canonicalize(pb).map_err(|e| format!("文件不存在或不可访问: {e}"))?;
+    let meta = std::fs::metadata(&canonical).map_err(|e| format!("无法读取文件元数据: {e}"))?;
+    if !meta.is_file() {
+        return Err("仅允许打开普通文件".to_string());
+    }
+    if let Some(ext) = canonical.extension().and_then(|e| e.to_str())
+        && BLOCKED_EXEC_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+    {
+        return Err(format!("安全策略拒绝直接打开可执行文件类型: .{ext}"));
+    }
+    let safe_path = canonical.to_string_lossy().to_string();
     #[allow(deprecated)] // 同 open_config_file：暂未引入 tauri-plugin-opener
     app.shell()
-        .open(&path, None)
+        .open(&safe_path, None)
         .map_err(|e| format!("打开文件失败: {e}"))
 }
 

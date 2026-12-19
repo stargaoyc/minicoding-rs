@@ -320,15 +320,28 @@ export function useSSEStream(
     return () => subRef.current?.close();
   }, [sessionId, handleEvent, handlePermissionRequested]);
 
-  // 权限弹窗兜底轮询：即使 SSE 事件流整体丢失（断线/异常/事件被吞），
-  // 每 5s 拉一次 pending 快照，未决权限请求的弹窗仍会出现——否则
-  // 300s 超时静默 Deny，任务失败且无提示。请求极小（本地 server），
-  // 无未决请求时返回空数组即无开销。
+  // 权限弹窗兜底轮询：仅在活跃生成或存在未决权限时每 5s 拉一次快照（空闲与后台标签页不空转），
+  // 若远端已裁决或超时导致 pending 清空，同步关闭前端陈旧弹窗。
+  const shouldPollPending = isStreaming || waitingPermission !== null;
   useEffect(() => {
-    if (!sessionId) return;
+    if (!sessionId || !shouldPollPending) return;
     const pollTimer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       getPendingPermissions(sessionId)
         .then(({ pending }) => {
+          if (pending.length === 0) {
+            if (waitingRef.current !== null) {
+              waitingRef.current = null;
+              setChatState((prev) => {
+                if (prev.waitingPermission === null) return prev;
+                const next = { ...prev, waitingPermission: null };
+                chatStateRef.current = next;
+                return next;
+              });
+              optsRef.current?.onPermissionResolved?.();
+            }
+            return;
+          }
           for (const p of pending) {
             handlePermissionRequested({
               id: p.id,
@@ -345,7 +358,7 @@ export function useSSEStream(
         });
     }, 5_000);
     return () => clearInterval(pollTimer);
-  }, [sessionId, handlePermissionRequested]);
+  }, [sessionId, shouldPollPending, handlePermissionRequested]);
 
   // turn 进行中 elapsed 秒数（1s tick；无事件期间用户可感知"还在运行"而非"卡死"）
   const [elapsedSec, setElapsedSec] = useState(0);

@@ -39,11 +39,11 @@ impl Default for SummarizeConfig {
     }
 }
 
-/// Level 2 连续前缀结构化摘要（默认无 focus）。
+/// Level 2 连续前缀结构化摘要（默认无 focus，仅测试便捷包装）。
 ///
 /// # Errors
 /// 仅当降级链终端发生不可恢复错误时返回错误（LLM 失败由启发式兜底吸收）。
-#[allow(dead_code)]
+#[cfg(test)]
 pub async fn summarize_old_messages(
     messages: &mut Vec<Message>,
     tokenizer: &dyn Tokenizer,

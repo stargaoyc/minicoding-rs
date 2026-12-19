@@ -1249,6 +1249,29 @@ def evaluate_invariants() -> dict[str, dict]:
         "Shell harmless guard must reject outside/sensitive paths & mutating git flags, spill.rs must never compact non-zero exits and write off-thread, and Attachment::Image must use Base64 wire encoding with byte-array compatibility",
     )
 
+    # 93. LSP Windows URI & Server-Request Safety, Worktree Hook Hardening, Sidecar Retention & Desktop File Guard:
+    # lsp/manager.rs strips Windows \\?\ verbatim prefix & handles server-to-client requests without hijacking client IDs,
+    # worktree.rs disables git hooks/fsmonitor, bin/server.rs uses OpenAI /v1 + full-access confirmation,
+    # sidecar.rs retains standalone child & bounds port heuristic, desktop open_workspace_file blocks executables/URLs,
+    # and Web useChat gates 5s pending polling to active turns/dialogs
+    bin_server_rs = strip_test_module(read_text("crates/minicoding-app/src/bin/server.rs"))
+    desktop_sidecar_rs = strip_test_module(read_text("crates/minicoding-desktop/src/sidecar.rs"))
+    desktop_main_rs = strip_test_module(read_text("crates/minicoding-desktop/src/main.rs"))
+    use_chat_ts = read_text("crates/minicoding-web/src/hooks/useChat.ts")
+    record(
+        "lsp_windows_uri_worktree_hooks_sidecar_retention_and_desktop_guard",
+        'strip_prefix("//?/")' in lsp_mgr_rs
+        and "normalize_uri_key(" in lsp_mgr_rs
+        and 'method == "workspace/configuration"' in lsp_mgr_rs
+        and "core.hooksPath=/dev/null" in worktree_rs
+        and '"https://api.openai.com/v1"' in bin_server_rs
+        and "i_understand_full_access" in bin_server_rs
+        and "STANDALONE_SIDECAR" in desktop_sidecar_rs
+        and "BLOCKED_EXEC_EXTS" in desktop_main_rs
+        and "shouldPollPending" in use_chat_ts,
+        "LSP must strip Windows \\\\?\\ prefix and reply to server requests, worktree must disable git hooks, bin/server must default to /v1 and confirm full-access, sidecar must retain standalone child, desktop must block opening executables, and Web must gate pending poll",
+    )
+
     return checks
 
 

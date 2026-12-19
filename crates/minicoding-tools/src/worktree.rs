@@ -40,6 +40,13 @@ use std::sync::Arc;
 fn git_cmd(workdir: &camino::Utf8PathBuf) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(workdir.as_std_path());
+    // 禁用仓库外部 hooks 与 fsmonitor，防止恶意仓库在 worktree/cherry-pick/merge 期间触发任意代码执行。
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ]);
     cmd.env_clear();
     cmd.envs(minicoding_core::tool::sanitized_env());
     cmd
@@ -101,7 +108,7 @@ impl WorktreeSubagentRunner {
         } else {
             self.workdir.join(".minicoding").join("worktree-setup.sh")
         };
-        let Ok(meta) = std::fs::symlink_metadata(script_path.as_std_path()) else {
+        let Ok(meta) = tokio::fs::symlink_metadata(script_path.as_std_path()).await else {
             return Ok(());
         };
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -114,7 +121,8 @@ impl WorktreeSubagentRunner {
                 "worktree setup hook exceeds {MAX_SETUP_HOOK_BYTES} bytes limit"
             ));
         }
-        let content = std::fs::read_to_string(script_path.as_std_path())
+        let content = tokio::fs::read_to_string(script_path.as_std_path())
+            .await
             .map_err(|e| format!("failed to read worktree setup hook: {e}"))?;
         if minicoding_core::policy::is_shell_command_blacklisted(&content) {
             return Err(
@@ -196,7 +204,7 @@ impl WorktreeSubagentRunner {
     ) -> Result<(), RuntimeError> {
         // 确保父目录存在
         if let Some(parent) = worktree_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
                 RuntimeError::Io(std::io::Error::other(format!(
                     "创建 worktree 父目录失败: {e}"
                 )))

@@ -43,37 +43,35 @@ impl PredictiveTracker {
         self.history.push_back(token_count);
     }
 
-    /// 计算历史平均每 turn token 增长量。
+    /// 计算历史平均每 turn token 增长量（零堆分配单遍计算）。
     ///
     /// 返回 `None` 表示历史数据不足（< 2 turn）。
     fn avg_growth(&self) -> Option<usize> {
-        if self.history.len() < 2 {
+        let count = self.history.len().checked_sub(1)?;
+        if count == 0 {
             return None;
         }
-        let vec: Vec<&usize> = self.history.iter().collect();
-        let diffs: Vec<usize> = vec
-            .windows(2)
-            .map(|w| (*w[1]).saturating_sub(*w[0]))
-            .collect();
-        let total: usize = diffs.iter().sum();
+        let mut iter = self.history.iter().copied();
+        let mut prev = iter.next()?;
+        let mut total = 0usize;
+        for curr in iter {
+            total = total.saturating_add(curr.saturating_sub(prev));
+            prev = curr;
+        }
         // 向上取整避免低估
-        Some(total.div_ceil(diffs.len()))
+        Some(total.div_ceil(count))
     }
 
     /// 获取历史记录数。
-    ///
-    /// 当前内部逻辑仅写入历史，不读取长度；保留供测试与下游诊断使用。
+    #[cfg(test)]
     #[must_use]
-    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.history.len()
     }
 
     /// 是否为空。
-    ///
-    /// 当前内部逻辑不读取；保留供测试与下游诊断使用（与 `len` 配对）。
+    #[cfg(test)]
     #[must_use]
-    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.history.is_empty()
     }

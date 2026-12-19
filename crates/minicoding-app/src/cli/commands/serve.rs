@@ -316,7 +316,9 @@ pub async fn run_serve_command(cmd: &ServeCommand) -> Result<()> {
     // token 经 MINICODING_AUTH_TOKEN env 下传时
     // （desktop sidecar 场景）不回显明文——stdout 可能被父进程落日志。
     let token_from_env = if cmd.auth_token.is_none() {
-        std::env::var("MINICODING_AUTH_TOKEN").ok()
+        std::env::var("MINICODING_AUTH_TOKEN")
+            .ok()
+            .filter(|v| !v.is_empty())
     } else {
         None
     };

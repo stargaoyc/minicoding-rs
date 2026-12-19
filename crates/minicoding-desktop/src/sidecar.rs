@@ -22,6 +22,22 @@ use tauri::Emitter;
 /// sidecar 启动后等待端口输出的超时时间。
 const SIDECAR_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// 独立模式（非 Tauri 插件）托管的 sidecar 进程句柄：防止 `spawn_sidecar_standalone` 返回时
+/// 触发 `kill_on_drop` 立即误杀刚启动的 sidecar。
+static STANDALONE_SIDECAR: std::sync::Mutex<Option<tokio::process::Child>> =
+    std::sync::Mutex::new(None);
+
+/// 终止独立模式启动的 sidecar 子进程（若存在）。
+pub fn kill_standalone_sidecar() {
+    let prev = STANDALONE_SIDECAR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(mut child) = prev {
+        let _ = child.start_kill();
+    }
+}
+
 /// 从 `config.toml` 构造 provider 非敏感配置的 CLI 参数。
 ///
 /// 读 `~/.minicoding/config.toml` 的 `[provider]` 段，返回 `--provider`/`--provider-name`/
@@ -94,6 +110,7 @@ pub async fn spawn_sidecar_standalone() -> Result<SessionInfo> {
     let pid = child.id().context("无法获取 sidecar PID")?;
 
     let stdout = child.stdout.take().context("sidecar stdout 不可用")?;
+    let stderr = child.stderr.take();
     let mut reader = BufReader::new(stdout).lines();
 
     let port = tokio::time::timeout(SIDECAR_TIMEOUT, async {
@@ -107,6 +124,31 @@ pub async fn spawn_sidecar_standalone() -> Result<SessionInfo> {
     })
     .await
     .context("sidecar 启动超时")??;
+
+    // 托管子进程句柄，防止函数返回时触发 kill_on_drop 立即杀死刚启动的 sidecar；
+    // 若此前已有旧 standalone sidecar，先终止旧实例避免孤儿进程。
+    {
+        let mut guard = STANDALONE_SIDECAR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(mut old) = guard.replace(child) {
+            let _ = old.start_kill();
+        }
+    }
+    // 后台持续排空 stdout/stderr 管道，避免管道关闭触发 BrokenPipe 或缓冲区写满阻塞 sidecar。
+    tokio::spawn(async move {
+        while let Ok(Some(line)) = reader.next_line().await {
+            log::info!("sidecar: {}", redact_token_line(&line));
+        }
+    });
+    if let Some(stderr) = stderr {
+        tokio::spawn(async move {
+            let mut err_reader = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = err_reader.next_line().await {
+                log::warn!("sidecar stderr: {}", redact_token_line(&line));
+            }
+        });
+    }
 
     log::info!("sidecar 已启动: port={port}, pid={pid}");
     Ok(SessionInfo { port, pid, token })
@@ -133,7 +175,17 @@ fn parse_port(line: &str) -> Option<u16> {
             return Some(p);
         }
     }
-    // 2. 旧启发式回退
+    // 2. 旧启发式回退：仅匹配明确包含监听/地址/端口语境的行，避免误匹配 URL/时间戳里的 `:NNNN`。
+    let lower = line.to_ascii_lowercase();
+    if lower.starts_with("server_token=")
+        || !(lower.contains("listening")
+            || lower.contains("addr=")
+            || lower.contains("port:")
+            || lower.contains("127.0.0.1:")
+            || lower.contains("[::1]:"))
+    {
+        return None;
+    }
     let idx = line.rfind(':')?;
     let rest = line[idx + 1..].trim_start();
     let port_str: String = rest.chars().take_while(char::is_ascii_digit).collect();
@@ -141,21 +193,20 @@ fn parse_port(line: &str) -> Option<u16> {
     (1024..=65535).contains(&p).then_some(p)
 }
 
-/// 日志脱敏：sidecar stdout 会含 server 打印的
-/// `SERVER_TOKEN=<token>` 行——desktop 把每行 stdout 以 info 级写入日志文件，
-/// 原样记录等于把鉴权 token 落盘（C-04）。所有 sidecar 输出经本函数清洗后再
-/// 进日志；desktop 自身已知 token（env 下传方），无需从日志读取。
-///
-///  掩码统一走 core `mask_token`（前 4 字符 + ***）——此前三处
-/// 各自内联同语义掩码可漂移。
+/// 日志脱敏：清洗 `SERVER_TOKEN=<token>` 及其他凭证模式，避免鉴权 token 或密钥落盘（C-04）。
 #[must_use]
 fn redact_token_line(line: &str) -> String {
-    let trimmed = line.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("SERVER_TOKEN=") {
-        let token = rest.trim();
-        return format!("SERVER_TOKEN={}", minicoding_core::util::mask_token(token));
+    if let Some(pos) = line.find("SERVER_TOKEN=") {
+        let prefix = &line[..pos];
+        let rest = &line[pos + "SERVER_TOKEN=".len()..];
+        let token = rest.split_whitespace().next().unwrap_or("");
+        let tail = &rest[token.len()..];
+        return format!(
+            "{prefix}SERVER_TOKEN={}{tail}",
+            minicoding_core::util::mask_token(token)
+        );
     }
-    line.to_string()
+    minicoding_core::policy::redact(line)
 }
 
 // ─── Tauri 集成（feature gate `desktop`）────────────────────────────────────

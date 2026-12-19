@@ -1100,16 +1100,6 @@ fn help_lines() -> Vec<String> {
     ]
 }
 
-/// 从 `Arc<Runtime>` 提取 cancel token 用于中断（主循环 Ctrl-C 调用）。
-///
-/// 返回 `Arc` 的引用便于 UI 在中断时调用 `cancel()`。
-#[allow(dead_code)] //  暂未接入中断按钮，4 接入
-pub fn runtime_cancel_token(
-    rt: &Arc<minicoding_core::runtime::Runtime>,
-) -> tokio_util::sync::CancellationToken {
-    rt.cancel_token()
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::pedantic)]

@@ -73,15 +73,45 @@ pub fn server_spec_for_path(path: &Utf8Path) -> Option<LspServerSpec> {
     }
 }
 
-/// 将本地绝对路径转换为标准 `file://` URI（兼容 Unix 与 Windows 盘符）。
+/// 将本地绝对路径转换为标准 RFC 8089 `file://` URI（剥离 Windows `\\?\` 扩展前缀并百分号编码空格/特殊字符）。
 #[must_use]
 pub fn path_to_file_uri(path: &Utf8Path) -> String {
-    let normalized = path.as_str().replace('\\', "/");
-    if normalized.starts_with('/') {
-        format!("file://{normalized}")
+    let raw = path.as_str().replace('\\', "/");
+    let stripped = raw
+        .strip_prefix("//?/UNC/")
+        .map(|rest| format!("//{rest}"))
+        .or_else(|| raw.strip_prefix("//?/").map(str::to_string))
+        .unwrap_or(raw);
+    let mut encoded = String::with_capacity(stripped.len() + 8);
+    if stripped.starts_with('/') {
+        encoded.push_str("file://");
     } else {
-        format!("file:///{normalized}")
+        encoded.push_str("file:///");
     }
+    for b in stripped.bytes() {
+        match b {
+            b'%' | b' ' | b'#' | b'?' | b'[' | b']' => {
+                use std::fmt::Write as _;
+                let _ = write!(encoded, "%{b:02X}");
+            }
+            _ => encoded.push(b as char),
+        }
+    }
+    encoded
+}
+
+/// 归一化 `file://` URI 用作诊断表键：解码 `%3A`/`%3a` 并统一 Windows 盘符为小写，
+/// 防止 `rust-analyzer` / `tsserver` 返回 `file:///e%3A/...` 与 `file:///E:/...` 键失配。
+fn normalize_uri_key(uri: &str) -> String {
+    let decoded_colon = uri.replace("%3A", ":").replace("%3a", ":");
+    if let Some(rest) = decoded_colon.strip_prefix("file:///") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let drive = (bytes[0] as char).to_ascii_lowercase();
+            return format!("file:///{drive}{}", &rest[1..]);
+        }
+    }
+    decoded_colon
 }
 
 struct RunningServer {
@@ -131,6 +161,8 @@ impl RunningServer {
         let diag_notify = Arc::new(Notify::new());
         let alive = Arc::new(AtomicBool::new(true));
 
+        let stdin_shared = Arc::new(Mutex::new(stdin));
+        let stdin_bg = Arc::clone(&stdin_shared);
         let pending_bg = Arc::clone(&pending);
         let diag_bg = Arc::clone(&diagnostics);
         let notify_bg = Arc::clone(&diag_notify);
@@ -138,19 +170,38 @@ impl RunningServer {
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             while let Ok(Some(msg)) = read_lsp_frame(&mut reader).await {
-                if let Some(id) = msg.get("id").and_then(Value::as_i64) {
+                let has_method = msg.get("method").and_then(Value::as_str);
+                let has_id = msg.get("id");
+                // 仅无 `method` 字段的帧才是对客户端请求的 JSON-RPC 响应；
+                // 含 `id` + `method` 为服务端发起的反向请求（如 window/workDoneProgress/create、
+                // workspace/configuration），绝不能误吞客户端同号 pending 请求。
+                if let (Some(id_val), Some(method)) = (has_id, has_method) {
+                    let result = if method == "workspace/configuration" {
+                        json!([])
+                    } else {
+                        Value::Null
+                    };
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "result": result,
+                    });
+                    let mut stdin_guard = stdin_bg.lock().await;
+                    let _ = write_lsp_frame(&mut *stdin_guard, &reply).await;
+                    continue;
+                }
+                if let Some(id) = has_id.and_then(Value::as_i64) {
                     if let Some(tx) = pending_bg.lock().await.remove(&id) {
                         let _ = tx.send(msg);
                     }
                     continue;
                 }
-                if msg.get("method").and_then(Value::as_str)
-                    == Some("textDocument/publishDiagnostics")
+                if has_method == Some("textDocument/publishDiagnostics")
                     && let Some(params) = msg.get("params")
                     && let Some(uri) = params.get("uri").and_then(Value::as_str)
                 {
                     let parsed = parse_diagnostics(params.get("diagnostics"));
-                    diag_bg.lock().await.insert(uri.to_string(), parsed);
+                    diag_bg.lock().await.insert(normalize_uri_key(uri), parsed);
                     notify_bg.notify_waiters();
                 }
             }
@@ -161,7 +212,7 @@ impl RunningServer {
         });
 
         let server = Arc::new(Self {
-            stdin: Arc::new(Mutex::new(stdin)),
+            stdin: stdin_shared,
             pending,
             diagnostics,
             diag_notify,
@@ -181,9 +232,9 @@ impl RunningServer {
                 }
             }
         });
-        let _ = server
+        server
             .request("initialize", init_params, Duration::from_secs(5))
-            .await;
+            .await?;
         let _ = server.notify("initialized", json!({})).await;
         Ok(server)
     }
@@ -395,7 +446,7 @@ impl LspClientManager {
             .diagnostics
             .lock()
             .await
-            .get(&uri)
+            .get(&normalize_uri_key(&uri))
             .cloned()
             .unwrap_or_default()
     }
@@ -529,6 +580,21 @@ mod tests {
             "gopls"
         );
         assert!(server_spec_for_path(Utf8Path::new("README.md")).is_none());
+    }
+
+    #[test]
+    fn path_to_file_uri_strips_windows_verbatim_prefix_and_normalizes_keys() {
+        let win_verbatim = Utf8Path::new(r"\\?\E:\My Project\src\main.rs");
+        let uri = path_to_file_uri(win_verbatim);
+        assert_eq!(uri, "file:///E:/My%20Project/src/main.rs");
+        assert_eq!(
+            normalize_uri_key(&uri),
+            normalize_uri_key("file:///e%3A/My%20Project/src/main.rs")
+        );
+        assert_eq!(
+            path_to_file_uri(Utf8Path::new("/home/user/my app/lib.rs")),
+            "file:///home/user/my%20app/lib.rs"
+        );
     }
 
     #[test]

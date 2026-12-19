@@ -54,6 +54,7 @@ fn truncate_snippet(content: &str) -> String {
 pub struct MemoryIndex {
     docs: Vec<Doc>,
     df: HashMap<String, usize>,
+    total_doc_len: usize,
     avg_doc_len: f64,
 }
 
@@ -77,6 +78,7 @@ impl MemoryIndex {
         Self {
             docs: Vec::new(),
             df: HashMap::new(),
+            total_doc_len: 0,
             avg_doc_len: 0.0,
         }
     }
@@ -93,19 +95,15 @@ impl MemoryIndex {
         for tok in tf.keys() {
             *self.df.entry(tok.clone()).or_default() += 1;
         }
+        self.total_doc_len = self.total_doc_len.saturating_add(len);
         self.docs.push(Doc {
             id: id.to_string(),
             content: content.to_string(),
             tf,
             len,
         });
-        // 重算 avg_doc_len
-        let total: usize = self.docs.iter().map(|d| d.len).sum();
-        self.avg_doc_len = if self.docs.is_empty() {
-            0.0
-        } else {
-            total as f64 / self.docs.len() as f64
-        };
+        // O(1) 增量维护 avg_doc_len
+        self.avg_doc_len = self.total_doc_len as f64 / self.docs.len() as f64;
     }
 
     /// 从 `long_term.md` 正文构建索引（按 `##` 标题切分段落）。
@@ -155,7 +153,11 @@ impl MemoryIndex {
             .filter(|(_, s)| *s > 0.0)
             .collect();
 
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| self.docs[a.0].id.cmp(&self.docs[b.0].id))
+        });
         scored
             .into_iter()
             .take(top_k)
