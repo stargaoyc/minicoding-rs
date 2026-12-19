@@ -122,6 +122,9 @@ pub enum ContextHint {
 }
 
 /// 附件（文件或图片）。
+///
+/// `Image.data` 在 JSON 线协议上默认序列化为紧凑 Base64 字符串（较整型数组节省 ~65% 体积），
+/// 反序列化同时兼容 Base64 字符串与历史 `Vec<u8>` 字节数组，保持完全向后兼容。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(
@@ -131,7 +134,58 @@ pub enum ContextHint {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Attachment {
     File(#[cfg_attr(feature = "ts", ts(type = "string"))] Utf8PathBuf),
-    Image { data: Vec<u8>, mime: String },
+    Image {
+        #[serde(
+            serialize_with = "serialize_base64_bytes",
+            deserialize_with = "deserialize_bytes_or_base64"
+        )]
+        #[cfg_attr(feature = "ts", ts(type = "string | Array<number>"))]
+        data: Vec<u8>,
+        mime: String,
+    },
+}
+
+fn serialize_base64_bytes<S: serde::Serializer>(
+    bytes: &[u8],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let encoded = crate::runtime::harness::encode_base64(bytes);
+    serializer.serialize_str(&encoded)
+}
+
+fn deserialize_bytes_or_base64<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<u8>, D::Error> {
+    struct BytesOrBase64Visitor;
+
+    impl<'de> serde::de::Visitor<'de> for BytesOrBase64Visitor {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a Base64 string or a byte array")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            crate::runtime::harness::decode_base64(value).map_err(E::custom)
+        }
+
+        fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+            Ok(value.to_vec())
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(64 * 1024));
+            while let Some(byte) = seq.next_element::<u8>()? {
+                out.push(byte);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_any(BytesOrBase64Visitor)
 }
 
 /// 用户输入。
@@ -151,5 +205,40 @@ impl UserInput {
             attachments: Vec::new(),
             context_hint: ContextHint::Question,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::pedantic)]
+    use super::*;
+
+    #[test]
+    fn attachment_image_accepts_base64_string_and_legacy_byte_array() {
+        let from_b64: Attachment =
+            serde_json::from_str(r#"{"type":"image","mime":"image/png","data":"iVBORw=="}"#)
+                .expect("base64 string");
+        assert!(matches!(
+            &from_b64,
+            Attachment::Image { data, mime } if mime == "image/png" && data == &[0x89, 0x50, 0x4e, 0x47]
+        ));
+
+        let from_arr: Attachment =
+            serde_json::from_str(r#"{"type":"image","mime":"image/png","data":[137,80,78,71]}"#)
+                .expect("legacy byte array");
+        assert!(matches!(
+            &from_arr,
+            Attachment::Image { data, mime } if mime == "image/png" && data == &[0x89, 0x50, 0x4e, 0x47]
+        ));
+
+        let serialized = serde_json::to_string(&from_b64).expect("serialize");
+        assert!(serialized.contains(r#""data":"iVBORw==""#), "{serialized}");
+
+        assert!(
+            serde_json::from_str::<Attachment>(
+                r#"{"type":"image","mime":"image/png","data":"***invalid***"}"#
+            )
+            .is_err()
+        );
     }
 }

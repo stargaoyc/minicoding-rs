@@ -1228,6 +1228,27 @@ def evaluate_invariants() -> dict[str, dict]:
         "Deep hardening: C-04 redaction in post_compact/Hashline/git.diff/@import, bounded file sizes, async fs.list, TUI mid-turn /steer, MCP inflight guard, and Shell AST input cap",
     )
 
+    # 92. Shell AST Harmless Guard, Spill Non-Zero Safety & Base64 Multimodal Wire Protocol:
+    # is_harmless_command blocks outside/sensitive paths and mutating git flags,
+    # spill.rs refuses to compact non-zero exit logs and writes asynchronously via spawn_blocking,
+    # and Attachment::Image supports Base64 wire serialization + backward-compatible deserialization
+    session_model_rs = strip_test_module(read_text("crates/minicoding-core/src/model/session.rs"))
+    harness_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/harness.rs"))
+    chat_input_tsx = read_text("crates/minicoding-web/src/components/chat/ChatInput.tsx")
+    record(
+        "harmless_path_guard_spill_nonzero_safety_and_base64_attachments",
+        "arg_targets_outside_or_sensitive" in shell_analyzer_rs
+        and "is_harmless_git_command" in shell_analyzer_rs
+        and '"--no-index"' in shell_analyzer_rs
+        and '"[exit code:"' in spill_rs
+        and "async fn write_spilled_log(" in spill_rs
+        and "deserialize_bytes_or_base64" in session_model_rs
+        and "serialize_base64_bytes" in session_model_rs
+        and "pub fn decode_base64(" in harness_rs
+        and "bytesToBase64(" in chat_input_tsx,
+        "Shell harmless guard must reject outside/sensitive paths & mutating git flags, spill.rs must never compact non-zero exits and write off-thread, and Attachment::Image must use Base64 wire encoding with byte-array compatibility",
+    )
+
     return checks
 
 

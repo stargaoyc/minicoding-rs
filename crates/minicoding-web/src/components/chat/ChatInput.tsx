@@ -9,6 +9,7 @@ import {
 import { Paperclip, Send, Square, TriangleAlert, X } from "lucide-react";
 import { Button } from "../ui/button";
 import { cn } from "../../lib/utils";
+import { bytesToBase64 } from "../../lib/message";
 import type { Attachment } from "../../api/generated";
 
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
@@ -17,7 +18,9 @@ const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "i
 interface PendingImage {
   name: string;
   mime: string;
-  data: number[];
+  /** 紧凑 Base64 编码内容（较 JSON 字节数组减少 ~65% 体积与 V8 堆开销）。 */
+  data: string;
+  sizeBytes: number;
 }
 
 interface ChatInputProps {
@@ -120,10 +123,12 @@ export function ChatInput({
         continue;
       }
       const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
       added.push({
         name: file.name || "pasted-image",
         mime: file.type,
-        data: Array.from(new Uint8Array(buf)),
+        data: bytesToBase64(bytes),
+        sizeBytes: bytes.byteLength,
       });
     }
     if (added.length > 0) {
@@ -241,7 +246,7 @@ export function ChatInput({
               className="inline-flex items-center gap-1 rounded-md border border-[var(--color-border)] bg-[var(--color-surface-2)] px-2 py-0.5 text-xs text-[var(--color-text-muted)]"
             >
               <span>
-                {img.name} ({Math.max(1, Math.round(img.data.length / 1024))} KiB)
+                {img.name} ({Math.max(1, Math.round(img.sizeBytes / 1024))} KiB)
               </span>
               <button
                 type="button"

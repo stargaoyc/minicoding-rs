@@ -740,7 +740,10 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/ua"))
-            .and(header("User-Agent", "minicoding/0.1"))
+            .and(header(
+                "User-Agent",
+                concat!("minicoding/", env!("CARGO_PKG_VERSION")),
+            ))
             .respond_with(
                 ResponseTemplate::new(200).set_body_raw("ok".as_bytes().to_owned(), "text/plain"),
             )

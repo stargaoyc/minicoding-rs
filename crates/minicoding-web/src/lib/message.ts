@@ -1,5 +1,18 @@
 import type { Message, ContentBlock, ToolContent } from "../api/generated";
 
+/** 将字节缓冲分块编码为紧凑 Base64 字符串，避免大图片逐字节拼接阻塞主线程或占用巨型 number[] 堆内存。 */
+export function bytesToBase64(bytes: Uint8Array | number[]): string {
+  if (typeof btoa !== "function" || bytes.length === 0) return "";
+  const CHUNK_SIZE = 8192;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+    const end = Math.min(i + CHUNK_SIZE, bytes.length);
+    const slice = bytes instanceof Uint8Array ? bytes.subarray(i, end) : bytes.slice(i, end);
+    parts.push(String.fromCharCode(...slice));
+  }
+  return btoa(parts.join(""));
+}
+
 /** 从消息 content 块提取纯文本（对齐 Rust `Message::text()`）。 */
 export function extractText(message: Pick<Message, "content">): string {
   return message.content

@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 336,
-    "total_rust_loc": 108805,
-    "god_files_gt_1000_loc": 18,
-    "large_files_501_1000_loc": 42,
+    "rust_file_count": 344,
+    "total_rust_loc": 108971,
+    "god_files_gt_1000_loc": 14,
+    "large_files_501_1000_loc": 49,
     "max_file": {
-      "path": "crates/minicoding-providers/src/anthropic.rs",
-      "loc": 1980
+      "path": "crates/minicoding-core/src/runtime/rt.rs",
+      "loc": 1598
     },
     "ai_diary_comment_lines": 0,
     "top_ai_diary_files": [],
@@ -15,8 +15,8 @@
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 91,
-    "total": 91,
+    "passed": 92,
+    "total": 92,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -382,6 +382,10 @@
       "deep_redaction_and_runtime_hardening_closure": {
         "passed": true,
         "detail": "Deep hardening: C-04 redaction in post_compact/Hashline/git.diff/@import, bounded file sizes, async fs.list, TUI mid-turn /steer, MCP inflight guard, and Shell AST input cap"
+      },
+      "harmless_path_guard_spill_nonzero_safety_and_base64_attachments": {
+        "passed": true,
+        "detail": "Shell harmless guard must reject outside/sensitive paths & mutating git flags, spill.rs must never compact non-zero exits and write off-thread, and Attachment::Image must use Base64 wire encoding with byte-array compatibility"
       }
     }
   }

@@ -55,6 +55,59 @@ pub fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+/// 零依赖纯 Rust RFC 4648 Base64 解码器（兼容标准 `+`/`/` 与 URL-safe `-`/`_` 字母表及可选 `=` 填充）。
+///
+/// # Errors
+/// 当输入包含非法 Base64 字符、错误填充或无效长度时返回错误描述。
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut vals: Vec<u8> = Vec::with_capacity(input.len());
+    let mut pad_count = 0usize;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad_count += 1;
+            continue;
+        }
+        if pad_count > 0 {
+            return Err("unexpected Base64 character after padding".to_string());
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err(format!("invalid Base64 byte 0x{b:02x}")),
+        };
+        vals.push(v);
+    }
+    let rem = vals.len() % 4;
+    if rem == 1 || pad_count > 2 || (pad_count > 0 && !(vals.len() + pad_count).is_multiple_of(4)) {
+        return Err("invalid Base64 length or padding".to_string());
+    }
+    let mut out =
+        Vec::with_capacity((vals.len() / 4) * 3 + usize::from(rem > 0) * rem.saturating_sub(1));
+    let (chunks, tail) = vals.as_chunks::<4>();
+    for c in chunks {
+        out.push((c[0] << 2) | (c[1] >> 4));
+        out.push((c[1] << 4) | (c[2] >> 2));
+        out.push((c[2] << 6) | c[3]);
+    }
+    match tail.len() {
+        2 => {
+            out.push((tail[0] << 2) | (tail[1] >> 4));
+        }
+        3 => {
+            out.push((tail[0] << 2) | (tail[1] >> 4));
+            out.push((tail[1] << 4) | (tail[2] >> 2));
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
 /// 将 [`UserInput`]（文本 + 多模态附件 + 上下文提示）安全转换为持久化 [`Message`]。
 #[must_use]
 pub fn build_user_message_from_input(input: UserInput, workdir: &Utf8Path) -> Message {
@@ -260,6 +313,20 @@ mod tests {
         assert_eq!(encode_base64(b"fo"), "Zm8=");
         assert_eq!(encode_base64(b"foo"), "Zm9v");
         assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+
+        assert_eq!(decode_base64("").unwrap(), b"");
+        assert_eq!(decode_base64("Zg==").unwrap(), b"f");
+        assert_eq!(decode_base64("Zg").unwrap(), b"f");
+        assert_eq!(decode_base64("Zm8=").unwrap(), b"fo");
+        assert_eq!(decode_base64("Zm9v").unwrap(), b"foo");
+        assert_eq!(decode_base64("Zm9vYmFy").unwrap(), b"foobar");
+        assert_eq!(
+            decode_base64("iVBORw==").unwrap(),
+            &[0x89, 0x50, 0x4e, 0x47]
+        );
+        assert!(decode_base64("!!!").is_err());
+        assert!(decode_base64("A").is_err());
+        assert!(decode_base64("Zg=").is_err());
     }
 
     #[test]

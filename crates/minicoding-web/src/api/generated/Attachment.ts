@@ -2,5 +2,8 @@
 
 /**
  * 附件（文件或图片）。
+ *
+ * `Image.data` 在 JSON 线协议上默认序列化为紧凑 Base64 字符串（较整型数组节省 ~65% 体积），
+ * 反序列化同时兼容 Base64 字符串与历史 `Vec<u8>` 字节数组，保持完全向后兼容。
  */
-export type Attachment = { "type": "file" } & string | { "type": "image", data: Array<number>, mime: string, };
+export type Attachment = { "type": "file" } & string | { "type": "image", data: string | Array<number>, mime: string, };

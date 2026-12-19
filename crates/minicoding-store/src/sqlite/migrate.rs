@@ -7,6 +7,7 @@ use minicoding_core::model::{Role, SessionId};
 use minicoding_core::storage::{AuditRecord, StorageError};
 use rusqlite::{Transaction, params};
 use std::collections::BTreeSet;
+use std::io::BufRead as _;
 
 /// JSONL 向 SQLite 迁移的结果统计。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -192,7 +193,6 @@ fn migrate_audit_log(
     if existing_audit != 0 {
         return Ok(());
     }
-    use std::io::BufRead as _;
     let file = std::fs::File::open(audit.as_std_path())?;
     let reader = std::io::BufReader::new(file);
     for line in reader.lines() {

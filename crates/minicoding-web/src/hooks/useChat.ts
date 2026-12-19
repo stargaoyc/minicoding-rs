@@ -2,6 +2,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState, useCallback } from "react";
 import { useUIStore } from "../stores/ui";
 import { useTraceStore } from "../stores/trace";
+import { bytesToBase64 } from "../lib/message";
 import {
   getSession,
   getPendingPermissions,
@@ -54,18 +55,6 @@ export function useTurnRunning(sessionId: string | null) {
   });
 }
 
-/** 将字节数组分块编码为 Base64，避免对 4 MiB 图片逐字节拼接字符串卡顿主线程。 */
-function bytesToBase64(bytes: number[]): string {
-  if (typeof btoa !== "function" || bytes.length === 0) return "";
-  const CHUNK_SIZE = 8192;
-  const parts: string[] = [];
-  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
-    const slice = bytes.slice(i, i + CHUNK_SIZE);
-    parts.push(String.fromCharCode(...slice));
-  }
-  return btoa(parts.join(""));
-}
-
 export type SendMessagePayload =
   | string
   | { text: string; attachments?: import("../api/generated").Attachment[] };
@@ -99,7 +88,7 @@ export function useSendMessage(sessionId: string | null) {
             contentBlocks.push({
               type: "image",
               mime: att.mime,
-              data: bytesToBase64(att.data),
+              data: typeof att.data === "string" ? att.data : bytesToBase64(att.data),
             });
           }
         }
