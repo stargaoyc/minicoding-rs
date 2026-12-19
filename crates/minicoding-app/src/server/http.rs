@@ -1046,13 +1046,9 @@ async fn undo_session(
     Json(body): Json<UndoBody>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
     let session = state.mgr.get_or_load(&session_id).await?;
-    let journal = session.runtime.journal().ok_or_else(|| HttpError {
-        status: StatusCode::NOT_IMPLEMENTED,
-        message: "journal 未启用".to_string(),
-    })?;
 
     // 回滚与进行中的 turn 互斥（工具写与回滚并发会互相覆盖，C-28/C-31）。
-    // 60s 上限对齐 workspace_switch：turn 卡住时快速失败而非无界排队。
+    // 统一走 `Runtime::undo_workspace`（内存账本优先，空时自动回退 Shadow Git 检查点 + 统一审计）。
     let report = {
         let _turn_guard = tokio::time::timeout(Duration::from_secs(60), session.turn_lock.lock())
             .await
@@ -1060,39 +1056,24 @@ async fn undo_session(
                 status: StatusCode::CONFLICT,
                 message: "会话忙：上一轮消息仍在处理中，请稍后再试".to_string(),
             })?;
-        journal.undo(body.steps.max(1)).await.map_err(|e| {
-            use minicoding_core::model::JournalError;
-            // 错误映射：越界 403（C-03 语义暴露给前端）、无可撤销/冲突 409、IO 500
-            let status = match &e {
-                JournalError::PathEscaped(_) => StatusCode::FORBIDDEN,
-                JournalError::NoEntries | JournalError::Conflict(_) => StatusCode::CONFLICT,
-                JournalError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            HttpError {
-                status,
-                message: e.to_string(),
-            }
-        })?
+        session
+            .runtime
+            .undo_workspace(body.steps.max(1))
+            .await
+            .map_err(|e| {
+                use minicoding_core::model::JournalError;
+                // 错误映射：越界 403（C-03 语义暴露给前端）、无可撤销/冲突 409、IO 500
+                let status = match &e {
+                    JournalError::PathEscaped(_) => StatusCode::FORBIDDEN,
+                    JournalError::NoEntries | JournalError::Conflict(_) => StatusCode::CONFLICT,
+                    JournalError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                HttpError {
+                    status,
+                    message: e.to_string(),
+                }
+            })?
     };
-
-    // C-28：/undo 反向恢复也落审计（摘要级别，不记录文件内容）
-    let rec = minicoding_core::storage::AuditRecord {
-        ts: time::OffsetDateTime::now_utc(),
-        session: session.runtime.session().id.clone(),
-        kind: minicoding_core::storage::AuditKind::ToolCall,
-        tool: Some("undo".to_string()),
-        decision: None,
-        detail: format!(
-            "http undo: steps={} undone_entries={} restored={} conflicts={}",
-            body.steps.max(1),
-            report.undone_entries,
-            report.restored_files.len(),
-            report.failed_files.len(),
-        ),
-    };
-    if let Err(e) = session.runtime.audit().record(rec).await {
-        tracing::warn!(error = %e, "undo audit record failed");
-    }
 
     Ok(Json(serde_json::json!({
         "undone_entries": report.undone_entries,

@@ -307,9 +307,6 @@ mod tests {
         fn health_check(&self) -> BoxFuture<'_, Result<bool, McpError>> {
             Box::pin(async move { Ok(true) })
         }
-        fn warm_up(&self) -> BoxFuture<'_, Result<(), McpError>> {
-            Box::pin(async move { Ok(()) })
-        }
         fn shutdown(&self) -> BoxFuture<'_, Result<(), McpError>> {
             Box::pin(async move { Ok(()) })
         }
@@ -460,9 +457,6 @@ mod tests {
             }
             fn health_check(&self) -> BoxFuture<'_, Result<bool, McpError>> {
                 Box::pin(async move { Ok(true) })
-            }
-            fn warm_up(&self) -> BoxFuture<'_, Result<(), McpError>> {
-                Box::pin(async move { Ok(()) })
             }
             fn shutdown(&self) -> BoxFuture<'_, Result<(), McpError>> {
                 Box::pin(async move { Ok(()) })

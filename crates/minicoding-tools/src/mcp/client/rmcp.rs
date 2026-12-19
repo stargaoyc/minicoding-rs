@@ -88,10 +88,6 @@ struct ServerConnection {
     hints: HashMap<String, minicoding_core::mcp::ToolHint>,
     /// 工具调用超时（来自 server 配置）。
     tool_timeout: Duration,
-    /// server 名（用于 `warm_up` 中 `convert_rmcp_tools` 的命名参数）。
-    cfg_name: String,
-    /// `enabled_tools` 过滤列表（`warm_up` 刷新工具列表时复用过滤逻辑）。
-    enabled_tools: Option<Vec<String>>,
 }
 
 /// 基于 `rmcp` 2.2 的 `McpClient` 实现（stdio 传输）。
@@ -343,8 +339,6 @@ impl RmcpClient {
             hints: hints.clone(),
             tools: tools.clone(),
             tool_timeout,
-            cfg_name: cfg.name.clone(),
-            enabled_tools: cfg.enabled_tools.clone(),
         };
         let mut connections = self.connections.write().await;
         // 同名 server 直接 insert 会静默覆盖旧连接——
@@ -736,71 +730,6 @@ impl McpClient for RmcpClient {
                 }
             }
             Ok(all_healthy)
-        })
-    }
-
-    fn warm_up(&self) -> BoxFuture<'_, Result<(), McpError>> {
-        // 刷新各 server 的工具列表（server 可能在运行期间增删工具）。
-        // 捕获 `connections` Arc，使 future 不依赖 `&self`。
-        //   备注：本方法当前**无生产调用方**（trait 定义 + noop 默认 +
-        // 测试桩之外零调用点），属预留能力——未来若在会话启动/长空闲后做后台
-        // 预热，从 `builder`/`start` 路径调用即可；不做则保留实现防误删
-        // （声称已交付但依赖方缺失，modules.md §8.5 已如实标注）。
-        let connections = self.connections.clone();
-        Box::pin(async move {
-            let mut guard = connections.write().await;
-            let mut errors: Vec<(String, String)> = Vec::new();
-            for (name, conn) in guard.iter_mut() {
-                // 刷新工具列表（server 可能在运行期间增删工具）。
-                // 复用 convert_rmcp_tools——此前手写裸转换丢 enabled_tools
-                // 过滤、hints 过期、非法工具名裸注册（不可调用）。
-                match tokio::time::timeout(conn.tool_timeout, conn.service.list_all_tools()).await {
-                    Ok(Ok(rmcp_tools)) => {
-                        let result = convert_rmcp_tools(
-                            &conn.cfg_name,
-                            conn.enabled_tools.as_deref(),
-                            rmcp_tools,
-                        );
-                        match result {
-                            Ok((tools, hints)) => {
-                                let old_count = conn.tools.len();
-                                conn.tools = tools;
-                                conn.hints = hints;
-                                tracing::debug!(
-                                    server = %name,
-                                    old_count, new_count = conn.tools.len(),
-                                    "mcp warm_up: tool list refreshed"
-                                );
-                            }
-                            Err(e) => {
-                                // 命名失败（远端工具名含非法字符）：整批刷新失败，
-                                // 保留旧列表（fail-safe，不因单个坏名清空全部工具）。
-                                tracing::warn!(
-                                    server = %name,
-                                    error = %e,
-                                    "mcp warm_up: tool conversion failed, keeping old list"
-                                );
-                                errors.push((name.clone(), format!("tool conversion failed: {e}")));
-                            }
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        tracing::warn!(server = %name, error = %e, "mcp warm_up: list_tools failed");
-                        errors.push((name.clone(), format!("list_tools failed: {e}")));
-                    }
-                    Err(_) => {
-                        tracing::warn!(server = %name, "mcp warm_up: list_tools timeout");
-                        errors.push((
-                            name.clone(),
-                            format!("list_tools timeout after {:?}", conn.tool_timeout),
-                        ));
-                    }
-                }
-            }
-            if let Some((server, reason)) = errors.into_iter().next() {
-                return Err(McpError::StartFailed { server, reason });
-            }
-            Ok(())
         })
     }
 

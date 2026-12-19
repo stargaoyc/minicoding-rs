@@ -483,6 +483,80 @@ impl Runtime {
         Ok(report)
     }
 
+    /// 统一文件撤销入口（合并 `FileChangeJournal` 与 `ShadowGitCheckpointStore`）：
+    /// 优先撤销内存账本中的细粒度文件改动；当内存账本未启用或为空（如跨重启或由 `shell.run`
+    /// 产生改动）时，自动回退至 `ShadowGitCheckpointStore::rewind(steps, CodeOnly)`，并统一落 C-28 审计。
+    ///
+    /// # Errors
+    /// 路径越界、无可撤销条目、文件冲突或底层 IO 失败时返回 [`crate::model::JournalError`]。
+    pub async fn undo_workspace(
+        &self,
+        steps: usize,
+    ) -> Result<crate::journal::UndoReport, crate::model::JournalError> {
+        let steps = steps.max(1);
+        let outcome = if let Some(journal) = &self.journal {
+            match journal.undo(steps).await {
+                Ok(report) => Ok(report),
+                Err(crate::model::JournalError::NoEntries) => {
+                    self.undo_via_checkpoint_fallback(steps).await
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            self.undo_via_checkpoint_fallback(steps).await
+        };
+
+        let (decision, detail) = match &outcome {
+            Ok(report) => (
+                "allow",
+                format!(
+                    "steps={steps} undone_entries={} restored={} conflicts={}",
+                    report.undone_entries,
+                    report.restored_files.len(),
+                    report.failed_files.len(),
+                ),
+            ),
+            Err(e) => ("deny", format!("steps={steps} failed: {e}")),
+        };
+        if let Err(e) = self
+            .audit
+            .record(crate::storage::AuditRecord {
+                ts: time::OffsetDateTime::now_utc(),
+                session: self.session.id.clone(),
+                kind: crate::storage::AuditKind::FileUndone,
+                tool: Some("undo".to_string()),
+                decision: Some(decision.to_string()),
+                detail,
+            })
+            .await
+        {
+            tracing::warn!(error = %e, "undo audit record failed");
+        }
+        outcome
+    }
+
+    async fn undo_via_checkpoint_fallback(
+        &self,
+        steps: usize,
+    ) -> Result<crate::journal::UndoReport, crate::model::JournalError> {
+        let workdir = self.workspace_snapshot().workdir;
+        let cp = self
+            .checkpoints
+            .rewind(
+                &self.session.id,
+                &workdir,
+                steps,
+                crate::journal::RewindMode::CodeOnly,
+            )
+            .await?;
+        let short_sha = &cp.tree_sha[..cp.tree_sha.len().min(8)];
+        Ok(crate::journal::UndoReport {
+            undone_entries: steps,
+            restored_files: vec![camino::Utf8PathBuf::from(format!("checkpoint:{short_sha}"))],
+            failed_files: Vec::new(),
+        })
+    }
+
     /// 返回审计 sink（只读浏览审计，`workspace.rs` 用）。
     #[must_use]
     pub fn audit(&self) -> Arc<dyn AuditSink> {

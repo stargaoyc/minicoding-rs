@@ -1,11 +1,9 @@
 //! # minicoding-server
 //!
-//! HTTP/SSE server + NDJSON/ACP/LSP stdio 适配器（多前端接入层）。
+//! HTTP/SSE server + ACP stdio 适配器（多前端接入层）。
 //!
-//! 提供 JSON-RPC 2.0 over HTTP/SSE 接口，支持多客户端并发会话；NDJSON stdio 适配器
-//! 供编辑器插件嵌入；ACP stdio 适配器可被支持 ACP 的客户端（如 Zed）嵌入
-//! ；LSP stdio 适配器可被任何支持 LSP 的编辑器（VS Code/Neovim/Emacs/Helix
-//! 等）嵌入。复用 `minicoding-protocol` 的 wire types。
+//! 提供 REST + SSE 事件流接口供 Web / Desktop 多客户端并发会话；ACP stdio 适配器可被
+//! 支持 Agent Client Protocol 的编辑器（如 Zed）嵌入。复用 `minicoding-protocol` 的 wire types。
 //!
 //! ## 设计要点
 //!
@@ -15,9 +13,7 @@
 //! - **多会话并发**：HTTP path 带 `session_id`，`SessionManager` 管理多 `Runtime`；
 //! - **`ServerPrompter`**：HTTP 端权限交互——`PermissionRequested` 事件推送到 SSE，
 //!   客户端通过 `POST /sessions/{id}/permissions/{pid}` 回传决策；
-//! - **NDJSON stdio**：作为 `minicoding serve --ndjson` 子模式；
-//! - **ACP stdio**：作为 `minicoding serve --acp` 子模式；
-//! - **LSP stdio**：作为 `minicoding serve --lsp` 子模式（feature gate `lsp`）。
+//! - **ACP stdio**：作为 `minicoding serve --acp` 子模式。
 //!
 //! ## HTTP 路由（REST 风格，body 用 JSON）
 //!
@@ -31,18 +27,11 @@
 //! GET    /sessions/{id}/events              → SSE 事件流（Last-Event-ID 恢复）
 //! POST   /sessions/{id}/permissions/{pid}   → ResolvePermission
 //! ```
-//!
-//! 详见 `docs/modules.md` §16、`docs/design.md` §24。
 
 pub mod acp;
 pub(crate) mod bounded_io;
 pub mod control_api;
 pub mod http;
-#[cfg(feature = "lsp")]
-pub mod lsp;
-#[cfg(feature = "lsp")]
-pub mod lsp_prompter;
-pub mod ndjson;
 pub mod otel_init;
 pub mod prompter;
 pub mod runtime_builder;
@@ -55,11 +44,6 @@ pub mod workspace;
 
 pub use acp::{AcpError, serve_acp};
 pub use http::{ServerConfig, generate_auth_token, serve};
-#[cfg(feature = "lsp")]
-pub use lsp::{LspError, serve_lsp};
-#[cfg(feature = "lsp")]
-pub use lsp_prompter::LspPrompter;
-pub use ndjson::{NdjsonError, serve_ndjson};
 pub use prompter::ServerPrompter;
 pub use runtime_builder::{ServerRuntimeParams, build_runtime};
 pub use session_mgr::{ServerSession, SessionManager, SessionManagerError};

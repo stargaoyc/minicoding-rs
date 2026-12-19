@@ -22,8 +22,6 @@
 /// 输入历史容量上限（持久化文件与内存同步裁剪，防无限增长）。
 const HISTORY_LIMIT: usize = 200;
 
-use std::sync::Arc;
-
 use camino::Utf8PathBuf;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use minicoding_core::model::{Role, Task};
@@ -1077,27 +1075,9 @@ fn option_label(opt: PromptOption) -> String {
     }
 }
 
-/// `/help` 的 System 行列表（F3）。标注各命令在 TUI 的支持状态：
-/// 纯 UI 命令就地可用；Runtime 数据类命令经 bridge 查询（已接线）。
+/// `/help` 的 System 行列表（复用 `minicoding_core::util::slash::help_lines` 单一事实来源）。
 fn help_lines() -> Vec<String> {
-    vec![
-        "可用命令：".to_string(),
-        "  /help              显示此帮助".to_string(),
-        "  /clear             清空聊天区显示（会话上下文保留）".to_string(),
-        "  /tokens            本会话 token 计量".to_string(),
-        "  /cost              累计 token、Prompt Cache 命中率与美元花费".to_string(),
-        "  /context           上下文各部分 token 占用与高低水位透视".to_string(),
-        "  /compact [focus]   主动触发正交 V2 结构化上下文压缩".to_string(),
-        "  /steer <msg>       轮中实时纠偏（向运行中 turn 注入补充指令）".to_string(),
-        "  /status            会话状态摘要".to_string(),
-        "  /model [name]      查看/切换模型（缩小窗口自动预压缩）".to_string(),
-        "  /plan              切换 Plan 模式".to_string(),
-        "  /undo [steps]      回滚文件改动".to_string(),
-        "  /rewind [steps]    经 Shadow Git 检查点回溯代码与对话".to_string(),
-        "  /redo-rewind       撤销最近一次 /rewind".to_string(),
-        "  /summary           生成会话摘要".to_string(),
-        "其他输入作为提问发送给助手。Ctrl-C 中断/退出，Ctrl-D 退出。".to_string(),
-    ]
+    minicoding_core::util::slash::help_lines()
 }
 
 #[cfg(test)]

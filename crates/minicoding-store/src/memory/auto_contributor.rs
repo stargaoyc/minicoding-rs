@@ -128,8 +128,10 @@ impl PromptContributor for AutoMemoryContributor {
         false
     }
 
-    fn build(&self, _ctx: &PromptContext) -> BoxFuture<'_, Result<PromptSection, PromptError>> {
-        let query = self.current_query();
+    fn build(&self, ctx: &PromptContext) -> BoxFuture<'_, Result<PromptSection, PromptError>> {
+        // 优先从 `PromptContext::user_query`（由 `ContextManagerImpl` 自动注入）读取当前用户输入，
+        // 彻底消除跨层 `MemoryQuerySlot` 隐式耦合；保留显式 `query_slot` 作为测试/兼容回退。
+        let query = ctx.user_query.clone().or_else(|| self.current_query());
         let memory = self.memory.clone();
         let long_term = self.long_term.clone();
         let max_chars = self.max_chars;

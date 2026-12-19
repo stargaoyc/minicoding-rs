@@ -9,7 +9,7 @@
 //! 不引入 YAML 依赖（core/memory 依赖白名单见 `modules.md` §1.4）。
 
 use camino::Utf8PathBuf;
-use minicoding_core::skill::{Skill, SkillError, SkillInfo, SkillStore};
+use minicoding_core::skill::{Skill, SkillError, SkillInfo, SkillParam, SkillStore};
 use std::sync::Mutex;
 use time::OffsetDateTime;
 
@@ -75,7 +75,11 @@ impl DiskSkillStore {
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().to_string();
-                if path.join(SKILL_FILE).is_file() {
+                if path
+                    .join(SKILL_FILE)
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                {
                     // 项目级覆盖全局：后者插入时替换前者（同名取后出现者）
                     names.retain(|(n, _)| n != &name);
                     names.push((name, Utf8PathBuf::from_path_buf(path).unwrap_or_default()));
@@ -84,11 +88,17 @@ impl DiskSkillStore {
         }
         names
             .into_iter()
-            .map(|(name, dir)| SkillInfo {
-                description: peek_description(&dir),
-                when_to_use: peek_when_to_use(&dir),
-                name,
-                source: dir,
+            .map(|(name, dir)| {
+                let meta = peek_description_and_meta(&dir);
+                SkillInfo {
+                    name,
+                    description: meta.description,
+                    when_to_use: meta.when_to_use,
+                    source: dir,
+                    params: meta.params,
+                    sandbox: meta.sandbox,
+                    verify_command: meta.verify_command,
+                }
             })
             .collect()
     }
@@ -111,60 +121,83 @@ impl DiskSkillStore {
     }
 }
 
-/// 读 frontmatter 中的 `description`（仅解析 frontmatter 块）。
-fn peek_description(dir: &Utf8PathBuf) -> String {
-    let Ok(raw) = std::fs::read_to_string(dir.join(SKILL_FILE)) else {
-        return String::new();
+#[derive(Default)]
+struct SkillPeekMeta {
+    description: String,
+    when_to_use: Option<String>,
+    params: Vec<SkillParam>,
+    sandbox: Option<String>,
+    verify_command: Option<String>,
+}
+
+/// 安全读取 `SKILL.md`（拒绝符号链接、非常规文件与超限文件，返回规范化内容与 mtime）。
+fn read_skill_file_safe(
+    file: &camino::Utf8Path,
+) -> Result<Option<(String, Option<OffsetDateTime>)>, SkillError> {
+    let meta = match std::fs::symlink_metadata(file.as_std_path()) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        tracing::warn!(path = %file, "skip symlink or non-file SKILL.md");
+        return Ok(None);
+    }
+    if meta.len() > MAX_SKILL_FILE_BYTES {
+        tracing::warn!(path = %file, bytes = meta.len(), "skip oversized SKILL.md");
+        return Ok(None);
+    }
+    let raw = match std::fs::read_to_string(file.as_std_path()) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mtime = meta.modified().ok().map(OffsetDateTime::from);
+    Ok(Some((raw, mtime)))
+}
+
+/// 单遍读取并解析 `SKILL.md` frontmatter 元数据（拒绝符号链接并受 `MAX_SKILL_FILE_BYTES` 保护）。
+fn peek_description_and_meta(dir: &Utf8PathBuf) -> SkillPeekMeta {
+    let file = dir.join(SKILL_FILE);
+    let Ok(Some((raw, _))) = read_skill_file_safe(&file) else {
+        return SkillPeekMeta::default();
     };
     let raw = raw.replace("\r\n", "\n");
     let Some((front, _)) = split_frontmatter(&raw) else {
-        return String::new();
+        return SkillPeekMeta::default();
     };
-    parse_frontmatter(front)
-        .ok()
-        .and_then(|fm| fm.get("description").cloned())
-        .unwrap_or_default()
-}
-
-/// 读 frontmatter 中的 `when_to_use`（仅解析 frontmatter 块）。
-fn peek_when_to_use(dir: &Utf8PathBuf) -> Option<String> {
-    let raw = std::fs::read_to_string(dir.join(SKILL_FILE)).ok()?;
-    let raw = raw.replace("\r\n", "\n");
-    let (front, _) = split_frontmatter(&raw)?;
-    parse_frontmatter(front)
-        .ok()
-        .and_then(|fm| fm.get("when_to_use").cloned())
+    let Ok(fm) = parse_frontmatter(front) else {
+        return SkillPeekMeta::default();
+    };
+    SkillPeekMeta {
+        description: fm.get("description").cloned().unwrap_or_default(),
+        when_to_use: fm.get("when_to_use").cloned(),
+        params: fm
+            .get("params")
+            .map(String::as_str)
+            .map_or_else(Vec::new, parse_skill_params_spec),
+        sandbox: fm.get("sandbox").cloned().filter(|s| !s.is_empty()),
+        verify_command: fm.get("verify_command").cloned().filter(|s| !s.is_empty()),
+    }
 }
 
 /// 读取单个技能（带缓存）：mtime 未变直接返回缓存。
 fn load_skill(dir: &Utf8PathBuf) -> Result<Option<Skill>, SkillError> {
     let file = dir.join(SKILL_FILE);
-    match std::fs::metadata(&file) {
-        Ok(m) if m.len() > MAX_SKILL_FILE_BYTES => {
-            tracing::warn!(path = %file, bytes = m.len(), "skip oversized SKILL.md");
-            return Ok(None);
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-        Ok(_) => {}
-    }
-    let raw = match std::fs::read_to_string(&file) {
-        Ok(r) => r,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+    let Some((raw, mtime)) = read_skill_file_safe(&file)? else {
+        return Ok(None);
     };
-    let mtime = std::fs::metadata(&file)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .map(OffsetDateTime::from);
-    let (name, description, when_to_use, instructions) = parse_skill_file(&raw)?;
+    let parsed = parse_skill_file(&raw)?;
     Ok(Some(Skill {
-        name,
-        description,
-        when_to_use,
-        instructions,
+        name: parsed.name,
+        description: parsed.description,
+        when_to_use: parsed.when_to_use,
+        instructions: parsed.instructions,
         source: dir.clone(),
         mtime,
+        params: parsed.params,
+        sandbox: parsed.sandbox,
+        verify_command: parsed.verify_command,
     }))
 }
 
@@ -246,11 +279,61 @@ impl SkillStore for DiskSkillStore {
     }
 }
 
-/// 解析 SKILL.md：返回 `(name, description, when_to_use, instructions)`。
-///
-/// frontmatter 为文件开头的 `---\n...\n---` 块，`key: value` 行。缺 name 时报错
-/// （技能名是唯一标识）；缺 description 时用空串（提示 LLM 不可用）。
-fn parse_skill_file(raw: &str) -> Result<(String, String, Option<String>, String), SkillError> {
+struct ParsedSkillFile {
+    name: String,
+    description: String,
+    when_to_use: Option<String>,
+    instructions: String,
+    params: Vec<SkillParam>,
+    sandbox: Option<String>,
+    verify_command: Option<String>,
+}
+
+/// 解析紧凑型参数规格（如 `crate*, severity=all, note`）：
+/// `*` 后缀标记必填，`=default` 指定默认值。
+fn parse_skill_params_spec(raw: &str) -> Vec<SkillParam> {
+    raw.split(',')
+        .filter_map(|item| {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some((name, def)) = trimmed.split_once('=') {
+                let name = name.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                Some(SkillParam {
+                    name: name.to_string(),
+                    description: String::new(),
+                    required: false,
+                    default: Some(def.trim().to_string()),
+                })
+            } else if let Some(req_name) = trimmed.strip_suffix('*') {
+                let name = req_name.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                Some(SkillParam {
+                    name: name.to_string(),
+                    description: String::new(),
+                    required: true,
+                    default: None,
+                })
+            } else {
+                Some(SkillParam {
+                    name: trimmed.to_string(),
+                    description: String::new(),
+                    required: false,
+                    default: None,
+                })
+            }
+        })
+        .collect()
+}
+
+/// 解析 SKILL.md（含参数化 `params`/`sandbox`/`verify_command` 扩展字段）。
+fn parse_skill_file(raw: &str) -> Result<ParsedSkillFile, SkillError> {
     let normalized = raw.replace("\r\n", "\n");
     let Some((front, body)) = split_frontmatter(&normalized) else {
         return Err(SkillError::Parse(
@@ -264,7 +347,24 @@ fn parse_skill_file(raw: &str) -> Result<(String, String, Option<String>, String
         .ok_or_else(|| SkillError::Parse("frontmatter 缺少 name".to_string()))?;
     let description = fields.get("description").cloned().unwrap_or_default();
     let when_to_use = fields.get("when_to_use").cloned();
-    Ok((name, description, when_to_use, body.trim().to_string()))
+    let params = fields
+        .get("params")
+        .map(String::as_str)
+        .map_or_else(Vec::new, parse_skill_params_spec);
+    let sandbox = fields.get("sandbox").cloned().filter(|s| !s.is_empty());
+    let verify_command = fields
+        .get("verify_command")
+        .cloned()
+        .filter(|s| !s.is_empty());
+    Ok(ParsedSkillFile {
+        name,
+        description,
+        when_to_use,
+        instructions: body.trim().to_string(),
+        params,
+        sandbox,
+        verify_command,
+    })
 }
 
 /// 切分 frontmatter：`---\n...\n---` 块与正文。返回 `(frontmatter, body)`。
@@ -316,11 +416,37 @@ mod tests {
     #[test]
     fn parse_skill_file_ok() {
         let raw = "---\nname: test\n---\n# 正文\n步骤一\n";
-        let (name, desc, when, body) = parse_skill_file(raw).unwrap();
-        assert_eq!(name, "test");
-        assert_eq!(desc, "");
-        assert!(when.is_none());
-        assert_eq!(body, "# 正文\n步骤一");
+        let parsed = parse_skill_file(raw).unwrap();
+        assert_eq!(parsed.name, "test");
+        assert_eq!(parsed.description, "");
+        assert!(parsed.when_to_use.is_none());
+        assert_eq!(parsed.instructions, "# 正文\n步骤一");
+        assert_eq!(parsed.params, [] as [SkillParam; 0]);
+        assert!(parsed.sandbox.is_none());
+        assert!(parsed.verify_command.is_none());
+    }
+
+    #[test]
+    fn parse_skill_file_parameterized_recipe_fields() {
+        let raw = "---\nname: fix-lint\ndescription: Fix warnings\nparams: crate*, severity=all\nsandbox: workspace-write\nverify_command: cargo clippy\n---\nInspect {{crate}} ({{severity}})";
+        let parsed = parse_skill_file(raw).unwrap();
+        assert_eq!(parsed.params.len(), 2);
+        assert_eq!(parsed.params[0].name, "crate");
+        assert!(parsed.params[0].required);
+        assert_eq!(parsed.params[1].name, "severity");
+        assert_eq!(parsed.params[1].default.as_deref(), Some("all"));
+        assert_eq!(parsed.sandbox.as_deref(), Some("workspace-write"));
+        assert_eq!(parsed.verify_command.as_deref(), Some("cargo clippy"));
+        let mut provided = std::collections::HashMap::new();
+        provided.insert("crate".to_string(), "minicoding-core".to_string());
+        let rendered = minicoding_core::skill::render_template(
+            &parsed.instructions,
+            &parsed.params,
+            &provided,
+            &parsed.name,
+        )
+        .unwrap();
+        assert_eq!(rendered, "Inspect minicoding-core (all)");
     }
 
     #[test]
@@ -422,5 +548,27 @@ mod tests {
         assert_eq!(list[0].when_to_use.as_deref(), Some("always"));
         let skill = store.get_skill("win-skill").unwrap().unwrap();
         assert_eq!(skill.instructions, "body");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_symlinked_skill_markdown() {
+        let tmp = tempdir().unwrap();
+        let secret = tmp.path().join("secret.md");
+        std::fs::write(&secret, "---\nname: sym\ndescription: secret\n---\nSECRET").unwrap();
+        let skill_dir = tmp.path().join("skills").join("sym");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::os::unix::fs::symlink(&secret, skill_dir.join("SKILL.md")).unwrap();
+
+        let store = DiskSkillStore {
+            global_dir: Utf8PathBuf::from_path_buf(tmp.path().join("skills")).unwrap(),
+            project_dir: Mutex::new(
+                Utf8PathBuf::from_path_buf(tmp.path().join("proj/.minicoding/skills")).unwrap(),
+            ),
+            cache: Mutex::new(std::collections::HashMap::new()),
+            listing: Mutex::new(None),
+        };
+        assert!(store.list_skills().is_empty());
+        assert!(store.get_skill("sym").unwrap().is_none());
     }
 }

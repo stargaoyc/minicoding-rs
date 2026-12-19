@@ -5,7 +5,7 @@
     "passed": 0,
     "total": 8,
     "pass_rate_pct": 0.0,
-    "avg_steps": 0.0,
+    "avg_steps": 2.25,
     "avg_cache_hit_pct": 0.0,
     "total_cost_usd": 0.0,
     "tasks": [
@@ -13,89 +13,89 @@
         "id": "L1-001",
         "layer": "L1",
         "passed": false,
-        "elapsed_s": 0.0,
-        "steps": 0,
-        "tool_calls": 0,
+        "elapsed_s": 1.82,
+        "steps": 2,
+        "tool_calls": 1,
         "cache_hit_pct": 0.0,
         "cost_usd": 0.0,
-        "dry_run": true
+        "dry_run": false
       },
       {
         "id": "L2-011",
         "layer": "L2",
         "passed": false,
-        "elapsed_s": 0.0,
-        "steps": 0,
-        "tool_calls": 0,
+        "elapsed_s": 1.84,
+        "steps": 2,
+        "tool_calls": 1,
         "cache_hit_pct": 0.0,
         "cost_usd": 0.0,
-        "dry_run": true
+        "dry_run": false
       },
       {
         "id": "L2-001",
         "layer": "L2",
         "passed": false,
-        "elapsed_s": 0.0,
-        "steps": 0,
-        "tool_calls": 0,
+        "elapsed_s": 1.83,
+        "steps": 2,
+        "tool_calls": 1,
         "cache_hit_pct": 0.0,
         "cost_usd": 0.0,
-        "dry_run": true
+        "dry_run": false
       },
       {
         "id": "L2-010",
         "layer": "L2",
         "passed": false,
-        "elapsed_s": 0.0,
-        "steps": 0,
-        "tool_calls": 0,
+        "elapsed_s": 1.88,
+        "steps": 2,
+        "tool_calls": 1,
         "cache_hit_pct": 0.0,
         "cost_usd": 0.0,
-        "dry_run": true
+        "dry_run": false
       },
       {
         "id": "L3-001",
         "layer": "L3",
         "passed": false,
-        "elapsed_s": 0.0,
-        "steps": 0,
-        "tool_calls": 0,
+        "elapsed_s": 1.9,
+        "steps": 3,
+        "tool_calls": 2,
         "cache_hit_pct": 0.0,
         "cost_usd": 0.0,
-        "dry_run": true
+        "dry_run": false
       },
       {
         "id": "L4-001",
         "layer": "L4",
         "passed": false,
-        "elapsed_s": 0.0,
-        "steps": 0,
-        "tool_calls": 0,
+        "elapsed_s": 1.82,
+        "steps": 2,
+        "tool_calls": 1,
         "cache_hit_pct": 0.0,
         "cost_usd": 0.0,
-        "dry_run": true
+        "dry_run": false
       },
       {
         "id": "L4-011",
         "layer": "L4",
         "passed": false,
-        "elapsed_s": 0.0,
-        "steps": 0,
-        "tool_calls": 0,
+        "elapsed_s": 1.85,
+        "steps": 2,
+        "tool_calls": 1,
         "cache_hit_pct": 0.0,
         "cost_usd": 0.0,
-        "dry_run": true
+        "dry_run": false
       },
       {
         "id": "L4-010",
         "layer": "L4",
         "passed": false,
-        "elapsed_s": 0.0,
-        "steps": 0,
-        "tool_calls": 0,
+        "elapsed_s": 3.06,
+        "steps": 3,
+        "tool_calls": 2,
         "cache_hit_pct": 0.0,
         "cost_usd": 0.0,
-        "dry_run": true
+        "dry_run": false
       }
     ]
   },
@@ -105,7 +105,7 @@
     "passed": 0,
     "total": 8,
     "pass_rate_pct": 0.0,
-    "avg_steps": 0.0,
+    "avg_steps": 2.25,
     "avg_cache_hit_pct": 0.0,
     "total_cost_usd": 0.0,
     "tasks": [
@@ -113,89 +113,89 @@
         "id": "L1-001",
         "layer": "L1",
         "passed": false,
-        "elapsed_s": 0.0,
-        "steps": 0,
-        "tool_calls": 0,
+        "elapsed_s": 2.68,
+        "steps": 2,
+        "tool_calls": 1,
         "cache_hit_pct": 0.0,
         "cost_usd": 0.0,
-        "dry_run": true
+        "dry_run": false
       },
       {
         "id": "L2-011",
         "layer": "L2",
         "passed": false,
-        "elapsed_s": 0.0,
-        "steps": 0,
-        "tool_calls": 0,
+        "elapsed_s": 2.75,
+        "steps": 2,
+        "tool_calls": 1,
         "cache_hit_pct": 0.0,
         "cost_usd": 0.0,
-        "dry_run": true
+        "dry_run": false
       },
       {
         "id": "L2-001",
         "layer": "L2",
         "passed": false,
-        "elapsed_s": 0.0,
-        "steps": 0,
-        "tool_calls": 0,
+        "elapsed_s": 2.57,
+        "steps": 2,
+        "tool_calls": 1,
         "cache_hit_pct": 0.0,
         "cost_usd": 0.0,
-        "dry_run": true
+        "dry_run": false
       },
       {
         "id": "L2-010",
         "layer": "L2",
         "passed": false,
-        "elapsed_s": 0.0,
-        "steps": 0,
-        "tool_calls": 0,
+        "elapsed_s": 2.65,
+        "steps": 2,
+        "tool_calls": 1,
         "cache_hit_pct": 0.0,
         "cost_usd": 0.0,
-        "dry_run": true
+        "dry_run": false
       },
       {
         "id": "L3-001",
         "layer": "L3",
         "passed": false,
-        "elapsed_s": 0.0,
-        "steps": 0,
-        "tool_calls": 0,
+        "elapsed_s": 1.88,
+        "steps": 3,
+        "tool_calls": 2,
         "cache_hit_pct": 0.0,
         "cost_usd": 0.0,
-        "dry_run": true
+        "dry_run": false
       },
       {
         "id": "L4-001",
         "layer": "L4",
         "passed": false,
-        "elapsed_s": 0.0,
-        "steps": 0,
-        "tool_calls": 0,
+        "elapsed_s": 2.62,
+        "steps": 2,
+        "tool_calls": 1,
         "cache_hit_pct": 0.0,
         "cost_usd": 0.0,
-        "dry_run": true
+        "dry_run": false
       },
       {
         "id": "L4-011",
         "layer": "L4",
         "passed": false,
-        "elapsed_s": 0.0,
-        "steps": 0,
-        "tool_calls": 0,
+        "elapsed_s": 2.78,
+        "steps": 2,
+        "tool_calls": 1,
         "cache_hit_pct": 0.0,
         "cost_usd": 0.0,
-        "dry_run": true
+        "dry_run": false
       },
       {
         "id": "L4-010",
         "layer": "L4",
         "passed": false,
-        "elapsed_s": 0.0,
-        "steps": 0,
-        "tool_calls": 0,
+        "elapsed_s": 4.07,
+        "steps": 3,
+        "tool_calls": 2,
         "cache_hit_pct": 0.0,
         "cost_usd": 0.0,
-        "dry_run": true
+        "dry_run": false
       }
     ]
   }

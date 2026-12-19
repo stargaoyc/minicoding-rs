@@ -312,14 +312,13 @@ impl SessionActor {
             SessionCommand::Undo { steps, reply } => {
                 if self.active_turn.is_some() {
                     let _ = reply.send(Err(RuntimeError::TurnInProgress));
-                } else if let Some(journal) = self.runtime.journal() {
-                    let res = journal
-                        .undo(steps.max(1))
+                } else {
+                    let res = self
+                        .runtime
+                        .undo_workspace(steps.max(1))
                         .await
                         .map_err(|e| RuntimeError::Config(format!("undo failed: {e}")));
                     let _ = reply.send(res);
-                } else {
-                    let _ = reply.send(Err(RuntimeError::Config("journal not enabled".into())));
                 }
             }
             SessionCommand::Summarize { reply } => {

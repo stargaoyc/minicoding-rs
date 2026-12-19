@@ -98,102 +98,45 @@ async fn main() -> Result<()> {
         .parse()
         .map_err(|e| anyhow::anyhow!("invalid bind address `{}`: {e}", cli.bind))?;
 
-    //  无鉴权 + 非本机绑定拒绝启动（与 CLI `serve` 子命令一致）
-    if cli.no_auth && !bind.ip().is_loopback() {
-        anyhow::bail!(
-            "拒绝启动：`--no-auth`（关闭鉴权）与 `--bind {}`（非本机地址）组合 = \
-             无鉴权远程控制面。请提供 `--auth-token`/`MINICODING_AUTH_TOKEN` 启用鉴权后 \
-             再绑定非本机地址。",
-            cli.bind
-        );
-    }
+    minicoding_app::cli::commands::serve::validate_http_startup_guards(
+        bind,
+        cli.no_auth,
+        &cli.preset,
+        cli.i_understand_full_access,
+    )?;
 
-    // C-22：独立二进制入口同样对 `--preset full-access` 强制二次确认。
-    if cli.preset == "full-access" && !cli.i_understand_full_access {
-        anyhow::bail!(
-            "拒绝启动：`--preset full-access` 属高危配置（C-22：沙箱外全自动）。\
-             请显式附加 `--i-understand-full-access` 确认仅在受信隔离容器内使用。"
-        );
-    }
+    // 解析 provider 配置（与 `minicoding serve` 共用同一解析入口，配置损坏会打印告警）
+    let resolved = minicoding_app::cli::commands::serve::resolve_serve_provider_config(
+        cli.provider.as_deref(),
+        cli.provider_name.as_deref(),
+        cli.api_base.as_deref(),
+        cli.api_key.as_deref(),
+        cli.model.as_deref(),
+    );
 
-    // 解析 provider 配置（CLI > env > config.toml > 默认，与 `minicoding serve` 一致）
-    let file_config = match minicoding_core::config::load_config() {
-        Ok(c) => c,
-        Err(e) => {
-            //  配置解析失败静默降级零提示——见 sdk/builder.rs 同款修复
-            eprintln!("警告: 配置文件解析失败，已回退默认值（provider 与模型将被重置）: {e}");
-            minicoding_core::config::RuntimeConfig::default()
-        }
-    };
-    let file_provider = &file_config.provider;
-
-    let provider_kind = cli
-        .provider
-        .unwrap_or_else(|| file_provider.default.clone());
-    let provider_name = cli.provider_name.or(file_provider.name.clone());
-    let api_key = cli.api_key.unwrap_or_else(|| file_provider.api_key.clone());
-    let model = cli.model.unwrap_or_else(|| file_provider.model.clone());
-
-    // api_base：CLI > config.toml > 按 provider 选默认
-    let api_base = cli.api_base.unwrap_or_else(|| {
-        if file_provider.api_base.is_empty() {
-            match provider_kind.as_str() {
-                "ollama" => "http://localhost:11434".to_string(),
-                "anthropic" => "https://api.anthropic.com".to_string(),
-                _ => "https://api.openai.com/v1".to_string(),
-            }
-        } else {
-            file_provider.api_base.clone()
-        }
-    });
-
-    // 鉴权 token——显式指定 > env 下传 > 自动生成（打印 SERVER_TOKEN=）> --no-auth 关闭。
-    // 注：clap 已通过 `env = "MINICODING_AUTH_TOKEN"` 填充 `cli.auth_token`，需比对原始环境变量
-    // 识别是否由 sidecar/环境传入，避免将 desktop sidecar 的 token 明文回显到 stdout 日志（C-04）。
-    let env_token = std::env::var("MINICODING_AUTH_TOKEN")
-        .ok()
-        .filter(|v| !v.is_empty());
-    let auth_token = if cli.no_auth {
-        eprintln!(
-            "WARNING: API 鉴权已禁用（--no-auth）：本机任意进程可读取会话、代答权限、执行命令"
-        );
-        None
-    } else if let Some(t) = cli.auth_token {
-        if env_token.as_deref() == Some(t.as_str()) {
-            println!(
-                "SERVER_TOKEN={} (from MINICODING_AUTH_TOKEN)",
-                minicoding_core::util::mask_token(&t)
-            );
-        } else {
-            println!("SERVER_TOKEN={t}");
-        }
-        Some(t)
-    } else {
-        let t = minicoding_app::server::generate_auth_token();
-        println!("SERVER_TOKEN={t}");
-        Some(t)
-    };
+    // 鉴权 token——显式指定 > env 下传（掩码）> 自动生成 > --no-auth 关闭（与 `minicoding serve` 共用）。
+    let auth_token =
+        minicoding_app::cli::commands::serve::resolve_http_auth_token(cli.auth_token, cli.no_auth);
 
     let cfg = ServerConfig {
         bind,
         auth_token,
-        provider_kind,
-        provider_name,
-        api_base,
-        api_key,
-        model,
+        provider_kind: resolved.provider_kind,
+        provider_name: resolved.provider_name,
+        api_base: resolved.api_base,
+        api_key: resolved.api_key,
+        model: resolved.model,
         workdir: Utf8PathBuf::from(cli.workdir),
         system: cli.system,
         permission_timeout_sec: cli.permission_timeout_sec,
         web_dir: cli.web.map(Utf8PathBuf::from),
         cors_origins: cli.cors_origins,
         preset: cli.preset,
-        // 模型参数/上下文默认值：config.toml > 内置默认（`RuntimeConfig::default()`）
-        timeout_sec: file_provider.timeout_sec,
-        max_retries: file_provider.max_retries,
-        small_model: file_provider.small.as_ref().map(|s| s.model.clone()),
-        turn_timeout_sec: file_config.context.turn_timeout_sec,
-        compress: file_config.context.compress,
+        timeout_sec: resolved.timeout_sec,
+        max_retries: resolved.max_retries,
+        small_model: resolved.small_model,
+        turn_timeout_sec: resolved.turn_timeout_sec,
+        compress: resolved.compress,
     };
 
     serve(cfg).await

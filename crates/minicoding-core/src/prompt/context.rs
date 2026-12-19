@@ -131,6 +131,8 @@ pub struct PromptContext {
     pub user_rules: MemoryBlock,
     /// 项目规则（来自 AGENTS.md 分层加载，`ProjectRules` contributor 用）。
     pub project_rules: ProjectDoc,
+    /// 最近一条用户输入文本（由 `ContextManagerImpl` 自动填充，供 `AutoMemoryContributor` 等按需检索，无需外部槽位耦合）。
+    pub user_query: Option<String>,
 }
 
 impl PromptContext {
@@ -146,6 +148,7 @@ impl PromptContext {
             skills: Vec::new(),
             user_rules: MemoryBlock::default(),
             project_rules: ProjectDoc::default(),
+            user_query: None,
         }
     }
 
@@ -188,6 +191,14 @@ impl PromptContext {
     #[must_use]
     pub fn with_project_rules(mut self, doc: ProjectDoc) -> Self {
         self.project_rules = doc;
+        self
+    }
+
+    /// 链式注入当前轮用户输入（供记忆检索等动态段使用）。
+    #[must_use]
+    pub fn with_user_query(mut self, query: impl Into<String>) -> Self {
+        let q = query.into();
+        self.user_query = (!q.trim().is_empty()).then_some(q);
         self
     }
 }

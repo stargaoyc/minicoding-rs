@@ -91,6 +91,11 @@ impl SkillRead {
                     "name": {
                         "type": "string",
                         "description": "技能名（来自 skill.list 的 name）。"
+                    },
+                    "params": {
+                        "type": "object",
+                        "description": "可选模板参数键值表（用于渲染参数化 SKILL.md 中的 `{{key}}` 占位符）。",
+                        "additionalProperties": { "type": "string" }
                     }
                 },
                 "required": ["name"]
@@ -106,6 +111,8 @@ impl SkillRead {
 #[derive(Deserialize)]
 struct SkillReadInput {
     name: String,
+    #[serde(default)]
+    params: std::collections::HashMap<String, String>,
 }
 
 impl Tool for SkillRead {
@@ -132,10 +139,21 @@ impl Tool for SkillRead {
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
             match store.get_skill(&args.name) {
                 Ok(Some(skill)) => {
+                    let instructions = if skill.params.is_empty() && args.params.is_empty() {
+                        skill.instructions
+                    } else {
+                        minicoding_core::skill::render_template(
+                            &skill.instructions,
+                            &skill.params,
+                            &args.params,
+                            &skill.name,
+                        )
+                        .map_err(|e| ToolError::InvalidInput(e.to_string()))?
+                    };
                     // C-05：指令内容包裹 `<skill_output>` 边界，标记为不可信工具输出
                     let text = format!(
                         "<skill_output name=\"{}\">\n{}\n</skill_output>",
-                        skill.name, skill.instructions
+                        skill.name, instructions
                     );
                     Ok(ToolResult::ok_text(text))
                 }
@@ -189,6 +207,9 @@ mod tests {
                 description: "desc".to_string(),
                 when_to_use: None,
                 source: Utf8PathBuf::default(),
+                params: Vec::new(),
+                sandbox: None,
+                verify_command: None,
             }],
             vec![],
         ));
@@ -210,6 +231,9 @@ mod tests {
                 instructions: "# 指令\n执行".to_string(),
                 source: Utf8PathBuf::default(),
                 mtime: None,
+                params: Vec::new(),
+                sandbox: None,
+                verify_command: None,
             }],
         ));
         let tool = SkillRead::new(store);

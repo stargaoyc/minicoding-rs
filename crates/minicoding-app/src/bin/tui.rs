@@ -197,9 +197,7 @@ fn build_and_start(
 /// 加载最近会话列表（按 `last_message_at` 倒序，最多 50 条；自动支持 JSONL 与 SQLite）。
 fn load_sessions() -> Vec<SessionListItem> {
     let backend = minicoding_core::config::load_config()
-        .map_or(minicoding_core::config::StorageBackend::Jsonl, |c| {
-            c.storage.backend
-        });
+        .map_or(StorageBundle::default_backend(), |c| c.storage.backend);
     let Ok(bundle) = StorageBundle::open_default(backend) else {
         return Vec::new();
     };

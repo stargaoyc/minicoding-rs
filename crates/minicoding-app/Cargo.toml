@@ -1,6 +1,6 @@
 [package]
 name = "minicoding-app"
-description = "统一宿主应用层：SDK + HTTP/SSE/NDJSON/ACP/LSP Server + CLI + TUI 多前端二进制"
+description = "统一宿主应用层：SDK + HTTP/SSE/ACP Server + CLI + TUI 多前端二进制"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -67,9 +67,6 @@ axum = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
 tower-http = { workspace = true, optional = true }
 
-# LSP Server（feature `lsp`）
-tower-lsp = { workspace = true, optional = true }
-
 # TUI（feature `tui`）
 ratatui = { workspace = true, optional = true }
 crossterm = { workspace = true, optional = true }
@@ -131,7 +128,6 @@ tui = [
     "web",
     "extensions",
 ]
-lsp = ["serve", "dep:tower-lsp"]
 otel = [
     "dep:tracing-opentelemetry",
     "dep:opentelemetry",
@@ -148,7 +144,6 @@ full = [
     "serve",
     "tui",
     "web",
-    "lsp",
     "otel",
     "extensions",
     "cred-keyring",

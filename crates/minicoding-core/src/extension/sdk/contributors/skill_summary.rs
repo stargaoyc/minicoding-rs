@@ -94,6 +94,9 @@ mod tests {
             description: "把仓库写成书".to_string(),
             when_to_use: Some("用户要写书".to_string()),
             source: Utf8PathBuf::from("/tmp/skills/book"),
+            params: Vec::new(),
+            sandbox: None,
+            verify_command: None,
         }]);
         let section = futures::executor::block_on(contrib.build(&ctx)).unwrap();
         let content = &section.content;

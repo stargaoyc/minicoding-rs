@@ -1,6 +1,5 @@
 //! Provider、PromptPipeline、Hook 与 Rewake 装配原语（自 `builder.rs` 拆分，供 CLI/SDK/Server 复用）。
 
-use super::builder::MemoryQuerySlot;
 use camino::Utf8PathBuf;
 use minicoding_core::config::{ProviderConfig, SmallProviderConfig};
 use minicoding_core::hooks::HookRegistry;
@@ -62,7 +61,6 @@ pub fn build_prompt_pipeline(
     workdir: &Utf8PathBuf,
     auto_memory: Arc<AutoMemory>,
     long_term_store: Arc<dyn MemoryStore>,
-    memory_query_slot: MemoryQuerySlot,
     skill_store: &Arc<dyn minicoding_core::skill::SkillStore>,
 ) -> Option<(
     Arc<minicoding_core::prompt::PromptPipeline>,
@@ -89,10 +87,9 @@ pub fn build_prompt_pipeline(
                 .with_skills(skill_store.list_skills());
         let mut contributors = minicoding_core::extension::builtin_contributors(&identity);
         contributors.push(Arc::new(
-            minicoding_store::auto_contributor::AutoMemoryContributor::with_query_slot(
+            minicoding_store::auto_contributor::AutoMemoryContributor::new(
                 auto_memory,
                 minicoding_store::auto_contributor::DEFAULT_MAX_CHARS,
-                memory_query_slot,
             )
             .with_long_term_store(long_term_store),
         ));
@@ -103,13 +100,7 @@ pub fn build_prompt_pipeline(
     }
     #[cfg(not(feature = "extensions"))]
     {
-        let _ = (
-            workdir,
-            auto_memory,
-            long_term_store,
-            memory_query_slot,
-            skill_store,
-        );
+        let _ = (workdir, auto_memory, long_term_store, skill_store);
         None
     }
 }

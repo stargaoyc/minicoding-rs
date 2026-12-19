@@ -299,11 +299,11 @@ impl Default for ToolsConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StorageBackend {
-    /// 传统 JSONL 多文件存储（默认，向后兼容）。
+    /// 单库 SQLite WAL + FTS5 存储（默认后端，支持单事务 Outbox 与零锁冲突并发）。
     #[default]
-    Jsonl,
-    /// 单库 SQLite WAL + FTS5 存储（需启用 `sqlite` feature）。
     Sqlite,
+    /// 传统 JSONL 多文件存储（降级为历史只读迁移导入 / 导出与无 sqlite 编译兜底）。
+    Jsonl,
 }
 
 /// 存储配置。
@@ -311,7 +311,7 @@ pub enum StorageBackend {
 #[serde(default)]
 pub struct StorageConfig {
     pub dir: String,
-    /// 存储后端（默认 `jsonl`，设为 `sqlite` 时使用 `~/.minicoding/state.db`）。
+    /// 存储后端（默认 `sqlite` 使用 `~/.minicoding/state.db`；`jsonl` 仅用于兼容迁移或无 sqlite 构建）。
     pub backend: StorageBackend,
 }
 
@@ -319,7 +319,7 @@ impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             dir: "~/.minicoding/sessions".into(),
-            backend: StorageBackend::Jsonl,
+            backend: StorageBackend::Sqlite,
         }
     }
 }

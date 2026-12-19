@@ -43,10 +43,26 @@ impl std::fmt::Debug for StorageBundle {
 }
 
 impl StorageBundle {
+    /// 返回当前编译特性下的默认存储后端（启用 `sqlite` 时默认 `Sqlite`，否则回退 `Jsonl`）。
+    #[must_use]
+    pub const fn default_backend() -> StorageBackend {
+        #[cfg(feature = "sqlite")]
+        {
+            StorageBackend::Sqlite
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            StorageBackend::Jsonl
+        }
+    }
+
     /// 按 `backend` 构造默认路径下的存储包（读取 `minicoding_core::paths`）。
     ///
+    /// 当配置为 `Sqlite` 但二进制未编译 `sqlite` feature 时，记录告警并安全降级至 `Jsonl`；
+    /// 若需严格失败，请显式调用 [`Self::open_sqlite`]。
+    ///
     /// # Errors
-    /// 路径解析失败、数据库打开失败，或配置为 `sqlite` 但未启用 `sqlite` feature 时返回 `StorageError`。
+    /// 路径解析失败或数据库打开失败时返回 `StorageError`。
     pub fn open_default(backend: StorageBackend) -> Result<Self, StorageError> {
         match backend {
             StorageBackend::Jsonl => {
@@ -55,8 +71,20 @@ impl StorageBundle {
                 Ok(Self::jsonl(sessions_dir, audit_path))
             }
             StorageBackend::Sqlite => {
-                let db_path = minicoding_core::paths::state_db_path()?;
-                Self::open_sqlite(&db_path)
+                #[cfg(feature = "sqlite")]
+                {
+                    let db_path = minicoding_core::paths::state_db_path()?;
+                    Self::open_sqlite(&db_path)
+                }
+                #[cfg(not(feature = "sqlite"))]
+                {
+                    tracing::warn!(
+                        "sqlite feature disabled in this build; falling back to legacy JSONL storage"
+                    );
+                    let sessions_dir = minicoding_core::paths::sessions_dir()?;
+                    let audit_path = minicoding_core::paths::audit_log_path()?;
+                    Ok(Self::jsonl(sessions_dir, audit_path))
+                }
             }
         }
     }

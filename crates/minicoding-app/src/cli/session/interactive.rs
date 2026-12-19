@@ -56,24 +56,12 @@ const YELLOW: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow))
 /// 运行交互 REPL 会话。
 ///
 /// 返回退出码：0 正常退出，1 初始化 / IO 致命错误。
-#[allow(clippy::too_many_lines)] // 斜杠命令分派表线性展开，拆分降低可读性
-/// `@memory` 检索查询槽位（`None` 时检索不生效，全量渲染——与旧行为一致）。
-pub type MemoryQuerySlot = std::sync::Arc<std::sync::Mutex<Option<String>>>;
-
-pub async fn run_interactive_session_with_memory_slot(
-    rt: &Runtime,
-    memory_slot: Option<MemoryQuerySlot>,
-) -> i32 {
-    run_interactive_inner(rt, memory_slot).await
-}
-
-/// 兼容入口：不带记忆槽位。
 pub async fn run_interactive_session(rt: &Runtime) -> i32 {
-    run_interactive_inner(rt, None).await
+    run_interactive_inner(rt).await
 }
 
 #[allow(clippy::too_many_lines)] // REPL 循环线性展开，拆分降低可读性
-async fn run_interactive_inner(rt: &Runtime, memory_slot: Option<MemoryQuerySlot>) -> i32 {
+async fn run_interactive_inner(rt: &Runtime) -> i32 {
     let mut rl = match Editor::<AtFileHelper, DefaultHistory>::new() {
         Ok(mut rl) => {
             rl.set_helper(Some(AtFileHelper {
@@ -182,30 +170,15 @@ async fn run_interactive_inner(rt: &Runtime, memory_slot: Option<MemoryQuerySlot
                 Some(SlashCommand::Compact(focus)) => match rt.compact_context(focus).await {
                     Ok(summary) => {
                         anstream::eprintln!(
-                            "{GREEN}上下文压缩完成: {} -> {} tokens (masked={}, summarized={}, truncated={}){GREEN:#}",
-                            summary.tokens_before,
-                            summary.tokens_after,
-                            summary.masked_count,
-                            summary.summarized_count,
-                            summary.truncated_count
+                            "{GREEN}{}{GREEN:#}",
+                            slash::format_compact_summary(&summary)
                         );
                     }
                     Err(e) => anstream::eprintln!("{RED}/compact 失败: {e}{RED:#}"),
                 },
                 Some(SlashCommand::Context) => {
                     let b = rt.context_breakdown().await;
-                    anstream::eprintln!(
-                        "{DIM}上下文占用: used={} / window={} (high={} / low={} / free={}) | system={} tools={} history={} ({} msgs){DIM:#}",
-                        b.used_tokens(),
-                        b.context_window,
-                        b.high_watermark,
-                        b.low_watermark,
-                        b.free_until_compact(),
-                        b.system_tokens,
-                        b.tools_tokens,
-                        b.history_tokens,
-                        b.message_count
-                    );
+                    anstream::eprintln!("{DIM}{}{DIM:#}", slash::format_context_breakdown(&b));
                 }
                 Some(SlashCommand::Steer(msg)) => {
                     if msg.is_empty() {
@@ -222,10 +195,8 @@ async fn run_interactive_inner(rt: &Runtime, memory_slot: Option<MemoryQuerySlot
                     {
                         Ok(rep) => {
                             anstream::eprintln!(
-                                "{GREEN}已回溯至检查点 {} (tree={}, 保留 {} 条消息；可用 /redo-rewind 恢复){GREEN:#}",
-                                rep.checkpoint_id,
-                                &rep.tree_sha[..rep.tree_sha.len().min(8)],
-                                rep.restored_message_count
+                                "{GREEN}{}{GREEN:#}",
+                                slash::format_rewind_report(&rep)
                             );
                         }
                         Err(e) => anstream::eprintln!("{RED}/rewind 失败: {e}{RED:#}"),
@@ -234,25 +205,15 @@ async fn run_interactive_inner(rt: &Runtime, memory_slot: Option<MemoryQuerySlot
                 Some(SlashCommand::RedoRewind) => match rt.redo_rewind_checkpoint().await {
                     Ok(rep) => {
                         anstream::eprintln!(
-                            "{GREEN}已撤销回溯并恢复检查点 {} (tree={}, {} 条消息){GREEN:#}",
-                            rep.checkpoint_id,
-                            &rep.tree_sha[..rep.tree_sha.len().min(8)],
-                            rep.restored_message_count
+                            "{GREEN}{}{GREEN:#}",
+                            slash::format_redo_rewind_report(&rep)
                         );
                     }
                     Err(e) => anstream::eprintln!("{RED}/redo-rewind 失败: {e}{RED:#}"),
                 },
                 Some(SlashCommand::Cost) => {
                     let s = rt.cost_stats();
-                    anstream::eprintln!(
-                        "{DIM}会话成本: ${:.4} | calls={} in={} out={} cache_read={} (命中率 {:.1}%){DIM:#}",
-                        s.total_cost_usd,
-                        s.llm_calls,
-                        s.input_tokens,
-                        s.output_tokens,
-                        s.cache_read_tokens,
-                        s.cache_hit_ratio_pct()
-                    );
+                    anstream::eprintln!("{DIM}{}{DIM:#}", slash::format_cost_stats(&s));
                 }
                 None => {}
             }
@@ -260,15 +221,8 @@ async fn run_interactive_inner(rt: &Runtime, memory_slot: Option<MemoryQuerySlot
         }
 
         let _ = rl.add_history_entry(&line);
-        // @文件引用注入（遗留：对标 CC @file）：正文保留原 token 供模型理解
-        // 指代，文件内容以 <file_ref> 边界附于消息尾部
+        // @文件引用注入：正文保留原 token 供模型理解指代，文件内容以 <file_ref> 边界附于消息尾部
         let expanded = expand_at_refs(&line, &rt.workdir().await);
-        // turn 前写入 @memory 检索查询词
-        if let Some(slot) = &memory_slot
-            && let Ok(mut q) = slot.lock()
-        {
-            *q = Some(line.clone());
-        }
         let used = run_one_turn(rt, expanded).await;
         session_tokens += used;
         turn_count += 1;
@@ -325,101 +279,29 @@ async fn handle_plan_command(rt: &Runtime, sub: Option<&str>) {
     }
 }
 
-/// 处理 `/undo` 命令。
-///
-/// 调用 `Journal::undo(steps)` 回滚最近 `steps` 次文件改动 operation（共享
-/// parser 保证 `steps ≥ 1`）。`file-undo` feature 未启用或 journal 未注入时
-/// 打印提示。回滚结果（成功/冲突）打印到 stderr。
+/// 处理 `/undo` 命令（统一走 `Runtime::undo_workspace`，自动涵盖内存账本与 Shadow Git 回退 + C-28 审计）。
 async fn handle_undo_command(rt: &Runtime, steps: usize) {
-    let Some(journal) = rt.journal() else {
-        anstream::eprintln!(
-            "{YELLOW}/undo 不可用：未启用 file-undo feature（重新编译时加 --features file-undo）{YELLOW:#}"
-        );
-        return;
-    };
-    let span = tracing::info_span!("undo", session = %rt.session().id, otel.name = "undo");
-    let _enter = span.enter();
-    match journal.undo(steps).await {
+    match rt.undo_workspace(steps).await {
         Ok(report) => {
-            anstream::eprintln!(
-                "{GREEN}已回滚 {} 个 operation（{} 文件恢复，{} 文件冲突）{GREEN:#}",
-                report.undone_entries,
-                report.restored_files.len(),
-                report.failed_files.len(),
-            );
+            anstream::eprintln!("{GREEN}{}{GREEN:#}", slash::format_undo_report(&report));
             for path in &report.restored_files {
                 anstream::eprintln!("{DIM}  恢复：{path}{DIM:#}");
             }
             for (path, reason) in &report.failed_files {
                 anstream::eprintln!("{RED}  冲突：{path}（{reason}）{RED:#}");
             }
-            // C-28：/undo 反向恢复也落审计（成功含恢复与冲突清单摘要）
-            let detail = format!(
-                "undone_entries={} restored={} conflicts={}",
-                report.undone_entries,
-                report.restored_files.len(),
-                report.failed_files.len()
-            );
-            if let Err(e) = rt
-                .audit()
-                .record(minicoding_core::storage::AuditRecord {
-                    ts: time::OffsetDateTime::now_utc(),
-                    session: rt.session().id.clone(),
-                    kind: minicoding_core::storage::AuditKind::FileUndone,
-                    tool: Some("undo".to_string()),
-                    decision: Some("allow".to_string()),
-                    detail,
-                })
-                .await
-            {
-                tracing::warn!(error = %e, "undo audit record failed");
-            }
         }
         Err(e) => {
             anstream::eprintln!("{RED}/undo 失败：{e}{RED:#}");
-            // 失败的回滚同样留痕
-            if let Err(e2) = rt
-                .audit()
-                .record(minicoding_core::storage::AuditRecord {
-                    ts: time::OffsetDateTime::now_utc(),
-                    session: rt.session().id.clone(),
-                    kind: minicoding_core::storage::AuditKind::FileUndone,
-                    tool: Some("undo".to_string()),
-                    decision: Some("deny".to_string()),
-                    detail: format!("failed: {e}"),
-                })
-                .await
-            {
-                tracing::warn!(error = %e2, "undo audit record failed");
-            }
         }
     }
 }
 
-/// 打印 REPL 帮助。
+/// 打印 REPL 帮助（复用 `minicoding_core::util::slash::help_lines` 单一事实来源）。
 fn print_help() {
-    anstream::eprintln!("{DIM}可用命令：{DIM:#}");
-    anstream::eprintln!("{DIM}  /help              显示此帮助{DIM:#}");
-    anstream::eprintln!("{DIM}  /quit              退出会话（同 /exit、Ctrl-D）{DIM:#}");
-    anstream::eprintln!("{DIM}  /exit              退出会话{DIM:#}");
-    anstream::eprintln!("{DIM}  /plan [on|off|status]  切换 Plan 模式（只读强制）{DIM:#}");
-    anstream::eprintln!("{DIM}  /undo [steps]      回滚最近一次文件改动 operation{DIM:#}");
-    anstream::eprintln!("{DIM}  /rewind [steps]    经 Shadow Git 检查点回溯代码与对话{DIM:#}");
-    anstream::eprintln!("{DIM}  /redo-rewind       撤销最近一次 /rewind{DIM:#}");
-    anstream::eprintln!("{DIM}  /compact [focus]   主动触发正交 V2 结构化上下文压缩{DIM:#}");
-    anstream::eprintln!("{DIM}  /context           查看上下文各部分 token 占用与高低水位{DIM:#}");
-    anstream::eprintln!("{DIM}  /steer <msg>       轮中实时纠偏，注入补充用户指令{DIM:#}");
-    anstream::eprintln!(
-        "{DIM}  /cost              查看累计 token、Prompt Cache 命中率与美元成本{DIM:#}"
-    );
-    anstream::eprintln!(
-        "{DIM}  /model [name]      查看/切换模型（会话级生效，缩小窗口自动预压缩）{DIM:#}"
-    );
-    anstream::eprintln!("{DIM}  /status            会话状态摘要{DIM:#}");
-    anstream::eprintln!("{DIM}  /tokens            本会话 token 计量{DIM:#}");
-    anstream::eprintln!("{DIM}  /clear             清屏（上下文保留）{DIM:#}");
-    anstream::eprintln!("{DIM}Ctrl-C：提示符处连续两次退出；turn 运行时取消当前回合{DIM:#}");
-    anstream::eprintln!("{DIM}其他输入作为提问发送给助手。{DIM:#}");
+    for line in slash::help_lines() {
+        anstream::eprintln!("{DIM}{line}{DIM:#}");
+    }
 }
 
 /// 运行单轮对话，附带事件渲染与 Ctrl-C 取消。

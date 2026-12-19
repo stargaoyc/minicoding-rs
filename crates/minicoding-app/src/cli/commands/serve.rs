@@ -1,32 +1,21 @@
 //! `serve` 子命令：启动 HTTP/SSE server（`serve` feature）、
-//! MCP stdio server（`mcp` feature）、NDJSON stdio server、
-//! ACP stdio server或 LSP stdio server（`lsp` feature）。
+//! MCP stdio server（`mcp` feature）或 ACP stdio server。
 //!
 //! 默认等价于独立运行 `minicoding-server`，通过 `minicoding serve` 统一入口。
-//! 构造 `ServerConfig` 并调用 `minicoding_server::serve`（阻塞当前 task）。
+//! 构造 `ServerConfig` 并调用 `crate::server::serve`（阻塞当前 task）。
 //!
 //! `--as-mcp-server` 时切换为 MCP server 模式：把内置工具通过 stdio 暴露给
 //! 外部 MCP client（Claude Desktop 等），不启动 HTTP server。
 //!
-//! `--ndjson` 时切换为 NDJSON stdio 模式：编辑器插件通过 stdin/stdout NDJSON 协议
-//! 驱动 minicoding，复用 `SessionManager` + `ServerPrompter`，不启动 HTTP server。
-//!
 //! `--acp` 时切换为 ACP stdio 模式：支持 ACP（Agent Client Protocol）的客户端
 //! （如 Zed 编辑器）通过 JSON-RPC over stdio 嵌入 minicoding，复用 `SessionManager`
-//! + `ServerPrompter`，不启动 HTTP server。帧格式为 LSP 风格 `Content-Length`。
-//!
-//! `--lsp` 时切换为 LSP stdio 模式：基于 `tower-lsp`，可被任何支持 LSP 的编辑器
-//! （VS Code/Neovim/Emacs/Helix 等）嵌入。权限交互走 `window/showMessageRequest`
-//! （`LspPrompter`），事件流走 `minicoding/event` + `$/progress`，codeAction 提供
-//! 解释/重构/修复 quick action。
+//! + `ServerPrompter`，不启动 HTTP server。帧格式为 `Content-Length` JSON-RPC 2.0。
 //!
 //! ```text
 //! minicoding serve --bind 127.0.0.1:8080
 //! minicoding serve --port 8080
 //! minicoding serve --as-mcp-server       # stdio MCP server
-//! minicoding serve --ndjson              # stdio NDJSON server（编辑器插件）
 //! minicoding serve --acp                 # stdio ACP server（Zed 等支持 ACP 的客户端）
-//! minicoding serve --lsp                 # stdio LSP server（VS Code/Neovim 等）
 //! ```
 
 use anyhow::{Context, Result};
@@ -42,10 +31,6 @@ use {
 };
 
 /// `serve` 子命令参数。
-///
-// 5 个 bool 是互斥的 mode flag（`--as-mcp-server`/`--ndjson`/`--acp`/`--lsp` 之一，
-// 默认 HTTP），用 enum 会改变 CLI 接口（`--mode ndjson` vs `--ndjson`），不符合
-// 既有用户体验。此处允许 `struct_excessive_bools`。
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Args, Debug)]
 pub struct ServeCommand {
@@ -98,11 +83,11 @@ pub struct ServeCommand {
     #[arg(long)]
     expose_write_tools: bool,
 
-    /// 静态资源目录（M9 `--web`，托管前端 SPA，见 `design.md` §26.7）。
+    /// 静态资源目录（`--web`，托管前端 SPA）。
     ///
     /// 设为前端构建产物目录（如 `crates/minicoding-web/dist`）时，HTTP server
     /// 用 `ServeDir` 托管静态文件，`GET /` 返回 `index.html`，支持 SPA history
-    /// 路由。仅 HTTP 模式生效（`--ndjson`/`--acp`/`--lsp`/`--as-mcp-server` 忽略）。
+    /// 路由。仅 HTTP 模式生效（`--acp`/`--as-mcp-server` 忽略）。
     #[arg(long)]
     web: Option<String>,
 
@@ -143,18 +128,6 @@ pub struct ServeCommand {
     #[arg(long, default_value_t = false)]
     as_mcp_server: bool,
 
-    /// 切换为 NDJSON stdio server 模式：编辑器插件通过 stdin/stdout
-    /// NDJSON 协议驱动 minicoding，复用 `SessionManager` + `ServerPrompter`。
-    ///
-    /// 启用后 `--bind`/`--port` 被忽略（不启动 HTTP server）；`--provider`/
-    /// `--api-base`/`--api-key`/`--model`/`--workdir`/`--system`/
-    /// `--permission-timeout-sec` 仍生效（用于构造默认 `ServerRuntimeParams`）。
-    ///
-    /// 协议：stdin 每行一个 `Command` JSON；stdout 每行一个 `EventDto` JSON。
-    /// 详见 `minicoding_server::ndjson` 模块文档。
-    #[arg(long, default_value_t = false)]
-    ndjson: bool,
-
     /// 切换为 ACP stdio server 模式：支持 ACP（Agent Client Protocol）
     /// 的客户端（如 Zed 编辑器）通过 JSON-RPC over stdio 嵌入 minicoding。
     ///
@@ -162,83 +135,71 @@ pub struct ServeCommand {
     /// `--api-base`/`--api-key`/`--model`/`--workdir`/`--system`/
     /// `--permission-timeout-sec` 仍生效（用于构造默认 `ServerRuntimeParams`）。
     ///
-    /// 协议：JSON-RPC 2.0 over stdio，LSP 风格 `Content-Length` 帧分隔。
+    /// 协议：JSON-RPC 2.0 over stdio，`Content-Length` 帧分隔。
     /// 方法：`initialize`/`newConversation`/`prompt`/`cancel`/`shutdown`/
     /// `resolvePermission` + `session/update` 通知。
-    /// 详见 `minicoding_server::acp` 模块文档。
     #[arg(long, default_value_t = false)]
     acp: bool,
-
-    /// 切换为 LSP stdio server 模式（`lsp` feature）：基于 `tower-lsp`，
-    /// 可被任何支持 LSP 的编辑器（VS Code/Neovim/Emacs/Helix 等）嵌入。
-    ///
-    /// 启用后 `--bind`/`--port` 被忽略（不启动 HTTP server）；`--provider`/
-    /// `--api-base`/`--api-key`/`--model`/`--workdir`/`--system`/
-    /// `--permission-timeout-sec` 仍生效（用于构造默认 `ServerRuntimeParams`）。
-    ///
-    /// 语义映射（见 `design.md` §24）：
-    /// - `initialize` → 能力协商（返回 `executeCommand`/`codeAction` 能力）；
-    /// - `workspace/executeCommand` → `minicoding.ask`（发送 prompt）/ `minicoding.cancel`（取消 turn）
-    ///   / `minicoding.explain`/`refactor`/`fix`（codeAction 触发）；
-    /// - `$/progress` → 流式 token / 工具进度（`WorkDoneProgress::Report`）；
-    /// - `minicoding/event` → 事件广播（携带 `seq`，与 SSE cursor 一致）；
-    /// - `window/showMessageRequest` → 权限确认（`LspPrompter` 点对点）；
-    /// - `textDocument/codeAction` → AI 快速操作（解释/重构/修复选中代码）。
-    ///
-    /// 详见 `minicoding_server::lsp` 模块文档。
-    #[cfg(feature = "lsp")]
-    #[arg(long, default_value_t = false)]
-    lsp: bool,
 }
 
-/// 从 `config.toml` + CLI 参数解析最终 provider 配置（CLI > env > `config.toml` > 默认）。
+/// 从 `config.toml` 与命令行覆盖项解析出的统一 Server Provider / 上下文配置。
 ///
-/// `serve` 子命令的 4 种模式（HTTP/NDJSON/ACP/LSP）共用此解析逻辑，确保配置一致。
-/// 与 CLI 单次/交互模式的 `builder::build_runtime` 优先级对齐：CLI 参数覆盖配置文件。
-struct ResolvedServeConfig {
-    provider_kind: String,
-    provider_name: Option<String>,
-    api_base: String,
-    api_key: String,
-    model: String,
-    /// 模型参数/上下文默认值：config.toml > 内置默认
-    timeout_sec: u64,
-    max_retries: u32,
-    small_model: Option<String>,
-    turn_timeout_sec: u64,
-    compress: bool,
+/// 由 `minicoding serve` 与独立 `minicoding-server` 二进制共同复用，消除双入口漂移。
+#[derive(Debug, Clone)]
+pub struct ResolvedServeConfig {
+    pub provider_kind: String,
+    pub provider_name: Option<String>,
+    pub api_base: String,
+    pub api_key: String,
+    pub model: String,
+    /// 模型参数/上下文默认值：`config.toml` > 内置默认。
+    pub timeout_sec: u64,
+    pub max_retries: u32,
+    pub small_model: Option<String>,
+    pub turn_timeout_sec: u64,
+    pub compress: bool,
 }
 
-fn resolve_provider_config(cmd: &ServeCommand) -> ResolvedServeConfig {
-    let file_config = minicoding_core::config::load_config().unwrap_or_default();
+/// 统一解析 `config.toml` + CLI/env 覆盖项（配置解析失败时打印告警而非静默吞错）。
+#[must_use]
+pub fn resolve_serve_provider_config(
+    provider: Option<&str>,
+    provider_name: Option<&str>,
+    api_base: Option<&str>,
+    api_key: Option<&str>,
+    model: Option<&str>,
+) -> ResolvedServeConfig {
+    let file_config = match minicoding_core::config::load_config() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("警告: 配置文件解析失败，已回退默认值（provider 与模型将被重置）: {e}");
+            minicoding_core::config::RuntimeConfig::default()
+        }
+    };
     let file_provider = &file_config.provider;
 
-    let provider_kind = cmd
-        .provider
-        .clone()
-        .unwrap_or_else(|| file_provider.default.clone());
-    let provider_name = cmd.provider_name.clone().or(file_provider.name.clone());
-    let api_key = cmd
-        .api_key
-        .clone()
-        .unwrap_or_else(|| file_provider.api_key.clone());
-    let model = cmd
-        .model
-        .clone()
-        .unwrap_or_else(|| file_provider.model.clone());
+    let provider_kind = provider.map_or_else(|| file_provider.default.clone(), str::to_owned);
+    let provider_name = provider_name
+        .map(str::to_owned)
+        .or_else(|| file_provider.name.clone());
+    let api_key = api_key.map_or_else(|| file_provider.api_key.clone(), str::to_owned);
+    let model = model.map_or_else(|| file_provider.model.clone(), str::to_owned);
 
     // api_base：CLI > config.toml > 按 provider 选默认
-    let api_base = cmd.api_base.clone().unwrap_or_else(|| {
-        if file_provider.api_base.is_empty() {
-            match provider_kind.as_str() {
-                "ollama" => "http://localhost:11434".to_string(),
-                "anthropic" => "https://api.anthropic.com".to_string(),
-                _ => "https://api.openai.com/v1".to_string(),
+    let api_base = api_base.map_or_else(
+        || {
+            if file_provider.api_base.is_empty() {
+                match provider_kind.as_str() {
+                    "ollama" => "http://localhost:11434".to_string(),
+                    "anthropic" => "https://api.anthropic.com".to_string(),
+                    _ => "https://api.openai.com/v1".to_string(),
+                }
+            } else {
+                file_provider.api_base.clone()
             }
-        } else {
-            file_provider.api_base.clone()
-        }
-    });
+        },
+        str::to_owned,
+    );
 
     ResolvedServeConfig {
         provider_kind,
@@ -254,15 +215,23 @@ fn resolve_provider_config(cmd: &ServeCommand) -> ResolvedServeConfig {
     }
 }
 
-/// 运行 `serve` 子命令：根据 `--as-mcp-server`/`--ndjson`/`--acp`/`--lsp` 分派到对应模式。
+fn resolve_provider_config(cmd: &ServeCommand) -> ResolvedServeConfig {
+    resolve_serve_provider_config(
+        cmd.provider.as_deref(),
+        cmd.provider_name.as_deref(),
+        cmd.api_base.as_deref(),
+        cmd.api_key.as_deref(),
+        cmd.model.as_deref(),
+    )
+}
+
+/// 运行 `serve` 子命令：根据 `--as-mcp-server`/`--acp` 分派到对应模式，默认启动 HTTP/SSE server。
 ///
 /// # Errors
 /// - bind 地址解析失败（HTTP 模式）；
 /// - server 运行时错误（bind 冲突、IO 错误等）；
 /// - MCP server 模式下 rmcp 握手失败或 stdio IO 错误；
-/// - NDJSON 模式下 stdin 读取或 stdout 写入错误；
-/// - ACP 模式下帧解析或 stdio IO 错误；
-/// - LSP 模式下 tower-lsp IO 错误。
+/// - ACP 模式下帧解析或 stdio IO 错误。
 pub async fn run_serve_command(cmd: &ServeCommand) -> Result<()> {
     // `--as-mcp-server` 切换为 MCP stdio server 模式
     #[cfg(feature = "mcp")]
@@ -270,20 +239,9 @@ pub async fn run_serve_command(cmd: &ServeCommand) -> Result<()> {
         return run_as_mcp_server(cmd).await;
     }
 
-    // `--ndjson` 切换为 NDJSON stdio server 模式
-    if cmd.ndjson {
-        return run_as_ndjson_server(cmd).await;
-    }
-
     // `--acp` 切换为 ACP stdio server 模式
     if cmd.acp {
         return run_as_acp_server(cmd).await;
-    }
-
-    // `--lsp` 切换为 LSP stdio server 模式
-    #[cfg(feature = "lsp")]
-    if cmd.lsp {
-        return run_as_lsp_server(cmd).await;
     }
 
     // 默认：HTTP/SSE server
@@ -296,57 +254,11 @@ pub async fn run_serve_command(cmd: &ServeCommand) -> Result<()> {
         .parse()
         .map_err(|e| anyhow::anyhow!("invalid bind address `{bind_str}`: {e}"))?;
 
-    //  无鉴权 + 非本机绑定 = 无鉴权的远程 Agent 控制面（可发消息触发
-    // 工具链、代答权限弹窗、create_session workdir 由客户端任意指定）。
-    // Docker 部署必须 bind 0.0.0.0（容器内 127.0.0.1 不可外部访问），文档又未提
-    // auth——组合一旦发生即失控。**拒绝启动**（默认 127.0.0.1 不触发；要远程
-    // 必须先启用鉴权 `--auth-token`/`MINICODING_AUTH_TOKEN` 再绑定非本机地址）。
-    if cmd.no_auth && !bind.ip().is_loopback() {
-        anyhow::bail!(
-            "拒绝启动：`--no-auth`（关闭鉴权）与 `--bind {bind_str}`（非本机地址）组合 = \
-             无鉴权远程控制面。请提供 `--auth-token`/`MINICODING_AUTH_TOKEN` 启用鉴权后 \
-             再绑定非本机地址。"
-        );
-    }
+    validate_http_startup_guards(bind, cmd.no_auth, &cmd.preset, cmd.i_understand_full_access)?;
 
     // 解析 provider 配置（CLI > env > config.toml > 默认）
     let resolved = resolve_provider_config(cmd);
-
-    // 鉴权 token——显式指定 > 自动生成（打印 SERVER_TOKEN=）> --no-auth 关闭。
-    // token 经 MINICODING_AUTH_TOKEN env 下传时
-    // （desktop sidecar 场景）不回显明文——stdout 可能被父进程落日志。
-    let token_from_env = if cmd.auth_token.is_none() {
-        std::env::var("MINICODING_AUTH_TOKEN")
-            .ok()
-            .filter(|v| !v.is_empty())
-    } else {
-        None
-    };
-    let auth_token = if cmd.no_auth {
-        eprintln!(
-            "WARNING: API 鉴权已禁用（--no-auth）：本机任意进程可读取会话、代答权限、执行命令"
-        );
-        None
-    } else if let Some(t) = token_from_env {
-        //  掩码统一走 core `mask_token`（前 4 字符 + ***）
-        println!(
-            "SERVER_TOKEN={} (from MINICODING_AUTH_TOKEN)",
-            minicoding_core::util::mask_token(&t)
-        );
-        Some(t)
-    } else {
-        Some(
-            cmd.auth_token
-                .clone()
-                .unwrap_or_else(crate::server::generate_auth_token),
-        )
-    };
-    if let Some(t) = &auth_token
-        && cmd.auth_token.is_none()
-        && std::env::var("MINICODING_AUTH_TOKEN").as_deref() != Ok(t.as_str())
-    {
-        println!("SERVER_TOKEN={t}");
-    }
+    let auth_token = resolve_http_auth_token(cmd.auth_token.clone(), cmd.no_auth);
 
     let cfg = crate::server::ServerConfig {
         bind,
@@ -453,46 +365,67 @@ async fn run_as_mcp_server(cmd: &ServeCommand) -> Result<()> {
     .map_err(|e| anyhow::anyhow!("MCP server 运行失败: {e}"))
 }
 
-/// 启动 NDJSON stdio server：构造 `SessionManager` + 默认 `ServerRuntimeParams`，
-/// 调 `minicoding_server::serve_ndjson` 阻塞当前 task。
+/// HTTP Server 启动期安全守卫（`minicoding serve` 与独立 `minicoding-server` 单一事实源）。
 ///
-/// 与 HTTP 模式共享 `ServerRuntimeParams` 构造（`provider`/`api_base`/`api_key`/`model`/
-/// `workdir`/`system`/`permission_timeout_sec`），但不绑定 TCP 端口——通过 stdin/stdout 与
-/// 编辑器插件通信。
+/// # Errors
+/// 非本机绑定且禁用鉴权，或启用 `full-access` 但未确认 `--i-understand-full-access` 时返回错误。
+pub fn validate_http_startup_guards(
+    bind: std::net::SocketAddr,
+    no_auth: bool,
+    preset: &str,
+    i_understand_full_access: bool,
+) -> Result<()> {
+    if no_auth && !bind.ip().is_loopback() {
+        anyhow::bail!(
+            "拒绝启动：`--no-auth`（关闭鉴权）与 `--bind {bind}`（非本机地址）组合 = \
+             无鉴权远程控制面。请提供 `--auth-token`/`MINICODING_AUTH_TOKEN` 启用鉴权后 \
+             再绑定非本机地址。"
+        );
+    }
+    if preset == "full-access" && !i_understand_full_access {
+        anyhow::bail!(
+            "拒绝启动：`--preset full-access` 属高危配置（C-22：沙箱外全自动）。\
+             请显式附加 `--i-understand-full-access` 确认仅在受信隔离容器内使用。"
+        );
+    }
+    Ok(())
+}
+
+/// 解析 HTTP Server 鉴权 Token 并按来源输出（`minicoding serve` 与 `minicoding-server` 共用）。
 ///
-/// 协议：stdin 每行一个 `Command` JSON；stdout 每行一个 `EventDto` JSON。
-/// 详见 `minicoding_server::ndjson` 模块文档。
-async fn run_as_ndjson_server(cmd: &ServeCommand) -> Result<()> {
-    use crate::server::ServerRuntimeParams;
-
-    let resolved = resolve_provider_config(cmd);
-    let (preset_mode, preset_policy) = resolve_stdio_preset(cmd)?;
-    let params = ServerRuntimeParams {
-        provider_kind: resolved.provider_kind,
-        provider_name: resolved.provider_name,
-        api_base: resolved.api_base,
-        api_key: resolved.api_key,
-        model: resolved.model,
-        workdir: Utf8PathBuf::from(&cmd.workdir),
-        system: cmd.system.clone(),
-        permission_mode: preset_mode,
-        sandbox_policy: preset_policy,
-        timeout_sec: resolved.timeout_sec,
-        max_retries: resolved.max_retries,
-        small_model: resolved.small_model,
-        turn_timeout_sec: resolved.turn_timeout_sec,
-        compress: resolved.compress,
-    };
-
-    let permission_timeout = std::time::Duration::from_secs(cmd.permission_timeout_sec);
-    let mgr = std::sync::Arc::new(crate::server::SessionManager::new(
-        params,
-        permission_timeout,
-    ));
-
-    crate::server::serve_ndjson(mgr)
-        .await
-        .map_err(|e| anyhow::anyhow!("NDJSON server 运行失败: {e}"))
+/// 当 Token 来自 `MINICODING_AUTH_TOKEN`（如 Desktop sidecar 注入）时仅打印掩码，避免明文落日志（C-04）。
+#[must_use]
+pub fn resolve_http_auth_token(cli_token: Option<String>, no_auth: bool) -> Option<String> {
+    let env_token = std::env::var("MINICODING_AUTH_TOKEN")
+        .ok()
+        .filter(|v| !v.is_empty());
+    if no_auth {
+        eprintln!(
+            "WARNING: API 鉴权已禁用（--no-auth）：本机任意进程可读取会话、代答权限、执行命令"
+        );
+        return None;
+    }
+    if let Some(t) = cli_token.filter(|v| !v.is_empty()) {
+        if env_token.as_deref() == Some(t.as_str()) {
+            println!(
+                "SERVER_TOKEN={} (from MINICODING_AUTH_TOKEN)",
+                minicoding_core::util::mask_token(&t)
+            );
+        } else {
+            println!("SERVER_TOKEN={t}");
+        }
+        return Some(t);
+    }
+    if let Some(t) = env_token {
+        println!(
+            "SERVER_TOKEN={} (from MINICODING_AUTH_TOKEN)",
+            minicoding_core::util::mask_token(&t)
+        );
+        return Some(t);
+    }
+    let t = crate::server::generate_auth_token();
+    println!("SERVER_TOKEN={t}");
+    Some(t)
 }
 
 /// 启动 ACP stdio server：构造 `SessionManager` + 默认 `ServerRuntimeParams`，
@@ -530,43 +463,7 @@ async fn run_as_acp_server(cmd: &ServeCommand) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("ACP server 运行失败: {e}"))
 }
 
-/// 启动 LSP stdio server：构造 `SessionManager` + 默认 `ServerRuntimeParams`，
-/// 调 `crate::server::serve_lsp` 阻塞当前 task。
-#[cfg(feature = "lsp")]
-async fn run_as_lsp_server(cmd: &ServeCommand) -> Result<()> {
-    use crate::server::ServerRuntimeParams;
-
-    let resolved = resolve_provider_config(cmd);
-    let (preset_mode, preset_policy) = resolve_stdio_preset(cmd)?;
-    let params = ServerRuntimeParams {
-        provider_kind: resolved.provider_kind,
-        provider_name: resolved.provider_name,
-        api_base: resolved.api_base,
-        api_key: resolved.api_key,
-        model: resolved.model,
-        workdir: Utf8PathBuf::from(&cmd.workdir),
-        system: cmd.system.clone(),
-        permission_mode: preset_mode,
-        sandbox_policy: preset_policy,
-        timeout_sec: resolved.timeout_sec,
-        max_retries: resolved.max_retries,
-        small_model: resolved.small_model,
-        turn_timeout_sec: resolved.turn_timeout_sec,
-        compress: resolved.compress,
-    };
-
-    let permission_timeout = std::time::Duration::from_secs(cmd.permission_timeout_sec);
-    let mgr = std::sync::Arc::new(crate::server::SessionManager::new(
-        params,
-        permission_timeout,
-    ));
-
-    crate::server::serve_lsp(mgr, permission_timeout)
-        .await
-        .map_err(|e| anyhow::anyhow!("LSP server 运行失败: {e}"))
-}
-
-/// stdio 三分支的 `--preset` 解析（复用 server `build_preset_policy`）。
+/// stdio 模式的 `--preset` 解析（复用 server `build_preset_policy`）。
 fn resolve_stdio_preset(
     cmd: &ServeCommand,
 ) -> anyhow::Result<(

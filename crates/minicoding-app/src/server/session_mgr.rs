@@ -265,9 +265,7 @@ impl SessionManager {
     #[must_use]
     pub fn new(default_params: ServerRuntimeParams, permission_timeout: Duration) -> Self {
         let backend = minicoding_core::config::load_config()
-            .map_or(minicoding_core::config::StorageBackend::Jsonl, |c| {
-                c.storage.backend
-            });
+            .map_or(StorageBundle::default_backend(), |c| c.storage.backend);
         let disk = StorageBundle::open_default(backend)
             .ok()
             .map(|bundle| DiskSessionStore { bundle });
@@ -368,30 +366,6 @@ impl SessionManager {
         let prompter: Arc<dyn minicoding_core::policy::PermissionPrompter> = Arc::new(
             ServerPrompter::new(pending.clone(), self.permission_timeout),
         );
-        self.build_and_insert(&params, prompter, pending, None)
-    }
-
-    /// 创建新会话并注入自定义 `PermissionPrompter`（LSP 端用 `LspPrompter`）。
-    ///
-    /// 与 `create_session` 的区别：prompter 由调用方提供（如 `LspPrompter`，通过
-    /// `window/showMessageRequest` 完成权限交互），不使用 `ServerPrompter`。
-    /// `pending_permissions` 仍创建（空 map，LSP 端不经 HTTP resolve 路径），
-    /// 保持 `ServerSession` 结构一致。
-    ///
-    /// # Errors
-    /// Runtime 构造失败时返回 `SessionManagerError::BuildFailed`。
-    ///
-    /// # Panics
-    /// 内部 `sessions` Mutex poisoned 时 panic。
-    pub fn create_session_with_prompter(
-        &self,
-        params_override: Option<ServerRuntimeParams>,
-        prompter: Arc<dyn minicoding_core::policy::PermissionPrompter>,
-    ) -> Result<Arc<ServerSession>, SessionManagerError> {
-        let params = params_override.unwrap_or_else(|| self.default_params.clone());
-        // LSP 端 `pending_permissions` 不使用（权限交互走 showMessageRequest，
-        // 不经 HTTP `resolve_permission` 路径），但 `ServerSession` 结构需要此字段。
-        let pending: PendingPermissions = Arc::new(TokioMutex::new(HashMap::new()));
         self.build_and_insert(&params, prompter, pending, None)
     }
 

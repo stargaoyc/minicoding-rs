@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 344,
-    "total_rust_loc": 108971,
-    "god_files_gt_1000_loc": 14,
-    "large_files_501_1000_loc": 49,
+    "rust_file_count": 341,
+    "total_rust_loc": 107083,
+    "god_files_gt_1000_loc": 13,
+    "large_files_501_1000_loc": 47,
     "max_file": {
       "path": "crates/minicoding-core/src/runtime/rt.rs",
-      "loc": 1598
+      "loc": 1672
     },
     "ai_diary_comment_lines": 0,
     "top_ai_diary_files": [],
@@ -15,8 +15,8 @@
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 93,
-    "total": 93,
+    "passed": 95,
+    "total": 95,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -85,7 +85,7 @@
       },
       "skills_peek_splits_frontmatter_and_crlf": {
         "passed": true,
-        "detail": "DiskSkillStore peek_* must call split_frontmatter and normalize CRLF"
+        "detail": "DiskSkillStore peek helper must delegate to read_skill_file_safe (bounded + no symlink), call split_frontmatter, and normalize CRLF"
       },
       "runtime_repairs_emergency_compress_and_backfills": {
         "passed": true,
@@ -389,7 +389,15 @@
       },
       "lsp_windows_uri_worktree_hooks_sidecar_retention_and_desktop_guard": {
         "passed": true,
-        "detail": "LSP must strip Windows \\\\?\\ prefix and reply to server requests, worktree must disable git hooks, bin/server must default to /v1 and confirm full-access, sidecar must retain standalone child, desktop must block opening executables, and Web must gate pending poll"
+        "detail": "LSP must strip Windows \\\\?\\ prefix and reply to server requests, worktree must disable git hooks, bin/server must reuse shared /v1 config & C-22 guards, sidecar must retain standalone child, desktop must block opening executables, and Web must gate pending poll"
+      },
+      "arch_consolidation_legacy_removed_and_unified_abstractions": {
+        "passed": true,
+        "detail": "Legacy LSP-as-Agent/NDJSON/warm_up/MemoryQuerySlot must be removed, SQLite must be default backend, and undo/slash/skill-template/fs-edit/shell-spawn helpers must share single sources of truth"
+      },
+      "eval_pipefail_mock_all_8_skill_symlink_and_shared_serve_cfg": {
+        "passed": true,
+        "detail": "All eval check.sh must enable pipefail, mock_server.py must cover all 8 tasks cross-platform, DiskSkillStore must reject symlinks via read_skill_file_safe, and serve.rs/bin/server.rs must share resolve_serve_provider_config"
       }
     }
   }

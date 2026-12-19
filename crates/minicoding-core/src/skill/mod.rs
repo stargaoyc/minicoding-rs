@@ -9,7 +9,24 @@
 
 use crate::model::ToolError;
 use camino::Utf8PathBuf;
+use std::collections::HashMap;
 use thiserror::Error;
+
+/// 参数化技能 / 配方共享参数声明（合并 `recipe` 与 `SKILL.md` 规范）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SkillParam {
+    /// 参数名（对应模板中的 `{{name}}` 占位符）。
+    pub name: String,
+    /// 参数说明。
+    #[serde(default)]
+    pub description: String,
+    /// 是否必填（无默认值且未传入时渲染报错）。
+    #[serde(default)]
+    pub required: bool,
+    /// 可选默认值。
+    #[serde(default)]
+    pub default: Option<String>,
+}
 
 /// 技能信息摘要（prompt 渐进披露用）。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -22,6 +39,15 @@ pub struct SkillInfo {
     pub when_to_use: Option<String>,
     /// 来源路径（SKILL.md 所在目录）。
     pub source: Utf8PathBuf,
+    /// 可选参数声明（支持参数化 `SKILL.md` 与 `minicoding recipe` 复用）。
+    #[serde(default)]
+    pub params: Vec<SkillParam>,
+    /// 可选推荐沙箱策略（`read-only` | `workspace-write` | `external-sandbox`）。
+    #[serde(default)]
+    pub sandbox: Option<String>,
+    /// 可选完成前校验命令（供 Verification Gate 使用）。
+    #[serde(default)]
+    pub verify_command: Option<String>,
 }
 
 /// 完整技能定义（含正文指令）。
@@ -39,6 +65,66 @@ pub struct Skill {
     pub source: Utf8PathBuf,
     /// 文件修改时间（用于缓存失效）。
     pub mtime: Option<time::OffsetDateTime>,
+    /// 可选参数声明（与 `recipe` 统一）。
+    pub params: Vec<SkillParam>,
+    /// 可选推荐沙箱策略。
+    pub sandbox: Option<String>,
+    /// 可选完成前校验命令。
+    pub verify_command: Option<String>,
+}
+
+/// 单遍确定性 `{{key}}` 模板渲染（统一服务参数化 `SKILL.md` 与 `minicoding recipe`）。
+///
+/// 校验必填参数、回填默认值，并通过单遍扫描避免参数值中的 `{{other}}` 触发二阶注入。
+///
+/// # Errors
+/// 必填参数缺失时返回 [`SkillError::Parse`]。
+#[allow(clippy::implicit_hasher)]
+pub fn render_template(
+    template: &str,
+    params: &[SkillParam],
+    provided: &HashMap<String, String>,
+    owner_name: &str,
+) -> Result<String, SkillError> {
+    let mut values: HashMap<String, String> = HashMap::new();
+    for p in params {
+        if let Some(v) = provided.get(&p.name) {
+            values.insert(p.name.clone(), v.clone());
+        } else if let Some(ref def) = p.default {
+            values.insert(p.name.clone(), def.clone());
+        } else if p.required {
+            return Err(SkillError::Parse(format!(
+                "`{owner_name}` missing required parameter `{}`",
+                p.name
+            )));
+        }
+    }
+    for (k, v) in provided {
+        values.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+
+    let mut rendered = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        rendered.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("}}") {
+            let key = &after_open[..close];
+            if let Some(val) = values.get(key) {
+                rendered.push_str(val);
+            } else {
+                rendered.push_str("{{");
+                rendered.push_str(key);
+                rendered.push_str("}}");
+            }
+            rest = &after_open[close + 2..];
+        } else {
+            rendered.push_str("{{");
+            rest = after_open;
+        }
+    }
+    rendered.push_str(rest);
+    Ok(rendered)
 }
 
 /// 技能系统错误。

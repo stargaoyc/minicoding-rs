@@ -23,6 +23,21 @@ pub use run::ShellRun;
 use minicoding_core::tool::ToolRegistry;
 use std::sync::Arc;
 
+/// 构造跨平台清空环境变量的 Shell 命令（Windows `cmd /C`，Unix `sh -c`），供 `shell.run` 与 `shell.background` 复用。
+pub(crate) fn build_shell_command(command: &str, workdir: &str) -> tokio::process::Command {
+    let mut cmd = if cfg!(windows) {
+        let mut c = tokio::process::Command::new("cmd");
+        c.arg("/C").arg(command);
+        c
+    } else {
+        let mut c = tokio::process::Command::new("sh");
+        c.arg("-c").arg(command);
+        c
+    };
+    cmd.current_dir(workdir).env_clear();
+    cmd
+}
+
 /// 注册全部 shell 工具到 `registry`（`SideEffect::Command`，需经权限审批）。
 ///
 /// `shell.background`/`output`/`kill` 共享一个 [`InMemoryBackgroundShellStore`]。

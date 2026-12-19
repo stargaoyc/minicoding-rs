@@ -224,60 +224,21 @@ async fn handle_ui_command(
         }
         UiCommand::Undo { steps } => {
             let msg = match handle.undo(steps.max(1)).await {
-                Ok(report) => {
-                    let mut msg = format!(
-                        "已撤销 {} 条 operation，恢复 {} 个文件",
-                        report.undone_entries,
-                        report.restored_files.len()
-                    );
-                    if !report.failed_files.is_empty() {
-                        use std::fmt::Write as _;
-                        let _ = write!(
-                            msg,
-                            "；{} 个文件冲突未覆盖（C-28）：{}",
-                            report.failed_files.len(),
-                            report
-                                .failed_files
-                                .iter()
-                                .map(|(p, e)| format!("{p} ({e})"))
-                                .collect::<Vec<_>>()
-                                .join("; ")
-                        );
-                    }
-                    msg
-                }
+                Ok(report) => minicoding_core::util::slash::format_undo_report(&report),
                 Err(e) => format!("/undo 失败: {e}"),
             };
             rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()
         }
         UiCommand::Compact(focus) => {
             let msg = match handle.compact(focus).await {
-                Ok(s) => format!(
-                    "压缩完成: {} -> {} tokens (masked={}, summarized={}, truncated={})",
-                    s.tokens_before,
-                    s.tokens_after,
-                    s.masked_count,
-                    s.summarized_count,
-                    s.truncated_count
-                ),
+                Ok(s) => minicoding_core::util::slash::format_compact_summary(&s),
                 Err(e) => format!("/compact 失败: {e}"),
             };
             rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()
         }
         UiCommand::ContextBreakdown => {
             let msg = match handle.context_breakdown().await {
-                Ok(b) => format!(
-                    "上下文占用: used={} / window={} (high={} / low={} / free={}) | system={} tools={} history={} ({} msgs)",
-                    b.used_tokens(),
-                    b.context_window,
-                    b.high_watermark,
-                    b.low_watermark,
-                    b.free_until_compact(),
-                    b.system_tokens,
-                    b.tools_tokens,
-                    b.history_tokens,
-                    b.message_count
-                ),
+                Ok(b) => minicoding_core::util::slash::format_context_breakdown(&b),
                 Err(e) => format!("/context 失败: {e}"),
             };
             rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()
@@ -294,39 +255,21 @@ async fn handle_ui_command(
                 .rewind(steps.max(1), minicoding_core::journal::RewindMode::Both)
                 .await
             {
-                Ok(rep) => format!(
-                    "已回溯至检查点 {} (tree={}, 保留 {} 条消息；可用 /redo-rewind 恢复)",
-                    rep.checkpoint_id,
-                    &rep.tree_sha[..rep.tree_sha.len().min(8)],
-                    rep.restored_message_count
-                ),
+                Ok(rep) => minicoding_core::util::slash::format_rewind_report(&rep),
                 Err(e) => format!("/rewind 失败: {e}"),
             };
             rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()
         }
         UiCommand::RedoRewind => {
             let msg = match handle.redo_rewind().await {
-                Ok(rep) => format!(
-                    "已撤销回溯并恢复检查点 {} (tree={}, {} 条消息)",
-                    rep.checkpoint_id,
-                    &rep.tree_sha[..rep.tree_sha.len().min(8)],
-                    rep.restored_message_count
-                ),
+                Ok(rep) => minicoding_core::util::slash::format_redo_rewind_report(&rep),
                 Err(e) => format!("/redo-rewind 失败: {e}"),
             };
             rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()
         }
         UiCommand::Cost => {
             let msg = match handle.cost_stats().await {
-                Ok(s) => format!(
-                    "会话成本: ${:.4} | calls={} in={} out={} cache_read={} (Cache 命中率 {:.1}%)",
-                    s.total_cost_usd,
-                    s.llm_calls,
-                    s.input_tokens,
-                    s.output_tokens,
-                    s.cache_read_tokens,
-                    s.cache_hit_ratio_pct()
-                ),
+                Ok(s) => minicoding_core::util::slash::format_cost_stats(&s),
                 Err(e) => format!("/cost 失败: {e}"),
             };
             rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()

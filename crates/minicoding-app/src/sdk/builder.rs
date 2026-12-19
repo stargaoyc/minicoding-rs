@@ -125,9 +125,6 @@ pub fn assemble_sdk_tool_registry(
 ///
 /// # Errors
 /// API key 缺失、provider 构造失败、存储目录不可用、会话不存在或加载失败时返回错误。
-/// `@memory` BM25 检索查询槽位（每轮 turn 前写入当前用户输入）。
-pub type MemoryQuerySlot = Arc<std::sync::Mutex<Option<String>>>;
-
 #[allow(clippy::needless_pass_by_value)]
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
@@ -149,7 +146,7 @@ fn inner_build_runtime(
     // 沙箱 fail-closed（`true` → 沙箱不可用/初始化失败拒绝执行）。
     // exec/CI 场景注入，交互式场景默认 `false` 保持向后兼容。
     #[cfg_attr(not(feature = "sandbox"), allow(unused_variables))] sandbox_fail_closed: bool,
-) -> Result<(Runtime, Option<MemoryQuerySlot>)> {
+) -> Result<Runtime> {
     // 1. 加载配置（CLI 参数 > 环境变量 > config.toml > last-known-good > 内置默认）。
     let mut config = match minicoding_core::config::load_config() {
         Ok(c) => c,
@@ -316,9 +313,6 @@ fn inner_build_runtime(
     //     （AutoMemory 内部 mtime 缓存保证零重复 IO）。
     let auto_memory: Arc<AutoMemory> = Arc::new(AutoMemory::default());
 
-    // `@memory` BM25 检索查询槽位与长期记忆句柄（供 PromptPipeline 与 memory.write 工具共享）。
-    let memory_query_slot: Arc<std::sync::Mutex<Option<String>>> =
-        Arc::new(std::sync::Mutex::new(None));
     // 检索语料扩展为 auto + long_term 分节（与 6b 的 memory.write 共享实例）
     let long_term_store: Arc<dyn MemoryStore> = Arc::new(LongTermMemory::default());
 
@@ -338,7 +332,6 @@ fn inner_build_runtime(
             &workdir_path,
             auto_memory.clone(),
             long_term_store.clone(),
-            memory_query_slot.clone(),
             &skill_store,
         )
     };
@@ -704,54 +697,10 @@ fn inner_build_runtime(
         plan_controller,
     )));
 
-    Ok((rt, Some(memory_query_slot)))
+    Ok(rt)
 }
 
-/// [`build_runtime`] 的扩展版——同时返回
-/// `@memory` 检索查询槽位句柄（extensions 未启用时为恒空槽位，无害）。
-/// 调用方在每轮 turn 前把用户输入写入槽位，`AutoMemoryContributor` 即以
-/// BM25 检索 top 条目注入而非全量渲染。
-///
-/// # Errors
-/// 同 [`build_runtime`]。
-#[allow(clippy::type_complexity)] // 槽位类型即契约本体
-#[allow(clippy::too_many_arguments)] // 透传 inner_build_runtime 参数
-pub fn build_runtime_with_memory_slot(
-    provider_override: Option<&str>,
-    provider_name_override: Option<&str>,
-    api_base: Option<&str>,
-    api_key: Option<&str>,
-    model: Option<&str>,
-    workdir: &str,
-    system: Option<&str>,
-    mode: &SessionLoadMode,
-    sandbox_override: Option<SandboxPolicy>,
-    start_in_plan_mode: bool,
-    prompter_override: Option<Arc<dyn PermissionPrompter>>,
-) -> anyhow::Result<(Runtime, Arc<std::sync::Mutex<Option<String>>>)> {
-    inner_build_runtime(
-        provider_override,
-        provider_name_override,
-        api_base,
-        api_key,
-        model,
-        workdir,
-        system,
-        mode,
-        sandbox_override,
-        start_in_plan_mode,
-        prompter_override,
-        false,
-    )
-    .map(|(rt, slot)| {
-        (
-            rt,
-            slot.unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None))),
-        )
-    })
-}
-
-/// 兼容入口：不关心记忆检索槽位的调用方使用。
+/// 构造 `Runtime`（默认交互模式入口，`@memory` 查询由 `PromptContext::user_query` 自动驱动）。
 ///
 /// # Errors
 /// 同 [`inner_build_runtime`]。
@@ -783,7 +732,6 @@ pub fn build_runtime(
         prompter_override,
         false,
     )
-    .map(|(rt, _)| rt)
 }
 
 /// 带沙箱 fail-closed 的构建入口（`minicoding exec` 使用）。
@@ -822,5 +770,4 @@ pub fn build_runtime_fail_closed(
         prompter_override,
         true,
     )
-    .map(|(rt, _)| rt)
 }

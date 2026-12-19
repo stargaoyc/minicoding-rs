@@ -135,22 +135,7 @@ impl Tool for FsEdit {
 
             let path = resolve_path(&workdir, &args.path)?;
 
-            if let Ok(meta) = tokio::fs::metadata(&path).await
-                && meta.len() > max_read_bytes as u64
-            {
-                return Err(ToolError::Io(std::io::Error::other(format!(
-                    "file too large to edit in memory: {} bytes > limit {} bytes",
-                    meta.len(),
-                    max_read_bytes
-                ))));
-            }
-
-            let content = tokio::fs::read_to_string(&path)
-                .await
-                .map_err(|e| match e.kind() {
-                    std::io::ErrorKind::NotFound => ToolError::NotFound(args.path.clone()),
-                    _ => ToolError::Io(e),
-                })?;
+            let content = crate::fs::read_editable_file(&path, &args.path, max_read_bytes).await?;
 
             let before_bytes = content.as_bytes().to_vec();
             let (new_content, summary) = if use_hashline {
@@ -182,22 +167,12 @@ impl Tool for FsEdit {
                         )
                     }
                     Err(e) => {
-                        // C-04：敏感文件（.env/credentials/*.key 等）编辑失败时必须先脱敏再返回修复切片，
-                        // 防止借故意传入错误 checksum 作为旁路读取明文凭证。
-                        let actionable = if crate::fs::is_sensitive_path(&path) {
-                            let redacted = minicoding_core::policy::redact(&content);
-                            crate::fs::hashline::format_actionable_hashline_error(
-                                &redacted,
-                                &e,
-                                Some(start_line),
-                            )
-                        } else {
-                            crate::fs::hashline::format_actionable_hashline_error(
-                                &content,
-                                &e,
-                                Some(start_line),
-                            )
-                        };
+                        let actionable = crate::fs::format_hashline_error_redacted(
+                            &path,
+                            &content,
+                            &e,
+                            Some(start_line),
+                        );
                         return Ok(ToolResult::err_text(actionable));
                     }
                 }

@@ -128,25 +128,10 @@ impl Tool for FsMultiEdit {
 
             let path = resolve_path(&workdir, &args.path)?;
 
-            if let Ok(meta) = tokio::fs::metadata(&path).await
-                && meta.len() > max_read_bytes as u64
-            {
-                return Err(ToolError::Io(std::io::Error::other(format!(
-                    "file too large to edit in memory: {} bytes > limit {} bytes",
-                    meta.len(),
-                    max_read_bytes
-                ))));
-            }
-
             // 原子性：所有替换在内存中进行，任一失败直接返回且不写回，
             // 文件保持原状（磁盘上的内容始终未被修改）。
             let mut content =
-                tokio::fs::read_to_string(&path)
-                    .await
-                    .map_err(|e| match e.kind() {
-                        std::io::ErrorKind::NotFound => ToolError::NotFound(args.path.clone()),
-                        _ => ToolError::Io(e),
-                    })?;
+                crate::fs::read_editable_file(&path, &args.path, max_read_bytes).await?;
             // journal 需要编辑前的原始内容（C-28），必须在替换前捕获
             let before_bytes = content.clone().into_bytes();
 
@@ -185,16 +170,9 @@ impl Tool for FsMultiEdit {
                     }
                     Err(e) => {
                         let hint_line = h_edits.first().map(|ed| ed.start_line);
-                        let actionable = if crate::fs::is_sensitive_path(&path) {
-                            let redacted = minicoding_core::policy::redact(&content);
-                            crate::fs::hashline::format_actionable_hashline_error(
-                                &redacted, &e, hint_line,
-                            )
-                        } else {
-                            crate::fs::hashline::format_actionable_hashline_error(
-                                &content, &e, hint_line,
-                            )
-                        };
+                        let actionable = crate::fs::format_hashline_error_redacted(
+                            &path, &content, &e, hint_line,
+                        );
                         return Ok(ToolResult::err_text(actionable));
                     }
                 }

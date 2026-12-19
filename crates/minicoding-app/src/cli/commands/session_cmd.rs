@@ -44,9 +44,7 @@ pub struct SessionCommand {
 /// 存储后端打开失败、列表/删除失败时返回错误。
 pub fn run_session_command(cmd: &SessionCommand) -> Result<()> {
     let backend = minicoding_core::config::load_config()
-        .map_or(minicoding_core::config::StorageBackend::Jsonl, |c| {
-            c.storage.backend
-        });
+        .map_or(StorageBundle::default_backend(), |c| c.storage.backend);
     let bundle = StorageBundle::open_default(backend).context("初始化会话存储后端失败")?;
     match &cmd.action {
         SessionAction::List => list_sessions(&bundle),

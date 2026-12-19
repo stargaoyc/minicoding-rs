@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use clap::{Args, Subcommand};
 use minicoding_core::paths;
+use minicoding_core::skill::{SkillParam, SkillStore, render_template};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -85,10 +86,43 @@ pub enum RecipeAction {
     },
 }
 
-/// 加载项目级与用户级全部 TOML 配方（同名时项目级覆盖用户级，按名称字典序确定性返回）。
+/// 加载项目级与用户级全部工作流（同时发现参数化 `SKILL.md` 与兼容 `.minicoding/recipes/*.toml`）。
+///
+/// 同名优先级：项目级 `recipes/*.toml` > 用户级 `recipes/*.toml` > `SKILL.md`。
 #[must_use]
 pub fn load_recipes(workdir: &Utf8Path) -> Vec<RecipeSpec> {
     let mut by_name: BTreeMap<String, RecipeSpec> = BTreeMap::new();
+    // 1. 统一从 DiskSkillStore 吸收具备参数/沙箱或可执行模板的 SKILL.md 工作流
+    if let Ok(skill_store) = minicoding_store::skills::DiskSkillStore::new(&workdir.to_owned()) {
+        for info in skill_store.list_skills() {
+            if info.params.is_empty() && info.sandbox.is_none() && info.verify_command.is_none() {
+                continue;
+            }
+            if let Ok(Some(skill)) = skill_store.get_skill(&info.name) {
+                by_name.insert(
+                    skill.name.clone(),
+                    RecipeSpec {
+                        name: skill.name,
+                        description: skill.description,
+                        sandbox: skill.sandbox.unwrap_or_else(default_recipe_sandbox),
+                        verify_command: skill.verify_command,
+                        params: skill
+                            .params
+                            .into_iter()
+                            .map(|p| RecipeParam {
+                                name: p.name,
+                                description: p.description,
+                                required: p.required,
+                                default: p.default,
+                            })
+                            .collect(),
+                        prompt_template: skill.instructions,
+                    },
+                );
+            }
+        }
+    }
+    // 2. 兼容加载 legacy TOML recipes（同名时优先覆盖）
     if let Ok(home) = paths::minicoding_home() {
         load_recipes_from_dir(&home.join("recipes"), &mut by_name);
     }
@@ -129,7 +163,7 @@ fn load_recipes_from_dir(dir: &Utf8Path, out: &mut BTreeMap<String, RecipeSpec>)
     }
 }
 
-/// 校验必填参数并渲染配方提示词模板（替换 `{{key}}`）。
+/// 校验必填参数并渲染配方提示词模板（复用 `minicoding_core::skill::render_template` 单一引擎）。
 ///
 /// # Errors
 /// 当必填参数缺失时返回错误。
@@ -138,46 +172,18 @@ pub fn render_recipe_prompt(
     spec: &RecipeSpec,
     provided: &HashMap<String, String>,
 ) -> Result<String> {
-    let mut values: HashMap<String, String> = HashMap::new();
-    for p in &spec.params {
-        if let Some(v) = provided.get(&p.name) {
-            values.insert(p.name.clone(), v.clone());
-        } else if let Some(ref def) = p.default {
-            values.insert(p.name.clone(), def.clone());
-        } else if p.required {
-            bail!(
-                "recipe `{}` missing required parameter `--param {}=<value>`",
-                spec.name,
-                p.name
-            );
-        }
-    }
-    for (k, v) in provided {
-        values.entry(k.clone()).or_insert_with(|| v.clone());
-    }
-
-    // 单遍扫描替换 `{{key}}`：确定性且避免参数值中包含 `{{other_key}}` 触发二阶模板注入。
-    let mut rendered = String::with_capacity(spec.prompt_template.len());
-    let mut rest = spec.prompt_template.as_str();
-    while let Some(open) = rest.find("{{") {
-        rendered.push_str(&rest[..open]);
-        let after_open = &rest[open + 2..];
-        if let Some(close) = after_open.find("}}") {
-            let key = &after_open[..close];
-            if let Some(val) = values.get(key) {
-                rendered.push_str(val);
-            } else {
-                rendered.push_str("{{");
-                rendered.push_str(key);
-                rendered.push_str("}}");
-            }
-            rest = &after_open[close + 2..];
-        } else {
-            rendered.push_str("{{");
-            rest = after_open;
-        }
-    }
-    rendered.push_str(rest);
+    let skill_params: Vec<SkillParam> = spec
+        .params
+        .iter()
+        .map(|p| SkillParam {
+            name: p.name.clone(),
+            description: p.description.clone(),
+            required: p.required,
+            default: p.default.clone(),
+        })
+        .collect();
+    let mut rendered = render_template(&spec.prompt_template, &skill_params, provided, &spec.name)
+        .map_err(|e| anyhow::anyhow!("recipe {e}"))?;
     if let Some(ref verify_cmd) = spec.verify_command
         && !verify_cmd.trim().is_empty()
     {

@@ -126,6 +126,117 @@ pub fn parse(input: &str) -> Option<SlashCommand> {
     }
 }
 
+/// 终端前端（CLI REPL 与 TUI）共享的斜杠命令帮助行清单（单一事实来源）。
+#[must_use]
+pub fn help_lines() -> Vec<String> {
+    vec![
+        "可用命令：".to_string(),
+        "  /help              显示此帮助".to_string(),
+        "  /clear             清空显示（会话上下文保留）".to_string(),
+        "  /tokens            本会话 token 计量".to_string(),
+        "  /cost              累计 token、Prompt Cache 命中率与美元花费".to_string(),
+        "  /context           上下文各部分 token 占用与高低水位透视".to_string(),
+        "  /compact [focus]   主动触发正交 V2 结构化上下文压缩".to_string(),
+        "  /steer <msg>       轮中实时纠偏（向运行中 turn 注入补充指令）".to_string(),
+        "  /status            会话状态摘要".to_string(),
+        "  /model [name]      查看/切换模型（缩小窗口自动预压缩）".to_string(),
+        "  /plan [on|off|status] 切换或查询 Plan 模式".to_string(),
+        "  /undo [steps]      统一撤销文件改动（优先内存账本，空时回退 Shadow Git 检查点）"
+            .to_string(),
+        "  /rewind [steps]    经 Shadow Git 检查点回溯代码与对话".to_string(),
+        "  /redo-rewind       撤销最近一次 /rewind".to_string(),
+        "  /summary           生成会话摘要".to_string(),
+        "其他输入作为提问发送给助手。Ctrl-C 中断/退出，Ctrl-D 退出。".to_string(),
+    ]
+}
+
+/// 统一格式化 `/compact` 压缩结果摘要（CLI REPL 与 TUI 共用）。
+#[must_use]
+pub fn format_compact_summary(s: &crate::context::CompactionSummary) -> String {
+    format!(
+        "上下文压缩完成: {} -> {} tokens (masked={}, summarized={}, truncated={})",
+        s.tokens_before, s.tokens_after, s.masked_count, s.summarized_count, s.truncated_count
+    )
+}
+
+/// 统一格式化 `/context` 上下文空间占用透视（CLI REPL 与 TUI 共用）。
+#[must_use]
+pub fn format_context_breakdown(b: &crate::context::ContextBreakdown) -> String {
+    format!(
+        "上下文占用: used={} / window={} (high={} / low={} / free={}) | system={} tools={} history={} ({} msgs)",
+        b.used_tokens(),
+        b.context_window,
+        b.high_watermark,
+        b.low_watermark,
+        b.free_until_compact(),
+        b.system_tokens,
+        b.tools_tokens,
+        b.history_tokens,
+        b.message_count
+    )
+}
+
+/// 统一格式化 `/cost` 实时成本与缓存命中率（CLI REPL 与 TUI 共用）。
+#[must_use]
+pub fn format_cost_stats(s: &crate::provider::SessionCostStats) -> String {
+    format!(
+        "会话成本: ${:.4} | calls={} in={} out={} cache_read={} (Cache 命中率 {:.1}%)",
+        s.total_cost_usd,
+        s.llm_calls,
+        s.input_tokens,
+        s.output_tokens,
+        s.cache_read_tokens,
+        s.cache_hit_ratio_pct()
+    )
+}
+
+/// 统一格式化 `/rewind` 检查点回溯报告（CLI REPL 与 TUI 共用）。
+#[must_use]
+pub fn format_rewind_report(rep: &crate::journal::RewindReport) -> String {
+    format!(
+        "已回溯至检查点 {} (tree={}, 保留 {} 条消息；可用 /redo-rewind 恢复)",
+        rep.checkpoint_id,
+        &rep.tree_sha[..rep.tree_sha.len().min(8)],
+        rep.restored_message_count
+    )
+}
+
+/// 统一格式化 `/redo-rewind` 恢复报告（CLI REPL 与 TUI 共用）。
+#[must_use]
+pub fn format_redo_rewind_report(rep: &crate::journal::RewindReport) -> String {
+    format!(
+        "已撤销回溯并恢复检查点 {} (tree={}, {} 条消息)",
+        rep.checkpoint_id,
+        &rep.tree_sha[..rep.tree_sha.len().min(8)],
+        rep.restored_message_count
+    )
+}
+
+/// 统一格式化 `/undo` 回滚报告（CLI REPL 与 TUI 共用）。
+#[must_use]
+pub fn format_undo_report(report: &crate::journal::UndoReport) -> String {
+    use std::fmt::Write as _;
+    let mut msg = format!(
+        "已回滚 {} 条 operation（{} 文件恢复，{} 文件冲突）",
+        report.undone_entries,
+        report.restored_files.len(),
+        report.failed_files.len()
+    );
+    if !report.failed_files.is_empty() {
+        let _ = write!(
+            msg,
+            "；冲突未覆盖（C-28）：{}",
+            report
+                .failed_files
+                .iter()
+                .map(|(p, e)| format!("{p} ({e})"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+    }
+    msg
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

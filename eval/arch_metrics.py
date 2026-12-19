@@ -260,13 +260,18 @@ def evaluate_invariants() -> dict[str, dict]:
         "CredentialResolver must support static_key so custom api_base never leaks OPENAI_API_KEY after TTL",
     )
 
-    # 17. SKILL.md peek functions split frontmatter and support CRLF
+    # 17. SKILL.md single-pass peek helper splits frontmatter, enforces size cap via safe reader, and normalizes CRLF
     skills = strip_test_module(read_text("crates/minicoding-store/src/memory/skills/mod.rs"))
+    safe_read_block = skills.split("fn read_skill_file_safe", 1)[-1].split("fn peek_description", 1)[0]
     peek_block = skills.split("fn peek_description", 1)[-1].split("fn load_skill", 1)[0]
     record(
         "skills_peek_splits_frontmatter_and_crlf",
-        peek_block.count("split_frontmatter(") >= 2 and 'replace("\\r\\n", "\\n")' in peek_block,
-        "DiskSkillStore peek_* must call split_frontmatter and normalize CRLF",
+        "MAX_SKILL_FILE_BYTES" in safe_read_block
+        and "symlink_metadata(" in safe_read_block
+        and "read_skill_file_safe(" in peek_block
+        and "split_frontmatter(" in peek_block
+        and 'replace("\\r\\n", "\\n")' in peek_block,
+        "DiskSkillStore peek helper must delegate to read_skill_file_safe (bounded + no symlink), call split_frontmatter, and normalize CRLF",
     )
 
     # 18. Runtime repairs messages after force_compress and backfills on repeat/tool error
@@ -1154,6 +1159,7 @@ def evaluate_invariants() -> dict[str, dict]:
     shell_analyzer_rs = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/analyzer.rs"))
     stream_runner_rs = strip_test_module(read_text("crates/minicoding-providers/src/common/stream_runner.rs"))
     spawn_rs = strip_test_module(read_text("crates/minicoding-tools/src/task/spawn.rs"))
+    fs_mod_txt = strip_test_module(read_text("crates/minicoding-tools/src/fs/mod.rs"))
     fs_edit_rs = strip_test_module(read_text("crates/minicoding-tools/src/fs/edit.rs"))
     msg_bubble_tsx = read_text("crates/minicoding-web/src/components/chat/MessageBubble.tsx")
     index_css = read_text("crates/minicoding-web/src/index.css")
@@ -1168,7 +1174,8 @@ def evaluate_invariants() -> dict[str, dict]:
         and "saturating_sub(cached_write)" in catalog_rs
         and "pub fn merge(&mut self, other: &Self)" in catalog_rs
         and "parent_stats.merge(&result.cost_stats)" in spawn_rs
-        and "format_actionable_hashline_error" in fs_edit_rs
+        and "format_actionable_hashline_error(" in fs_mod_txt
+        and "format_hashline_error_redacted(" in fs_edit_rs
         and "context_breakdown_for_profile" in rt_rs
         and "extractThinking" in msg_bubble_tsx
         and ".petal" not in index_css,
@@ -1214,8 +1221,9 @@ def evaluate_invariants() -> dict[str, dict]:
         "deep_redaction_and_runtime_hardening_closure",
         "crate::policy::redact(" in post_compact_rs
         and "MAX_POST_COMPACT_FILE_BYTES" in post_compact_rs
-        and "minicoding_core::policy::redact(" in fs_edit_rs
-        and "minicoding_core::policy::redact(" in fs_multi_rs
+        and "minicoding_core::policy::redact(" in fs_mod_txt
+        and "format_hashline_error_redacted(" in fs_edit_rs
+        and "format_hashline_error_redacted(" in fs_multi_rs
         and "--no-ext-diff" in git_diff_rs
         and "--no-textconv" in git_diff_rs
         and "minicoding_core::policy::redact(" in git_diff_rs
@@ -1251,7 +1259,7 @@ def evaluate_invariants() -> dict[str, dict]:
 
     # 93. LSP Windows URI & Server-Request Safety, Worktree Hook Hardening, Sidecar Retention & Desktop File Guard:
     # lsp/manager.rs strips Windows \\?\ verbatim prefix & handles server-to-client requests without hijacking client IDs,
-    # worktree.rs disables git hooks/fsmonitor, bin/server.rs uses OpenAI /v1 + full-access confirmation,
+    # worktree.rs disables git hooks/fsmonitor, bin/server.rs reuses shared serve config/guards (/v1 + full-access confirmation),
     # sidecar.rs retains standalone child & bounds port heuristic, desktop open_workspace_file blocks executables/URLs,
     # and Web useChat gates 5s pending polling to active turns/dialogs
     bin_server_rs = strip_test_module(read_text("crates/minicoding-app/src/bin/server.rs"))
@@ -1264,12 +1272,85 @@ def evaluate_invariants() -> dict[str, dict]:
         and "normalize_uri_key(" in lsp_mgr_rs
         and 'method == "workspace/configuration"' in lsp_mgr_rs
         and "core.hooksPath=/dev/null" in worktree_rs
-        and '"https://api.openai.com/v1"' in bin_server_rs
-        and "i_understand_full_access" in bin_server_rs
+        and '"https://api.openai.com/v1"' in serve_rs
+        and "resolve_serve_provider_config(" in bin_server_rs
+        and "validate_http_startup_guards(" in bin_server_rs
         and "STANDALONE_SIDECAR" in desktop_sidecar_rs
         and "BLOCKED_EXEC_EXTS" in desktop_main_rs
         and "shouldPollPending" in use_chat_ts,
-        "LSP must strip Windows \\\\?\\ prefix and reply to server requests, worktree must disable git hooks, bin/server must default to /v1 and confirm full-access, sidecar must retain standalone child, desktop must block opening executables, and Web must gate pending poll",
+        "LSP must strip Windows \\\\?\\ prefix and reply to server requests, worktree must disable git hooks, bin/server must reuse shared /v1 config & C-22 guards, sidecar must retain standalone child, desktop must block opening executables, and Web must gate pending poll",
+    )
+
+    # 94. Consolidation Closure: legacy LSP-as-Agent/NDJSON/warm_up removed,
+    # MemoryQuerySlot replaced by PromptContext::user_query, SQLite default backend,
+    # unified undo_workspace / slash helpers / SKILL.md template engine / fs & shell helpers
+    root_cargo_txt = read_text("Cargo.toml")
+    app_cargo_txt = read_text("crates/minicoding-app/Cargo.toml")
+    proto_event_txt = strip_test_module(read_text("crates/minicoding-protocol/src/event.rs"))
+    mcp_trait_txt = strip_test_module(read_text("crates/minicoding-core/src/mcp/trait_def.rs"))
+    prompt_ctx_txt = strip_test_module(read_text("crates/minicoding-core/src/prompt/context.rs"))
+    slash_txt = strip_test_module(read_text("crates/minicoding-core/src/util/slash.rs"))
+    skill_core_txt = strip_test_module(read_text("crates/minicoding-core/src/skill/mod.rs"))
+    skill_tool_txt = strip_test_module(read_text("crates/minicoding-tools/src/skills/mod.rs"))
+    shell_mod_txt = strip_test_module(read_text("crates/minicoding-tools/src/shell/mod.rs"))
+    record(
+        "arch_consolidation_legacy_removed_and_unified_abstractions",
+        not (REPO_ROOT / "crates/minicoding-app/src/server/lsp.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-app/src/server/lsp_prompter.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-app/src/server/ndjson.rs").exists()
+        and "tower-lsp" not in root_cargo_txt
+        and "tower-lsp" not in app_cargo_txt
+        and "NdjsonCommandKind" not in proto_event_txt
+        and "fn warm_up(" not in mcp_trait_txt
+        and "fn warm_up(" not in mcp_rmcp
+        and "pub user_query: Option<String>" in prompt_ctx_txt
+        and "MemoryQuerySlot" not in sdk_builder
+        and "MemoryQuerySlot" not in server_builder
+        and "MemoryQuerySlot" not in cli_repl
+        and "pub const fn default_backend()" in bundle_rs
+        and "pub async fn undo_workspace(" in rt_rs
+        and "undo_workspace(" in actor_rs
+        and "undo_workspace(" in cli_repl
+        and "undo_workspace(" in http_rs
+        and "pub fn help_lines()" in slash_txt
+        and "slash::help_lines()" in cli_repl
+        and "slash::help_lines()" in tui_app_rs
+        and "pub fn render_template(" in skill_core_txt
+        and "render_template(" in recipe_rs
+        and "render_template(" in skill_tool_txt
+        and "read_editable_file(" in fs_mod_txt
+        and "read_editable_file(" in fs_edit_rs
+        and "read_editable_file(" in fs_multi_rs
+        and "format_hashline_error_redacted(" in fs_mod_txt
+        and "build_shell_command(" in shell_mod_txt
+        and "build_shell_command(" in shell_run
+        and "build_shell_command(" in shell_bg,
+        "Legacy LSP-as-Agent/NDJSON/warm_up/MemoryQuerySlot must be removed, SQLite must be default backend, and undo/slash/skill-template/fs-edit/shell-spawn helpers must share single sources of truth",
+    )
+
+    # 95. Eval Check Pipefail, 8-Task Mock Coverage, Skill Symlink Guard & Shared Serve Config:
+    # all eval check.sh enforce pipefail, mock_server.py covers all 8 tasks with valid schema & cross-platform fs.write,
+    # skills/mod.rs routes reads through symlink_metadata guard, and serve.rs/bin/server.rs share resolve_serve_provider_config
+    check_scripts = sorted((REPO_ROOT / "eval" / "tasks").glob("*/check.sh"))
+    all_checks_pipefail = len(check_scripts) >= 8 and all(
+        "set -euo pipefail" in p.read_text(encoding="utf-8") for p in check_scripts
+    )
+    mock_srv_py = read_text("eval/mock_server.py")
+    skills_store_rs = strip_test_module(read_text("crates/minicoding-store/src/memory/skills/mod.rs"))
+    record(
+        "eval_pipefail_mock_all_8_skill_symlink_and_shared_serve_cfg",
+        all_checks_pipefail
+        and all(
+            tid in mock_srv_py
+            for tid in ("L1-001", "L2-001", "L2-010", "L2-011", "L3-001", "L4-001", "L4-010", "L4-011")
+        )
+        and '"old_string"' in mock_srv_py
+        and "touch " not in mock_srv_py
+        and "fn read_skill_file_safe(" in skills_store_rs
+        and "symlink_metadata(" in skills_store_rs
+        and "pub fn resolve_serve_provider_config(" in serve_rs
+        and "resolve_serve_provider_config(" in bin_server_rs,
+        "All eval check.sh must enable pipefail, mock_server.py must cover all 8 tasks cross-platform, DiskSkillStore must reject symlinks via read_skill_file_safe, and serve.rs/bin/server.rs must share resolve_serve_provider_config",
     )
 
     return checks

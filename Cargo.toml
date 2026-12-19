@@ -128,14 +128,11 @@ fs2 = "0.4"
 # SQLite WAL + FTS5 单一真相源存储后端（minicoding-storage 可选 `sqlite` feature）
 rusqlite = { version = "0.41", features = ["bundled"] }
 
-# HTTP server（仅 minicoding-server 引入，见 tech-stack.md §4、modules.md §16）
-# `fs` feature 提供 `ServeDir`（M9 `--web` 静态资源托管，见 design.md §26.7）
+# HTTP server（仅 minicoding-app `serve` feature 引入）
+# `fs` feature 提供 `ServeDir`（`--web` 静态资源托管）
 axum = { version = "0.8", features = ["json"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "fs"] }
-
-# LSP server（仅 minicoding-server 引入，feature gate `lsp`，见 modules.md §16.3）
-tower-lsp = "0.20"
 
 # TypeScript 类型生成（protocol + core + server 三处以 optional `ts` feature 引入，
 # gen-types 脚本串起导出链；M9 前端 DTO 契约，见 AGENTS.md §8.4；修正）

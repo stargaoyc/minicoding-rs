@@ -153,12 +153,6 @@ pub trait McpClient: Send + Sync {
     /// 健康检查本身失败（如 IO）时返回 `Err`；返回 `Ok(false)` 表示有 server 不健康。
     fn health_check(&self) -> BoxFuture<'_, Result<bool, McpError>>;
 
-    /// 预热连接（后台预热，见 `design.md` §19.5）。
-    ///
-    /// # Errors
-    /// 预热失败时返回 `Err`（best effort，调用方可忽略继续首 turn 阻塞等待）。
-    fn warm_up(&self) -> BoxFuture<'_, Result<(), McpError>>;
-
     /// 优雅关闭所有 server（stdio: EOF；http: 连接池释放）。
     ///
     /// # Errors
@@ -168,7 +162,7 @@ pub trait McpClient: Send + Sync {
 
 /// 无操作 MCP client（兜底，未注入 client 时使用，同 `sandbox::NoopDriver`）。
 ///
-/// 所有方法返回空结果/`Ok`：`start`/`warm_up`/`shutdown` 返回 `Ok(())`，
+/// 所有方法返回空结果/`Ok`：`start`/`shutdown` 返回 `Ok(())`，
 /// `list_tools` 返回空 `Vec`，`call` 返回 `NotReady`，`health_check` 返回 `Ok(true)`。
 ///
 /// 仅用于测试或未启用 MCP feature 的场景（如 M1-M3）。真实 MCP 接入应由
@@ -195,10 +189,6 @@ impl McpClient for NoopMcpClient {
 
     fn health_check(&self) -> BoxFuture<'_, Result<bool, McpError>> {
         Box::pin(async move { Ok(true) })
-    }
-
-    fn warm_up(&self) -> BoxFuture<'_, Result<(), McpError>> {
-        Box::pin(async move { Ok(()) })
     }
 
     fn shutdown(&self) -> BoxFuture<'_, Result<(), McpError>> {
@@ -370,13 +360,6 @@ mod tests {
         let result = client.health_check().await;
         assert!(result.is_ok());
         assert!(result.unwrap());
-    }
-
-    #[tokio::test]
-    async fn noop_mcp_client_warm_up_returns_ok() {
-        let client = NoopMcpClient;
-        let result = client.warm_up().await;
-        assert!(result.is_ok());
     }
 
     #[tokio::test]

@@ -353,6 +353,17 @@ impl ContextManagerImpl {
         match (&self.pipeline, template_opt) {
             (Some(pipeline), Some(mut ctx)) => {
                 ctx.enabled_tools = enabled_tools.to_vec();
+                // 自动从会话历史提取最新一条用户消息作为 `user_query`，统一服务 CLI/TUI/Server/SDK 的 `@memory` 检索。
+                let latest_user_query = {
+                    let guard = self.messages.read().await;
+                    guard
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == minicoding_core::model::Role::User)
+                        .map(minicoding_core::model::Message::text)
+                        .filter(|t| !t.trim().is_empty())
+                };
+                ctx.user_query = latest_user_query;
                 let built = pipeline.build(&ctx).await?;
                 Ok(built.text)
             }

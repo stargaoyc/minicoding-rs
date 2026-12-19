@@ -123,18 +123,8 @@ impl BackgroundShellStore for InMemoryBackgroundShellStore {
         max_output_bytes: usize,
     ) -> BoxFuture<'_, Result<String, ToolError>> {
         Box::pin(async move {
-            // 1. 构造命令（与 shell.run 一致：Unix 用 sh -c，Windows 用 cmd /C）
-            let mut cmd = if cfg!(windows) {
-                let mut c = tokio::process::Command::new("cmd");
-                c.arg("/C").arg(&command);
-                c
-            } else {
-                let mut c = tokio::process::Command::new("sh");
-                c.arg("-c").arg(&command);
-                c
-            };
-            cmd.current_dir(workdir);
-            cmd.env_clear();
+            // 1. 构造命令（复用 shell::build_shell_command：Unix `sh -c`，Windows `cmd /C`，清空继承 env）
+            let mut cmd = super::build_shell_command(&command, &workdir);
             cmd.envs(env);
 
             // C-22 对齐：在配置 stdio/进程组前应用 OS 沙箱，兼容 bwrap 包装替换 `*cmd`。

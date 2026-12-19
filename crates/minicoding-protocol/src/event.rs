@@ -8,7 +8,7 @@
 //! 这些变体不对应 `core::Event`，由 NDJSON 适配器在响应非流式命令时直接构造，
 //! 不经过 `From<&Event>` 转换。
 
-use minicoding_core::model::{Message, SessionMeta, StopReason, Task, ToolCallId, ToolResult};
+use minicoding_core::model::{Message, StopReason, Task, ToolCallId, ToolResult};
 use minicoding_core::policy::{Decision, PermissionMode, Risk};
 use minicoding_core::runtime::Event;
 use minicoding_core::storage::PersistedEvent;
@@ -91,30 +91,6 @@ pub enum EventKind {
     },
     /// 一个执行步结束：`iter` 对应 `StepStarted`。
     StepEnded { iter: u32 },
-}
-
-/// NDJSON 命令响应（不对应 `core::Event`，由 NDJSON 适配器构造）——
-/// 自 `EventKind` 拆出，SSE 契约不再混入永不出现的变体。wire 形态与拆分前
-/// 完全一致（`type` 标签 + `snake_case`），NDJSON 客户端无感。
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum NdjsonCommandKind {
-    /// `ListSessions` 命令响应。
-    SessionsListed { sessions: Vec<SessionMeta> },
-    /// `GetSession` 命令响应。
-    SessionRetrieved {
-        session_id: String,
-        messages: Vec<Message>,
-    },
-    /// `Undo` 命令响应（NDJSON 与 HTTP `/undo`
-    /// 行为对齐——journal 已在 server 端注入，不再硬编码"不支持"）。
-    UndoReported {
-        undone_entries: usize,
-        restored_files: Vec<String>,
-        failed_files: Vec<serde_json::Value>,
-    },
-    /// 命令错误响应：JSON 解析失败、会话不存在、命令不支持等（`seq` 为 0）。
-    CommandError { message: String },
 }
 
 impl From<&Event> for EventKind {
@@ -663,33 +639,6 @@ mod tests {
         assert!(json.contains("\"type\":\"config_changed\""));
         let back: EventDto = serde_json::from_str(&json).unwrap();
         assert!(matches!(back.kind, EventKind::ConfigChanged));
-    }
-
-    #[test]
-    fn sessions_listed_wire_shape_unchanged() {
-        // 拆分后 wire 形态与 EventKind 时代一致（type 标签 + snake_case）
-        let cmd = NdjsonCommandKind::SessionsListed {
-            sessions: Vec::new(),
-        };
-        let json = serde_json::to_string(&cmd).unwrap();
-        assert!(json.contains("\"type\":\"sessions_listed\""));
-        let dto = EventDto {
-            seq: 8,
-            kind: EventKind::Token {
-                text: String::new(),
-            },
-        };
-        let _ = serde_json::to_string(&dto).unwrap(); // SSE 契约不受影响
-    }
-
-    #[test]
-    fn command_error_wire_shape_unchanged() {
-        let cmd = NdjsonCommandKind::CommandError {
-            message: "bad request".to_string(),
-        };
-        let json = serde_json::to_string(&cmd).unwrap();
-        assert!(json.contains("\"type\":\"command_error\""));
-        assert!(json.contains("bad request"));
     }
 
     #[test]

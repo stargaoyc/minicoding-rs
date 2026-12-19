@@ -239,8 +239,6 @@ pub fn build_runtime_with_storage(
     let event_bus = minicoding_core::runtime::EventBus::new();
     let long_term_store: Arc<dyn MemoryStore> = Arc::new(LongTermMemory::default());
     let auto_memory: Arc<AutoMemory> = Arc::new(AutoMemory::default());
-    let memory_query_slot: crate::sdk::builder::MemoryQuerySlot =
-        Arc::new(std::sync::Mutex::new(None));
     let skill_store: Arc<dyn SkillStore> = match DiskSkillStore::new(&workdir) {
         Ok(s) => Arc::new(s),
         Err(_) => Arc::new(minicoding_core::skill::NoopSkillStore),
@@ -274,7 +272,6 @@ pub fn build_runtime_with_storage(
             &workdir,
             auto_memory.clone(),
             long_term_store.clone(),
-            memory_query_slot,
             &skill_store,
         )
     };

@@ -13,7 +13,6 @@ use serde_json::json;
 use std::fmt::Write as _;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::process::Command;
 
 /// 合并后输出字符上限（C-07 资源不可耗尽；高于 32 KiB 落盘阈值以便 `ToolOutputSpillMiddleware` 完整落盘大日志）。
 const MAX_OUTPUT_CHARS: usize = 64_000;
@@ -109,16 +108,7 @@ impl Tool for ShellRun {
                 .map_or(default_timeout, |t| t.min(default_timeout))
                 .max(Duration::from_millis(50));
 
-            let mut command = if cfg!(windows) {
-                let mut c = Command::new("cmd");
-                c.arg("/C").arg(&args.command);
-                c
-            } else {
-                let mut c = Command::new("sh");
-                c.arg("-c").arg(&args.command);
-                c
-            };
-            command.current_dir(&workdir).env_clear();
+            let mut command = super::build_shell_command(&args.command, workdir.as_str());
             // C-04：仅传递白名单 env，凭证变量绝不下传子进程。
             for name in minicoding_core::tool::SAFE_ENV_WHITELIST {
                 if let Ok(value) = std::env::var(name) {
