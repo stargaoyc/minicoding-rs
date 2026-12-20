@@ -10,7 +10,7 @@
 //!    及 `CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT`
 //!    拉起子进程，并叠加现有 Job Object（64 进程 / 4 GiB / UI 隔离 / `KILL_ON_JOB_CLOSE`）后恢复主线程。
 
-use crate::windows::{JobHandle, assign_process_to_job, create_restricted_job};
+use crate::windows::{JobHandle, assign_process_handle_to_job, create_restricted_job};
 use camino::Utf8Path;
 use minicoding_core::sandbox::{
     SandboxError, SandboxPolicy, SandboxedChildHandle, SandboxedCommandSpec, SandboxedProcess,
@@ -44,13 +44,17 @@ use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 /// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)` (`0x8007_00B7`).
 const HRESULT_ALREADY_EXISTS: i32 = -2_147_024_713;
+/// `PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY` (`ProcThreadAttributeValue(15, FALSE, TRUE, FALSE)`).
+const PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY: usize = 0x0002_000F;
+/// 退出 `ALL APPLICATION PACKAGES` (S-1-15-2-1) 宽泛授权，启用 LPAC (Less Privileged `AppContainer`).
+const PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT: u32 = 1;
 /// NTFS 只读 + 执行访问掩码（`FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`）。
 const NTFS_READ_EXEC_MASK: u32 = 0x0012_00A9;
 /// NTFS 读写 + 执行 + 删除访问掩码（`FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE`）。
@@ -365,16 +369,31 @@ fn spawn_in_named_appcontainer(
         }
     }
 
+    // 1b. 工具链只读目录策略（借鉴 Chromium / Codex）：仅对不含凭证的安全工具链子目录授只读 ACE
+    //     （如 `.rustup/toolchains`、`.cargo/bin`、`.cargo/registry`），跳过 `.cargo` 根目录防泄露 `credentials.toml`。
+    //     属 best-effort（系统级目录无修改 ACL 权限时静默跳过，不阻断启动）。
+    for tool_dir in discover_safe_toolchain_ro_dirs() {
+        if let Err(e) = grant_dir_ace_cached(profile_name, &tool_dir, sid.0, false) {
+            tracing::debug!(dir = %tool_dir.display(), error = %e, "skip toolchain RO ACE grant");
+        }
+    }
+
     // 2. 构造标准管道（stdin 立即关闭写端实现 EOF；仅子进程端标记可继承）。
     let (stdin_read, stdin_write_eof) = create_pipe_pair(false)?;
     drop(stdin_write_eof);
     let (stdout_read, stdout_write) = create_pipe_pair(true)?;
     let (stderr_read, stderr_write) = create_pipe_pair(true)?;
 
-    // 3. 构造带 `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`（零网络 Capability）的 STARTUPINFOEXW。
+    // 3. 构造多属性 STARTUPINFOEXW：
+    //    - `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`（`AppContainer` SID + 零网络 Capability）；
+    //    - `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`（仅允许子进程继承 3 个标准管道，杜绝并发线程句柄泄漏）；
+    //    - 可选 LPAC（`MINICODING_WINDOWS_LPAC=1`）：附加 `PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY`
+    //      剥离宽泛的 `ALL APPLICATION PACKAGES` SID，实现更紧的 Less Privileged `AppContainer`。
+    let lpac_enabled = lpac_opt_in_enabled();
+    let attr_count: u32 = if lpac_enabled { 3 } else { 2 };
     let mut attr_size: usize = 0;
     unsafe {
-        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &raw mut attr_size);
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), attr_count, 0, &raw mut attr_size);
     }
     if attr_size == 0 {
         return Err(SandboxError::Io(io::Error::last_os_error()));
@@ -382,19 +401,24 @@ fn spawn_in_named_appcontainer(
     let word_len = attr_size.div_ceil(std::mem::size_of::<usize>());
     let mut attr_buf = vec![0usize; word_len];
     let attr_list: LPPROC_THREAD_ATTRIBUTE_LIST = attr_buf.as_mut_ptr().cast();
-    let init_ok = unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &raw mut attr_size) };
+    let init_ok =
+        unsafe { InitializeProcThreadAttributeList(attr_list, attr_count, 0, &raw mut attr_size) };
     if init_ok == 0 {
         return Err(SandboxError::Io(io::Error::last_os_error()));
     }
 
-    let _attr_guard = AttrListGuard(attr_list);
-
+    // 重要：所有传入 `UpdateProcThreadAttribute` 的栈对象均早于 `_attr_guard` 声明，
+    // 保证逆序 Drop 时先 `DeleteProcThreadAttributeList` 再释放这些缓冲区。
     let sec_caps = SECURITY_CAPABILITIES {
         AppContainerSid: sid.0,
         Capabilities: std::ptr::null_mut(),
         CapabilityCount: 0, // 零 Capability：内核阻断出站/入站网络
         Reserved: 0,
     };
+    let mut inherited_handles: [HANDLE; 3] = [stdin_read.0, stdout_write.0, stderr_write.0];
+    let lpac_policy: u32 = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
+    let _attr_guard = AttrListGuard(attr_list);
+
     let upd_ok = unsafe {
         UpdateProcThreadAttribute(
             attr_list,
@@ -410,6 +434,38 @@ fn spawn_in_named_appcontainer(
         return Err(SandboxError::Io(io::Error::last_os_error()));
     }
 
+    let handle_list_ok = unsafe {
+        UpdateProcThreadAttribute(
+            attr_list,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            inherited_handles.as_mut_ptr().cast(),
+            std::mem::size_of_val(&inherited_handles),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if handle_list_ok == 0 {
+        return Err(SandboxError::Io(io::Error::last_os_error()));
+    }
+
+    if lpac_enabled {
+        let lpac_ok = unsafe {
+            UpdateProcThreadAttribute(
+                attr_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+                (&raw const lpac_policy).cast(),
+                std::mem::size_of::<u32>(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if lpac_ok == 0 {
+            return Err(SandboxError::Io(io::Error::last_os_error()));
+        }
+    }
+
     let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     #[allow(clippy::cast_possible_truncation)]
     {
@@ -422,7 +478,8 @@ fn spawn_in_named_appcontainer(
     si.lpAttributeList = attr_list;
 
     let mut cmdline = to_wide(&build_windows_command_line(&spec.program, &spec.args));
-    let mut env_block = build_unicode_env_block(&spec.env);
+    let effective_env = prepare_appcontainer_env(&spec.env);
+    let mut env_block = build_unicode_env_block(&effective_env);
     let cwd_w = to_wide(spec.workdir.as_str());
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
@@ -431,14 +488,14 @@ fn spawn_in_named_appcontainer(
         | CREATE_NO_WINDOW
         | CREATE_UNICODE_ENVIRONMENT;
 
-    // SAFETY: 所有缓冲区在 CreateProcessW 返回前保持有效，cmdline 可写。
+    // SAFETY: 所有缓冲区（含 sec_caps 与 inherited_handles）在 CreateProcessW 返回及 AttrListGuard 销毁前保持有效。
     let created = unsafe {
         CreateProcessW(
             std::ptr::null(),
             cmdline.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
-            1, // bInheritHandles = TRUE（仅 3 个子端管道可继承）
+            1, // bInheritHandles = TRUE（受 PROC_THREAD_ATTRIBUTE_HANDLE_LIST 严格限定为 3 个标准管道）
             flags,
             env_block.as_mut_ptr().cast(),
             cwd_w.as_ptr(),
@@ -446,14 +503,20 @@ fn spawn_in_named_appcontainer(
             &raw mut pi,
         )
     };
+    // 必须在关闭管道句柄之前立即捕获 LastError，避免后续 CloseHandle 覆盖错误码。
+    let create_err = if created == 0 {
+        Some(io::Error::last_os_error())
+    } else {
+        None
+    };
 
     // 无论成功与否立即关闭父进程持有的子端句柄，避免读取管道永不 EOF。
     drop(stdin_read);
     drop(stdout_write);
     drop(stderr_write);
 
-    if created == 0 {
-        return Err(SandboxError::Io(io::Error::last_os_error()));
+    if let Some(err) = create_err {
+        return Err(SandboxError::Io(err));
     }
 
     let proc_handle = ProcessHandle(pi.hProcess);
@@ -470,7 +533,7 @@ fn spawn_in_named_appcontainer(
             return Err(e);
         }
     };
-    if let Err(e) = assign_process_to_job(&job, pid) {
+    if let Err(e) = assign_process_handle_to_job(&job, proc_handle.0) {
         unsafe {
             let _ = TerminateProcess(proc_handle.0, 1);
         }
@@ -637,6 +700,82 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// 判断是否显式启用 LPAC（Less Privileged `AppContainer`）模式。
+#[must_use]
+pub fn lpac_opt_in_enabled() -> bool {
+    std::env::var("MINICODING_WINDOWS_LPAC")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// 探测宿主机上不含凭证的安全工具链只读目录（供 `AppContainer` / LPAC 内运行 `cargo`/`rustc`/`git`）。
+///
+/// 安全边界（C-04）：**绝不**授权 `%USERPROFILE%` 根目录、`.ssh`、`.aws`、`.kube` 或 `.cargo` 根目录
+/// （防止读取 `.cargo/credentials.toml`）；仅精确下探到 `.cargo/bin`、`.cargo/registry`、
+/// `.cargo/git` 及 `.rustup/toolchains` 等只读执行子目录。
+#[must_use]
+pub fn discover_safe_toolchain_ro_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    let user_profile = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| user_profile.as_ref().map(|u| u.join(".cargo")));
+    if let Some(cargo_dir) = cargo_home {
+        for sub in ["bin", "registry", "git"] {
+            let candidate = cargo_dir.join(sub);
+            if candidate.is_dir() {
+                dirs.push(candidate);
+            }
+        }
+    }
+
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| user_profile.as_ref().map(|u| u.join(".rustup")));
+    if let Some(rustup_dir) = rustup_home {
+        for sub in ["toolchains", "settings.toml"] {
+            let candidate = rustup_dir.join(sub);
+            if candidate.is_dir() {
+                dirs.push(candidate);
+            }
+        }
+    }
+
+    dirs
+}
+
+/// 为 Win10/11 `AppContainer` 补齐必需的系统路径环境变量（不引入任何凭证变量，C-04）。
+///
+/// Windows `CreateProcessW` 在启用 `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` 且传入自定义
+/// `lpEnvironment` 时，内部需定位 `LOCALAPPDATA`（及 `TEMP`/`TMP`）以将容器路径重定向至
+/// `%LOCALAPPDATA%\Packages\<profile>\AC`；若自定义环境块缺失 `LOCALAPPDATA`，Win32 会直接失败
+/// 并返回 `ERROR_ENVVAR_NOT_FOUND` (os error 203)。
+fn prepare_appcontainer_env(spec_env: &HashMap<String, String>) -> HashMap<String, String> {
+    const REQUIRED_OS_VARS: &[&str] = &[
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "PATH",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+    ];
+    let mut env = spec_env.clone();
+    let mut present_upper: HashSet<String> = env.keys().map(|k| k.to_ascii_uppercase()).collect();
+    for &key in REQUIRED_OS_VARS {
+        if !present_upper.contains(key)
+            && let Ok(val) = std::env::var(key)
+            && !val.is_empty()
+        {
+            env.insert(key.to_string(), val);
+            present_upper.insert(key.to_string());
+        }
+    }
+    env
+}
+
 fn build_unicode_env_block(env: &HashMap<String, String>) -> Vec<u16> {
     let mut pairs: Vec<(&String, &String)> = env.iter().collect();
     pairs.sort_by_key(|a| a.0.to_ascii_uppercase());
@@ -801,6 +940,36 @@ mod tests {
         );
         if let Ok(api) = UserenvApi::load() {
             api.delete_profile(&profile);
+        }
+    }
+
+    #[test]
+    fn prepare_appcontainer_env_fills_localappdata_without_leaking_secrets() {
+        let mut minimal = HashMap::new();
+        minimal.insert("PATH".to_string(), "C:\\Windows\\System32".to_string());
+        let prepared = prepare_appcontainer_env(&minimal);
+        assert!(
+            prepared
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("LOCALAPPDATA")),
+            "prepare_appcontainer_env must ensure LOCALAPPDATA is present to prevent Win32 Error 203"
+        );
+        assert!(!prepared.contains_key("OPENAI_API_KEY"));
+        assert!(!prepared.contains_key("ANTHROPIC_API_KEY"));
+    }
+
+    #[test]
+    fn discover_safe_toolchain_ro_dirs_never_exposes_cargo_root_or_credentials() {
+        let dirs = discover_safe_toolchain_ro_dirs();
+        for dir in dirs {
+            let name = dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            assert_ne!(name, ".cargo", "must never grant .cargo root dir");
+            assert_ne!(name, ".ssh", "must never grant .ssh");
+            assert!(!name.contains("credential"), "must never grant credentials");
         }
     }
 }

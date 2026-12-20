@@ -238,7 +238,7 @@ pub fn build_runtime_with_storage(
 
     let event_bus = minicoding_core::runtime::EventBus::new();
     let long_term_store: Arc<dyn MemoryStore> = Arc::new(LongTermMemory::default());
-    let auto_memory: Arc<AutoMemory> = Arc::new(AutoMemory::default());
+    let auto_memory: Arc<AutoMemory> = Arc::new(AutoMemory::default_with_bundle(&storage_bundle));
     let skill_store: Arc<dyn SkillStore> = match DiskSkillStore::new(&workdir) {
         Ok(s) => Arc::new(s),
         Err(_) => Arc::new(minicoding_core::skill::NoopSkillStore),
@@ -410,13 +410,14 @@ pub fn build_runtime_with_storage(
         builder = builder.hook_registry(registry);
     }
 
-    let journal: Arc<dyn minicoding_core::journal::Journal> = Arc::new(
-        minicoding_core::journal::FileChangeJournal::new(Some(workdir.clone())),
-    );
-    builder = builder.journal(journal);
-
+    // RFC-0007 Track 6：Shadow Git 作为唯一主撤销与 `/workspace/diff` 引擎，仅初始化失败时回退纯内存 Journal。
     if let Ok(cp_store) = minicoding_store::ShadowGitCheckpointStore::open_default() {
         builder = builder.checkpoint_store(Arc::new(cp_store));
+    } else {
+        let journal: Arc<dyn minicoding_core::journal::Journal> = Arc::new(
+            minicoding_core::journal::FileChangeJournal::new(Some(workdir.clone())),
+        );
+        builder = builder.journal(journal);
     }
 
     if let Some(s) = preloaded {

@@ -44,7 +44,7 @@ pub(crate) fn load_session_by_mode(
     };
 
     let legacy_jsonl = if bundle.backend() == minicoding_core::config::StorageBackend::Sqlite {
-        StorageBundle::open_default(minicoding_core::config::StorageBackend::Jsonl).ok()
+        StorageBundle::open_legacy_jsonl_readonly().ok()
     } else {
         None
     };

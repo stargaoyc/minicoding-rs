@@ -29,6 +29,17 @@ pub enum SessionAction {
         /// 待删除会话 ID。
         id: String,
     },
+    /// 将指定会话导出为 JSONL 或 Markdown（JSONL 作为只读迁移导入 + 导出格式保留）。
+    Export {
+        /// 待导出会话 ID。
+        id: String,
+        /// 导出格式：`jsonl`（默认）或 `md`。
+        #[arg(long, default_value = "jsonl")]
+        format: String,
+        /// 可选输出文件路径（省略时打印到 stdout）。
+        #[arg(long, short = 'o')]
+        output: Option<camino::Utf8PathBuf>,
+    },
 }
 
 /// `session` 顶层子命令。
@@ -49,6 +60,9 @@ pub fn run_session_command(cmd: &SessionCommand) -> Result<()> {
     match &cmd.action {
         SessionAction::List => list_sessions(&bundle),
         SessionAction::Delete { id } => delete_session(&bundle, id),
+        SessionAction::Export { id, format, output } => {
+            export_session(&bundle, id, format, output.as_deref())
+        }
     }
 }
 
@@ -56,8 +70,7 @@ pub fn run_session_command(cmd: &SessionCommand) -> Result<()> {
 fn list_sessions(storage: &StorageBundle) -> Result<()> {
     let mut metas = storage.list_sessions_sync().context("列出会话失败")?;
     if storage.backend() == minicoding_core::config::StorageBackend::Sqlite
-        && let Ok(legacy) =
-            StorageBundle::open_default(minicoding_core::config::StorageBackend::Jsonl)
+        && let Ok(legacy) = StorageBundle::open_legacy_jsonl_readonly()
         && let Ok(legacy_metas) = legacy.list_sessions_sync()
     {
         let existing: std::collections::HashSet<String> =
@@ -115,6 +128,55 @@ fn delete_session(storage: &StorageBundle, id: &str) -> Result<()> {
         .delete_session_sync(&id.to_string())
         .with_context(|| format!("删除会话 {id} 失败"))?;
     println!("已删除会话 {id}");
+    Ok(())
+}
+
+/// 将会话导出为 JSONL 或 Markdown（主库无记录时自动从只读历史 JSONL 目录兜底读取）。
+fn export_session(
+    storage: &StorageBundle,
+    id: &str,
+    format: &str,
+    output: Option<&camino::Utf8Path>,
+) -> Result<()> {
+    let sid = id.to_string();
+    let mut messages = storage
+        .load_messages_sync(&sid)
+        .with_context(|| format!("读取会话 {id} 消息失败"))?;
+    if messages.is_empty()
+        && storage.backend() == minicoding_core::config::StorageBackend::Sqlite
+        && let Ok(legacy) = StorageBundle::open_legacy_jsonl_readonly()
+        && let Ok(legacy_msgs) = legacy.load_messages_sync(&sid)
+    {
+        messages = legacy_msgs;
+    }
+    if messages.is_empty() {
+        anyhow::bail!("会话 {id} 不存在或无消息可导出");
+    }
+    let rendered = match format.trim().to_ascii_lowercase().as_str() {
+        "jsonl" => minicoding_store::export_session_jsonl(&messages),
+        "md" | "markdown" => {
+            let created_at = messages
+                .first()
+                .map_or_else(time::OffsetDateTime::now_utc, |m| m.created_at);
+            let last_message_at = messages.last().map_or(created_at, |m| m.created_at);
+            let meta = minicoding_core::storage::SessionListItem {
+                id: sid,
+                created_at,
+                message_count: messages.len(),
+                last_message_at,
+                summary: None,
+            };
+            minicoding_store::export_session_md(&messages, &meta)
+        }
+        other => anyhow::bail!("不支持的导出格式 `{other}`（可选: jsonl | md）"),
+    };
+    if let Some(path) = output {
+        minicoding_core::util::write_private(path.as_std_path(), rendered.as_bytes())
+            .with_context(|| format!("写入导出文件失败: {path}"))?;
+        println!("已导出会话 {id} ({format}) -> {path}");
+    } else {
+        print!("{rendered}");
+    }
     Ok(())
 }
 

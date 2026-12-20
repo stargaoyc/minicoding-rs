@@ -59,6 +59,17 @@ impl AutoCategory {
             Self::Decision => "decision",
         }
     }
+
+    /// 从持久化标签解析类别（未知标签安全回落 `Pref`）。
+    #[must_use]
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "correction" => Self::Correction,
+            "pitfall" => Self::Pitfall,
+            "decision" => Self::Decision,
+            _ => Self::Pref,
+        }
+    }
 }
 
 /// Auto memory 单条记录。
@@ -81,15 +92,19 @@ pub struct AutoEntry {
     pub source: Option<String>,
 }
 
-/// Auto memory 存储（`auto.md` + `auto.index.json` + 内存缓存）。
+/// Auto memory 存储（SQLite `state.db::auto_memories` 单一真相源 + `auto.md` 只读导出视图）。
 ///
-/// `auto.index.json` 是 source of truth（条目数组），`auto.md` 是其人机共读渲染
-/// （每次 `save` 时从索引重新生成）。`load` 返回渲染后的 Markdown 供注入。
+/// 启用 `sqlite` 后端时，条目主存储直接落入 `state.db::auto_memories`，`auto.md` 仅为只读人机共读
+/// 导出视图（不再写 `auto.index.json`，首次启动若发现历史 `auto.index.json` 自动迁移导入）；
+/// 无 `sqlite` 后端时安全回退至传统文件模式。
 pub struct AutoMemory {
-    /// 正文路径（`~/.minicoding/memory/auto.md`）。
+    /// 只读导出视图路径（`~/.minicoding/memory/auto.md`）。
     path: Utf8PathBuf,
-    /// 索引路径（`~/.minicoding/memory/auto.index.json`）。
+    /// 历史 JSON 索引路径（SQLite 模式下仅作一次性只读迁移源）。
     index_path: Utf8PathBuf,
+    /// 可选 SQLite 主存储（存在时作为单一真相源，消除双文件索引）。
+    #[cfg(feature = "sqlite")]
+    sqlite: Option<std::sync::Arc<crate::SqliteStore>>,
     /// 缓存的条目列表（命中 mtime 时复用，零解析）。
     cached_entries: Mutex<Option<Vec<AutoEntry>>>,
     /// 缓存的索引文件 mtime。
@@ -117,12 +132,14 @@ impl AutoMemory {
         Ok(Self::with_dir(&dir))
     }
 
-    /// 从指定目录构造。
+    /// 从指定目录构造（无 SQLite 后端，供测试或 `--no-default-features` 使用）。
     #[must_use]
     pub fn with_dir(dir: &Utf8Path) -> Self {
         Self {
             path: dir.join(AUTO_FILE),
             index_path: dir.join(AUTO_INDEX_FILE),
+            #[cfg(feature = "sqlite")]
+            sqlite: None,
             cached_entries: Mutex::new(None),
             cached_mtime: Mutex::new(None),
             cached_size: Mutex::new(None),
@@ -130,11 +147,65 @@ impl AutoMemory {
         }
     }
 
-    /// 加载全部条目（命中 mtime 缓存时零 IO/解析）。
+    /// 以 `state.db` 作为主存储构造 `AutoMemory`（`auto.md` 仅作只读导出视图，RFC-0007 Track 4）。
+    #[cfg(feature = "sqlite")]
+    #[must_use]
+    pub fn with_sqlite(dir: &Utf8Path, sqlite: std::sync::Arc<crate::SqliteStore>) -> Self {
+        Self {
+            path: dir.join(AUTO_FILE),
+            index_path: dir.join(AUTO_INDEX_FILE),
+            sqlite: Some(sqlite),
+            cached_entries: Mutex::new(None),
+            cached_mtime: Mutex::new(None),
+            cached_size: Mutex::new(None),
+            save_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// 绑定统一 [`crate::StorageBundle`] 构造默认目录 `AutoMemory`（SQLite 后端自动启用单源存储）。
+    #[must_use]
+    pub fn default_with_bundle(bundle: &crate::StorageBundle) -> Self {
+        let dir = paths::memory_dir().unwrap_or_else(|_| Utf8PathBuf::from("memory"));
+        #[cfg(feature = "sqlite")]
+        if let Some(sqlite) = bundle.sqlite_store() {
+            return Self::with_sqlite(&dir, sqlite);
+        }
+        #[cfg(not(feature = "sqlite"))]
+        let _ = bundle;
+        Self::with_dir(&dir)
+    }
+
+    /// 加载全部条目（SQLite 模式下读 `state.db::auto_memories` 单一真相源，首次空表自动导入历史 `auto.index.json`）。
     ///
     /// 文件不存在时返回空 `Vec`。
     #[tracing::instrument(skip(self), fields(otel.name = span_name::MEMORY_LOAD, memory.type = "auto"))]
     async fn load_entries(&self) -> Result<Vec<AutoEntry>, MemoryError> {
+        #[cfg(feature = "sqlite")]
+        if let Some(ref store) = self.sqlite {
+            let store_for_read = std::sync::Arc::clone(store);
+            let mut entries =
+                tokio::task::spawn_blocking(move || store_for_read.load_auto_memories())
+                    .await
+                    .map_err(|e| MemoryError::Io(std::io::Error::other(e.to_string())))?
+                    .map_err(|e| MemoryError::Io(std::io::Error::other(e.to_string())))?;
+            if entries.is_empty()
+                && self.index_path.as_std_path().is_file()
+                && let Ok(bytes) = fs::read(&self.index_path).await
+                && let Ok(legacy) = serde_json::from_slice::<Vec<AutoEntry>>(&bytes)
+                && !legacy.is_empty()
+            {
+                let to_import = legacy.clone();
+                let store_for_import = std::sync::Arc::clone(store);
+                let _ = tokio::task::spawn_blocking(move || {
+                    store_for_import.replace_auto_memories(&to_import)
+                })
+                .await;
+                entries = legacy;
+            }
+            *lock(&self.cached_entries) = Some(entries.clone());
+            return Ok(entries);
+        }
+
         let current = self.current_mtime_and_size().await?;
 
         // mtime + size 命中且缓存存在：直接复用（补 size 校验）。
@@ -272,14 +343,20 @@ impl AutoMemory {
     /// # Errors
     /// 删除失败时返回 `MemoryError`。
     pub async fn clear(&self) -> Result<(), MemoryError> {
-        // 与 add_entry/save 互斥——否则并发交错可
-        // 复活刚清空的条目（add 的 RMW 以清空前状态为基线落盘）。同时重置
-        // mtime 基准使后续 load 重新读盘，不依赖已删除文件的旧 mtime 缓存。
         let _save_guard = self.save_lock.lock().await;
+        #[cfg(feature = "sqlite")]
+        if let Some(ref store) = self.sqlite {
+            let store_clone = std::sync::Arc::clone(store);
+            tokio::task::spawn_blocking(move || store_clone.clear_auto_memories())
+                .await
+                .map_err(|e| MemoryError::Io(std::io::Error::other(e.to_string())))?
+                .map_err(|e| MemoryError::Io(std::io::Error::other(e.to_string())))?;
+        }
         let _ = fs::remove_file(&self.path).await;
         let _ = fs::remove_file(&self.index_path).await;
         *lock(&self.cached_entries) = Some(Vec::new());
         *lock(&self.cached_mtime) = None;
+        *lock(&self.cached_size) = None;
         Ok(())
     }
 
@@ -294,30 +371,50 @@ impl AutoMemory {
         Ok(self.render(&entries))
     }
 
-    /// 原子写入索引与渲染后的正文，刷新缓存（调用方须已持 `save_lock`）。
+    /// 持久化条目并导出只读 `auto.md` 视图（调用方须已持 `save_lock`）。
     async fn save_entries_locked(&self, entries: &[AutoEntry]) -> Result<(), MemoryError> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).await?;
         }
 
-        // 写索引（source of truth）。
-        let index_bytes = serde_json::to_vec_pretty(entries)
-            .map_err(|e| MemoryError::Serialize(format!("auto index serialize: {e}")))?;
-        let idx_tmp = Utf8PathBuf::from(format!("{}{TMP_SUFFIX}", self.index_path.as_str()));
-        write_private_async(idx_tmp.as_std_path(), &index_bytes).await?;
-        fs::rename(&idx_tmp, &self.index_path).await?;
+        #[cfg(feature = "sqlite")]
+        let sqlite_saved = if let Some(ref store) = self.sqlite {
+            let store_clone = std::sync::Arc::clone(store);
+            let entries_owned = entries.to_vec();
+            tokio::task::spawn_blocking(move || store_clone.replace_auto_memories(&entries_owned))
+                .await
+                .map_err(|e| MemoryError::Io(std::io::Error::other(e.to_string())))?
+                .map_err(|e| MemoryError::Io(std::io::Error::other(e.to_string())))?;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(feature = "sqlite"))]
+        let sqlite_saved = false;
 
-        // 写渲染后的正文。
+        if !sqlite_saved {
+            // 非 SQLite 兜底模式：写 JSON 索引（source of truth）。
+            let index_bytes = serde_json::to_vec_pretty(entries)
+                .map_err(|e| MemoryError::Serialize(format!("auto index serialize: {e}")))?;
+            let idx_tmp = Utf8PathBuf::from(format!("{}{TMP_SUFFIX}", self.index_path.as_str()));
+            write_private_async(idx_tmp.as_std_path(), &index_bytes).await?;
+            fs::rename(&idx_tmp, &self.index_path).await?;
+        }
+
+        // 写只读人机共读导出视图 `auto.md`（SQLite 模式下不作为读取源，消除双源漂移）。
         let rendered = self.render(entries);
         let md_tmp = Utf8PathBuf::from(format!("{}{TMP_SUFFIX}", self.path.as_str()));
         write_private_async(md_tmp.as_std_path(), rendered.as_bytes()).await?;
         fs::rename(&md_tmp, &self.path).await?;
 
         // 刷新缓存。
-        let (mtime, size) = self
-            .current_mtime_and_size()
-            .await?
-            .unwrap_or((OffsetDateTime::now_utc(), 0));
+        let (mtime, size) = if sqlite_saved {
+            (OffsetDateTime::now_utc(), 0)
+        } else {
+            self.current_mtime_and_size()
+                .await?
+                .unwrap_or((OffsetDateTime::now_utc(), 0))
+        };
         *lock(&self.cached_entries) = Some(entries.to_vec());
         *lock(&self.cached_mtime) = Some(mtime);
         *lock(&self.cached_size) = Some(size);

@@ -88,18 +88,28 @@ pub struct WindowsJobDriver {
     /// 是否启用 Win10/11 Tier 2 原生 `AppContainer` 强隔离（可通过 `MINICODING_WINDOWS_APPCONTAINER=1`
     /// 或 [`Self::with_appcontainer`] 启用；开启后内核级阻断目录外写与网络，并将 `is_hardened()` 升为 `true`）。
     appcontainer_enabled: bool,
+    /// 是否启用 LPAC (`PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY = OPT_OUT`)，
+    /// 可通过 `MINICODING_WINDOWS_LPAC=1` 或 [`Self::with_lpac`] 启用（自动隐含 `AppContainer`）。
+    lpac_enabled: bool,
 }
 
 impl WindowsJobDriver {
     /// 创建 Windows 沙箱驱动（默认激活 Tier 3 Job Object + 特权剥离 + `ReadOnly` Low MIC；
-    /// 当环境变量 `MINICODING_WINDOWS_APPCONTAINER=1|true` 且宿主机支持时自动启用 Tier 2 `AppContainer`）。
+    /// 当 `MINICODING_WINDOWS_APPCONTAINER=1` 或 `MINICODING_WINDOWS_LPAC=1` 且宿主机支持时启用 Tier 2）。
     #[must_use]
     pub fn new() -> Self {
-        let env_opt_in = std::env::var("MINICODING_WINDOWS_APPCONTAINER")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let is_truthy = |name: &str| {
+            std::env::var(name).is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            })
+        };
+        let lpac_opt_in = is_truthy("MINICODING_WINDOWS_LPAC");
+        let ac_opt_in = lpac_opt_in || is_truthy("MINICODING_WINDOWS_APPCONTAINER");
+        let available = ac_opt_in && probe_capabilities().appcontainer_available;
         Self {
             active_jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
-            appcontainer_enabled: env_opt_in && probe_capabilities().appcontainer_available,
+            appcontainer_enabled: available,
+            lpac_enabled: available && lpac_opt_in,
         }
     }
 
@@ -107,6 +117,20 @@ impl WindowsJobDriver {
     #[must_use]
     pub fn with_appcontainer(mut self, enabled: bool) -> Self {
         self.appcontainer_enabled = enabled && probe_capabilities().appcontainer_available;
+        if !self.appcontainer_enabled {
+            self.lpac_enabled = false;
+        }
+        self
+    }
+
+    /// 显式开启或关闭 Win10/11 LPAC（`Less Privileged AppContainer`，自动开启 `AppContainer`）。
+    #[must_use]
+    pub fn with_lpac(mut self, enabled: bool) -> Self {
+        let available = enabled && probe_capabilities().appcontainer_available;
+        self.lpac_enabled = available;
+        if available {
+            self.appcontainer_enabled = true;
+        }
         self
     }
 
@@ -114,6 +138,12 @@ impl WindowsJobDriver {
     #[must_use]
     pub const fn appcontainer_enabled(&self) -> bool {
         self.appcontainer_enabled
+    }
+
+    /// 当前驱动是否已激活 Win10/11 LPAC 模式。
+    #[must_use]
+    pub const fn lpac_enabled(&self) -> bool {
+        self.lpac_enabled
     }
 }
 
@@ -261,7 +291,9 @@ impl SandboxDriver for WindowsJobDriver {
     }
 
     fn id(&self) -> &'static str {
-        if self.appcontainer_enabled {
+        if self.lpac_enabled {
+            "windows-lpac"
+        } else if self.appcontainer_enabled {
             "windows-appcontainer"
         } else {
             "windows-token"
@@ -377,11 +409,24 @@ pub(crate) fn create_restricted_job(_policy: &SandboxPolicy) -> Result<JobHandle
     Ok(JobHandle(handle))
 }
 
+/// 直接将已知进程句柄分配到 Job Object（避免对刚 `CreateProcessW` 出的子进程重复 `OpenProcess`）。
+pub(crate) fn assign_process_handle_to_job(
+    job: &JobHandle,
+    process_handle: HANDLE,
+) -> Result<(), SandboxError> {
+    // SAFETY: job handle 与 process handle 均有效。
+    let ret = unsafe { AssignProcessToJobObject(job.0, process_handle) };
+    if ret == 0 {
+        return Err(SandboxError::Io(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
 /// 分配子进程到 Job Object。
 ///
 /// 仅借用 `&JobHandle`——句柄所有权留在驱动（`active_job`），运行期保留
 /// kill 整个 Job 的能力。
-pub(crate) fn assign_process_to_job(job: &JobHandle, pid: u32) -> Result<(), SandboxError> {
+fn assign_process_to_job(job: &JobHandle, pid: u32) -> Result<(), SandboxError> {
     // 打开子进程句柄
     let process_handle = open_process_handle(pid)?;
 

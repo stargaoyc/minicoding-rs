@@ -308,10 +308,13 @@ fn inner_build_runtime(
     );
     let system_prompt = load_and_inject_project_doc(&workdir_path, &base_system);
 
-    // 4b-0. Auto memory 实例（B2 接线）：`AutoMemoryContributor`（prompt 注入）与
-    //     `memory.write` 工具（6b 步）共享同一实例，写入后下一轮 system 即见新条目
-    //     （AutoMemory 内部 mtime 缓存保证零重复 IO）。
-    let auto_memory: Arc<AutoMemory> = Arc::new(AutoMemory::default());
+    // 4b. 按 config.storage.backend 构造统一存储包（SQLite WAL 默认，供会话、AutoMemory 与 FTS5 共用）。
+    let storage_bundle =
+        StorageBundle::open_default(config.storage.backend).context("初始化存储后端失败")?;
+    let audit: Arc<dyn AuditSink> = storage_bundle.audit_sink();
+
+    // 4b-0. Auto memory 实例（单一真相源 `state.db::auto_memories` + `auto.md` 只读导出视图）。
+    let auto_memory: Arc<AutoMemory> = Arc::new(AutoMemory::default_with_bundle(&storage_bundle));
 
     // 检索语料扩展为 auto + long_term 分节（与 6b 的 memory.write 共享实例）
     let long_term_store: Arc<dyn MemoryStore> = Arc::new(LongTermMemory::default());
@@ -324,11 +327,6 @@ fn inner_build_runtime(
             Ok(s) => Arc::new(s),
             Err(_) => Arc::new(minicoding_core::skill::NoopSkillStore),
         };
-
-    // 4b. 按 config.storage.backend 构造统一存储包（SQLite WAL 默认，供会话与 FTS5 记忆共用）。
-    let storage_bundle =
-        StorageBundle::open_default(config.storage.backend).context("初始化存储后端失败")?;
-    let audit: Arc<dyn AuditSink> = storage_bundle.audit_sink();
 
     let prompt_pipeline = if system.is_some() {
         None
@@ -639,18 +637,19 @@ fn inner_build_runtime(
             ));
     }
 
-    // 11c. 注入 journal（`file-undo` feature 启用时，C-28：/undo 可用）
-    #[cfg(feature = "file-undo")]
-    {
-        let journal: Arc<dyn minicoding_core::journal::Journal> = Arc::new(
-            minicoding_core::journal::FileChangeJournal::new(Some(workdir_path.clone())),
-        );
-        builder = builder.journal(journal);
-    }
-
-    // 11c-2. 注入独立 Shadow Git 检查点存储（支持 `/rewind` 与 `/redo-rewind`）
+    // 11c. 注入独立 Shadow Git 检查点存储作为唯一主撤销/Diff 引擎（RFC-0007 Track 6：
+    //      覆盖 fs.* 与 shell.run 且跨重启持久，避免生产期双存 50 MiB 内存文件副本）；
+    //      仅当 Shadow Git 初始化失败且启用 `file-undo` 时回退纯内存 `FileChangeJournal`。
     if let Ok(cp_store) = minicoding_store::ShadowGitCheckpointStore::open_default() {
         builder = builder.checkpoint_store(Arc::new(cp_store));
+    } else {
+        #[cfg(feature = "file-undo")]
+        {
+            let journal: Arc<dyn minicoding_core::journal::Journal> = Arc::new(
+                minicoding_core::journal::FileChangeJournal::new(Some(workdir_path.clone())),
+            );
+            builder = builder.journal(journal);
+        }
     }
 
     // 11d. 注入 Hook 注册表（`hooks` feature 启用时）

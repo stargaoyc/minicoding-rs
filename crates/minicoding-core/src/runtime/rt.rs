@@ -476,9 +476,10 @@ impl Runtime {
         Ok(report)
     }
 
-    /// 统一文件撤销入口（合并 `FileChangeJournal` 与 `ShadowGitCheckpointStore`）：
-    /// 优先撤销内存账本中的细粒度文件改动；当内存账本未启用或为空（如跨重启或由 `shell.run`
-    /// 产生改动）时，自动回退至 `ShadowGitCheckpointStore::rewind(steps, CodeOnly)`，并统一落 C-28 审计。
+    /// 统一文件撤销入口（RFC-0007 Track 6：由 `ShadowGitCheckpointStore` 全面主导）：
+    /// 优先通过独立 Shadow Git 检查点回溯工作区代码（`RewindMode::CodeOnly`，同时覆盖 `fs.*`
+    /// 与 `shell.run` 改动并支持跨重启）；仅当 Shadow Git 无检查点（如 `NoopCheckpointStore`
+    /// 单测或无 git 环境回退）且注入了内存 `FileChangeJournal` 时才回退内存账本，并统一落 C-28 审计。
     ///
     /// # Errors
     /// 路径越界、无可撤销条目、文件冲突或底层 IO 失败时返回 [`crate::model::JournalError`]。
@@ -487,16 +488,16 @@ impl Runtime {
         steps: usize,
     ) -> Result<crate::journal::UndoReport, crate::model::JournalError> {
         let steps = steps.max(1);
-        let outcome = if let Some(journal) = &self.journal {
-            match journal.undo(steps).await {
-                Ok(report) => Ok(report),
-                Err(crate::model::JournalError::NoEntries) => {
-                    self.undo_via_checkpoint_fallback(steps).await
+        let outcome = match self.undo_via_checkpoint_fallback(steps).await {
+            Ok(report) => Ok(report),
+            Err(crate::model::JournalError::NoEntries) => {
+                if let Some(journal) = &self.journal {
+                    journal.undo(steps).await
+                } else {
+                    Err(crate::model::JournalError::NoEntries)
                 }
-                Err(e) => Err(e),
             }
-        } else {
-            self.undo_via_checkpoint_fallback(steps).await
+            Err(e) => Err(e),
         };
 
         let (decision, detail) = match &outcome {

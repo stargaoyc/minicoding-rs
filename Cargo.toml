@@ -36,7 +36,7 @@ futures = "0.3"
 # 序列化
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-toml = "0.8"
+toml = "1.0"
 
 # Base64 编解码（MCP wire format 的 image/audio data，见 modules.md §8；
 # 以标准 crate 替换 mcp crate 内手写编解码实现）
@@ -118,9 +118,6 @@ wiremock = "0.6"
 tempfile = "3.13"
 proptest = "1.5"
 criterion = { version = "0.5", features = ["html_reports"] }
-
-# 跨进程锁
-fs2 = "0.4"
 
 # SQLite WAL + FTS5 单一真相源存储后端（minicoding-storage 可选 `sqlite` feature）
 rusqlite = { version = "0.41", features = ["bundled"] }

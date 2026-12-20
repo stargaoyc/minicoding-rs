@@ -72,6 +72,15 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_session ON audit_log (session_id, id);
 
+CREATE TABLE IF NOT EXISTS auto_memories (
+    topic       TEXT PRIMARY KEY,
+    category    TEXT NOT NULL,
+    content     TEXT NOT NULL,
+    confidence  REAL NOT NULL,
+    updated_ns  INTEGER NOT NULL,
+    source      TEXT
+);
+
 CREATE TABLE IF NOT EXISTS memory_docs (
     doc_id      TEXT PRIMARY KEY,
     category    TEXT NOT NULL,
@@ -104,6 +113,8 @@ pub struct MemoryHit {
 #[derive(Clone)]
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
+    /// 最近一次同步到 `memory_fts` 的语料 SHA-256 指纹，未变更时跳过全量写事务（O(1) 零盘写）。
+    memory_corpus_hash: Arc<Mutex<Option<[u8; 32]>>>,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -141,6 +152,7 @@ impl SqliteStore {
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            memory_corpus_hash: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -154,6 +166,7 @@ impl SqliteStore {
         ensure_session_tree_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            memory_corpus_hash: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -189,7 +202,36 @@ impl SqliteStore {
         )
         .map_err(sqlite_io_err)?;
         tx.commit().map_err(sqlite_io_err)?;
+        *self
+            .memory_corpus_hash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(())
+    }
+
+    /// 仅当语料指纹变化时单事务替换 `memory_docs` 与 `memory_fts`（未变更直接返回 `Ok(false)`，零 SQLite 写放大）。
+    ///
+    /// # Errors
+    /// 数据库事务写入失败时返回 `StorageError`。
+    pub fn replace_memory_corpus_if_changed(
+        &self,
+        fingerprint: [u8; 32],
+        docs: &[(String, String, String, String)],
+    ) -> Result<bool, StorageError> {
+        if *self
+            .memory_corpus_hash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            == Some(fingerprint)
+        {
+            return Ok(false);
+        }
+        self.replace_memory_corpus(docs)?;
+        *self
+            .memory_corpus_hash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fingerprint);
+        Ok(true)
     }
 
     /// 单事务全量替换 `memory_docs` 与 `memory_fts` 语料（供 `AutoMemory` + `long_term` 同步检索，消除陈旧条目）。
@@ -272,6 +314,94 @@ impl SqliteStore {
             out.push(item.map_err(sqlite_io_err)?);
         }
         Ok(out)
+    }
+
+    /// 从 `state.db::auto_memories` 加载全部自动记忆条目（按更新时间升序，单一真相源）。
+    ///
+    /// # Errors
+    /// SQLite 查询失败时返回 `StorageError`。
+    pub fn load_auto_memories(&self) -> Result<Vec<crate::memory::auto::AutoEntry>, StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn
+            .prepare(
+                "SELECT topic, category, content, confidence, updated_ns, source \
+                 FROM auto_memories ORDER BY updated_ns ASC, topic ASC",
+            )
+            .map_err(sqlite_io_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                let topic: String = row.get(0)?;
+                let category_raw: String = row.get(1)?;
+                let content: String = row.get(2)?;
+                let confidence: f64 = row.get(3)?;
+                let updated_ns: i64 = row.get(4)?;
+                let source: Option<String> = row.get(5)?;
+                Ok(crate::memory::auto::AutoEntry {
+                    topic,
+                    content,
+                    confidence,
+                    updated: ns_to_ts(updated_ns),
+                    category: crate::memory::auto::AutoCategory::from_str_lossy(&category_raw),
+                    source,
+                })
+            })
+            .map_err(sqlite_io_err)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(sqlite_io_err)?);
+        }
+        Ok(out)
+    }
+
+    /// 单事务替换 `state.db::auto_memories` 全部条目（`AutoMemory` 淘汰/更新后的原子持久化）。
+    ///
+    /// # Errors
+    /// SQLite 事务写入失败时返回 `StorageError`。
+    pub fn replace_auto_memories(
+        &self,
+        entries: &[crate::memory::auto::AutoEntry],
+    ) -> Result<(), StorageError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction().map_err(sqlite_io_err)?;
+        tx.execute("DELETE FROM auto_memories", [])
+            .map_err(sqlite_io_err)?;
+        for e in entries {
+            tx.execute(
+                "INSERT INTO auto_memories (topic, category, content, confidence, updated_ns, source) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    e.topic,
+                    e.category.as_str(),
+                    e.content,
+                    e.confidence,
+                    ts_to_ns(e.updated),
+                    e.source,
+                ],
+            )
+            .map_err(sqlite_io_err)?;
+        }
+        tx.commit().map_err(sqlite_io_err)?;
+        Ok(())
+    }
+
+    /// 清空 `state.db::auto_memories` 全部条目。
+    ///
+    /// # Errors
+    /// SQLite 写入失败时返回 `StorageError`。
+    pub fn clear_auto_memories(&self) -> Result<(), StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute("DELETE FROM auto_memories", [])
+            .map_err(sqlite_io_err)?;
+        Ok(())
     }
 
     pub(crate) fn conn(&self) -> &Arc<Mutex<Connection>> {

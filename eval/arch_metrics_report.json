@@ -2,12 +2,12 @@
   "schema_version": 1,
   "hygiene": {
     "rust_file_count": 337,
-    "total_rust_loc": 107602,
+    "total_rust_loc": 108204,
     "god_files_gt_1000_loc": 15,
-    "large_files_501_1000_loc": 47,
+    "large_files_501_1000_loc": 49,
     "max_file": {
       "path": "crates/minicoding-core/src/runtime/rt.rs",
-      "loc": 1681
+      "loc": 1682
     },
     "ai_diary_comment_lines": 0,
     "top_ai_diary_files": [],
@@ -15,8 +15,8 @@
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 98,
-    "total": 98,
+    "passed": 100,
+    "total": 100,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -410,6 +410,14 @@
       "rfc0006_flagship_consolidation_fts5_appcontainer_shadow_diff_and_ci": {
         "passed": true,
         "detail": "RFC-0006: must remove vector.rs/ExtensionHost/ToolGroup/legacy TOML recipes, wire SQLite FTS5 memory, Win10/11 AppContainer + SeChangeNotify fix, util::terminal, Shadow Git workspace_diff, Subagent ToolProfile pruning, and CI 8-task eval smoke"
+      },
+      "rfc0007_wave1_lpac_native_lock_toml1_first_launch_and_sqlite_auto_memory": {
+        "passed": true,
+        "detail": "RFC-0007 Wave 1: AppContainer must enforce HANDLE_LIST + LPAC + LOCALAPPDATA env + safe toolchain RO dirs, fs2 must be replaced by std::fs::File locking, toml must be 1.x, CLI must guide first-launch init, AutoMemory must use state.db::auto_memories, and HTTP create_session must use async canonicalize"
+      },
+      "rfc0007_wave2_shadow_git_primary_jsonl_readonly_export_and_eval_honesty": {
+        "passed": true,
+        "detail": "RFC-0007 Wave 2: JSONL must be routed to read-only migration/export with CLI session export, Shadow Git must be primary undo/diff engine in Runtime/builders, and ablation.py must enforce explicit 3-mode banners & real-baseline protection"
       }
     }
   }

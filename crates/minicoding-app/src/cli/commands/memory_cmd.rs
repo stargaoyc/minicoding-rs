@@ -56,10 +56,27 @@ fn memory_dir() -> Result<Utf8PathBuf> {
     minicoding_core::paths::memory_dir().context("无法确定记忆目录")
 }
 
+/// 构造与当前存储后端对齐的 `AutoMemory`（SQLite 后端优先读 `state.db::auto_memories`）。
+fn open_auto_memory(dir: &camino::Utf8Path) -> AutoMemory {
+    let backend = minicoding_core::config::load_config()
+        .map_or(minicoding_store::StorageBundle::default_backend(), |c| {
+            c.storage.backend
+        });
+    #[cfg(feature = "sqlite")]
+    if let Ok(bundle) = minicoding_store::StorageBundle::open_default(backend)
+        && let Some(sqlite) = bundle.sqlite_store()
+    {
+        return AutoMemory::with_sqlite(dir, sqlite);
+    }
+    #[cfg(not(feature = "sqlite"))]
+    let _ = backend;
+    AutoMemory::with_dir(dir)
+}
+
 /// 读取 auto + `long_term` 记忆正文，返回 `(auto, long_term)`。
 async fn load_both() -> Result<(String, String)> {
     let dir = memory_dir()?;
-    let auto = AutoMemory::with_dir(&dir);
+    let auto = open_auto_memory(&dir);
     let auto_text = auto.load_rendered().await.context("读取 auto 记忆失败")?;
     let long = LongTermMemory::with_dir(&dir);
     let long_text = long.load().await.context("读取 long_term 记忆失败")?;
@@ -105,7 +122,7 @@ async fn clear_memory(long_term: bool, force: bool) -> Result<()> {
         }
     }
 
-    let auto = AutoMemory::with_dir(&dir);
+    let auto = open_auto_memory(&dir);
     auto.clear().await.context("清空 auto 记忆失败")?;
     println!("auto 记忆已清空");
 

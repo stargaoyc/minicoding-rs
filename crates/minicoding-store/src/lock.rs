@@ -1,23 +1,18 @@
-//! 跨进程会话文件锁（`fs2` 排他锁）。
+//! 跨进程会话文件锁（基于 Rust 1.89+ 标准库 `std::fs::File` 原生排他锁，零外部依赖，RFC-0007）。
 //!
-//! 设计意图（见 `docs/features.md` 、`rules.md` C-22）：
-//! - **同会话互斥**：两个进程同时 `--resume` 同一 `session_id`，第二个 `acquire` 失败
-//!   返回 `StorageError::Locked`，避免并发写同一 `.jsonl` 导致交错损坏；
-//! - **RAII 释放**：`SessionLock` 持有底层 `File`，`Drop` 时自动释放锁（fs2 锁随 fd 关闭释放）；
-//! - **锁文件路径**：`{sessions_dir}/{session_id}.lock`，与 `.jsonl` 同目录便于清理。
+//! 设计意图：
+//! - **同会话互斥**：两个进程同时访问同一历史 JSONL 会话时，第二个 `acquire` 立即返回 `StorageError::Locked`；
+//! - **RAII 释放**：`SessionLock` 持有底层 `File`，`Drop` 时调用 `File::unlock()` 并关闭文件句柄；
+//! - **防跨进程死锁**：`acquire_blocking` 采用 `try_lock` + 轮询 + 10s 超时，避免持锁进程卡死时永久阻塞。
 
 use camino::{Utf8Path, Utf8PathBuf};
-use fs2::FileExt;
-
-///  `acquire_blocking` 等待排他锁的默认超时（持锁进程卡住时防
-/// 永久挂起）。10s 对正常 append 热路径（亚毫秒级持锁）足够宽裕。
-const BLOCKING_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 use minicoding_core::storage::StorageError;
 use std::fs::File;
 
-/// 会话排他锁的 RAII 守卫。
-///
-/// 持有锁文件句柄，`Drop` 时自动释放排他锁并关闭文件。不可 `Clone`（语义上单点持有）。
+/// `acquire_blocking` 等待排他锁的默认超时（持锁进程卡住时防永久挂起）。
+const BLOCKING_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 会话排他锁的 RAII 守卫（不可 `Clone`，语义上单点持有）。
 #[derive(Debug)]
 pub struct SessionLock {
     file: File,
@@ -25,14 +20,10 @@ pub struct SessionLock {
 }
 
 impl SessionLock {
-    /// 对 `{session_id}.lock` 加排他锁。
-    ///
-    /// 文件不存在时创建（`create(true)` + `truncate(true)`，锁文件内容无意义）。
-    /// 若已被其他进程持有排他锁，`try_lock_exclusive` 立即失败返回
-    /// `StorageError::Locked`（非阻塞）。
+    /// 对 `{session_id}.lock` 加非阻塞排他锁（原生 `std::fs::File::try_lock`）。
     ///
     /// # Errors
-    /// - `StorageError::Locked`：锁被占用；
+    /// - `StorageError::Locked`：锁被其他进程或句柄占用；
     /// - `StorageError::Io`：文件创建或加锁时其他 IO 错误。
     pub fn acquire(path: impl Into<Utf8PathBuf>) -> Result<Self, StorageError> {
         let path = path.into();
@@ -41,37 +32,24 @@ impl SessionLock {
             .write(true)
             .truncate(true)
             .open(path.as_std_path())?;
-        file.try_lock_exclusive().map_err(|e| {
-            // fs2 在锁竞争时返回 WouldBlock 类错误，统一映射为 Locked
-            StorageError::Locked(format!("{}: {e}", path.as_str()))
+        file.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => {
+                StorageError::Locked(format!("{}: lock already held", path.as_str()))
+            }
+            std::fs::TryLockError::Error(io_err) => StorageError::Io(io_err),
         })?;
         Ok(Self { file, path })
     }
 
-    /// 对 `{session_id}.lock` 加排他锁（**阻塞式**）。
-    ///
-    /// 与 [`Self::acquire`] 的区别：锁被其他进程持有时**阻塞等待**直到获得
-    /// 而非立即失败。用于 `append` 热路径（修 ）——同会话并发追加
-    /// 时后者等待前者完成，避免两次 `write_all` 之间交错把两条消息并成一行
-    /// 不可解析的 JSON。`--resume` 的单点检测仍走 [`Self::acquire`]（非阻塞，
-    /// 检测到占用即报 `StorageError::Locked`）。
-    ///
-    /// fs2 的 `lock_exclusive` 是同步阻塞 API，调用方应在
-    /// `tokio::task::spawn_blocking` 中执行，避免阻塞 async reactor。
-    ///
-    /// **  修复**：改用 `try_lock_exclusive` + 轮询（10ms 间隔）替代
-    /// 裸 `lock_exclusive`——后者在持锁进程**卡住（非崩溃）**时另一进程永久
-    /// 挂起（flock 是 advisory，NFS 上更不可靠）。超时（默认 10s）返回
-    /// `StorageError::Locked`，避免跨进程死锁不可恢复。
+    /// 对 `{session_id}.lock` 加带超时的阻塞排他锁（调用方应在 `spawn_blocking` 中调用）。
     ///
     /// # Errors
-    /// - `StorageError::Io`：文件创建或加锁时 IO 错误；
-    /// - `StorageError::Locked`：超时仍未获得锁。
+    /// - `StorageError::Io`：文件创建或 IO 错误；
+    /// - `StorageError::Locked`：超过 10s 仍未获得锁。
     pub fn acquire_blocking(path: impl Into<Utf8PathBuf>) -> Result<Self, StorageError> {
         Self::acquire_blocking_timeout(path, BLOCKING_LOCK_TIMEOUT)
     }
 
-    /// `acquire_blocking` 带显式超时（测试注入用）。
     fn acquire_blocking_timeout(
         path: impl Into<Utf8PathBuf>,
         timeout: std::time::Duration,
@@ -84,25 +62,24 @@ impl SessionLock {
             .open(path.as_std_path())?;
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            if let Ok(()) = file.try_lock_exclusive() {
-                return Ok(Self { file, path });
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { file, path }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(StorageError::Locked(format!(
+                            "{}: 等待排他锁超时（持锁进程可能卡住）",
+                            path.as_str()
+                        )));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(std::fs::TryLockError::Error(io_err)) => return Err(StorageError::Io(io_err)),
             }
-            if std::time::Instant::now() >= deadline {
-                return Err(StorageError::Locked(format!(
-                    "{}: 等待排他锁超时（持锁进程可能卡住）",
-                    path.as_str()
-                )));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 
-    /// 显式释放锁（等价于 drop，便于语义明确处调用）。
-    ///
-    /// 实际解锁由 `Drop` 完成以避免 fd 泄漏——`fs2::unlock` 在 fd 关闭前调用即可，
-    /// 解锁失败不可恢复（fd 已失效），故不返回 `Result`。
+    /// 显式释放锁（等价于 drop）。
     pub fn release(self) {
-        // 消费 self 触发 Drop::drop，后者调用 unlock 并关闭 file。
         drop(self);
     }
 
@@ -115,9 +92,6 @@ impl SessionLock {
 
 impl Drop for SessionLock {
     fn drop(&mut self) {
-        // fs2: unlock 在 fd 关闭前调用更安全；忽略错误（进程退出/panicked 时尽力释放）。
-        // incompatible_msrv 误报：unlock 来自 fs2::FileExt（非 std），MSRV 1.99 可用。
-        #![allow(clippy::incompatible_msrv)]
         let _ = self.file.unlock();
     }
 }
@@ -137,7 +111,6 @@ mod tests {
         let p = lock_path(&dir, "01AA");
         let lock = SessionLock::acquire(&p).expect("first acquire");
         drop(lock);
-        // 释放后可再次获取
         let _lock2 = SessionLock::acquire(&p).expect("reacquire after release");
     }
 
@@ -146,7 +119,6 @@ mod tests {
         let dir = tempdir().unwrap();
         let p = lock_path(&dir, "01BB");
         let _first = SessionLock::acquire(&p).expect("first acquire");
-        // 同一进程内对同一文件再次 acquire 也应失败（fs2 排他锁语义）
         let second = SessionLock::acquire(&p);
         match second {
             Err(StorageError::Locked(_)) => {}
@@ -160,7 +132,6 @@ mod tests {
         let p1 = lock_path(&dir, "01CC");
         let p2 = lock_path(&dir, "01DD");
         let _l1 = SessionLock::acquire(&p1).unwrap();
-        // 不同会话锁互不影响
         let _l2 = SessionLock::acquire(&p2).unwrap();
     }
 }

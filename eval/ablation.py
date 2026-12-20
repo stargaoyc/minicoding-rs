@@ -13,6 +13,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import subprocess
@@ -164,20 +165,60 @@ def run_profile(
     }
 
 
-def render_markdown_table(summaries: list[dict]) -> str:
+def render_markdown_table(
+    summaries: list[dict],
+    mode: str = "dry-run",
+    provider: str = "none",
+    model: str = "none",
+    generated_at_utc: str = "",
+) -> str:
+    """渲染带明确运行模式声明（dry-run / mock / real）的消融对比报告，杜绝 Mock 冒充真实基线。"""
+    if mode == "real":
+        banner = (
+            f"> **Benchmark Mode: `real`** | Provider: `{provider}` | Model: `{model}` "
+            f"| Generated (UTC): `{generated_at_utc}`"
+        )
+    elif mode == "mock":
+        banner = (
+            "> **Benchmark Mode: `mock` (Harness Verification Only)** — "
+            "Executed against deterministic `eval/mock_server.py`. "
+            "NOT real LLM capability data; run `python eval/ablation.py --real --provider <p> --model <m>` "
+            "to publish a real public baseline."
+        )
+    else:
+        banner = (
+            "> **Benchmark Mode: `dry-run` (Placeholder Matrix Only)** — "
+            "No LLM was invoked. Run `OPENAI_API_KEY=... python eval/ablation.py --real --provider openai --model gpt-4o` "
+            "to collect and publish a real public baseline."
+        )
+
     lines = [
         "# minicoding-rs Harness Ablation Report",
         "",
-        "| Profile | Pass Rate | Avg Steps | Avg Cache Hit % | Total Cost (USD) | Description |",
-        "| :--- | :---: | :---: | :---: | :---: | :--- |",
+        banner,
+        "",
+        "| Profile | Mode | Pass Rate | Avg Steps | Avg Cache Hit % | Total Cost (USD) | Description |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :--- |",
     ]
     for s in summaries:
         lines.append(
-            f"| `{s['profile']}` | {s['passed']}/{s['total']} ({s['pass_rate_pct']}%) "
+            f"| `{s['profile']}` | `{mode}` | {s['passed']}/{s['total']} ({s['pass_rate_pct']}%) "
             f"| {s['avg_steps']} | {s['avg_cache_hit_pct']}% | ${s['total_cost_usd']:.5f} | {s['description']} |"
         )
     lines.append("")
     return "\n".join(lines)
+
+
+def _existing_report_is_real(results_path: Path) -> bool:
+    if not results_path.is_file():
+        return False
+    try:
+        data = json.loads(results_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(data, list) and any(
+        isinstance(item, dict) and item.get("mode") == "real" for item in data
+    )
 
 
 def main() -> None:
@@ -193,12 +234,24 @@ def main() -> None:
     ap.add_argument("--model", default=None)
     ap.add_argument("--api-base", default=None)
     ap.add_argument("--timeout", type=int, default=300)
+    ap.add_argument(
+        "--force-overwrite-real",
+        action="store_true",
+        help="Allow non-real runs (dry-run/mock) to overwrite an existing real baseline report",
+    )
     args = ap.parse_args()
 
     tasks = eval_runner.load_tasks(args.layer)
     if not tasks:
         print("No tasks found under eval/tasks/")
         sys.exit(1)
+
+    run_mode = "dry-run" if args.dry_run else ("real" if args.real else "mock")
+    provider_label = args.provider or ("none" if args.dry_run else "openai")
+    model_name = args.model or (
+        "none" if args.dry_run else os.environ.get("OPENAI_MODEL", "gpt-4o")
+    )
+    generated_at = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     base_extra: list[str] = []
     if not args.dry_run:
@@ -220,23 +273,45 @@ def main() -> None:
                 sys.exit(1)
             base_extra += [
                 "--provider", "openai",
-                "--model", args.model or "gpt-4o",
+                "--model", model_name,
                 "--api-base", mock_base,
                 "--api-key", "sk-mock",
             ]
 
-    model_name = args.model or os.environ.get("OPENAI_MODEL", "gpt-4o")
     summaries = [
-        run_profile(name, cfg, tasks, base_extra, args.timeout, args.dry_run, model_name=model_name)
+        {
+            **run_profile(
+                name, cfg, tasks, base_extra, args.timeout, args.dry_run, model_name=model_name
+            ),
+            "mode": run_mode,
+            "provider": provider_label,
+            "model": model_name,
+            "generated_at_utc": generated_at,
+        }
         for name, cfg in PROFILES.items()
     ]
-    md = render_markdown_table(summaries)
+    md = render_markdown_table(
+        summaries,
+        mode=run_mode,
+        provider=provider_label,
+        model=model_name,
+        generated_at_utc=generated_at,
+    )
     print(md)
 
-    (ROOT / "ablation_results.json").write_text(
+    results_path = ROOT / "ablation_results.json"
+    report_path = ROOT / "ablation_report.md"
+    if run_mode != "real" and not args.force_overwrite_real and _existing_report_is_real(results_path):
+        results_path = ROOT / f"ablation_{run_mode}_results.json"
+        report_path = ROOT / f"ablation_{run_mode}_report.md"
+        print(
+            f"[guard] Preserving published real baseline; wrote {run_mode} output to {report_path.name}"
+        )
+
+    results_path.write_text(
         json.dumps(summaries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
-    (ROOT / "ablation_report.md").write_text(md, encoding="utf-8")
+    report_path.write_text(md, encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -1405,7 +1405,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and "core.hooksPath=/dev/null" in checkpoint_rs
         and "core.fsmonitor=false" in checkpoint_rs
         and "shutdown_guard()" in acp_rs
-        and "StorageBackend::Jsonl" in session_cmd_rs,
+        and "open_legacy_jsonl_readonly(" in session_cmd_rs,
         "fs.edit/multiedit must preserve CRLF via replace_text_preserving_eol, windows.rs must add GetLengthSid to TokenIntegrityLevel size, checkpoint.rs must disable git hooks/fsmonitor, acp.rs must bind shutdown_guard, and CLI session list must merge legacy JSONL",
     )
 
@@ -1430,11 +1430,15 @@ def evaluate_invariants() -> dict[str, dict]:
         and (REPO_ROOT / "crates/minicoding-core/src/prompt/contributors/mod.rs").exists()
         and "fn disable_privileges_except_change_notify(" in win_sandbox
         and "pub fn spawn_in_appcontainer(" in win_ac_rs
+        and "fn prepare_appcontainer_env(" in win_ac_rs
+        and "PROC_THREAD_ATTRIBUTE_HANDLE_LIST" in win_ac_rs
         and "fn spawn_sandboxed(" in win_sandbox
         and "spawn_sandboxed(" in shell_run
+        and "pub fn replace_memory_corpus_if_changed(" in sqlite_mod_rs
         and "pub fn replace_memory_corpus(" in sqlite_mod_rs
         and "space_cjk_for_fts(" in sqlite_mod_rs
         and "from_sqlite_and_markdown(" in retrieval_rs
+        and "spawn_blocking(" in auto_contrib_rs
         and "pub fn load_input_history(" in terminal_util_rs
         and "pub fn permission_shortcuts_hint(" in terminal_util_rs
         and "fn diff_session(" in checkpoint_rs
@@ -1448,6 +1452,55 @@ def evaluate_invariants() -> dict[str, dict]:
         and "eval/mock_server.py" in ci_yml
         and "eval/runner.py" in ci_yml,
         "RFC-0006: must remove vector.rs/ExtensionHost/ToolGroup/legacy TOML recipes, wire SQLite FTS5 memory, Win10/11 AppContainer + SeChangeNotify fix, util::terminal, Shadow Git workspace_diff, Subagent ToolProfile pruning, and CI 8-task eval smoke",
+    )
+
+    # 99. RFC-0007 Wave 1: Win10/11 AppContainer LPAC + HANDLE_LIST + Toolchain RO Policy,
+    # zero-fs2 native std::fs::File locking, toml 1.x, First-Launch auto-init,
+    # and AutoMemory single-source state.db::auto_memories (+ read-only auto.md export)
+    lock_rs = strip_test_module(read_text("crates/minicoding-store/src/lock.rs"))
+    store_cargo_txt = read_text("crates/minicoding-store/Cargo.toml")
+    auto_mem_rs = strip_test_module(read_text("crates/minicoding-store/src/memory/auto.rs"))
+    record(
+        "rfc0007_wave1_lpac_native_lock_toml1_first_launch_and_sqlite_auto_memory",
+        "PROC_THREAD_ATTRIBUTE_HANDLE_LIST" in win_ac_rs
+        and "PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY" in win_ac_rs
+        and "prepare_appcontainer_env(" in win_ac_rs
+        and "discover_safe_toolchain_ro_dirs(" in win_ac_rs
+        and "assign_process_handle_to_job(" in win_ac_rs
+        and "fs2" not in root_cargo_txt
+        and "fs2" not in store_cargo_txt
+        and "fs2" not in lock_rs
+        and 'toml = "1' in root_cargo_txt
+        and "fn maybe_run_first_launch_init(" in cli_main
+        and "CREATE TABLE IF NOT EXISTS auto_memories" in sqlite_mod_rs
+        and "pub fn load_auto_memories(" in sqlite_mod_rs
+        and "pub fn default_with_bundle(" in auto_mem_rs
+        and "AutoMemory::default_with_bundle(" in sdk_builder
+        and "AutoMemory::default_with_bundle(" in server_builder
+        and "tokio::fs::canonicalize(" in http_rs,
+        "RFC-0007 Wave 1: AppContainer must enforce HANDLE_LIST + LPAC + LOCALAPPDATA env + safe toolchain RO dirs, fs2 must be replaced by std::fs::File locking, toml must be 1.x, CLI must guide first-launch init, AutoMemory must use state.db::auto_memories, and HTTP create_session must use async canonicalize",
+    )
+
+    # 100. RFC-0007 Wave 2: JSONL downgraded to read-only migration/export (SQLite sole primary writer),
+    # Shadow Git promoted to primary undo & diff engine (FileChangeJournal fallback-only),
+    # and ablation.py enforces explicit 3-mode (dry-run/mock/real) banners with real-baseline overwrite guard
+    ablation_md = read_text("eval/ablation_report.md")
+    record(
+        "rfc0007_wave2_shadow_git_primary_jsonl_readonly_export_and_eval_honesty",
+        "pub fn open_legacy_jsonl_readonly()" in bundle_rs
+        and "open_legacy_jsonl_readonly()" in session_load_rs
+        and "open_legacy_jsonl_readonly()" in session_mgr
+        and "open_legacy_jsonl_readonly()" in session_cmd_rs
+        and "open_legacy_jsonl_readonly()" in tui_bin_rs
+        and "SessionAction::Export" in session_cmd_rs
+        and "export_session_jsonl(" in session_cmd_rs
+        and "match self.undo_via_checkpoint_fallback(steps).await" in rt_rs
+        and "if let Ok(cp_store) = minicoding_store::ShadowGitCheckpointStore::open_default()" in sdk_builder
+        and "if let Ok(cp_store) = minicoding_store::ShadowGitCheckpointStore::open_default()" in server_builder
+        and "def _existing_report_is_real(" in eval_ablation_py
+        and "Benchmark Mode:" in eval_ablation_py
+        and "Benchmark Mode:" in ablation_md,
+        "RFC-0007 Wave 2: JSONL must be routed to read-only migration/export with CLI session export, Shadow Git must be primary undo/diff engine in Runtime/builders, and ablation.py must enforce explicit 3-mode banners & real-baseline protection",
     )
 
     return checks

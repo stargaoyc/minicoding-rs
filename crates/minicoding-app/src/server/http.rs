@@ -684,24 +684,28 @@ async fn create_session(
     State(state): State<AppState>,
     Json(body): Json<CreateSessionBody>,
 ) -> Result<Json<CreateSessionResponse>, HttpError> {
-    // Canonicalize workdir up front so OS sandbox anchors match application-level C-03 checks.
-    let canonical_workdir: Option<camino::Utf8PathBuf> = body
+    // Canonicalize workdir off-thread via tokio::fs so OS sandbox anchors match C-03 checks without blocking async workers.
+    let canonical_workdir: Option<camino::Utf8PathBuf> = match body
         .workdir
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .map(|wd| {
-            let canon = std::fs::canonicalize(wd).map_err(|_| HttpError {
+    {
+        Some(wd) => {
+            let canon = tokio::fs::canonicalize(wd).await.map_err(|_| HttpError {
                 status: axum::http::StatusCode::BAD_REQUEST,
                 message: format!(
                     "工作目录不存在或不可访问：{wd}（请检查路径拼写，或使用目录选择器选择真实存在的目录）"
                 ),
             })?;
-            camino::Utf8PathBuf::from_path_buf(canon).map_err(|_| HttpError {
-                status: axum::http::StatusCode::BAD_REQUEST,
-                message: format!("工作目录非 UTF-8：{wd}"),
-            })
-        })
-        .transpose()?;
+            Some(
+                camino::Utf8PathBuf::from_path_buf(canon).map_err(|_| HttpError {
+                    status: axum::http::StatusCode::BAD_REQUEST,
+                    message: format!("工作目录非 UTF-8：{wd}"),
+                })?,
+            )
+        }
+        None => None,
+    };
     let default = state.mgr.default_params();
     let mut params = ServerRuntimeParams {
         provider_kind: body

@@ -269,11 +269,12 @@ impl SessionManager {
         let backend = minicoding_core::config::load_config()
             .map_or(StorageBundle::default_backend(), |c| c.storage.backend);
         let disk = StorageBundle::open_default(backend).ok().map(|bundle| {
-            let legacy_jsonl = if backend == minicoding_core::config::StorageBackend::Sqlite {
-                StorageBundle::open_default(minicoding_core::config::StorageBackend::Jsonl).ok()
-            } else {
-                None
-            };
+            let legacy_jsonl =
+                if bundle.backend() == minicoding_core::config::StorageBackend::Sqlite {
+                    StorageBundle::open_legacy_jsonl_readonly().ok()
+                } else {
+                    None
+                };
             DiskSessionStore {
                 bundle,
                 legacy_jsonl,

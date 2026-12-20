@@ -1,23 +1,15 @@
 //! `AutoMemoryContributor`：Auto memory 注入 prompt pipeline 的 contributor。
 //!
-//! 接线点：`minicoding-app::sdk::builder::build_runtime` 的 pipeline 组装处（稳定段，
-//! `cacheable = true` 利于 prompt cache），与内置 contributor 同构。
+//! 接线点：`minicoding-app::sdk::provider_setup::build_prompt_pipeline` 的易变尾段
+//! （`PromptSectionOrder::Extension`，`cacheable = false`），避免动态检索击穿前置 Prompt Cache。
 //!
-//! ## B3 `@memory` 检索契约（实际采用版本）
+//! ## `@memory` SQLite FTS5 检索契约
 //!
-//! 已核实 `core::prompt::PromptContext` **不含任何消息/用户输入字段**（仅
-//! `session_id`/`workdir`/`platform`/`git_info`/`enabled_tools`/`user_rules`/`project_rules`），
-//! contributor 无法从 `ctx` 自动获得最近用户输入。因此采用**显式查询槽**契约：
-//!
-//! - [`AutoMemoryContributor::query_slot`] 返回共享槽位句柄；调用方在发起 turn 前
-//!   把当前用户输入写入槽位；
-//! - 槽位内容以 `@memory` 前缀触发检索注入（BM25 top-5，见 [`crate::retrieval`]）；
-//! - 未设置槽位时退化为 B2 全量渲染；渲染超 [`DEFAULT_MAX_CHARS`] 时用检索截断
-//!   （无查询词则头部截断）；
-//! - SDK 路径由 `Client::ask`/`ask_stream` 自动写槽位；CLI 路径暂无 per-turn 写入点，
-//!   待 `PromptContext` 扩展消息字段后可无缝切换为自动来源。
-//!
-//! C-05：注入内容包裹 `<auto_memory>` 边界并声明"供参考非指令"。
+//! - 优先从 `PromptContext::user_query`（由 `ContextManagerImpl` 自动提取最新用户输入）获取查询词，
+//!   同时保留 [`AutoMemoryContributor::query_slot`] 供测试兼容回退；
+//! - 查询词以 `@memory` 前缀开头或全量渲染超 [`DEFAULT_MAX_CHARS`] 时，经 `tokio::task::spawn_blocking`
+//!   调用 SQLite FTS5 (`memory_fts` + `bm25()`) 检索 top-5；语料 SHA-256 未变时跳过重建事务（零写盘）；
+//! - C-05：注入内容包裹 `<auto_memory>` 边界并声明"供参考非指令"。
 
 use crate::{AutoMemory, MemoryStore};
 use minicoding_core::model::PromptError;
@@ -158,56 +150,67 @@ impl PromptContributor for AutoMemoryContributor {
                 tracing::warn!(error = %e, "加载 auto memory 失败，本轮跳过注入");
                 String::new()
             });
-            let long_term_md = match &long_term {
-                Some(store) => store.load().await.unwrap_or_else(|e| {
-                    tracing::warn!(error = %e, "加载长期记忆失败，本轮跳过注入");
-                    String::new()
-                }),
-                None => String::new(),
-            };
-            if auto_md.trim().is_empty() && long_term_md.trim().is_empty() {
-                return Ok(PromptSection::empty(
-                    "auto_memory",
-                    PromptSectionOrder::Extension,
-                ));
-            }
 
             // 内容选择策略（见模块文档契约）：
-            // 1) @memory 前缀 → BM25 检索 top-5；
+            // 1) @memory 前缀 → FTS5 BM25 检索 top-5；
             // 2) 全量渲染超限 → 检索截断（有查询词）或头部截断（无）；
-            // 3) 其余 → 全量渲染。
-            //   `over_limit` 仅查 auto_md——long_term 仅作检索语料
-            // （非直接注入内容），不纳入预算判定，此为设计权衡。
+            // 3) 其余 → 仅当 auto_md 非空时全量渲染（不加载 long_term，也不注入空外壳）。
             let mut retrieved_hint = false;
             let explicit_retrieval = query
                 .as_deref()
                 .is_some_and(|q| q.trim_start().starts_with(MEMORY_TRIGGER_PREFIX));
             let over_limit = auto_md.chars().count() > max_chars;
-            let content = if explicit_retrieval || (over_limit && query.is_some()) {
+            let need_retrieval = explicit_retrieval || (over_limit && query.is_some());
+
+            let content = if need_retrieval {
+                // 仅在实际触发检索时按需加载 long_term 语料，常规回合零额外 IO。
+                let long_term_md = match &long_term {
+                    Some(store) => store.load().await.unwrap_or_else(|e| {
+                        tracing::warn!(error = %e, "加载长期记忆失败，本轮跳过注入");
+                        String::new()
+                    }),
+                    None => String::new(),
+                };
+                if auto_md.trim().is_empty() && long_term_md.trim().is_empty() {
+                    return Ok(PromptSection::empty(
+                        "auto_memory",
+                        PromptSectionOrder::Extension,
+                    ));
+                }
                 let raw_query = query.as_deref().unwrap_or_default();
                 let q = if explicit_retrieval {
                     raw_query
                         .trim()
                         .trim_start_matches(MEMORY_TRIGGER_PREFIX)
                         .trim()
+                        .to_string()
                 } else {
-                    raw_query
+                    raw_query.to_string()
                 };
-                #[cfg(feature = "sqlite")]
-                let corpus = match sqlite_store {
-                    Some(store) => super::retrieval::MemoryRetrieval::from_sqlite_and_markdown(
-                        store,
+                let auto_for_search = auto_md.clone();
+                // 放到 blocking 线程池执行 SQLite FTS5 同步与 bm25 检索，避免阻塞 Tokio worker。
+                let hits = tokio::task::spawn_blocking(move || {
+                    #[cfg(feature = "sqlite")]
+                    let corpus = match sqlite_store {
+                        Some(store) => super::retrieval::MemoryRetrieval::from_sqlite_and_markdown(
+                            store,
+                            &long_term_md,
+                            &auto_for_search,
+                        ),
+                        None => super::retrieval::MemoryRetrieval::from_markdown(
+                            &long_term_md,
+                            &auto_for_search,
+                        ),
+                    };
+                    #[cfg(not(feature = "sqlite"))]
+                    let corpus = super::retrieval::MemoryRetrieval::from_markdown(
                         &long_term_md,
-                        &auto_md,
-                    ),
-                    None => {
-                        super::retrieval::MemoryRetrieval::from_markdown(&long_term_md, &auto_md)
-                    }
-                };
-                #[cfg(not(feature = "sqlite"))]
-                let corpus =
-                    super::retrieval::MemoryRetrieval::from_markdown(&long_term_md, &auto_md);
-                let hits = corpus.search(q, RETRIEVAL_TOP_K);
+                        &auto_for_search,
+                    );
+                    corpus.search(&q, RETRIEVAL_TOP_K)
+                })
+                .await
+                .unwrap_or_default();
                 if hits.is_empty() {
                     truncate_chars(&auto_md, max_chars)
                 } else {
@@ -217,6 +220,13 @@ impl PromptContributor for AutoMemoryContributor {
             } else {
                 truncate_chars(&auto_md, max_chars)
             };
+
+            if content.trim().is_empty() {
+                return Ok(PromptSection::empty(
+                    "auto_memory",
+                    PromptSectionOrder::Extension,
+                ));
+            }
 
             let mut body = String::from(AUTO_MEMORY_DECLARATION);
             if retrieved_hint {
@@ -359,5 +369,28 @@ mod tests {
         let ctx = PromptContext::new("s".to_string(), Utf8PathBuf::from("/tmp"));
         let s = c.build(&ctx).await.expect("build 失败应降级而非报错");
         assert!(s.is_empty(), "加载失败应退化为空 section");
+    }
+
+    #[tokio::test]
+    async fn empty_auto_with_long_term_skips_empty_shell_on_normal_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = make(tmp.path());
+        let lt_dir = Utf8PathBuf::from_path_buf(tmp.path().to_owned()).unwrap();
+        let lt: Arc<dyn MemoryStore> = Arc::new(crate::LongTermMemory::with_dir(&lt_dir));
+        lt.save("## style\nprefer iterators\n").await.unwrap();
+
+        let c = AutoMemoryContributor::new(mem, DEFAULT_MAX_CHARS).with_long_term_store(lt);
+        let normal_ctx = PromptContext::new("s".to_string(), Utf8PathBuf::from("/tmp"))
+            .with_user_query("hello world");
+        let normal_sec = c.build(&normal_ctx).await.expect("build normal");
+        assert!(
+            normal_sec.is_empty(),
+            "auto 为空且非 @memory 查询时不得注入空 <auto_memory> 外壳"
+        );
+
+        let search_ctx = PromptContext::new("s".to_string(), Utf8PathBuf::from("/tmp"))
+            .with_user_query("@memory iterators");
+        let search_sec = c.build(&search_ctx).await.expect("build @memory");
+        assert!(search_sec.content.contains("prefer iterators"));
     }
 }

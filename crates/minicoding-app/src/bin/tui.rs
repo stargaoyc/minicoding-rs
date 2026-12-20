@@ -214,8 +214,7 @@ fn load_sessions() -> Vec<SessionListItem> {
         }
     };
     if bundle.backend() == minicoding_core::config::StorageBackend::Sqlite
-        && let Ok(legacy) =
-            StorageBundle::open_default(minicoding_core::config::StorageBackend::Jsonl)
+        && let Ok(legacy) = StorageBundle::open_legacy_jsonl_readonly()
         && let Ok(legacy_sessions) = legacy.list_sessions_sync()
     {
         let existing: std::collections::HashSet<String> =

@@ -71,8 +71,16 @@ impl MemoryRetrieval {
         long_term_md: &str,
         auto_md: &str,
     ) -> Self {
+        use sha2::{Digest, Sha256};
+
         let docs = collect_sections(long_term_md, auto_md);
         if let Some(ref store) = sqlite {
+            let mut hasher = Sha256::new();
+            hasher.update(long_term_md.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(auto_md.as_bytes());
+            let fingerprint: [u8; 32] = hasher.finalize().into();
+
             let rows: Vec<(String, String, String, String)> = docs
                 .iter()
                 .map(|(title, text)| {
@@ -84,7 +92,7 @@ impl MemoryRetrieval {
                     (title.clone(), category, title.clone(), text.clone())
                 })
                 .collect();
-            if let Err(e) = store.replace_memory_corpus(&rows) {
+            if let Err(e) = store.replace_memory_corpus_if_changed(fingerprint, &rows) {
                 tracing::warn!(error = %e, "failed to sync memory corpus into SQLite FTS5");
             }
         }

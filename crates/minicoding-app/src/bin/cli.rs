@@ -347,6 +347,11 @@ fn main() -> Result<()> {
     // 分派：`--session` 或无 prompt → 交互 REPL；有 prompt 且无 `--session` → 单次
     let interactive = cli.session || cli.prompt.is_none();
 
+    // Time-to-First-Success：首次在交互终端零配置启动时自动引导执行 30 秒 init 向导，避免直接报缺 Key 退出。
+    if interactive && !has_preloaded_session {
+        maybe_run_first_launch_init(&cli)?;
+    }
+
     // 构建 Runtime（默认沙箱策略 WorkspaceWrite，由 builder 内部注入）
     #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
     let mut rt = builder::build_runtime(
@@ -362,7 +367,7 @@ fn main() -> Result<()> {
         cli.plan,
         None,
     )
-    .context("构建 Runtime 失败")?;
+    .context("构建 Runtime 失败（首次使用可先运行 `minicoding init` 自动配置 Provider 或检测本机 Ollama）")?;
 
     if cli.plan {
         anstream::eprintln!(
@@ -413,6 +418,38 @@ fn main() -> Result<()> {
     #[cfg(feature = "lsp-client")]
     minicoding_tools::LspClientManager::shared().shutdown_all_sync();
     std::process::exit(exit_code);
+}
+
+/// 检测是否处于“首次零配置交互启动”场景，若是则自动拉起 30 秒 `init` 向导。
+fn maybe_run_first_launch_init(cli: &Cli) -> Result<()> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        return Ok(());
+    }
+    if cli.api_key.is_some() || cli.provider.is_some() || cli.api_base.is_some() {
+        return Ok(());
+    }
+    let has_env_key = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY"]
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+    if has_env_key {
+        return Ok(());
+    }
+    let config_exists = minicoding_core::paths::config_path().is_ok_and(|p| p.exists());
+    if config_exists {
+        return Ok(());
+    }
+
+    eprintln!(
+        "检测到首次启动（未发现 ~/.minicoding/config.toml 或 API Key 环境变量），正在启动初始化向导…"
+    );
+    let init_cmd = commands::InitCommand {
+        yes: false,
+        force: false,
+        no_agents_md: false,
+        workdir: cli.workdir.clone(),
+    };
+    commands::run_init_command(&init_cmd).context("首次启动初始化向导失败")
 }
 
 /// 运行单轮对话，流式渲染 token。

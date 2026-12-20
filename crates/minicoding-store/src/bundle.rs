@@ -58,17 +58,28 @@ impl StorageBundle {
 
     /// 按 `backend` 构造默认路径下的存储包（读取 `minicoding_core::paths`）。
     ///
-    /// 当配置为 `Sqlite` 但二进制未编译 `sqlite` feature 时，记录告警并安全降级至 `Jsonl`；
-    /// 若需严格失败，请显式调用 [`Self::open_sqlite`]。
+    /// 启用 `sqlite` feature 时，SQLite WAL (`state.db`) 为唯一主持久化写后端；
+    /// 若旧配置显式指定 `storage.backend = "jsonl"`，记录弃用告警并收口至 SQLite WAL
+    /// （历史 JSONL 会话通过 [`Self::open_legacy_jsonl_readonly`] 只读导入，导出走 `export_session_jsonl`）。
+    /// 未编译 `sqlite` feature 时安全降级至 JSONL 兜底。
     ///
     /// # Errors
     /// 路径解析失败或数据库打开失败时返回 `StorageError`。
     pub fn open_default(backend: StorageBackend) -> Result<Self, StorageError> {
         match backend {
             StorageBackend::Jsonl => {
-                let sessions_dir = minicoding_core::paths::sessions_dir()?;
-                let audit_path = minicoding_core::paths::audit_log_path()?;
-                Ok(Self::jsonl(sessions_dir, audit_path))
+                #[cfg(feature = "sqlite")]
+                {
+                    tracing::warn!(
+                        "storage.backend = \"jsonl\" is deprecated for primary writes (read-only migration/export only); routing to SQLite WAL state.db"
+                    );
+                    let db_path = minicoding_core::paths::state_db_path()?;
+                    Self::open_sqlite(&db_path)
+                }
+                #[cfg(not(feature = "sqlite"))]
+                {
+                    Self::open_legacy_jsonl_readonly()
+                }
             }
             StorageBackend::Sqlite => {
                 #[cfg(feature = "sqlite")]
@@ -81,12 +92,20 @@ impl StorageBundle {
                     tracing::warn!(
                         "sqlite feature disabled in this build; falling back to legacy JSONL storage"
                     );
-                    let sessions_dir = minicoding_core::paths::sessions_dir()?;
-                    let audit_path = minicoding_core::paths::audit_log_path()?;
-                    Ok(Self::jsonl(sessions_dir, audit_path))
+                    Self::open_legacy_jsonl_readonly()
                 }
             }
         }
+    }
+
+    /// 显式打开默认路径下的历史 JSONL 存储包（仅用于只读列表合并、按需迁移导入与导出）。
+    ///
+    /// # Errors
+    /// 默认路径解析失败时返回 `StorageError`。
+    pub fn open_legacy_jsonl_readonly() -> Result<Self, StorageError> {
+        let sessions_dir = minicoding_core::paths::sessions_dir()?;
+        let audit_path = minicoding_core::paths::audit_log_path()?;
+        Ok(Self::jsonl(sessions_dir, audit_path))
     }
 
     /// 显式构造 JSONL 存储包。
