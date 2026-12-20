@@ -124,6 +124,16 @@ impl StorageBundle {
         }
     }
 
+    /// 返回当前存储包的实际后端类型（`Sqlite` 或 `Jsonl`）。
+    #[must_use]
+    pub fn backend(&self) -> StorageBackend {
+        match self.inner.as_ref() {
+            BackendKind::Jsonl { .. } => StorageBackend::Jsonl,
+            #[cfg(feature = "sqlite")]
+            BackendKind::Sqlite(_) => StorageBackend::Sqlite,
+        }
+    }
+
     #[must_use]
     pub fn storage(&self) -> Arc<dyn Storage> {
         match self.inner.as_ref() {

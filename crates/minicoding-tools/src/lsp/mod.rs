@@ -6,8 +6,8 @@ pub mod tools;
 pub mod transport;
 
 pub use manager::{
-    LspClientManager, LspDiagnostic, LspServerSpec, format_diagnostics, path_to_file_uri,
-    server_spec_for_path,
+    LspClientManager, LspDiagnostic, LspServerSpec, LspShutdownGuard, format_diagnostics,
+    path_to_file_uri, server_spec_for_path,
 };
 pub use middleware::LspDiagnosticsMiddleware;
 pub use tools::{

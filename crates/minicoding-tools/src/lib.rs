@@ -77,5 +77,6 @@ pub use web::{WebFetch, WebSearch, register_web_tools};
 #[cfg(feature = "lsp-client")]
 pub use lsp::{
     LspClientManager, LspDefinitionTool, LspDiagnostic, LspDiagnosticsMiddleware,
-    LspDiagnosticsTool, LspReferencesTool, LspServerSpec, LspSymbolsTool, register_lsp_tools,
+    LspDiagnosticsTool, LspReferencesTool, LspServerSpec, LspShutdownGuard, LspSymbolsTool,
+    register_lsp_tools,
 };

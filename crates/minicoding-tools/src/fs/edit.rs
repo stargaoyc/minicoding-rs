@@ -178,23 +178,25 @@ impl Tool for FsEdit {
                 }
             } else {
                 let old_string = args.old_string.as_deref().unwrap_or_default();
-                let count = content.matches(old_string).count();
-                if count == 0 {
-                    return Ok(ToolResult::err_text(format!(
-                        "old_string not found in {}",
-                        args.path
-                    )));
-                }
-                if count > 1 && !args.replace_all {
-                    return Ok(ToolResult::err_text(format!(
-                        "old_string is not unique ({} matches) in {}: provide more context or set replace_all=true",
-                        count, args.path
-                    )));
-                }
-                let updated = if args.replace_all {
-                    content.replace(old_string, &args.new_string)
-                } else {
-                    content.replacen(old_string, &args.new_string, 1)
+                let updated = match crate::fs::replace_text_preserving_eol(
+                    &content,
+                    old_string,
+                    &args.new_string,
+                    args.replace_all,
+                ) {
+                    Ok(u) => u,
+                    Err(crate::fs::TextReplaceError::NotFound) => {
+                        return Ok(ToolResult::err_text(format!(
+                            "old_string not found in {}",
+                            args.path
+                        )));
+                    }
+                    Err(crate::fs::TextReplaceError::NotUnique(count)) => {
+                        return Ok(ToolResult::err_text(format!(
+                            "old_string is not unique ({count} matches) in {}: provide more context or set replace_all=true",
+                            args.path
+                        )));
+                    }
                 };
                 (updated, format!("edited {}", args.path))
             };

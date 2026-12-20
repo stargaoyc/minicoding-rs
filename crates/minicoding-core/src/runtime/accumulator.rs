@@ -113,10 +113,16 @@ impl DeltaAccumulator {
             );
         }
         msg.tool_calls = tool_calls;
-        // token 计量：provider Usage.output_tokens
-        // 落盘到消息元数据，供 CLI/TUI/Web 计量展示与 /tokens 会话累计。
+        // token 计量：provider Usage（output/input/cache_read）落盘到消息元数据，
+        // 供 CLI/TUI/Web 展示、/tokens 统计与 eval/metrics.py 真实缓存命中率回放。
         if let Some(u) = &self.usage {
             msg.metadata.tokens = Some(u.output_tokens);
+            if u.input_tokens > 0 {
+                msg.metadata.input_tokens = Some(u.input_tokens);
+            }
+            if u.cache_read.is_some_and(|c| c > 0) {
+                msg.metadata.cache_read_tokens = u.cache_read;
+            }
         }
         msg
     }

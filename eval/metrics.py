@@ -50,8 +50,9 @@ def _sqlite_session_snapshot() -> dict[str, tuple[float, int]]:
     if not STATE_DB.exists():
         return snap
     try:
-        conn = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
+        conn = sqlite3.connect(str(STATE_DB), timeout=5.0)
         try:
+            conn.execute("PRAGMA query_only = ON")
             cur = conn.execute(
                 "SELECT session_id, COUNT(*), MAX(id) FROM messages GROUP BY session_id"
             )
@@ -126,8 +127,9 @@ def _parse_sqlite_session(session_id: str, metrics: dict) -> None:
     if not STATE_DB.exists():
         return
     try:
-        conn = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
+        conn = sqlite3.connect(str(STATE_DB), timeout=5.0)
         try:
+            conn.execute("PRAGMA query_only = ON")
             cur = conn.execute(
                 "SELECT payload_json FROM messages WHERE session_id = ? ORDER BY id ASC",
                 (session_id,),

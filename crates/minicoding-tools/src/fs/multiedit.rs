@@ -190,23 +190,28 @@ impl Tool for FsMultiEdit {
                             i + 1
                         )));
                     }
-                    let count = content.matches(old_string.as_str()).count();
-                    if count == 0 {
-                        return Ok(ToolResult::err_text(format!(
-                            "edit #{}: old_string not found in {}",
-                            i + 1,
-                            args.path
-                        )));
-                    }
-                    if count > 1 {
-                        return Ok(ToolResult::err_text(format!(
-                            "edit #{}: old_string is not unique ({} matches) in {}: provide more context",
-                            i + 1,
-                            count,
-                            args.path
-                        )));
-                    }
-                    content = content.replacen(old_string.as_str(), &edit.new_string, 1);
+                    content = match crate::fs::replace_text_preserving_eol(
+                        &content,
+                        old_string.as_str(),
+                        &edit.new_string,
+                        false,
+                    ) {
+                        Ok(u) => u,
+                        Err(crate::fs::TextReplaceError::NotFound) => {
+                            return Ok(ToolResult::err_text(format!(
+                                "edit #{}: old_string not found in {}",
+                                i + 1,
+                                args.path
+                            )));
+                        }
+                        Err(crate::fs::TextReplaceError::NotUnique(count)) => {
+                            return Ok(ToolResult::err_text(format!(
+                                "edit #{}: old_string is not unique ({count} matches) in {}: provide more context",
+                                i + 1,
+                                args.path
+                            )));
+                        }
+                    };
                 }
                 format!("applied {edit_count} edit(s) to {}", args.path)
             };

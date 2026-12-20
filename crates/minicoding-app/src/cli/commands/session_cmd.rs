@@ -52,9 +52,22 @@ pub fn run_session_command(cmd: &SessionCommand) -> Result<()> {
     }
 }
 
-/// 列出会话并按最近活动倒序渲染。
+/// 列出会话并按最近活动倒序渲染（主后端为 SQLite 时同时合并只读历史 JSONL 会话，保持与 Server/resume 一致）。
 fn list_sessions(storage: &StorageBundle) -> Result<()> {
     let mut metas = storage.list_sessions_sync().context("列出会话失败")?;
+    if storage.backend() == minicoding_core::config::StorageBackend::Sqlite
+        && let Ok(legacy) =
+            StorageBundle::open_default(minicoding_core::config::StorageBackend::Jsonl)
+        && let Ok(legacy_metas) = legacy.list_sessions_sync()
+    {
+        let existing: std::collections::HashSet<String> =
+            metas.iter().map(|m| m.id.clone()).collect();
+        for m in legacy_metas {
+            if !existing.contains(&m.id) {
+                metas.push(m);
+            }
+        }
+    }
     // 按最近活动倒序（最新在最前），便于用户快速找到近期会话。
     metas.sort_by_key(|m| std::cmp::Reverse(m.last_message_at));
 

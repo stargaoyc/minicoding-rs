@@ -608,6 +608,9 @@ fn request_authorized(req: &axum::extract::Request, expected: &str) -> bool {
 /// # Errors
 /// Server bind 失败或运行时错误时返回 `anyhow::Error`。
 pub async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
+    #[cfg(feature = "lsp-client")]
+    let _lsp_guard = minicoding_tools::LspClientManager::shutdown_guard();
+
     let params = default_params(&cfg);
     let permission_timeout = Duration::from_secs(cfg.permission_timeout_sec);
     let mgr = Arc::new(SessionManager::new(params, permission_timeout));

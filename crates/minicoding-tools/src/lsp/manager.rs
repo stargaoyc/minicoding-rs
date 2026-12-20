@@ -122,7 +122,8 @@ struct RunningServer {
     alive: Arc<AtomicBool>,
     doc_versions: Mutex<HashMap<String, i32>>,
     next_id: AtomicI64,
-    _child: Mutex<Child>,
+    child_pid: Option<u32>,
+    child: Mutex<Child>,
 }
 
 impl RunningServer {
@@ -130,6 +131,44 @@ impl RunningServer {
         self.alive.load(Ordering::Acquire)
     }
 
+    /// 立即终止当前 LSP 子进程树（供短生命周期 CLI/exec 退出前调用，防止 `LazyLock` 单例遗留孤儿进程与目录锁）。
+    fn kill_sync(&self) {
+        self.alive.store(false, Ordering::Release);
+        if let Ok(mut child) = self.child.try_lock() {
+            let _ = child.start_kill();
+        }
+        if let Some(pid) = self.child_pid {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .creation_flags(0x0800_0000)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            #[cfg(unix)]
+            {
+                // 优先向独立进程组发 SIGKILL（回收 rust-analyzer 派生的 cargo/rustc 子树），再兜底杀主 PID。
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &format!("-{pid}")])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
     async fn spawn(spec: &LspServerSpec, workdir: &Utf8Path) -> std::io::Result<Arc<Self>> {
         let mut cmd = Command::new(spec.program);
         cmd.args(spec.args)
@@ -139,12 +178,20 @@ impl RunningServer {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.as_std_mut().process_group(0);
+        }
         for var in SAFE_ENV_WHITELIST {
             if let Ok(val) = std::env::var(var) {
                 cmd.env(var, val);
             }
         }
         let mut child = cmd.spawn()?;
+        let child_pid = child.id();
         let stdin = child
             .stdin
             .take()
@@ -219,7 +266,8 @@ impl RunningServer {
             alive,
             doc_versions: Mutex::new(HashMap::new()),
             next_id: AtomicI64::new(1),
-            _child: Mutex::new(child),
+            child_pid,
+            child: Mutex::new(child),
         });
 
         let root_uri = path_to_file_uri(workdir);
@@ -358,9 +406,22 @@ fn parse_diagnostics(raw: Option<&Value>) -> Vec<LspDiagnostic> {
 type ServerMap = HashMap<(Utf8PathBuf, &'static str), Arc<RunningServer>>;
 
 /// 跨语言、跨工作区的共享 LSP Client 管理器（`Clone + Send + Sync`）。
+///
+/// `servers` 锁仅在短临界区内查/插/摘除，不跨 `.await`，故使用 `std::sync::Mutex`
+/// 保证同步退出清理（[`Self::shutdown_all_sync`]）永不因 `try_lock` 竞争失败而泄漏子进程。
 #[derive(Default, Clone)]
 pub struct LspClientManager {
-    servers: Arc<Mutex<ServerMap>>,
+    servers: Arc<std::sync::Mutex<ServerMap>>,
+}
+
+/// RAII 退出守卫：作用域结束（含 `?` 早退）时自动调用 [`LspClientManager::shutdown_all_sync`]。
+#[derive(Debug)]
+pub struct LspShutdownGuard;
+
+impl Drop for LspShutdownGuard {
+    fn drop(&mut self) {
+        LspClientManager::shared().shutdown_all_sync();
+    }
 }
 
 impl std::fmt::Debug for LspClientManager {
@@ -385,6 +446,12 @@ impl LspClientManager {
         Arc::clone(&SHARED)
     }
 
+    /// 返回 RAII 退出守卫，确保离开作用域（含提前错误返回）时自动终止全部常驻 LSP 子进程。
+    #[must_use]
+    pub fn shutdown_guard() -> LspShutdownGuard {
+        LspShutdownGuard
+    }
+
     async fn get_or_spawn(
         &self,
         workdir: &Utf8Path,
@@ -392,7 +459,10 @@ impl LspClientManager {
     ) -> Option<Arc<RunningServer>> {
         let key = (workdir.to_owned(), spec.language_id);
         {
-            let mut guard = self.servers.lock().await;
+            let mut guard = self
+                .servers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(existing) = guard.get(&key) {
                 if existing.is_alive() {
                     return Some(Arc::clone(existing));
@@ -402,7 +472,10 @@ impl LspClientManager {
         }
         match RunningServer::spawn(spec, workdir).await {
             Ok(srv) => {
-                let mut guard = self.servers.lock().await;
+                let mut guard = self
+                    .servers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let entry = guard.entry(key).or_insert_with(|| Arc::clone(&srv));
                 if !entry.is_alive() {
                     *entry = Arc::clone(&srv);
@@ -522,6 +595,20 @@ impl LspClientManager {
             .await
             .ok()?;
         resp.get("result").cloned()
+    }
+
+    /// 同步关闭并回收所有已启动的常驻 LSP 子进程（供 `minicoding exec`/CLI/TUI/Server 退出前清理，避免静态单例残留孤儿进程）。
+    pub fn shutdown_all_sync(&self) {
+        let drained: Vec<Arc<RunningServer>> = self
+            .servers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .map(|(_, srv)| srv)
+            .collect();
+        for srv in drained {
+            srv.kill_sync();
+        }
     }
 }
 

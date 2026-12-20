@@ -74,15 +74,74 @@ def prepare_workspace(task: dict, base: Path) -> Path:
     return ws
 
 
+def _find_bash() -> str | None:
+    """定位可用的 bash（Windows 上跳过 System32/WindowsApps 下的 WSL bash，优先 Git Bash）。"""
+    if os.name != "nt":
+        return shutil.which("bash")
+    candidates: list[Path] = []
+    git_bin = shutil.which("git")
+    if git_bin:
+        git_root = Path(git_bin).resolve().parent.parent
+        candidates.extend([
+            git_root / "bin" / "bash.exe",
+            git_root / "usr" / "bin" / "bash.exe",
+        ])
+    for pf in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
+        if pf:
+            candidates.extend([
+                Path(pf) / "Git" / "bin" / "bash.exe",
+                Path(pf) / "Git" / "usr" / "bin" / "bash.exe",
+            ])
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    bash_in_path = shutil.which("bash")
+    if bash_in_path:
+        low = bash_in_path.lower()
+        if "system32" not in low and "windowsapps" not in low:
+            return bash_in_path
+    return None
+
+
+def _run_check_native_windows(task: dict, ws: Path) -> tuple[bool, str]:
+    """Windows 无 Git Bash 时的原生判定回退（直接执行 cargo test 或目录结构检查）。"""
+    if task.get("id") == "L3-001":
+        ok = (
+            (ws / "src" / "backend" / "main.rs").is_file()
+            and (ws / "src" / "frontend" / "App.tsx").is_file()
+        )
+        return ok, "目录结构完整" if ok else "目录结构或入口文件不完整"
+    if (ws / "Cargo.toml").is_file():
+        env = os.environ.copy()
+        env["CARGO_NET_OFFLINE"] = "true"
+        r = subprocess.run(
+            ["cargo", "test", "--quiet"],
+            check=False,
+            cwd=ws,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+        return r.returncode == 0, r.stdout[-2000:] + r.stderr[-1000:]
+    return False, "no usable bash or Cargo.toml found for check"
+
+
 def run_check(task: dict, ws: Path) -> tuple[bool, str]:
-    """运行任务判定脚本。返回 (passed, output)。"""
+    """运行任务判定脚本（Windows 自动优先 Git Bash 并规范化 LF，避免命中 WSL bash 或 CRLF）。"""
     tdir = Path(task["_dir"])
     check = tdir / "check.sh"
     if not check.exists():
         return False, "missing check.sh"
+    bash_exe = _find_bash()
+    if bash_exe is None:
+        return _run_check_native_windows(task, ws)
+    script = check.read_text(encoding="utf-8").replace("\r\n", "\n")
     try:
         r = subprocess.run(
-            ["bash", str(check)],
+            [bash_exe, "-c", script],
             check=False,
             cwd=ws,
             capture_output=True,
@@ -96,7 +155,13 @@ def run_check(task: dict, ws: Path) -> tuple[bool, str]:
         return False, "check 超时"
 
 
-def run_task_once(task: dict, ws: Path, extra_args: list[str], timeout_s: int) -> dict:
+def run_task_once(
+    task: dict,
+    ws: Path,
+    extra_args: list[str],
+    timeout_s: int,
+    env: dict[str, str] | None = None,
+) -> dict:
     """执行一次任务：跑 minicoding exec，返回执行结果。"""
     prompt = task["prompt"]
     # exec 模式默认沙箱 read-only；本评估需要写 workspace → workspace-write
@@ -113,6 +178,7 @@ def run_task_once(task: dict, ws: Path, extra_args: list[str], timeout_s: int) -
         r = subprocess.run(
             cmd,
             check=False,
+            env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -135,16 +201,28 @@ def run_tasks(tasks: list[dict], args) -> list[dict]:
     for task in tasks:
         tid = task["id"]
         print(f"\n=== {tid} [{task.get('layer', '?')}] {task['name']} ===")
-        # 每个任务独立临时目录（不污染仓库）
-        with tempfile.TemporaryDirectory(prefix="minicoding-eval-") as tmp:
-            ws = prepare_workspace(task, Path(tmp))
+        # 每个任务独立临时目录（Windows 启用 ignore_cleanup_errors 避免瞬态文件句柄锁导致整套中止）
+        with tempfile.TemporaryDirectory(
+            prefix="minicoding-eval-",
+            ignore_cleanup_errors=True,
+        ) as tmp:
+            tmp_path = Path(tmp)
+            ws = prepare_workspace(task, tmp_path)
+            run_env = os.environ.copy()
+            if not getattr(args, "real", False):
+                home_dir = tmp_path / "home"
+                home_dir.mkdir(parents=True, exist_ok=True)
+                run_env["MINICODING_HOME"] = str(home_dir)
+                eval_metrics.MINICODING_HOME = home_dir
+                eval_metrics.SESSIONS_DIR = home_dir / "sessions"
+                eval_metrics.STATE_DB = home_dir / "state.db"
             passed, check_out = False, ""
             attempts = task.get("attempts", 1)
             task_metrics = {"steps": 0, "tool_calls": 0, "output_tokens": 0, "cost_usd": 0.0, "session": ""}
             for attempt in range(1, attempts + 1):
                 print(f"  [attempt {attempt}/{attempts}]")
                 before = eval_metrics.session_snapshot()
-                exec_result = run_task_once(task, ws, args.extra_args, args.timeout)
+                exec_result = run_task_once(task, ws, args.extra_args, args.timeout, env=run_env)
                 m = eval_metrics.extract_metrics(before)
                 if m["steps"] > 0:
                     task_metrics = m  # 取最后一次成功执行的会话
@@ -244,14 +322,26 @@ def main():
         if args.api_base:
             extra += ["--api-base", args.api_base]
     else:
-        # mock LLM：指向本地 mock server；fail-closed 需要显式 key
-        extra += ["--api-base", os.environ.get("MINICODING_EVAL_MOCK_BASE", "http://127.0.0.1:8765")]
-        extra += ["--api-key", "sk-test-eval"]
+        # mock LLM：指向本地 mock server；显式指定 openai 协议与默认模型，避免宿主机 config.toml 干扰
+        extra += [
+            "--provider", "openai",
+            "--model", args.model or "gpt-4o",
+            "--api-base", os.environ.get("MINICODING_EVAL_MOCK_BASE", "http://127.0.0.1:8765"),
+            "--api-key", "sk-test-eval",
+        ]
     extra += args.extra_args
 
     # cost 计算：需要 model 名（--real 时传的，或 env 兜底）
-    model = args.model or os.environ.get("OPENAI_MODEL", "agnes-2.5-flash")
-    results = run_tasks(tasks, argparse.Namespace(extra_args=extra, timeout=args.timeout, verbose=args.verbose))
+    model = args.model or os.environ.get("OPENAI_MODEL", "gpt-4o")
+    results = run_tasks(
+        tasks,
+        argparse.Namespace(
+            extra_args=extra,
+            timeout=args.timeout,
+            verbose=args.verbose,
+            real=args.real,
+        ),
+    )
     for r in results:
         m = r.get("metrics", {})
         m["cost_usd"] = eval_metrics.cost_for(

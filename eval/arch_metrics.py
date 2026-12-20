@@ -20,7 +20,7 @@ CRATES_DIR = REPO_ROOT / "crates"
 AI_DIARY_PATTERNS = [
     re.compile(r"此前[^。\n]{0,40}(?:现改为|已修|导致|漏|未)"),
     re.compile(r"§\d+-P[0-3]"),
-    re.compile(r"\b(?:F|A|B|S)-\w+\b"),
+    re.compile(r"\b(?:F|A|B|S)-(?!1-\d+-)\w+\b"),
     re.compile(r"2026-\d{2}-\d{2}\s*(?:收尾|修复|发布修复|更新|二次修复|CI 修复|用户反馈)"),
     re.compile(r"已实测复现"),
     re.compile(r"理论不可达"),
@@ -1351,6 +1351,62 @@ def evaluate_invariants() -> dict[str, dict]:
         and "pub fn resolve_serve_provider_config(" in serve_rs
         and "resolve_serve_provider_config(" in bin_server_rs,
         "All eval check.sh must enable pipefail, mock_server.py must cover all 8 tasks cross-platform, DiskSkillStore must reject symlinks via read_skill_file_safe, and serve.rs/bin/server.rs must share resolve_serve_provider_config",
+    )
+
+    # 96. Windows 10/11 Token Hardening, LSP RAII Cleanup, Legacy JSONL Fallback, MessageMeta Usage & Eval Safety:
+    # windows.rs strips privileges & enforces Low Integrity MIC for ReadOnly + System32-only DLL probe,
+    # LspClientManager exposes std::sync::Mutex + LspShutdownGuard wired into exec/review/tui/http & cli exit,
+    # SessionManager & session_load transparently fallback/import legacy JSONL under default SQLite backend,
+    # MessageMeta & StreamAccumulator persist input_tokens/cache_read_tokens, and eval scripts are Windows/WAL-safe
+    win_sandbox = strip_test_module(read_text("crates/minicoding-sandbox/src/windows.rs"))
+    eval_runner_py = read_text("eval/runner.py")
+    eval_ablation_py = read_text("eval/ablation.py")
+    eval_metrics_py = read_text("eval/metrics.py")
+    tui_bin_rs = strip_test_module(read_text("crates/minicoding-app/src/bin/tui.rs"))
+    session_load_rs = strip_test_module(read_text("crates/minicoding-app/src/sdk/session_load.rs"))
+    accumulator_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/accumulator.rs"))
+    record(
+        "win10_11_token_hardening_lsp_cleanup_jsonl_fallback_and_eval_safety",
+        "fn harden_child_token(" in win_sandbox
+        and "SECURITY_MANDATORY_LOW_RID" in win_sandbox
+        and "AdjustTokenPrivileges(" in win_sandbox
+        and "LOAD_LIBRARY_SEARCH_SYSTEM32" in win_sandbox
+        and "pub fn probe_capabilities()" in win_sandbox
+        and "pub struct LspShutdownGuard" in lsp_mgr_rs
+        and "pub fn shutdown_all_sync(&self)" in lsp_mgr_rs
+        and "shutdown_guard()" in exec_rs
+        and "shutdown_guard()" in review_rs
+        and "shutdown_guard()" in tui_bin_rs
+        and "shutdown_guard()" in http_rs
+        and "shutdown_all_sync()" in cli_main
+        and "legacy_jsonl:" in session_mgr
+        and "load_messages_with_fallback(" in session_load_rs
+        and "cache_read_tokens" in accumulator_rs
+        and "PRAGMA query_only = ON" in eval_metrics_py
+        and "_find_bash(" in eval_runner_py
+        and "ignore_cleanup_errors=True" in eval_runner_py
+        and "ignore_cleanup_errors=True" in eval_ablation_py,
+        "Windows sandbox must strip privileges & enforce Low Integrity MIC + System32 DLL probe, LSP must use RAII LspShutdownGuard across exit paths, SQLite must fallback/import legacy JSONL, usage must persist cache_read_tokens, and eval must be Windows/WAL-safe",
+    )
+
+    # 97. Windows CRLF Multi-Line Edit, Win32 TokenIntegrityLevel Length Spec, Shadow Git Hook Guard & ACP/CLI Parity:
+    # fs.edit/fs.multiedit share replace_text_preserving_eol for Windows CRLF repos,
+    # windows.rs computes TokenIntegrityLevel size with GetLengthSid,
+    # checkpoint.rs disables core.hooksPath & core.fsmonitor, acp.rs binds LspShutdownGuard,
+    # and CLI session_cmd lists legacy JSONL sessions under SQLite default
+    acp_rs = strip_test_module(read_text("crates/minicoding-app/src/server/acp.rs"))
+    session_cmd_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/session_cmd.rs"))
+    record(
+        "crlf_edit_win32_sid_len_checkpoint_hooks_and_acp_cli_parity",
+        "replace_text_preserving_eol(" in fs_mod_txt
+        and "replace_text_preserving_eol(" in fs_edit_rs
+        and "replace_text_preserving_eol(" in fs_multi_rs
+        and "GetLengthSid(" in win_sandbox
+        and "core.hooksPath=/dev/null" in checkpoint_rs
+        and "core.fsmonitor=false" in checkpoint_rs
+        and "shutdown_guard()" in acp_rs
+        and "StorageBackend::Jsonl" in session_cmd_rs,
+        "fs.edit/multiedit must preserve CRLF via replace_text_preserving_eol, windows.rs must add GetLengthSid to TokenIntegrityLevel size, checkpoint.rs must disable git hooks/fsmonitor, acp.rs must bind shutdown_guard, and CLI session list must merge legacy JSONL",
     )
 
     return checks

@@ -149,8 +149,17 @@ fn sanitized_git_command() -> Command {
             cmd.env(var, val);
         }
     }
-    // 禁用 autocrlf 与仓库钩子：确保检查点逐字节无损还原（Windows 不被改写 CRLF），且绝不执行用户/系统 hook。
-    cmd.args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"]);
+    // 禁用 autocrlf、fsmonitor 与仓库钩子：确保检查点逐字节无损还原，且绝不执行用户/系统 hook。
+    cmd.args([
+        "-c",
+        "core.autocrlf=false",
+        "-c",
+        "core.safecrlf=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ]);
     cmd
 }
 

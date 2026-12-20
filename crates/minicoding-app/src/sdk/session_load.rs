@@ -24,8 +24,9 @@ pub enum SessionLoadMode {
 
 /// 按 [`SessionLoadMode`] 从统一 [`StorageBundle`] 加载或分叉会话。
 ///
-/// - `Resume`/`Replay`：优先从 snapshot + 事件流重放，无事件流时回退消息日志；
-/// - `Fork`：复制消息到新会话 ID，原会话保持只读。
+/// - `Resume`/`Replay`：优先从主库（SQLite）加载；若主库为空且为 SQLite，自动只读回退至历史 JSONL
+///   目录（确保老用户升级到默认 SQLite 后 `--resume`/`--replay`/`--fork-session` 无缝兼容）；
+/// - `Fork`：复制消息到主库的新会话 ID，原会话保持只读。
 ///
 /// # Errors
 /// 会话不存在、重放失败或 fork 写入失败时返回错误。
@@ -42,27 +43,36 @@ pub(crate) fn load_session_by_mode(
         | SessionLoadMode::Fork(id) => id,
     };
 
+    let legacy_jsonl = if bundle.backend() == minicoding_core::config::StorageBackend::Sqlite {
+        StorageBundle::open_default(minicoding_core::config::StorageBackend::Jsonl).ok()
+    } else {
+        None
+    };
+
     match mode {
         SessionLoadMode::None => Ok(None),
         SessionLoadMode::Resume(_) | SessionLoadMode::Replay { .. } => {
-            if let Some(s) = load_session_via_event_sourcing(
-                bundle,
-                source_id,
-                workdir.clone(),
-                config_hash_val,
-            )? {
-                tracing::info!(
-                    session = %source_id,
-                    messages = s.messages.len(),
-                    "session loaded via event sourcing replay"
-                );
-                return Ok(Some(s));
+            for candidate in std::iter::once(bundle).chain(legacy_jsonl.as_ref()) {
+                if let Some(s) = load_session_via_event_sourcing(
+                    candidate,
+                    source_id,
+                    workdir.clone(),
+                    config_hash_val,
+                )? {
+                    tracing::info!(
+                        session = %source_id,
+                        backend = ?candidate.backend(),
+                        messages = s.messages.len(),
+                        "session loaded via event sourcing replay"
+                    );
+                    return Ok(Some(s));
+                }
             }
             tracing::info!(
                 session = %source_id,
                 "no event stream found, falling back to message log"
             );
-            let messages = load_messages(bundle, source_id)?;
+            let messages = load_messages_with_fallback(bundle, legacy_jsonl.as_ref(), source_id)?;
             let created_at = messages
                 .first()
                 .map_or_else(OffsetDateTime::now_utc, |m| m.created_at);
@@ -75,7 +85,7 @@ pub(crate) fn load_session_by_mode(
             }))
         }
         SessionLoadMode::Fork(_) => {
-            let messages = load_messages(bundle, source_id)?;
+            let messages = load_messages_with_fallback(bundle, legacy_jsonl.as_ref(), source_id)?;
             let created_at = messages
                 .first()
                 .map_or_else(OffsetDateTime::now_utc, |m| m.created_at);
@@ -135,13 +145,25 @@ fn load_session_via_event_sourcing(
     Ok(Some(session))
 }
 
-fn load_messages(bundle: &StorageBundle, session_id: &str) -> Result<Vec<Message>> {
+fn load_messages_with_fallback(
+    primary: &StorageBundle,
+    legacy: Option<&StorageBundle>,
+    session_id: &str,
+) -> Result<Vec<Message>> {
     let id: SessionId = session_id.to_string();
-    let messages = bundle
+    let messages = primary
         .load_messages_sync(&id)
         .with_context(|| format!("读取会话 {session_id} 消息失败"))?;
-    if messages.is_empty() {
-        anyhow::bail!("会话 {session_id} 不存在或无消息");
+    if !messages.is_empty() {
+        return Ok(messages);
     }
-    Ok(messages)
+    if let Some(legacy_bundle) = legacy {
+        let legacy_msgs = legacy_bundle
+            .load_messages_sync(&id)
+            .with_context(|| format!("读取历史 JSONL 会话 {session_id} 消息失败"))?;
+        if !legacy_msgs.is_empty() {
+            return Ok(legacy_msgs);
+        }
+    }
+    anyhow::bail!("会话 {session_id} 不存在或无消息");
 }

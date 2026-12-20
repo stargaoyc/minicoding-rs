@@ -111,6 +111,7 @@ mod proptests {
                     summarized,
                     source,
                     compressed_range: None,
+                    ..Default::default()
                 },
             }
         }

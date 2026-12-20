@@ -135,6 +135,8 @@ pub fn run_review_sensor(
     model: Option<&str>,
 ) -> Result<i32> {
     let fmt = output.unwrap_or(OutputFormat::Text);
+    #[cfg(feature = "lsp-client")]
+    let _lsp_guard = minicoding_tools::LspClientManager::shutdown_guard();
     let wd = Utf8PathBuf::from(workdir);
     let diff = collect_sanitized_diff(&wd, base)?;
     if diff.is_empty() {
@@ -178,6 +180,9 @@ pub fn run_review_sensor(
         None, // NonInteractivePrompter (fail-closed)
     )
     .context("构建只读 Review Sensor Runtime 失败")?;
+
+    #[cfg(feature = "lsp-client")]
+    let _lsp_guard = minicoding_tools::LspClientManager::shutdown_guard();
 
     let tokio_rt = tokio::runtime::Runtime::new()?;
     let exit_code = tokio_rt.block_on(async {

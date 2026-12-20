@@ -7,9 +7,17 @@ import type { MessageSource } from "./MessageSource";
  */
 export type MessageMeta = { 
 /**
- * 该消息的 token 数（LLM 返回或启发式估算）。
+ * 该消息的输出 token 数（LLM 返回或启发式估算）。
  */
 tokens: number | null, 
+/**
+ * 本步 LLM 请求消耗的输入 token 总数（含缓存命中；wire 兼容旧数据）。
+ */
+input_tokens?: number, 
+/**
+ * 本步 LLM 请求命中的 Prompt Cache 读取 token 数（供 eval 与成本回放；wire 兼容旧数据）。
+ */
+cache_read_tokens?: number, 
 /**
  * 是否固定（压缩时不裁剪）。
  */

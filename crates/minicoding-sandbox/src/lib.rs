@@ -43,8 +43,9 @@ mod seccomp;
 #[cfg(target_os = "macos")]
 mod macos;
 
+/// Windows 10/11 沙箱驱动（Job Object + 受限令牌/Low Integrity MIC + Win10/11 能力动态探测）。
 #[cfg(target_os = "windows")]
-mod windows;
+pub mod windows;
 
 pub use denial::{DenialDetector, PLATFORM_SIGNATURES, SandboxCircuitBreaker};
 pub use driver::{DriverKind, detect_driver, detect_driver_kind};

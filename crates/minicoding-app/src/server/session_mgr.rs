@@ -225,9 +225,11 @@ pub struct SessionManager {
     disk: Option<DiskSessionStore>,
 }
 
-/// 磁盘会话存储访问（列表合并 + 懒恢复用，复用统一 `StorageBundle` 支持 JSONL/SQLite）。
+/// 磁盘会话存储访问（列表合并 + 懒恢复用，复用统一 `StorageBundle` 支持 SQLite 主库与只读 JSONL 历史兼容导入）。
 struct DiskSessionStore {
     bundle: StorageBundle,
+    /// 主后端为 SQLite 时，保留历史 JSONL 目录的只读视图，供升级用户无缝列出并按需导入旧会话。
+    legacy_jsonl: Option<StorageBundle>,
 }
 
 /// 从快照恢复的会话安全上下文（v3 snapshot schema）。
@@ -266,9 +268,17 @@ impl SessionManager {
     pub fn new(default_params: ServerRuntimeParams, permission_timeout: Duration) -> Self {
         let backend = minicoding_core::config::load_config()
             .map_or(StorageBundle::default_backend(), |c| c.storage.backend);
-        let disk = StorageBundle::open_default(backend)
-            .ok()
-            .map(|bundle| DiskSessionStore { bundle });
+        let disk = StorageBundle::open_default(backend).ok().map(|bundle| {
+            let legacy_jsonl = if backend == minicoding_core::config::StorageBackend::Sqlite {
+                StorageBundle::open_default(minicoding_core::config::StorageBackend::Jsonl).ok()
+            } else {
+                None
+            };
+            DiskSessionStore {
+                bundle,
+                legacy_jsonl,
+            }
+        });
         Self {
             sessions: std::sync::Mutex::new(HashMap::new()),
             last_activity: std::sync::Mutex::new(HashMap::new()),
@@ -531,22 +541,45 @@ impl SessionManager {
     pub fn list_sessions(&self) -> Vec<SessionMeta> {
         // 入口机会式清扫空闲会话
         self.evict_idle_sessions();
-        // 磁盘历史会话 meta（count/summary 实时，`append` 时更新 index）
-        let disk_metas = self
+        // 磁盘历史会话 meta（主库优先，合并未迁移的只读 JSONL 历史会话）
+        let mut disk_metas = self
             .disk
             .as_ref()
             .and_then(|d| d.bundle.list_sessions_sync().ok())
             .unwrap_or_default();
+        if let Some(legacy) = self.disk.as_ref().and_then(|d| d.legacy_jsonl.as_ref())
+            && let Ok(legacy_metas) = legacy.list_sessions_sync()
+        {
+            let existing: std::collections::HashSet<SessionId> =
+                disk_metas.iter().map(|m| m.id.clone()).collect();
+            for m in legacy_metas {
+                if !existing.contains(&m.id) {
+                    disk_metas.push(m);
+                }
+            }
+        }
         self.merge_session_metas(disk_metas)
     }
 
     /// 异步列出所有会话（HTTP handler 专用：避免在 Tokio async worker 线程上同步阻塞 SQLite/磁盘 IO）。
     pub async fn list_sessions_async(&self) -> Vec<SessionMeta> {
         self.evict_idle_sessions();
-        let disk_metas = match &self.disk {
+        let mut disk_metas = match &self.disk {
             Some(d) => d.bundle.storage().list_sessions().await.unwrap_or_default(),
             None => Vec::new(),
         };
+        if let Some(legacy) = self.disk.as_ref().and_then(|d| d.legacy_jsonl.as_ref()) {
+            let legacy_metas = legacy.storage().list_sessions().await.unwrap_or_default();
+            if !legacy_metas.is_empty() {
+                let existing: std::collections::HashSet<SessionId> =
+                    disk_metas.iter().map(|m| m.id.clone()).collect();
+                for m in legacy_metas {
+                    if !existing.contains(&m.id) {
+                        disk_metas.push(m);
+                    }
+                }
+            }
+        }
         self.merge_session_metas(disk_metas)
     }
 
@@ -728,10 +761,80 @@ impl SessionManager {
         disk: &DiskSessionStore,
         session_id: &str,
     ) -> Result<(Session, Option<RestoredSecurityContext>), SessionManagerError> {
+        match self
+            .load_session_from_bundle(&disk.bundle, session_id)
+            .await
+        {
+            Ok(loaded) => Ok(loaded),
+            Err(SessionManagerError::NotFound(_)) => {
+                let Some(legacy) = &disk.legacy_jsonl else {
+                    return Err(SessionManagerError::NotFound(session_id.to_string()));
+                };
+                let (session, security) = self.load_session_from_bundle(legacy, session_id).await?;
+                // 只读历史 JSONL 会话按需导入主存储（SQLite）：同步迁移消息、快照与事件流，确保权限上下文与 seq 连续性。
+                let primary_storage = disk.bundle.storage();
+                if primary_storage
+                    .load(&session.id)
+                    .await
+                    .is_ok_and(|existing| existing.is_empty())
+                {
+                    for msg in &session.messages {
+                        if let Err(e) = primary_storage.append(&session.id, msg).await {
+                            tracing::warn!(
+                                session = %session.id,
+                                error = %e,
+                                "on-demand import of legacy JSONL message into primary storage failed"
+                            );
+                            break;
+                        }
+                    }
+                }
+                let primary_snaps = disk.bundle.snapshot_store();
+                if primary_snaps
+                    .load(&session.id)
+                    .await
+                    .is_ok_and(|existing| existing.is_none())
+                    && let Ok(Some(snap)) = legacy.snapshot_store().load(&session.id).await
+                    && let Err(e) = primary_snaps.save(snap).await
+                {
+                    tracing::warn!(
+                        session = %session.id,
+                        error = %e,
+                        "on-demand import of legacy JSONL snapshot into primary storage failed"
+                    );
+                }
+                let primary_events = disk.bundle.event_store();
+                if primary_events
+                    .load(&session.id)
+                    .await
+                    .is_ok_and(|existing| existing.is_empty())
+                    && let Ok(legacy_events) = legacy.event_store().load(&session.id).await
+                {
+                    for rec in legacy_events {
+                        if let Err(e) = primary_events.append(&session.id, rec).await {
+                            tracing::warn!(
+                                session = %session.id,
+                                error = %e,
+                                "on-demand import of legacy JSONL event into primary storage failed"
+                            );
+                            break;
+                        }
+                    }
+                }
+                Ok((session, security))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn load_session_from_bundle(
+        &self,
+        bundle: &StorageBundle,
+        session_id: &str,
+    ) -> Result<(Session, Option<RestoredSecurityContext>), SessionManagerError> {
         // 1. Event Sourcing 路径：经 async SnapshotStore/EventStore 加载，避免阻塞 Tokio worker
         let sid = session_id.to_string();
-        let snapshot = disk
-            .bundle
+        let snapshot = bundle
             .snapshot_store()
             .load(&sid)
             .await
@@ -750,8 +853,7 @@ impl SessionManager {
             }),
             sandbox_preset: s.state.sandbox_preset.clone(),
         });
-        let events = disk
-            .bundle
+        let events = bundle
             .event_store()
             .load(&sid)
             .await
@@ -769,8 +871,7 @@ impl SessionManager {
             }
         }
         // 2. 回退：消息日志路径（旧会话无事件流）
-        let messages = disk
-            .bundle
+        let messages = bundle
             .storage()
             .load(&session_id.to_string())
             .await

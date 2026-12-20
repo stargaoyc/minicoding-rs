@@ -80,8 +80,16 @@ pub enum MessageSource {
     ts(export, export_to = "../../minicoding-web/src/api/generated/")
 )]
 pub struct MessageMeta {
-    /// 该消息的 token 数（LLM 返回或启发式估算）。
+    /// 该消息的输出 token 数（LLM 返回或启发式估算）。
     pub tokens: Option<usize>,
+    /// 本步 LLM 请求消耗的输入 token 总数（含缓存命中；wire 兼容旧数据）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub input_tokens: Option<usize>,
+    /// 本步 LLM 请求命中的 Prompt Cache 读取 token 数（供 eval 与成本回放；wire 兼容旧数据）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub cache_read_tokens: Option<usize>,
     /// 是否固定（压缩时不裁剪）。
     pub pinned: bool,
     /// 是否已被摘要替换。

@@ -1039,18 +1039,38 @@ fn ns_to_ts(ns: i64) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp_nanos(i128::from(ns)).unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }
 
-/// 将任意用户输入安全转为 FTS5 词项查询，避免特殊符号触发 FTS5 语法错误。
+/// 将任意用户输入安全转为 FTS5 词项查询（防特殊符号语法错误，并对 CJK 逐字拆分避免整句漏检）。
 fn sanitize_fts_query(raw: &str) -> String {
-    raw.split_whitespace()
-        .filter_map(|tok| {
-            let cleaned: String = tok
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            (!cleaned.is_empty()).then(|| format!("\"{cleaned}\""))
-        })
-        .collect::<Vec<_>>()
-        .join(" OR ")
+    let mut terms: Vec<String> = Vec::new();
+    let mut ascii_word = String::new();
+    for ch in raw.chars() {
+        if is_cjk_char(ch) {
+            if !ascii_word.is_empty() {
+                terms.push(format!("\"{ascii_word}\""));
+                ascii_word.clear();
+            }
+            terms.push(format!("\"{ch}\""));
+        } else if ch.is_alphanumeric() || ch == '_' {
+            ascii_word.push(ch);
+        } else if !ascii_word.is_empty() {
+            terms.push(format!("\"{ascii_word}\""));
+            ascii_word.clear();
+        }
+    }
+    if !ascii_word.is_empty() {
+        terms.push(format!("\"{ascii_word}\""));
+    }
+    terms.join(" OR ")
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{4E00}'..='\u{9FFF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{AC00}'..='\u{D7AF}'
+    )
 }
 
 #[cfg(test)]
@@ -1137,5 +1157,12 @@ mod tests {
         let hits = store.search_memory("SQLite WAL", 5).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].doc_id, "m2");
+
+        // CJK 查询应按字切分并安全转义特殊符号，不报 FTS5 语法错
+        store
+            .upsert_memory_doc("m3", "pref", "并发 锁", "异 步 编 程 优 先 使 用 锁 隔 离")
+            .unwrap();
+        let cjk_hits = store.search_memory("并发锁:写法*", 5).unwrap();
+        assert!(cjk_hits.iter().any(|h| h.doc_id == "m3"));
     }
 }

@@ -410,6 +410,8 @@ fn main() -> Result<()> {
         })
     };
 
+    #[cfg(feature = "lsp-client")]
+    minicoding_tools::LspClientManager::shared().shutdown_all_sync();
     std::process::exit(exit_code);
 }
 

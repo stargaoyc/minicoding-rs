@@ -74,6 +74,55 @@ pub(crate) fn format_hashline_error_redacted(
     }
 }
 
+/// 文本替换匹配失败原因（`fs.edit` / `fs.multiedit` 共用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextReplaceError {
+    NotFound,
+    NotUnique(usize),
+}
+
+/// 在保留目标文件原始行尾风格（LF / CRLF）的前提下执行唯一或全量文本替换。
+///
+/// 优先精确匹配；若未命中且目标文件为 CRLF 而模型入参仅含 LF（Windows 常见场景），
+/// 自动将 `old_string` / `new_string` 对齐为 CRLF 再匹配替换，避免多行编辑误报 `old_string not found`。
+pub(crate) fn replace_text_preserving_eol(
+    content: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Result<String, TextReplaceError> {
+    let exact_count = content.matches(old_string).count();
+    if exact_count > 0 {
+        if exact_count > 1 && !replace_all {
+            return Err(TextReplaceError::NotUnique(exact_count));
+        }
+        return Ok(if replace_all {
+            content.replace(old_string, new_string)
+        } else {
+            content.replacen(old_string, new_string, 1)
+        });
+    }
+
+    if content.contains("\r\n") && !old_string.contains("\r\n") && old_string.contains('\n') {
+        let old_crlf = old_string.replace('\n', "\r\n");
+        let crlf_count = content.matches(&old_crlf).count();
+        if crlf_count == 0 {
+            return Err(TextReplaceError::NotFound);
+        }
+        if crlf_count > 1 && !replace_all {
+            return Err(TextReplaceError::NotUnique(crlf_count));
+        }
+        let new_crlf = new_string.replace("\r\n", "\n").replace('\n', "\r\n");
+        return Ok(if replace_all {
+            content.replace(&old_crlf, &new_crlf)
+        } else {
+            content.replacen(&old_crlf, &new_crlf, 1)
+        });
+    }
+
+    Err(TextReplaceError::NotFound)
+}
+
 /// 注册全部只读 fs 工具到 `registry`。
 pub fn register_readonly_tools(registry: &mut ToolRegistry) {
     registry.register(Arc::new(FsRead::new()));
@@ -88,4 +137,25 @@ pub fn register_write_tools(registry: &mut ToolRegistry) {
     registry.register(Arc::new(FsEdit::new()));
     registry.register(Arc::new(FsMultiEdit::new()));
     registry.register(Arc::new(FsDelete::new()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_text_handles_crlf_file_with_lf_pattern_and_preserves_crlf() {
+        let crlf_doc = "pub struct Cfg {\r\n    pub retries: u32,\r\n}\r\n";
+        let updated = replace_text_preserving_eol(
+            crlf_doc,
+            "    pub retries: u32,\n}",
+            "    pub retries: u32,\n    pub timeout_ms: u64,\n}",
+            false,
+        )
+        .expect("LF pattern should match CRLF file");
+        assert_eq!(
+            updated,
+            "pub struct Cfg {\r\n    pub retries: u32,\r\n    pub timeout_ms: u64,\r\n}\r\n"
+        );
+    }
 }

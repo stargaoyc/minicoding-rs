@@ -153,6 +153,9 @@ struct CancelParams {
 /// - **复用 wire types**：`EventDto` 直接序列化为 `session/update` 的 `params.update` 字段，
 ///   不重复定义。
 pub async fn serve_acp(mgr: Arc<SessionManager>) -> Result<(), AcpError> {
+    #[cfg(feature = "lsp-client")]
+    let _lsp_guard = minicoding_tools::LspClientManager::shutdown_guard();
+
     let stdout: Box<dyn AsyncWrite + Send + Unpin> = Box::new(tokio::io::stdout());
     let stdout: SharedStdout = Arc::new(Mutex::new(stdout));
 

@@ -2,8 +2,8 @@
   "schema_version": 1,
   "hygiene": {
     "rust_file_count": 341,
-    "total_rust_loc": 107083,
-    "god_files_gt_1000_loc": 13,
+    "total_rust_loc": 107722,
+    "god_files_gt_1000_loc": 14,
     "large_files_501_1000_loc": 47,
     "max_file": {
       "path": "crates/minicoding-core/src/runtime/rt.rs",
@@ -15,8 +15,8 @@
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 95,
-    "total": 95,
+    "passed": 97,
+    "total": 97,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -398,6 +398,14 @@
       "eval_pipefail_mock_all_8_skill_symlink_and_shared_serve_cfg": {
         "passed": true,
         "detail": "All eval check.sh must enable pipefail, mock_server.py must cover all 8 tasks cross-platform, DiskSkillStore must reject symlinks via read_skill_file_safe, and serve.rs/bin/server.rs must share resolve_serve_provider_config"
+      },
+      "win10_11_token_hardening_lsp_cleanup_jsonl_fallback_and_eval_safety": {
+        "passed": true,
+        "detail": "Windows sandbox must strip privileges & enforce Low Integrity MIC + System32 DLL probe, LSP must use RAII LspShutdownGuard across exit paths, SQLite must fallback/import legacy JSONL, usage must persist cache_read_tokens, and eval must be Windows/WAL-safe"
+      },
+      "crlf_edit_win32_sid_len_checkpoint_hooks_and_acp_cli_parity": {
+        "passed": true,
+        "detail": "fs.edit/multiedit must preserve CRLF via replace_text_preserving_eol, windows.rs must add GetLengthSid to TokenIntegrityLevel size, checkpoint.rs must disable git hooks/fsmonitor, acp.rs must bind shutdown_guard, and CLI session list must merge legacy JSONL"
       }
     }
   }

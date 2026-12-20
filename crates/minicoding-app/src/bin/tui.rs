@@ -97,6 +97,9 @@ fn run_loop(
     workdir: &str,
     initial_mode: &SessionLoadMode,
 ) -> Result<()> {
+    #[cfg(feature = "lsp-client")]
+    let _lsp_guard = minicoding_tools::LspClientManager::shutdown_guard();
+
     let mut current_mode = initial_mode.clone();
     loop {
         let (app, mut rt_rx) = build_and_start(workdir, &current_mode)?;

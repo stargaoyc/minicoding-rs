@@ -147,7 +147,29 @@ fn print_security_report() {
 
         #[cfg(target_os = "windows")]
         {
+            let win_caps = minicoding_sandbox::windows::probe_capabilities();
             println!("job containment: active (64 procs max, 4 GiB memory cap, UI isolated)");
+            println!(
+                "token hardening: {} (privileges stripped; ReadOnly -> Low Integrity MIC S-1-16-4096)",
+                if win_caps.low_integrity_token_active {
+                    "active"
+                } else {
+                    "inactive"
+                }
+            );
+            println!(
+                "win10/11 tiers:  appcontainer={} mxc={}",
+                if win_caps.appcontainer_available {
+                    "available"
+                } else {
+                    "no"
+                },
+                if win_caps.mxc_available {
+                    "available"
+                } else {
+                    "no"
+                }
+            );
             let has_wsl = probe_command_exists("wsl");
             let has_docker = probe_command_exists("docker");
             println!(
@@ -157,7 +179,7 @@ fn print_security_report() {
             );
             if has_docker || has_wsl {
                 println!(
-                    "recommendation:  run unattended `minicoding exec` inside Docker/WSL2 with `--sandbox external-sandbox` for full FS/net isolation."
+                    "recommendation:  for full WorkspaceWrite FS+network isolation, run unattended `minicoding exec` inside Docker/WSL2 with `--sandbox external-sandbox`."
                 );
             }
         }

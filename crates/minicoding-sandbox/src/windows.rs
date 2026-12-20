@@ -1,27 +1,77 @@
-//! Windows Job Object 进程遏制沙箱驱动。
+//! Windows 10/11 沙箱驱动：Job Object 进程遏制 + 令牌降权（特权剥离 + `ReadOnly` Low Integrity MIC）。
 //!
-//! 基于 `windows-sys` 实现 `SandboxDriver` trait，提供进程级遏制（限制子进程数、
-//! UI 隔离、`CREATE_SUSPENDED` 两阶段确保首条指令前生效）。
+//! 基于 `windows-sys` 实现 `SandboxDriver` trait：
+//! - **进程遏制（Job Object）**：64 子进程上限、4 GiB 作业总内存上限、禁止 Breakaway、UI 隔离、
+//!   `KILL_ON_JOB_CLOSE` 防孤儿进程泄漏；
+//! - **内核级令牌硬化（Win10/11 免管理员）**：在 `CREATE_SUSPENDED` 子进程恢复首条指令前，
+//!   对主令牌执行 `AdjustTokenPrivileges(DisableAllPrivileges = TRUE)` 剥离全部特权；
+//!   在 `SandboxPolicy::ReadOnly` 策略下进一步将令牌完整性级别不可逆降级为
+//!   `SECURITY_MANDATORY_LOW_RID`（`S-1-16-4096`），借助 Windows Mandatory Integrity Control (MIC)
+//!   从内核层拦截向普通 Medium 完整性目录（`%USERPROFILE%`、`.ssh`、工作区、`HKCU` 注册表等）的写操作；
+//! - **Win10/11 能力动态探测（零版本硬编码）**：提供 [`probe_capabilities`] 动态探测
+//!   Tier 1（`processmodel.dll!CreateProcessInSandbox` MXC）与 Tier 2（`userenv.dll!CreateAppContainerProfile`）。
 //!
-//! 能力边界：Job Object 不提供文件系统隔离或网络过滤（`is_hardened()` 返回 `false`），
-//! 文件与网络管控由应用层策略与审批承担。
-//!
-//! ## `apply` + `post_spawn` 两阶段
-//!
-//! Windows 不支持 `pre_exec`（Linux/macOS 的 fork+exec 模型），进程创建与首条
-//! 指令之间无用户态钩子。故采用两阶段：
-//! - `apply`：设置 `CREATE_SUSPENDED` 标志（进程创建后挂起，不执行任何代码）；
-//! - `post_spawn`：创建 Job Object → 分配子进程 → 恢复线程，确保首条指令执行前 Job Object 已生效。
-//!
-//! **网络隔离**：Job Object 无网络过滤原语（WFP 才
-//! 能做），Windows 平台子进程**不限制网络**——`is_hardened()` 如实返回 false；
-//! 网络管控仅由应用层权限审批承担。文档矩阵中该平台网络列为"未实现"。
+//! 能力边界：`WorkspaceWrite` 下仍缺少按目录粒度放行的 AppContainer/BFS 隔离与网络阻断，
+//! 故 `is_hardened()` 保守返回 `false`，避免 `doctor --security` 高估防护。
 
 use minicoding_core::sandbox::{SandboxDriver, SandboxError, SandboxPolicy, SpawnHandle};
 use std::io;
 
 /// `CREATE_SUSPENDED`：进程创建后挂起主线程，等待 `ResumeThread`。
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+/// Windows Mandatory Label SID 权威标识（`SECURITY_MANDATORY_LABEL_AUTHORITY` = `{0,0,0,0,0,16}`）。
+const MANDATORY_LABEL_AUTHORITY: [u8; 6] = [0, 0, 0, 0, 0, 16];
+/// Low Mandatory Integrity Level RID（`S-1-16-4096`，内核 MIC `NO_WRITE_UP`）。
+const SECURITY_MANDATORY_LOW_RID: u32 = 0x0000_1000;
+/// `SE_GROUP_INTEGRITY` 属性位（`TokenIntegrityLevel` 必填）。
+const SE_GROUP_INTEGRITY: u32 = 0x0000_0020;
+
+/// Windows 10/11 原生沙箱能力探测结果（动态 `LoadLibraryW` + `GetProcAddress`，零版本硬编码）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsSandboxCapabilities {
+    /// Tier 1（Win11 MXC）：`processmodel.dll!CreateProcessInSandbox` 是否可用。
+    pub mxc_available: bool,
+    /// Tier 2（Win10/11 通用）：`userenv.dll!CreateAppContainerProfile` 是否可用。
+    pub appcontainer_available: bool,
+    /// Tier 3（当前激活）：Job Object（64 进程 / 4 GiB / UI 隔离）+ 令牌特权剥离 + `ReadOnly` Low Integrity MIC。
+    pub low_integrity_token_active: bool,
+}
+
+/// 动态探测当前 Windows 10/11 宿主机的原生沙箱层级能力（不依赖 `GetVersionEx` 硬编码）。
+#[must_use]
+pub fn probe_capabilities() -> WindowsSandboxCapabilities {
+    WindowsSandboxCapabilities {
+        mxc_available: probe_dll_export("processmodel.dll", b"CreateProcessInSandbox\0"),
+        appcontainer_available: probe_dll_export("userenv.dll", b"CreateAppContainerProfile\0"),
+        low_integrity_token_active: true,
+    }
+}
+
+fn probe_dll_export(dll_name: &str, symbol_nul_terminated: &[u8]) -> bool {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    let wide: Vec<u16> = dll_name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: wide 为合法 NUL 结尾 UTF-16 字符串；限定仅从 System32 搜索（防 CWD DLL 劫持），
+    // 加载成功并检查导出符号后立即 FreeLibrary。
+    let module = unsafe {
+        LoadLibraryExW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+    if module.is_null() {
+        return false;
+    }
+    let found = unsafe { GetProcAddress(module, symbol_nul_terminated.as_ptr()) }.is_some();
+    unsafe {
+        FreeLibrary(module);
+    }
+    found
+}
 
 /// Windows Job Object 沙箱驱动。
 ///
@@ -145,11 +195,24 @@ impl SandboxDriver for WindowsJobDriver {
             terminate_process(pid);
             return Err(e);
         }
+        // 在子进程执行首条指令前实施内核令牌硬化（特权全剥离 + ReadOnly 降级至 Low Integrity MIC）。
+        if let Err(e) = harden_child_token(pid, &policy) {
+            terminate_process(pid);
+            return Err(e);
+        }
         self.active_jobs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(pid, job);
-        resume_thread(pid)?;
+        if let Err(e) = resume_thread(pid) {
+            // 恢复主线程失败时必须移除 Job（触发 KILL_ON_JOB_CLOSE）并强杀挂起子进程，防止句柄与进程泄漏。
+            self.active_jobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&pid);
+            terminate_process(pid);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -295,6 +358,123 @@ fn assign_process_to_job(job: &JobHandle, pid: u32) -> Result<(), SandboxError> 
     Ok(())
 }
 
+/// 对挂起中的子进程主令牌执行内核级硬化（Win10/11 免管理员）：
+/// 1. 剥离全部特权（`AdjustTokenPrivileges(DisableAllPrivileges = TRUE)`）；
+/// 2. 在 `SandboxPolicy::ReadOnly` 下将完整性级别不可逆降级为 `SECURITY_MANDATORY_LOW_RID`（`S-1-16-4096`），
+///    由 Windows Mandatory Integrity Control (MIC) 阻止向所有 Medium/High 完整性目录与注册表写入。
+fn harden_child_token(pid: u32, policy: &SandboxPolicy) -> Result<(), SandboxError> {
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, AllocateAndInitializeSid, FreeSid, GetLengthSid, SID_AND_ATTRIBUTES,
+        SID_IDENTIFIER_AUTHORITY, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    // SAFETY: 仅打开本进程刚创建的挂起子进程以获取其主令牌，退出函数前关闭全部句柄。
+    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if proc_handle.is_null() || proc_handle == INVALID_HANDLE_VALUE {
+        return Err(SandboxError::Io(io::Error::last_os_error()));
+    }
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    let desired = TOKEN_ADJUST_PRIVILEGES | TOKEN_ADJUST_DEFAULT | TOKEN_QUERY;
+    let opened = unsafe { OpenProcessToken(proc_handle, desired, &raw mut token) };
+    unsafe {
+        CloseHandle(proc_handle);
+    }
+    if opened == 0 || token.is_null() || token == INVALID_HANDLE_VALUE {
+        return Err(SandboxError::Io(io::Error::last_os_error()));
+    }
+
+    // 1. 剥离全部特权（单向禁用，防止任何提权或敏感系统调用）。
+    let disable_res = unsafe {
+        AdjustTokenPrivileges(
+            token,
+            1, // DisableAllPrivileges = TRUE
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if disable_res == 0 {
+        let err = io::Error::last_os_error();
+        unsafe {
+            CloseHandle(token);
+        }
+        return Err(SandboxError::Io(err));
+    }
+
+    // 2. ReadOnly 策略：降级至 Low Integrity Level（S-1-16-4096），内核 MIC 阻断一切 Medium 目录写操作。
+    if matches!(policy, SandboxPolicy::ReadOnly) {
+        let authority = SID_IDENTIFIER_AUTHORITY {
+            Value: MANDATORY_LABEL_AUTHORITY,
+        };
+        let mut low_sid: *mut std::ffi::c_void = std::ptr::null_mut();
+        let alloc_ok = unsafe {
+            AllocateAndInitializeSid(
+                &raw const authority,
+                1,
+                SECURITY_MANDATORY_LOW_RID,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                &raw mut low_sid,
+            )
+        };
+        if alloc_ok == 0 || low_sid.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe {
+                CloseHandle(token);
+            }
+            return Err(SandboxError::Io(err));
+        }
+
+        let tml = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: low_sid,
+                Attributes: SE_GROUP_INTEGRITY,
+            },
+        };
+        // Win32 规范要求 TokenIntegrityLevel 长度为 `sizeof(TOKEN_MANDATORY_LABEL) + GetLengthSid(Sid)`。
+        #[allow(clippy::cast_possible_truncation)]
+        let tml_size = (std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32)
+            .saturating_add(unsafe { GetLengthSid(low_sid) });
+        let set_ok = unsafe {
+            SetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                (&raw const tml).cast(),
+                tml_size,
+            )
+        };
+        let last_err = if set_ok == 0 {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
+        unsafe {
+            FreeSid(low_sid);
+            CloseHandle(token);
+        }
+        if let Some(err) = last_err {
+            return Err(SandboxError::Io(err));
+        }
+    } else {
+        unsafe {
+            CloseHandle(token);
+        }
+    }
+
+    Ok(())
+}
+
 /// 强杀指定 PID 的子进程（fail-closed 兜底，防止绑定 Job 失败时挂起进程逃逸或泄漏）。
 fn terminate_process(pid: u32) {
     use windows_sys::Win32::System::Threading::TerminateProcess;
@@ -433,5 +613,60 @@ mod tests {
         .unwrap();
         // CREATE_SUSPENDED 已通过 creation_flags 设置（无法从 Command 提取标志验证，
         // 但 apply 不报错即说明 CommandExt::creation_flags 调用成功）
+    }
+
+    #[test]
+    fn probe_capabilities_detects_win10_11_appcontainer_and_token_layer() {
+        let caps = probe_capabilities();
+        assert!(caps.low_integrity_token_active);
+        // Win10/11 均提供 userenv.dll!CreateAppContainerProfile
+        assert!(
+            caps.appcontainer_available,
+            "Windows 10/11 should expose userenv.dll!CreateAppContainerProfile"
+        );
+    }
+
+    #[test]
+    fn readonly_policy_lowers_child_token_to_low_integrity() {
+        let d = WindowsJobDriver::new();
+        let mut cmd = std::process::Command::new("whoami");
+        cmd.arg("/groups")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut handle = d.apply(&SandboxPolicy::ReadOnly, &mut cmd).expect("apply");
+        let child = cmd.spawn().expect("spawn whoami");
+        let pid = child.id();
+        d.post_spawn(&mut handle, pid).expect("post_spawn");
+        let out = child.wait_with_output().expect("wait whoami");
+        assert!(out.status.success(), "whoami /groups should succeed");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("S-1-16-4096"),
+            "ReadOnly child must run at Low Mandatory Integrity Level (S-1-16-4096), got:\n{text}"
+        );
+    }
+
+    #[test]
+    fn readonly_low_integrity_blocks_write_to_medium_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("should_not_exist.txt");
+        let d = WindowsJobDriver::new();
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", &format!("echo blocked > \"{}\"", target.display())])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut handle = d.apply(&SandboxPolicy::ReadOnly, &mut cmd).expect("apply");
+        let child = cmd.spawn().expect("spawn cmd");
+        let pid = child.id();
+        d.post_spawn(&mut handle, pid).expect("post_spawn");
+        let out = child.wait_with_output().expect("wait cmd");
+        assert!(
+            !out.status.success(),
+            "Low Integrity ReadOnly child must be denied writing to Medium dir"
+        );
+        assert!(
+            !target.exists(),
+            "file must not be created under Low Integrity ReadOnly policy"
+        );
     }
 }

@@ -31,7 +31,13 @@ PROFILES: dict[str, dict] = {
         "description": "Minimal 6-tool profile, compression off, no verification gate",
         "extra_args": [],
         "verify_rust": False,
-        "config_toml": '[tools]\nprofile = "minimal"\n[context]\ncompress = false\n',
+        "config_toml": '[tools]\nprofile = "minimal"\n[context]\ncompress = false\n[storage]\nbackend = "sqlite"\n',
+    },
+    "v2-standard": {
+        "description": "Balanced Standard tool profile + V2 compaction + stale-read mask + Verification Gate",
+        "extra_args": [],
+        "verify_rust": True,
+        "config_toml": '[tools]\nprofile = "standard"\n[context]\ncompress = true\n[storage]\nbackend = "sqlite"\n',
     },
     "v2-full": {
         "description": "Full v2.3 harness (Hashline + repo.map + V2 compaction + stale-read mask + Verification Gate)",
@@ -49,6 +55,7 @@ def run_profile(
     base_extra: list[str],
     timeout_s: int,
     dry_run: bool,
+    model_name: str = "gpt-4o",
 ) -> dict:
     """Execute or dry-run a single harness profile across all tasks."""
     rows: list[dict] = []
@@ -69,7 +76,10 @@ def run_profile(
             )
             continue
 
-        with tempfile.TemporaryDirectory(prefix=f"minicoding-ablation-{profile_name}-") as tmp:
+        with tempfile.TemporaryDirectory(
+            prefix=f"minicoding-ablation-{profile_name}-",
+            ignore_cleanup_errors=True,
+        ) as tmp:
             tmp_path = Path(tmp)
             ws = eval_runner.prepare_workspace(task, tmp_path)
             home_dir = tmp_path / "home"
@@ -116,6 +126,12 @@ def run_profile(
             eval_metrics.SESSIONS_DIR = home_dir / "sessions"
             eval_metrics.STATE_DB = home_dir / "state.db"
             m = eval_metrics.extract_metrics({})
+            cost_usd = eval_metrics.cost_for(
+                model_name,
+                m.get("output_tokens", 0),
+                input_tokens=m.get("input_tokens", 0),
+                cache_read_tokens=m.get("cache_read_tokens", 0),
+            )
             rows.append(
                 {
                     "id": task["id"],
@@ -124,8 +140,11 @@ def run_profile(
                     "elapsed_s": elapsed,
                     "steps": m.get("steps", 0),
                     "tool_calls": m.get("tool_calls", 0),
+                    "input_tokens": m.get("input_tokens", 0),
+                    "output_tokens": m.get("output_tokens", 0),
+                    "cache_read_tokens": m.get("cache_read_tokens", 0),
                     "cache_hit_pct": m.get("cache_hit_pct", 0.0),
-                    "cost_usd": m.get("cost_usd", 0.0),
+                    "cost_usd": cost_usd,
                     "dry_run": False,
                 }
             )
@@ -199,10 +218,16 @@ def main() -> None:
             if not mock_base:
                 print("Error: set MINICODING_EVAL_MOCK_BASE or pass --real / --dry-run")
                 sys.exit(1)
-            base_extra += ["--api-base", mock_base, "--api-key", "sk-mock"]
+            base_extra += [
+                "--provider", "openai",
+                "--model", args.model or "gpt-4o",
+                "--api-base", mock_base,
+                "--api-key", "sk-mock",
+            ]
 
+    model_name = args.model or os.environ.get("OPENAI_MODEL", "gpt-4o")
     summaries = [
-        run_profile(name, cfg, tasks, base_extra, args.timeout, args.dry_run)
+        run_profile(name, cfg, tasks, base_extra, args.timeout, args.dry_run, model_name=model_name)
         for name, cfg in PROFILES.items()
     ]
     md = render_markdown_table(summaries)

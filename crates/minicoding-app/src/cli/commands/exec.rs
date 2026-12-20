@@ -175,6 +175,9 @@ pub fn run_exec_command(cmd: &ExecCommand) -> Result<i32> {
         rt.set_max_budget_usd(cmd.max_budget_usd);
     }
 
+    #[cfg(feature = "lsp-client")]
+    let _lsp_guard = minicoding_tools::LspClientManager::shutdown_guard();
+
     let runtime = tokio::runtime::Runtime::new()?;
     let exit_code = runtime.block_on(async {
         // MCP client 接线：未指定 --auto-approve 时使用 NonInteractivePrompter（fail-closed）
