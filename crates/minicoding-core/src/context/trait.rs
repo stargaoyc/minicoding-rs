@@ -141,7 +141,7 @@ pub trait ContextManager: Send + Sync {
         })
     }
 
-    /// 按 [`ToolProfile`] 精确统计上下文各部分 token 占比（确保 `/context` 与实际下发工具集口径一致）。
+    /// 按 [`crate::config::ToolProfile`] 精确统计上下文各部分 token 占比（确保 `/context` 与实际下发工具集口径一致）。
     fn context_breakdown_for_profile(
         &self,
         tools: &ToolRegistry,

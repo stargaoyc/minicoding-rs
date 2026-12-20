@@ -5,7 +5,7 @@
 //! `NoopSubagentRunner` 兜底。生产组装点在 `crate::builder::build_runtime`：
 //! 内层 runner 外包 `WorktreeSubagentRunner`（worktree 隔离装饰器）后注入。
 //!
-//! 深度防御（F1）：子 Agent 工具集经 [`build_child_registry`] 全新构造——只注册
+//! 深度防御（F1）：子 Agent 工具集经 `build_child_registry_for` 全新构造——只注册
 //! readonly/write/shell/git/web 组，**物理不注册** `task.spawn`/`plan.exit`/
 //! `task.*`/`memory.write`，即使 `spec.can_spawn_subagent` 被上层误置 `true`，
 //! 子 Agent 也无派发工具可用（杜绝无限嵌套的第二道防线）。

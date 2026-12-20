@@ -59,7 +59,7 @@ struct JournalState {
 
 /// 文件改动 journal（纯内存，不落盘，C-28）。
 ///
-/// 容量双约束：列表长度 <= [`MAX_JOURNAL_ENTRIES`] 且累计字节 <= [`MAX_JOURNAL_BYTES`]，
+/// 容量双约束：列表长度 <= `MAX_JOURNAL_ENTRIES` 且累计字节 <= `MAX_JOURNAL_BYTES`，
 /// 超限时从头部淘汰最旧条目。`workdir` 用于恢复路径越界校验。
 pub struct FileChangeJournal {
     state: Mutex<JournalState>,

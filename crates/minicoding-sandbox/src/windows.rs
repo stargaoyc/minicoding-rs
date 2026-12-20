@@ -8,7 +8,7 @@
 //!   在 `SandboxPolicy::ReadOnly` 策略下进一步将令牌完整性级别不可逆降级为
 //!   `SECURITY_MANDATORY_LOW_RID`（`S-1-16-4096`），借助 Windows Mandatory Integrity Control (MIC)
 //!   从内核层拦截向普通 Medium 完整性目录（`%USERPROFILE%`、`.ssh`、工作区、`HKCU` 注册表等）的写操作；
-//! - **Win10/11 能力动态探测（零版本硬编码）**：提供 [`probe_capabilities`] 动态探测
+//! - **Win10/11 能力动态探测（零版本硬编码）**：提供 [`crate::windows::probe_capabilities`] 动态探测
 //!   Tier 1（`processmodel.dll!CreateProcessInSandbox` MXC）与 Tier 2（`userenv.dll!CreateAppContainerProfile`）。
 //!
 //! 能力边界：默认 Tier 3 模式下 `WorkspaceWrite` 缺少按目录粒度放行的 `AppContainer`/BFS 隔离与网络阻断，

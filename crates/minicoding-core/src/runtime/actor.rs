@@ -553,7 +553,7 @@ impl SessionHandle {
         recv_reply(rx).await?
     }
 
-    /// 将后续任务排入有界 `FollowUp` 队列（最多 [`MAX_FOLLOW_UP_QUEUE`] 条），当前 turn 完成后自动接续执行。
+    /// 将后续任务排入有界 `FollowUp` 队列（最多 `MAX_FOLLOW_UP_QUEUE` 条），当前 turn 完成后自动接续执行。
     ///
     /// # Errors
     /// 队列已满、Actor 已关闭或 turn 执行失败时返回 `RuntimeError`。

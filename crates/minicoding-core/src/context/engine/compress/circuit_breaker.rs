@@ -118,7 +118,7 @@ impl CircuitBreaker {
     /// 压缩成功但 token 仍超阈值（Thrash 前兆）：`consecutive_oversize += 1`；
     /// 达到 thrash 阈值时刷新冷却起点。
     ///
-    /// 注意此处用**无门控**的 [`Self::thrash_threshold_reached`]——若用带冷却
+    /// 注意此处用**无门控**的 `Self::thrash_threshold_reached`——若用带冷却
     /// 门控的 [`Self::is_thrashing`]，首次越过阈值时（`last_trip` 尚为 `None`，
     /// 门恒开）虽能置位，但任何"先判后置"的调用序都会被门拦住，trip 点永远
     /// 无法登记（鸡生蛋，测试暴露）。

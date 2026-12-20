@@ -73,7 +73,7 @@ impl ToolRegistry {
             .collect()
     }
 
-    /// 按 [`ToolProfile`] 过滤向 LLM 下发的工具 schema（防工具集膨胀，RFC-0005 Track B）。
+    /// 按 [`crate::config::ToolProfile`] 过滤向 LLM 下发的工具 schema（防工具集膨胀，RFC-0005 Track B）。
     ///
     /// - `Full`：返回全部已注册工具；
     /// - `Minimal`：仅暴露最高信噪比的 6 个核心编辑/检索/执行工具（若已注册）；
@@ -135,7 +135,7 @@ impl ToolRegistry {
     }
 }
 
-/// 判断工具名是否属于指定的 [`ToolProfile`] 暴露面。
+/// 判断工具名是否属于指定的 [`crate::config::ToolProfile`] 暴露面。
 #[must_use]
 pub fn tool_allowed_in_profile(name: &str, profile: crate::config::ToolProfile) -> bool {
     const MINIMAL_TOOLS: &[&str] = &[

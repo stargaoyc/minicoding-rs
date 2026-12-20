@@ -193,7 +193,7 @@ impl StorageBundle {
         }
     }
 
-    /// 返回底层 [`SqliteStore`] 句柄（仅 SQLite 后端可用，供 `memory_fts` 全文检索复用）。
+    /// 返回底层 [`crate::SqliteStore`] 句柄（仅 SQLite 后端可用，供 `memory_fts` 全文检索复用）。
     #[cfg(feature = "sqlite")]
     #[must_use]
     pub fn sqlite_store(&self) -> Option<Arc<crate::SqliteStore>> {

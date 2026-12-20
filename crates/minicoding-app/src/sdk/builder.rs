@@ -691,7 +691,7 @@ fn inner_build_runtime(
 /// 构造 `Runtime`（默认交互模式入口，`@memory` 查询由 `PromptContext::user_query` 自动驱动）。
 ///
 /// # Errors
-/// 同 [`inner_build_runtime`]。
+/// 同 `inner_build_runtime`。
 #[allow(clippy::too_many_arguments)] // 透传 inner_build_runtime 参数
 pub fn build_runtime(
     provider_override: Option<&str>,
@@ -729,7 +729,7 @@ pub fn build_runtime(
 /// `maybe_sandbox_fallback` 弹窗恒 `Allow`，此前可静默降级为完全无隔离执行。
 ///
 /// # Errors
-/// 同 [`inner_build_runtime`]。
+/// 同 `inner_build_runtime`。
 #[allow(clippy::too_many_arguments)] // 透传 inner_build_runtime 参数
 pub fn build_runtime_fail_closed(
     provider_override: Option<&str>,

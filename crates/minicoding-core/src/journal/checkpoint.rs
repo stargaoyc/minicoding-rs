@@ -86,7 +86,7 @@ pub trait CheckpointStore: Send + Sync {
 
     /// 计算会话自首个检查点以来至当前工作区的持久化文件差异（同时覆盖 `fs.*` 与 `shell.run` 改动，经 C-04 脱敏）。
     ///
-    /// 默认返回空列表；[`ShadowGitCheckpointStore`] 通过 `git diff-tree` 提供跨重启持久化差异视图。
+    /// 默认返回空列表；`ShadowGitCheckpointStore` 通过 `git diff-tree` 提供跨重启持久化差异视图。
     fn diff_session(
         &self,
         _session_id: &SessionId,

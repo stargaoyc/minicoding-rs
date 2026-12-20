@@ -79,7 +79,7 @@ pub struct ServerSession {
     pub turn_lock: TokioMutex<()>,
     /// 排队 turn 信号量：HTTP 每次 POST /messages spawn 一个 task
     /// 阻塞在 `turn_lock`——无上限可无限堆积（C-07 资源不可耗尽）。容量
-    /// [`TURN_QUEUE_LIMIT`]，`try_acquire_owned` 失败即 429（客户端应稍后重试）。
+    /// `TURN_QUEUE_LIMIT`，`try_acquire_owned` 失败即 429（客户端应稍后重试）。
     /// `Arc` 因 permit 需跨 task 边界 owned 持有。
     pub turn_queue: std::sync::Arc<tokio::sync::Semaphore>,
     /// 任务列表快照（由 `Event::TaskUpdated` 订阅者维护，纯内存态）。

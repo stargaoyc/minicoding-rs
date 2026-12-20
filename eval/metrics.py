@@ -20,6 +20,7 @@ STATE_DB = MINICODING_HOME / "state.db"
 
 # 每 M output token 单价（美元）；可通过 MINICODING_EVAL_PRICE 覆盖。
 PRICE_PER_M = {
+    "agnes-3.0-flash": 0.30,
     "agnes-2.5-flash": 0.30,
     "gpt-4o": 10.00,
     "gpt-4o-mini": 0.60,

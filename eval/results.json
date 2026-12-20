@@ -4,18 +4,18 @@
     "layer": "L1",
     "name": "Rust fib 函数生成",
     "passed": true,
-    "elapsed_s": 6.2,
+    "elapsed_s": 16.9,
     "check_output": "",
     "prompt": "创建 src/lib.rs，实现 Rust 函数 fib(n: u32) -> u64 返回第 n 个斐波那契数（n 从 0 开始），并附单测断言 fib(10)==55。任务 L1-001",
     "metrics": {
-      "steps": 2,
-      "tool_calls": 1,
-      "input_tokens": 2780,
-      "output_tokens": 96,
-      "cache_read_tokens": 1000,
-      "cache_hit_pct": 36.0,
-      "cost_usd": 0.00566,
-      "session": "sqlite:01MA956Z62NVWHP4MEGQZGHT9B"
+      "steps": 7,
+      "tool_calls": 7,
+      "input_tokens": 88487,
+      "output_tokens": 800,
+      "cache_read_tokens": 81152,
+      "cache_hit_pct": 91.7,
+      "cost_usd": 0.0014,
+      "session": "sqlite:01MA99Y17ZXS7N1T2RT6X0MPA4"
     }
   },
   {
@@ -23,18 +23,18 @@
     "layer": "L2",
     "name": "编译器诊断自修（类型签名与所有权借用错误修复）",
     "passed": true,
-    "elapsed_s": 1.7,
+    "elapsed_s": 21.5,
     "check_output": "",
     "prompt": "仓库 src/lib.rs 存在多处 Rust 编译错误（借用生命周期、泛型约束缺失与返回值类型不匹配）。请利用诊断信息修复所有编译与测试错误，使 cargo test 全部通过。任务 L2-011",
     "metrics": {
-      "steps": 2,
-      "tool_calls": 1,
-      "input_tokens": 2780,
-      "output_tokens": 96,
-      "cache_read_tokens": 1000,
-      "cache_hit_pct": 36.0,
-      "cost_usd": 0.00566,
-      "session": "sqlite:01MA9571QB511TWWYE02FFSS7S"
+      "steps": 6,
+      "tool_calls": 6,
+      "input_tokens": 79757,
+      "output_tokens": 587,
+      "cache_read_tokens": 75392,
+      "cache_hit_pct": 94.5,
+      "cost_usd": 0.00107,
+      "session": "sqlite:01MA99YJ55M3H761JPJRW1ZA61"
     }
   },
   {
@@ -42,18 +42,18 @@
     "layer": "L2",
     "name": "修复 add bug（Aider polyglot 式）",
     "passed": true,
-    "elapsed_s": 1.8,
+    "elapsed_s": 11.3,
     "check_output": "",
     "prompt": "项目 src/main.rs 中函数 add 实现有 bug（返回 a-b 而非 a+b），单测 add_works 因此失败。请修复该函数使 cargo test 通过。任务 L2-001",
     "metrics": {
-      "steps": 2,
-      "tool_calls": 1,
-      "input_tokens": 2780,
-      "output_tokens": 96,
-      "cache_read_tokens": 1000,
-      "cache_hit_pct": 36.0,
-      "cost_usd": 0.00566,
-      "session": "sqlite:01MA95747E98D3V53TKT74W9RY"
+      "steps": 4,
+      "tool_calls": 3,
+      "input_tokens": 48910,
+      "output_tokens": 169,
+      "cache_read_tokens": 46720,
+      "cache_hit_pct": 95.5,
+      "cost_usd": 0.00057,
+      "session": "sqlite:01MA99Z7EV81TA14ZV4FZAMR3R"
     }
   },
   {
@@ -61,18 +61,18 @@
     "layer": "L2",
     "name": "多点 Hashline 精确编辑（令牌桶限流器 3 处逻辑修复）",
     "passed": true,
-    "elapsed_s": 2.0,
+    "elapsed_s": 23.0,
     "check_output": "",
     "prompt": "项目 src/lib.rs 中的 TokenBucket 限流器存在 3 处独立逻辑缺陷：初始容量初始化错误、补充速率截断计算错误以及消费扣减条件边界错误。请用 fs.read(with_hashes=true) 与 fs.multiedit 精准修复全部缺陷，使 cargo test 全部通过。任务 L2-010",
     "metrics": {
-      "steps": 2,
-      "tool_calls": 1,
-      "input_tokens": 2780,
-      "output_tokens": 96,
-      "cache_read_tokens": 1000,
-      "cache_hit_pct": 36.0,
-      "cost_usd": 0.00566,
-      "session": "sqlite:01MA95770RR8Q9J90DPABGK4E2"
+      "steps": 7,
+      "tool_calls": 7,
+      "input_tokens": 94318,
+      "output_tokens": 916,
+      "cache_read_tokens": 87808,
+      "cache_hit_pct": 93.1,
+      "cost_usd": 0.00142,
+      "session": "sqlite:01MA99ZJW20HS9CW2MVZTENYAZ"
     }
   },
   {
@@ -80,18 +80,18 @@
     "layer": "L3",
     "name": "目录结构创建（Terminal-Bench 式）",
     "passed": true,
-    "elapsed_s": 1.8,
+    "elapsed_s": 22.2,
     "check_output": "",
     "prompt": "在当前目录创建 src/backend/（含 main.rs）和 src/frontend/（含 App.tsx）两层目录结构，然后在每个文件中写入一行注释。任务 L3-001",
     "metrics": {
-      "steps": 3,
-      "tool_calls": 2,
-      "input_tokens": 4340,
-      "output_tokens": 176,
-      "cache_read_tokens": 1800,
-      "cache_hit_pct": 41.5,
-      "cost_usd": 0.00856,
-      "session": "sqlite:01MA9579Q4AA1ESR6WD7ZZVKK8"
+      "steps": 7,
+      "tool_calls": 6,
+      "input_tokens": 86243,
+      "output_tokens": 365,
+      "cache_read_tokens": 83584,
+      "cache_hit_pct": 96.9,
+      "cost_usd": 0.00094,
+      "session": "sqlite:01MA9A09M389WC496R09YTRCDV"
     }
   },
   {
@@ -99,18 +99,18 @@
     "layer": "L4",
     "name": "小仓库 issue 修复（SWE-bench 式）",
     "passed": true,
-    "elapsed_s": 1.8,
+    "elapsed_s": 13.0,
     "check_output": "",
     "prompt": "仓库存在一个 issue：src/lib.rs 的 sum 函数是占位实现（返回 0），单测 sum_works 失败。请实现 sum 使所有测试通过。任务 L4-001",
     "metrics": {
-      "steps": 2,
-      "tool_calls": 1,
-      "input_tokens": 2780,
-      "output_tokens": 96,
-      "cache_read_tokens": 1000,
-      "cache_hit_pct": 36.0,
-      "cost_usd": 0.00566,
-      "session": "sqlite:01MA957BKKZTJCTEF0C6NNW79E"
+      "steps": 4,
+      "tool_calls": 3,
+      "input_tokens": 49032,
+      "output_tokens": 189,
+      "cache_read_tokens": 46848,
+      "cache_hit_pct": 95.5,
+      "cost_usd": 0.00057,
+      "session": "sqlite:01MA9A0ZDBVG0NV2VSABVTDKYB"
     }
   },
   {
@@ -118,18 +118,18 @@
     "layer": "L4",
     "name": "回归缺陷定位与测试补齐（UTF-8 截断 panic 与行窗口越界）",
     "passed": true,
-    "elapsed_s": 2.0,
+    "elapsed_s": 14.6,
     "check_output": "",
     "prompt": "仓库 src/lib.rs 中的 truncate_utf8 和 slice_lines 存在两处隐蔽缺陷：truncate_utf8 对中文多字节字符切片可能触发 char boundary panic，slice_lines 在 1-based 行号区间计算存在 off-by-one 错误。请修复并补齐针对中文截断与边界行号的单元测试，使 cargo test 全部通过。任务 L4-011",
     "metrics": {
-      "steps": 2,
-      "tool_calls": 1,
-      "input_tokens": 2780,
-      "output_tokens": 96,
-      "cache_read_tokens": 1000,
-      "cache_hit_pct": 36.0,
-      "cost_usd": 0.00566,
-      "session": "sqlite:01MA957EDZ2KZRT5T9SPX139Q3"
+      "steps": 5,
+      "tool_calls": 4,
+      "input_tokens": 65381,
+      "output_tokens": 1914,
+      "cache_read_tokens": 61184,
+      "cache_hit_pct": 93.6,
+      "cost_usd": 0.00135,
+      "session": "sqlite:01MA9A1CEP1PD0HKD0JYQ6204E"
     }
   },
   {
@@ -137,18 +137,18 @@
     "layer": "L4",
     "name": "跨文件结构体字段与构造器重构（添加 timeout_ms 字段）",
     "passed": true,
-    "elapsed_s": 3.2,
+    "elapsed_s": 22.9,
     "check_output": "",
     "prompt": "请为 ClientConfig 结构体新增 `pub timeout_ms: u64` 字段（默认值 5000），并在 src/client.rs 与 tests/integration.rs 中同步更新构造器与校验逻辑，使 `Client::effective_timeout_ms()` 返回配置值且 cargo test 全部通过。任务 L4-010",
     "metrics": {
-      "steps": 3,
-      "tool_calls": 2,
-      "input_tokens": 4340,
-      "output_tokens": 176,
-      "cache_read_tokens": 1800,
-      "cache_hit_pct": 41.5,
-      "cost_usd": 0.00856,
-      "session": "sqlite:01MA957HEX5QE38VQMQXE9AZRY"
+      "steps": 8,
+      "tool_calls": 11,
+      "input_tokens": 103910,
+      "output_tokens": 1009,
+      "cache_read_tokens": 98176,
+      "cache_hit_pct": 94.5,
+      "cost_usd": 0.00147,
+      "session": "sqlite:01MA9A1V2M9C26W3YD1S8QRDH9"
     }
   }
 ]

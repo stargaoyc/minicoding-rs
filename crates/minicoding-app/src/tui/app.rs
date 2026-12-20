@@ -503,7 +503,7 @@ impl App {
 
     /// 注入持久化的输入历史（main.rs 启动时读 `tui-history.txt` 回填）。
     ///
-    /// 过滤空行、去重保留尾部（与提交语义一致），容量上限 [`HISTORY_LIMIT`]。
+    /// 过滤空行、去重保留尾部（与提交语义一致），容量上限 `HISTORY_LIMIT`。
     pub fn set_input_history(&mut self, history: Vec<String>) {
         self.input.history =
             minicoding_core::util::terminal::normalize_history_lines(history, HISTORY_LIMIT);
