@@ -605,6 +605,55 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// 清理早于 `days` 天无活动的过期会话（支持 `dry_run` 仅预览不删除；单事务原子清理消息/事件/快照/会话）。
+    ///
+    /// # Errors
+    /// 数据库查询或事务提交失败时返回 `StorageError`。
+    pub fn prune_sessions_older_than_sync(
+        &self,
+        days: u64,
+        dry_run: bool,
+    ) -> Result<Vec<SessionId>, StorageError> {
+        let cutoff = OffsetDateTime::now_utc()
+            - time::Duration::seconds(
+                i64::try_from(days.saturating_mul(86_400)).unwrap_or(i64::MAX),
+            );
+        let cutoff_ns = ts_to_ns(cutoff);
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expired: Vec<SessionId> = {
+            let mut stmt = guard
+                .prepare("SELECT id FROM sessions WHERE last_message_ns < ?1 ORDER BY last_message_ns ASC")
+                .map_err(sqlite_io_err)?;
+            let rows = stmt
+                .query_map(params![cutoff_ns], |r| r.get::<_, String>(0))
+                .map_err(sqlite_io_err)?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row.map_err(sqlite_io_err)?);
+            }
+            ids
+        };
+        if dry_run || expired.is_empty() {
+            return Ok(expired);
+        }
+        let tx = guard.transaction().map_err(sqlite_io_err)?;
+        for sid in &expired {
+            tx.execute("DELETE FROM messages WHERE session_id = ?1", params![sid])
+                .map_err(sqlite_io_err)?;
+            tx.execute("DELETE FROM events WHERE session_id = ?1", params![sid])
+                .map_err(sqlite_io_err)?;
+            tx.execute("DELETE FROM snapshots WHERE session_id = ?1", params![sid])
+                .map_err(sqlite_io_err)?;
+            tx.execute("DELETE FROM sessions WHERE id = ?1", params![sid])
+                .map_err(sqlite_io_err)?;
+        }
+        tx.commit().map_err(sqlite_io_err)?;
+        Ok(expired)
+    }
+
     /// 执行 WAL checkpoint 并截断 `-wal` 文件，确保主库文件包含全部已提交事务（供备份前调用）。
     ///
     /// # Errors

@@ -107,6 +107,8 @@ pub fn assemble_sdk_tool_registry(
     minicoding_tools::register_repo_map_tool(&mut tools);
     #[cfg(feature = "lsp-client")]
     minicoding_tools::register_lsp_tools(&mut tools, minicoding_tools::LspClientManager::shared());
+    // 6f. 注册延迟工具按需展开元工具（tool.search，RFC-0008 Track 1：首轮仅暴露核心高频工具，按需展开 web/lsp/mcp/bg 等）
+    tools.register_tool_search();
     tools
 }
 
@@ -146,6 +148,8 @@ fn inner_build_runtime(
     // 沙箱 fail-closed（`true` → 沙箱不可用/初始化失败拒绝执行）。
     // exec/CI 场景注入，交互式场景默认 `false` 保持向后兼容。
     #[cfg_attr(not(feature = "sandbox"), allow(unused_variables))] sandbox_fail_closed: bool,
+    // 临时无痕模式（`true` → 使用内存 SQLite `StorageBundle::in_memory()`，零会话落盘，供 `exec --ephemeral` / `review` 用）。
+    ephemeral: bool,
 ) -> Result<Runtime> {
     // 1. 加载配置（CLI 参数 > 环境变量 > config.toml > last-known-good > 内置默认）。
     let mut config = match minicoding_core::config::load_config() {
@@ -308,13 +312,20 @@ fn inner_build_runtime(
     );
     let system_prompt = load_and_inject_project_doc(&workdir_path, &base_system);
 
-    // 4b. 按 config.storage.backend 构造统一存储包（SQLite WAL 默认，供会话、AutoMemory 与 FTS5 共用）。
-    let storage_bundle =
-        StorageBundle::open_default(config.storage.backend).context("初始化存储后端失败")?;
+    // 4b. 构造统一存储包（SQLite WAL 默认；`ephemeral == true` 时走内存 SQLite，不污染 ~/.minicoding/state.db）。
+    let storage_bundle = if ephemeral {
+        StorageBundle::in_memory().context("初始化内存 SQLite 存储失败")?
+    } else {
+        StorageBundle::open_default(config.storage.backend).context("初始化存储后端失败")?
+    };
     let audit: Arc<dyn AuditSink> = storage_bundle.audit_sink();
 
     // 4b-0. Auto memory 实例（单一真相源 `state.db::auto_memories` + `auto.md` 只读导出视图）。
-    let auto_memory: Arc<AutoMemory> = Arc::new(AutoMemory::default_with_bundle(&storage_bundle));
+    let auto_memory: Arc<AutoMemory> = if ephemeral {
+        Arc::new(AutoMemory::default())
+    } else {
+        Arc::new(AutoMemory::default_with_bundle(&storage_bundle))
+    };
 
     // 检索语料扩展为 auto + long_term 分节（与 6b 的 memory.write 共享实例）
     let long_term_store: Arc<dyn MemoryStore> = Arc::new(LongTermMemory::default());
@@ -529,10 +540,11 @@ fn inner_build_runtime(
     //        turn 边界白名单热更新读取同一 config.toml 文件）。
     //        注：sandbox_pair + hook_registry 已在 4c 步（行 348-353）预构建，
     //        此处不再重复（为 PreCompact/PostCompact Hook 提前到 ctx 构造前）。
+    // 11a. 启动配置文件监听器（仅交互长会话启用；短命单次 `exec`/`review` 跳过后台文件监听线程，降噪提速）。
     let config_path = minicoding_core::paths::config_path()
         .unwrap_or_else(|_| camino::Utf8PathBuf::from("config.toml"));
-    let config_watcher =
-        minicoding_core::config::ConfigWatcher::start(&config_path, event_bus.clone());
+    let config_watcher = (!sandbox_fail_closed)
+        .then(|| minicoding_core::config::ConfigWatcher::start(&config_path, event_bus.clone()));
 
     // 11b-0. 构造子 Agent runner（B1：替换 NoopSubagentRunner 默认，F2 扇出上限 4）。
     //        内层 `InProcessSubagentRunner` 组装嵌套 Runtime；外层包
@@ -592,8 +604,6 @@ fn inner_build_runtime(
         .permission_mode(initial_mode)
         .events(event_bus)
         .subagent_runner(subagent_runner)
-        .with_config_watcher(config_watcher)
-        .with_config_path(config_path)
         .skill_store(skill_store.clone())
         .with_async_rewake_scheduler(build_rewake_scheduler())
         .with_policy_persist(minicoding_core::paths::policy_path().ok().map(|p| {
@@ -607,6 +617,11 @@ fn inner_build_runtime(
         .with_tool_middleware(Arc::new(
             minicoding_core::tool::ToolOutputSpillMiddleware::default(),
         ));
+    if let Some(watcher) = config_watcher {
+        builder = builder
+            .with_config_watcher(watcher)
+            .with_config_path(config_path);
+    }
 
     if let Some(outbox) = storage_bundle.atomic_outbox() {
         builder = builder.atomic_outbox(outbox);
@@ -719,10 +734,11 @@ pub fn build_runtime(
         start_in_plan_mode,
         prompter_override,
         false,
+        false,
     )
 }
 
-/// 带沙箱 fail-closed 的构建入口（`minicoding exec` 使用）。
+/// 带沙箱 fail-closed 的构建入口（`minicoding exec` 默认落盘模式使用）。
 ///
 /// `sandbox_fail_closed = true` 时沙箱不可用/初始化失败**拒绝执行**而非询问
 /// 沙箱外运行——`exec` 是无人值守批量场景，`AutoApprovePrompter` 会对
@@ -744,6 +760,41 @@ pub fn build_runtime_fail_closed(
     start_in_plan_mode: bool,
     prompter_override: Option<Arc<dyn PermissionPrompter>>,
 ) -> Result<Runtime> {
+    build_runtime_fail_closed_with_ephemeral(
+        provider_override,
+        provider_name_override,
+        api_base,
+        api_key,
+        model,
+        workdir,
+        system,
+        mode,
+        sandbox_override,
+        start_in_plan_mode,
+        prompter_override,
+        false,
+    )
+}
+
+/// 带沙箱 fail-closed 与可选无痕内存存储（`ephemeral`）的构建入口（`exec --ephemeral` / `review` 使用）。
+///
+/// # Errors
+/// 同 `inner_build_runtime`。
+#[allow(clippy::too_many_arguments)]
+pub fn build_runtime_fail_closed_with_ephemeral(
+    provider_override: Option<&str>,
+    provider_name_override: Option<&str>,
+    api_base: Option<&str>,
+    api_key: Option<&str>,
+    model: Option<&str>,
+    workdir: &str,
+    system: Option<&str>,
+    mode: &SessionLoadMode,
+    sandbox_override: Option<SandboxPolicy>,
+    start_in_plan_mode: bool,
+    prompter_override: Option<Arc<dyn PermissionPrompter>>,
+    ephemeral: bool,
+) -> Result<Runtime> {
     inner_build_runtime(
         provider_override,
         provider_name_override,
@@ -757,5 +808,6 @@ pub fn build_runtime_fail_closed(
         start_in_plan_mode,
         prompter_override,
         true,
+        ephemeral,
     )
 }

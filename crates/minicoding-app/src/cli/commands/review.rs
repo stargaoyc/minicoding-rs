@@ -166,7 +166,7 @@ pub fn run_review_sensor(
     let eff_key = api_key.or_else(|| reviewer_cfg.as_ref().and_then(|r| r.api_key.as_deref()));
     let eff_model = model.or_else(|| reviewer_cfg.as_ref().map(|r| r.model.as_str()));
 
-    let rt = crate::cli::builder::build_runtime_fail_closed(
+    let rt = crate::cli::builder::build_runtime_fail_closed_with_ephemeral(
         eff_provider,
         eff_name,
         eff_base,
@@ -177,7 +177,10 @@ pub fn run_review_sensor(
         &SessionLoadMode::None,
         Some(SandboxPolicy::ReadOnly),
         true, // Plan / read-only hard gate
-        None, // NonInteractivePrompter (fail-closed)
+        Some(std::sync::Arc::new(
+            minicoding_core::policy::NonInteractivePrompter::new(),
+        )),
+        true, // 只读 Review Sensor 始终无痕，不污染 ~/.minicoding/state.db 会话表
     )
     .context("构建只读 Review Sensor Runtime 失败")?;
 

@@ -20,12 +20,12 @@ camino = { workspace = true }
 time = { workspace = true }
 ulid = { workspace = true }
 sha2 = { workspace = true }
-rusqlite = { workspace = true, optional = true }
+rusqlite = { workspace = true }
 
 [features]
 default = []
-# SQLite WAL + FTS5 单一真相源后端（Storage + EventStore + SnapshotStore + AuditSink + FTS5）
-sqlite = ["dep:rusqlite"]
+# SQLite WAL + FTS5 已升级为必选核心后端；保留空 feature 别名兼容旧脚本 `--features sqlite`。
+sqlite = []
 
 [dev-dependencies]
 tempfile = { workspace = true }

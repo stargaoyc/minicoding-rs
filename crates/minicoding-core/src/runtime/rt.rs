@@ -904,25 +904,32 @@ impl Runtime {
             }
 
             // 0. 轮前捕获独立 Shadow Git 工作区检查点（best-effort，Tree SHA 相同自动去重）。
+            //    只读沙箱策略无法修改工作区，跳过扫描消除首轮冷启动延迟。
             {
-                let ws_dir = self.workspace_snapshot().workdir;
-                let turn_idx = self.current_turn.load(std::sync::atomic::Ordering::Relaxed);
-                let msg_count = self.ctx.message_count();
-                match self
-                    .checkpoints
-                    .capture(&self.session.id, &ws_dir, turn_idx, msg_count)
-                    .await
-                {
-                    Ok(Some(_)) => {
-                        // 新检查点落盘会清空 Shadow Git 的 redo 栈，同步清空对话 redo 栈防错位
-                        self.redo_messages_stack
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .clear();
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        tracing::debug!(error = %e, "shadow checkpoint capture skipped");
+                let ws_snap = self.workspace_snapshot();
+                if !matches!(
+                    ws_snap.sandbox_policy,
+                    crate::sandbox::SandboxPolicy::ReadOnly
+                ) {
+                    let ws_dir = ws_snap.workdir;
+                    let turn_idx = self.current_turn.load(std::sync::atomic::Ordering::Relaxed);
+                    let msg_count = self.ctx.message_count();
+                    match self
+                        .checkpoints
+                        .capture(&self.session.id, &ws_dir, turn_idx, msg_count)
+                        .await
+                    {
+                        Ok(Some(_)) => {
+                            // 新检查点落盘会清空 Shadow Git 的 redo 栈，同步清空对话 redo 栈防错位
+                            self.redo_messages_stack
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clear();
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::debug!(error = %e, "shadow checkpoint capture skipped");
+                        }
                     }
                 }
             }

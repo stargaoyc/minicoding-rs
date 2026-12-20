@@ -1,19 +1,13 @@
-//! `@memory` 记忆检索聚合：基于 SQLite FTS5 (`memory_fts` + `bm25()`) 的统一全文检索（RFC-0006 Track 2）。
-//!
-//! 取代原手写内存 BM25（`vector.rs` 已删除）：
-//! - 启用 `sqlite` feature 时，直接将 `long_term.md` 与 `AutoMemory` 分节同步至 SQLite FTS5
-//!   （持久化 `state.db` 或内存 SQLite FTS5 实例），复用内核级 `bm25()` 排序与 CJK 逐字索引；
-//! - 无 `sqlite` feature 的极简构建下退化为轻量字面匹配兜底，保持 `--no-default-features` 零告警编译。
+//! `@memory` 记忆检索聚合：基于必选 SQLite FTS5 (`memory_fts` + `bm25()`) 的统一全文检索（RFC-0006 / RFC-0008）。
 
 use crate::AutoMemory;
 use std::collections::BTreeMap;
 
-/// 记忆检索器（SQLite FTS5 单一真相源，取代手写 BM25）。
+/// 记忆检索器（SQLite FTS5 单一真相源）。
 pub struct MemoryRetrieval {
     /// 稳定有序的 `title -> 整节原文` 映射（同标题时 `auto` 覆盖 `long_term`）。
     docs: BTreeMap<String, String>,
     /// SQLite FTS5 检索引擎（持久化 `state.db` 或内存 SQLite 实例）。
-    #[cfg(feature = "sqlite")]
     sqlite: Option<std::sync::Arc<crate::SqliteStore>>,
 }
 
@@ -29,33 +23,23 @@ impl MemoryRetrieval {
     pub fn new() -> Self {
         Self {
             docs: BTreeMap::new(),
-            #[cfg(feature = "sqlite")]
             sqlite: None,
         }
     }
 
-    /// 从两份 Markdown 正文构建检索器（启用 `sqlite` 时自动建内存 SQLite FTS5 索引）。
+    /// 从两份 Markdown 正文构建检索器（自动建内存 SQLite FTS5 索引）。
     ///
     /// 两份语料均按 `## ` 标题分节；首节前的游离文本作为无标题文档入索引。
     /// 同标题文档以 `auto` 覆盖 `long_term`（更新鲜）。
     #[must_use]
     pub fn from_markdown(long_term_md: &str, auto_md: &str) -> Self {
-        #[cfg(feature = "sqlite")]
-        {
-            let store = crate::SqliteStore::in_memory()
-                .ok()
-                .map(std::sync::Arc::new);
-            Self::build_with_optional_sqlite(store, long_term_md, auto_md)
-        }
-        #[cfg(not(feature = "sqlite"))]
-        {
-            let docs = collect_sections(long_term_md, auto_md);
-            Self { docs }
-        }
+        let store = crate::SqliteStore::in_memory()
+            .ok()
+            .map(std::sync::Arc::new);
+        Self::build_with_optional_sqlite(store, long_term_md, auto_md)
     }
 
     /// 使用持久化 [`crate::SqliteStore`]（`state.db`）的 `memory_fts` 同步并构建检索器。
-    #[cfg(feature = "sqlite")]
     #[must_use]
     pub fn from_sqlite_and_markdown(
         store: std::sync::Arc<crate::SqliteStore>,
@@ -65,7 +49,6 @@ impl MemoryRetrieval {
         Self::build_with_optional_sqlite(Some(store), long_term_md, auto_md)
     }
 
-    #[cfg(feature = "sqlite")]
     fn build_with_optional_sqlite(
         sqlite: Option<std::sync::Arc<crate::SqliteStore>>,
         long_term_md: &str,
@@ -114,7 +97,6 @@ impl MemoryRetrieval {
         if self.docs.is_empty() || query.trim().is_empty() || k == 0 {
             return Vec::new();
         }
-        #[cfg(feature = "sqlite")]
         if let Some(ref store) = self.sqlite {
             match store.search_memory(query, k) {
                 Ok(hits) => {
@@ -128,24 +110,7 @@ impl MemoryRetrieval {
                 }
             }
         }
-        // 无 sqlite feature 时的轻量字面兜底（不含手写 BM25 算法）
-        let q_lower = query.to_ascii_lowercase();
-        let terms: Vec<&str> = q_lower.split_whitespace().collect();
-        let mut matched: Vec<(usize, &String)> = self
-            .docs
-            .values()
-            .filter_map(|text| {
-                let lower = text.to_ascii_lowercase();
-                let score = terms.iter().filter(|t| lower.contains(**t)).count();
-                (score > 0).then_some((score, text))
-            })
-            .collect();
-        matched.sort_by_key(|a| std::cmp::Reverse(a.0));
-        matched
-            .into_iter()
-            .take(k)
-            .map(|(_, t)| t.clone())
-            .collect()
+        Vec::new()
     }
 
     /// 语料文档数。

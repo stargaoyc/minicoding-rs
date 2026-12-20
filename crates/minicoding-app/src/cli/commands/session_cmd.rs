@@ -22,12 +22,28 @@ use time::format_description::well_known::Rfc3339;
 /// `session` 子命令动作。
 #[derive(clap::Subcommand, Debug)]
 pub enum SessionAction {
-    /// 列出所有会话（按最近活动倒序）。
-    List,
+    /// 列出最近会话（默认按最近活动倒序显示前 20 条，可用 `--limit` 或 `--all` 调整）。
+    List {
+        /// 最多展示条数（默认 20；传 `--all` 显示全部）。
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// 显示全部历史会话（忽略 `--limit`）。
+        #[arg(long)]
+        all: bool,
+    },
     /// 删除指定会话（原文件不可恢复）。
     Delete {
         /// 待删除会话 ID。
         id: String,
+    },
+    /// 清理早于指定天数的历史会话（支持 `--dry-run` 预览）。
+    Prune {
+        /// 保留最近天数（默认清理 30 天前未活动的会话）。
+        #[arg(long, default_value_t = 30)]
+        days: u64,
+        /// 仅预览待清理会话，不执行实际删除。
+        #[arg(long)]
+        dry_run: bool,
     },
     /// 将指定会话导出为 JSONL 或 Markdown（JSONL 作为只读迁移导入 + 导出格式保留）。
     Export {
@@ -58,8 +74,9 @@ pub fn run_session_command(cmd: &SessionCommand) -> Result<()> {
         .map_or(StorageBundle::default_backend(), |c| c.storage.backend);
     let bundle = StorageBundle::open_default(backend).context("初始化会话存储后端失败")?;
     match &cmd.action {
-        SessionAction::List => list_sessions(&bundle),
+        SessionAction::List { limit, all } => list_sessions(&bundle, *limit, *all),
         SessionAction::Delete { id } => delete_session(&bundle, id),
+        SessionAction::Prune { days, dry_run } => prune_sessions(&bundle, *days, *dry_run),
         SessionAction::Export { id, format, output } => {
             export_session(&bundle, id, format, output.as_deref())
         }
@@ -67,7 +84,7 @@ pub fn run_session_command(cmd: &SessionCommand) -> Result<()> {
 }
 
 /// 列出会话并按最近活动倒序渲染（主后端为 SQLite 时同时合并只读历史 JSONL 会话，保持与 Server/resume 一致）。
-fn list_sessions(storage: &StorageBundle) -> Result<()> {
+fn list_sessions(storage: &StorageBundle, limit: usize, all: bool) -> Result<()> {
     let mut metas = storage.list_sessions_sync().context("列出会话失败")?;
     if storage.backend() == minicoding_core::config::StorageBackend::Sqlite
         && let Ok(legacy) = StorageBundle::open_legacy_jsonl_readonly()
@@ -89,6 +106,13 @@ fn list_sessions(storage: &StorageBundle) -> Result<()> {
         return Ok(());
     }
 
+    let total = metas.len();
+    let visible = if all || limit == 0 || total <= limit {
+        &metas[..]
+    } else {
+        &metas[..limit]
+    };
+
     if std::io::stdout().is_terminal() {
         // TTY：表格头部 + 对齐列
         println!(
@@ -96,7 +120,7 @@ fn list_sessions(storage: &StorageBundle) -> Result<()> {
             "SESSION ID", "CREATED", "MESSAGES", "LAST ACTIVITY"
         );
         println!("{}", "-".repeat(86));
-        for m in &metas {
+        for m in visible {
             println!(
                 "{:<38}  {:<19}  {:>8}  {:<19}",
                 m.id,
@@ -106,10 +130,18 @@ fn list_sessions(storage: &StorageBundle) -> Result<()> {
             );
         }
         println!();
-        println!("共 {} 个会话", metas.len());
+        if visible.len() < total {
+            println!(
+                "显示最近 {} 个会话（共 {} 个；使用 `--all` 或 `--limit <N>` 查看更多）",
+                visible.len(),
+                total
+            );
+        } else {
+            println!("共 {total} 个会话");
+        }
     } else {
         // 非 TTY：tab 分隔，便于 awk/jq 处理
-        for m in &metas {
+        for m in visible {
             println!(
                 "{}\t{}\t{}\t{}",
                 m.id,
@@ -118,6 +150,27 @@ fn list_sessions(storage: &StorageBundle) -> Result<()> {
                 m.last_message_at.format(&Rfc3339).unwrap_or_default(),
             );
         }
+    }
+    Ok(())
+}
+
+/// 清理早于指定天数的历史会话（SQLite 原子清理，支持 `--dry-run` 预览）。
+fn prune_sessions(storage: &StorageBundle, days: u64, dry_run: bool) -> Result<()> {
+    let pruned = storage
+        .prune_sessions_older_than_sync(days, dry_run)
+        .with_context(|| format!("清理超过 {days} 天的历史会话失败"))?;
+    if pruned.is_empty() {
+        println!("无可清理会话（没有早于 {days} 天前未活动的 SQLite 会话）");
+    } else if dry_run {
+        println!(
+            "[dry-run] 发现 {} 个超过 {days} 天未活动的会话将被清理：",
+            pruned.len()
+        );
+        for id in &pruned {
+            println!("  {id}");
+        }
+    } else {
+        println!("已清理 {} 个超过 {days} 天未活动的会话", pruned.len());
     }
     Ok(())
 }

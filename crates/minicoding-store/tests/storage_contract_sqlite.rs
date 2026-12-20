@@ -2,8 +2,6 @@
 //!
 //! 与内存后端及 JSONL 后端运行同一套 `minicoding_core::testing::storage_contract` 断言。
 
-#![cfg(feature = "sqlite")]
-
 use std::sync::Arc;
 
 use camino::Utf8PathBuf;

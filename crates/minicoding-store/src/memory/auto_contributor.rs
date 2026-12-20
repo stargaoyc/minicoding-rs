@@ -42,7 +42,6 @@ pub struct AutoMemoryContributor {
     /// 可选长期记忆快照源（`@memory` 检索语料包含 `long_term` 分节）。
     long_term: Option<Arc<dyn MemoryStore>>,
     /// 可选持久化 SQLite FTS5 句柄（`state.db::memory_fts` 单一检索真相源）。
-    #[cfg(feature = "sqlite")]
     sqlite_store: Option<Arc<crate::SqliteStore>>,
     /// 注入字符上限。
     max_chars: usize,
@@ -66,7 +65,6 @@ impl AutoMemoryContributor {
         Self {
             memory,
             long_term: None,
-            #[cfg(feature = "sqlite")]
             sqlite_store: None,
             max_chars,
             query_slot: Arc::new(Mutex::new(None)),
@@ -81,7 +79,6 @@ impl AutoMemoryContributor {
     }
 
     /// 注入持久化 SQLite 存储（使 `@memory` 检索直接同步并查询 `state.db` 中的 `memory_fts`）。
-    #[cfg(feature = "sqlite")]
     #[must_use]
     pub fn with_sqlite_store(mut self, store: Arc<crate::SqliteStore>) -> Self {
         self.sqlite_store = Some(store);
@@ -98,7 +95,6 @@ impl AutoMemoryContributor {
         Self {
             memory,
             long_term: None,
-            #[cfg(feature = "sqlite")]
             sqlite_store: None,
             max_chars,
             query_slot: slot,
@@ -141,7 +137,6 @@ impl PromptContributor for AutoMemoryContributor {
         let query = ctx.user_query.clone().or_else(|| self.current_query());
         let memory = self.memory.clone();
         let long_term = self.long_term.clone();
-        #[cfg(feature = "sqlite")]
         let sqlite_store = self.sqlite_store.clone();
         let max_chars = self.max_chars;
         Box::pin(async move {
@@ -190,7 +185,6 @@ impl PromptContributor for AutoMemoryContributor {
                 let auto_for_search = auto_md.clone();
                 // 放到 blocking 线程池执行 SQLite FTS5 同步与 bm25 检索，避免阻塞 Tokio worker。
                 let hits = tokio::task::spawn_blocking(move || {
-                    #[cfg(feature = "sqlite")]
                     let corpus = match sqlite_store {
                         Some(store) => super::retrieval::MemoryRetrieval::from_sqlite_and_markdown(
                             store,
@@ -202,11 +196,6 @@ impl PromptContributor for AutoMemoryContributor {
                             &auto_for_search,
                         ),
                     };
-                    #[cfg(not(feature = "sqlite"))]
-                    let corpus = super::retrieval::MemoryRetrieval::from_markdown(
-                        &long_term_md,
-                        &auto_for_search,
-                    );
                     corpus.search(&q, RETRIEVAL_TOP_K)
                 })
                 .await

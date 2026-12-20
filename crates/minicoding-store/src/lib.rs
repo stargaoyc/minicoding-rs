@@ -15,7 +15,6 @@ mod lock;
 pub mod memory;
 mod replay;
 mod snapshot_store;
-#[cfg(feature = "sqlite")]
 pub mod sqlite;
 
 pub use audit::FileAuditSink;
@@ -35,7 +34,6 @@ pub use memory::{
 };
 pub use replay::{ReplayError, ReplayedSession, replay_session_state, session_from_messages};
 pub use snapshot_store::JsonlSnapshotStore;
-#[cfg(feature = "sqlite")]
 pub use sqlite::{
     MemoryHit, MigrationReport, SqliteStore, TransactionEffects, migrate_jsonl_to_sqlite,
 };

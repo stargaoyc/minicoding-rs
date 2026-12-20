@@ -4,7 +4,6 @@ use camino::Utf8PathBuf;
 use minicoding_core::config::{ProviderConfig, SmallProviderConfig};
 use minicoding_core::hooks::HookRegistry;
 use minicoding_core::memory::MemoryStore;
-#[cfg(feature = "extensions")]
 use minicoding_core::model::SessionId;
 use minicoding_core::provider::LlmProvider;
 use minicoding_core::sandbox::{SandboxDriver, SandboxPolicy};
@@ -55,7 +54,7 @@ pub fn build_rewake_scheduler() -> Arc<dyn minicoding_core::hooks::AsyncRewakeSc
     }
 }
 
-/// 构造标准 `PromptPipeline` 与 `PromptContext` 模板（供 CLI/SDK/Server 复用）。
+/// 构造标准 `PromptPipeline` 与 `PromptContext` 模板（恒常启用，供 CLI/SDK/Server 复用）。
 #[must_use]
 pub fn build_prompt_pipeline(
     workdir: &Utf8PathBuf,
@@ -67,54 +66,37 @@ pub fn build_prompt_pipeline(
     Arc<minicoding_core::prompt::PromptPipeline>,
     minicoding_core::prompt::PromptContext,
 )> {
-    #[cfg(feature = "extensions")]
-    {
-        let user_rules = load_long_term_content_sync();
-        let project_rules = load_project_doc_sync(workdir);
-        let identity = load_identity_content_sync();
-        let ctx_template =
-            minicoding_core::prompt::PromptContext::new(SessionId::new(), workdir.clone())
-                .with_user_rules(minicoding_core::prompt::MemoryBlock {
-                    content: user_rules,
-                    source_path: Some(
-                        minicoding_core::paths::memory_dir()
-                            .map_or_default(|d| d.join("long_term.md").to_string()),
-                    ),
-                })
-                .with_project_rules(minicoding_core::prompt::ProjectDoc {
-                    content: project_rules.content,
-                    layers: project_rules.layers,
-                })
-                .with_skills(skill_store.list_skills());
-        let mut contributors = minicoding_core::prompt::builtin_contributors(&identity);
-        let mut auto_contrib = minicoding_store::auto_contributor::AutoMemoryContributor::new(
-            auto_memory,
-            minicoding_store::auto_contributor::DEFAULT_MAX_CHARS,
-        )
-        .with_long_term_store(long_term_store);
-        #[cfg(feature = "sqlite")]
-        if let Some(sqlite) = storage_bundle.sqlite_store() {
-            auto_contrib = auto_contrib.with_sqlite_store(sqlite);
-        }
-        #[cfg(not(feature = "sqlite"))]
-        let _ = storage_bundle;
-        contributors.push(Arc::new(auto_contrib));
-        let pipeline = Arc::new(minicoding_core::prompt::PromptPipeline::with_contributors(
-            contributors,
-        ));
-        Some((pipeline, ctx_template))
+    let user_rules = load_long_term_content_sync();
+    let project_rules = load_project_doc_sync(workdir);
+    let identity = load_identity_content_sync();
+    let ctx_template =
+        minicoding_core::prompt::PromptContext::new(SessionId::new(), workdir.clone())
+            .with_user_rules(minicoding_core::prompt::MemoryBlock {
+                content: user_rules,
+                source_path: Some(
+                    minicoding_core::paths::memory_dir()
+                        .map_or_default(|d| d.join("long_term.md").to_string()),
+                ),
+            })
+            .with_project_rules(minicoding_core::prompt::ProjectDoc {
+                content: project_rules.content,
+                layers: project_rules.layers,
+            })
+            .with_skills(skill_store.list_skills());
+    let mut contributors = minicoding_core::prompt::builtin_contributors(&identity);
+    let mut auto_contrib = minicoding_store::auto_contributor::AutoMemoryContributor::new(
+        auto_memory,
+        minicoding_store::auto_contributor::DEFAULT_MAX_CHARS,
+    )
+    .with_long_term_store(long_term_store);
+    if let Some(sqlite) = storage_bundle.sqlite_store() {
+        auto_contrib = auto_contrib.with_sqlite_store(sqlite);
     }
-    #[cfg(not(feature = "extensions"))]
-    {
-        let _ = (
-            workdir,
-            auto_memory,
-            long_term_store,
-            skill_store,
-            storage_bundle,
-        );
-        None
-    }
+    contributors.push(Arc::new(auto_contrib));
+    let pipeline = Arc::new(minicoding_core::prompt::PromptPipeline::with_contributors(
+        contributors,
+    ));
+    Some((pipeline, ctx_template))
 }
 
 /// 加载项目文档（AGENTS.md 分层）并包裹 `<project_doc>` 注入 system prompt（best effort）。
@@ -136,7 +118,6 @@ pub(crate) fn load_and_inject_project_doc(workdir: &Utf8PathBuf, base_system: &s
     }
 }
 
-#[cfg(feature = "extensions")]
 fn load_long_term_content_sync() -> String {
     let Ok(dir) = minicoding_core::paths::memory_dir() else {
         return String::new();
@@ -152,7 +133,6 @@ fn load_long_term_content_sync() -> String {
     }
 }
 
-#[cfg(feature = "extensions")]
 fn load_identity_content_sync() -> String {
     let Ok(home) = minicoding_core::paths::minicoding_home() else {
         return String::new();
@@ -168,7 +148,6 @@ fn load_identity_content_sync() -> String {
     }
 }
 
-#[cfg(feature = "extensions")]
 fn load_project_doc_sync(workdir: &Utf8PathBuf) -> minicoding_core::prompt::ProjectDoc {
     let repo_root = minicoding_store::find_repo_root(workdir).unwrap_or_else(|| workdir.clone());
     let loader = ProjectDocLoaderImpl::new(repo_root, workdir.clone());

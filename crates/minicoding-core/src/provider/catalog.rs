@@ -313,6 +313,11 @@ fn builtin_model_spec(base: &str) -> Option<ModelSpec> {
     None
 }
 
+/// 已告警过的未知模型名集合（每模型仅进程内告警一次，避免主/摘要/子代理构造重复刷屏）。
+static WARNED_UNKNOWN_MODELS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
 /// 解析模型上下文窗口：优先 `MINICODING_CONTEXT_WINDOW` → 动态模型目录 → `fallback`。
 #[must_use]
 pub fn resolve_context_window(model: &str, fallback: usize) -> usize {
@@ -325,11 +330,17 @@ pub fn resolve_context_window(model: &str, fallback: usize) -> usize {
     if let Some(spec) = lookup_model(model) {
         return spec.context_window;
     }
-    tracing::warn!(
-        model = %model,
-        window = fallback,
-        "model not found in catalog; using conservative default window (set MINICODING_CONTEXT_WINDOW or ~/.minicoding/models.json to override)"
-    );
+    let should_warn = WARNED_UNKNOWN_MODELS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(model.to_string());
+    if should_warn {
+        tracing::warn!(
+            model = %model,
+            window = fallback,
+            "model not found in catalog; using conservative default window (set MINICODING_CONTEXT_WINDOW or ~/.minicoding/models.json to override)"
+        );
+    }
     fallback
 }
 

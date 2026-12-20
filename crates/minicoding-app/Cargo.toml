@@ -88,7 +88,6 @@ default = [
     "sandbox",
     "mcp",
     "web",
-    "extensions",
     "cred-keyring",
     "serve",
     "tui",
@@ -98,12 +97,12 @@ default = [
 memory = []
 hooks = []
 file-undo = []
-extensions = []
 sandbox = ["dep:minicoding-sandbox"]
 cred-keyring = ["dep:keyring"]
 mcp = ["minicoding-tools/mcp"]
 web = ["minicoding-tools/web"]
 lsp-client = ["minicoding-tools/lsp-client"]
+# SQLite 已升级为必选核心后端；保留空 feature 别名兼容旧构建命令。
 sqlite = ["minicoding-store/sqlite"]
 serve = [
     "dep:minicoding-protocol",
@@ -115,7 +114,6 @@ serve = [
     "hooks",
     "file-undo",
     "web",
-    "extensions",
     "cred-keyring",
 ]
 tui = [
@@ -126,7 +124,6 @@ tui = [
     "hooks",
     "file-undo",
     "web",
-    "extensions",
 ]
 otel = [
     "dep:tracing-opentelemetry",
@@ -145,7 +142,6 @@ full = [
     "tui",
     "web",
     "otel",
-    "extensions",
     "cred-keyring",
     "sqlite",
     "lsp-client",

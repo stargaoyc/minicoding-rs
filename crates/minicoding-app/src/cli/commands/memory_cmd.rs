@@ -62,14 +62,11 @@ fn open_auto_memory(dir: &camino::Utf8Path) -> AutoMemory {
         .map_or(minicoding_store::StorageBundle::default_backend(), |c| {
             c.storage.backend
         });
-    #[cfg(feature = "sqlite")]
     if let Ok(bundle) = minicoding_store::StorageBundle::open_default(backend)
         && let Some(sqlite) = bundle.sqlite_store()
     {
         return AutoMemory::with_sqlite(dir, sqlite);
     }
-    #[cfg(not(feature = "sqlite"))]
-    let _ = backend;
     AutoMemory::with_dir(dir)
 }
 

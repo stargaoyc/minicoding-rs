@@ -56,6 +56,7 @@ pub enum OutputFormat {
 }
 
 /// `exec` 子命令选项。
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Args, Debug)]
 pub struct ExecCommand {
     /// 沙箱策略（默认 `read-only`；需要写权限时显式传 `--sandbox workspace-write`）。
@@ -114,6 +115,10 @@ pub struct ExecCommand {
     /// 任务完成后在全新只读上下文自动运行 Code Review Sensor 审查工作区 `git diff`。
     #[arg(long)]
     pub review: bool,
+
+    /// 临时无痕执行：使用纯内存 SQLite，不向 `~/.minicoding/state.db` 写入会话记录。
+    #[arg(long)]
+    pub ephemeral: bool,
 }
 
 /// 执行 `exec` 子命令。
@@ -146,7 +151,7 @@ pub fn run_exec_command(cmd: &ExecCommand) -> Result<i32> {
 
     #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
     // 无人值守批量执行：沙箱不可用或初始化失败时 fail-closed 拒绝，不降级到沙箱外运行。
-    let mut rt = crate::cli::builder::build_runtime_fail_closed(
+    let mut rt = crate::cli::builder::build_runtime_fail_closed_with_ephemeral(
         cmd.provider.as_deref(),
         cmd.provider_name.as_deref(),
         cmd.api_base.as_deref(),
@@ -157,14 +162,17 @@ pub fn run_exec_command(cmd: &ExecCommand) -> Result<i32> {
         &SessionLoadMode::None,
         Some(sandbox_policy),
         false, // exec 子命令不支持 --plan（非交互场景 Plan 模式无意义）
-        // exec 显式声明"批量执行"：非 TTY 下不再恒 Deny（否则 exec 形同虚设），
-        // 改由 AutoApprovePrompter 自动放行；越界/黑名单仍被 BuiltinPolicy + 沙箱
-        // 策略拦截（C-03/C-02），每次决策仍落 audit.log（C-01 实现层不被绕过）。
+        // exec 始终为非交互批量执行：显式传入 AutoApprovePrompter 或 NonInteractivePrompter，
+        // 绝不回退 InteractivePrompter（避免在 TTY 下执行 `minicoding exec` 挂起等待 stdin 审批）。
+        // 越界/黑名单仍由 BuiltinPolicy + OS 沙箱强制拦截（C-03/C-02），每次决策照常落 audit.log（C-01）。
         if cmd.auto_approve {
             Some(Arc::new(AutoApprovePrompter::new()))
         } else {
-            None // builder 非 TTY 默认 NonInteractivePrompter（恒 Deny，fail-closed）
+            Some(Arc::new(
+                minicoding_core::policy::NonInteractivePrompter::new(),
+            ))
         },
+        cmd.ephemeral,
     )
     .context("构建 Runtime 失败")?;
 

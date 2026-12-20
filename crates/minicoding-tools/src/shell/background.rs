@@ -71,15 +71,15 @@ pub trait BackgroundShellStore: Send + Sync {
     fn kill(&self, shell_id: String) -> BoxFuture<'_, Result<(), ToolError>>;
 }
 
-/// 单个后台 shell 条目（缓冲区 + 退出码 + child 句柄）。
+/// 单个后台 shell 条目（缓冲区 + 退出码 + 零轮询终止信号通道）。
 ///
-/// child 句柄经 `Arc<Mutex<Option<Child>>>` 共享：wait task 以 `try_wait` 轮询
-/// （临界区极短，不阻塞 kill）；`kill` 取锁后 `killpg`/`start_kill` 终止整棵进程树。
+/// 后台 wait task 独占 `Child` 并在 `tokio::select!` 中事件驱动等待 `child.wait()` 或 `kill_tx` 信号，
+/// 彻底消除 `try_wait` 定时轮询与尾延迟；`kill` / 淘汰发送 oneshot 信号立即触发 `killpg`/`start_kill`。
 struct ShellEntry {
     stdout: Arc<Mutex<String>>,
     stderr: Arc<Mutex<String>>,
     exit_code: Arc<Mutex<Option<i32>>>,
-    child: Arc<Mutex<Option<tokio::process::Child>>>,
+    kill_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// 插入序号（单调递增，淘汰"最旧"条目的依据）。
     seq: u64,
 }
@@ -187,12 +187,11 @@ impl BackgroundShellStore for InMemoryBackgroundShellStore {
             // 4. 生成 shell_id（ULID，与 task_id 一致策略）
             let shell_id = ulid::Ulid::new().to_string();
 
-            // 5. 共享缓冲区 + 退出码 + child 句柄
+            // 5. 共享缓冲区 + 退出码 + oneshot 终止信号通道
             let stdout_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
             let stderr_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
             let exit_code: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
-            let child_handle: Arc<Mutex<Option<tokio::process::Child>>> =
-                Arc::new(Mutex::new(Some(child)));
+            let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
 
             // 6. 后台 task：持续读 stdout/stderr → 追加缓冲区（带字节上限）
             let stdout_buf_clone = Arc::clone(&stdout_buf);
@@ -204,34 +203,33 @@ impl BackgroundShellStore for InMemoryBackgroundShellStore {
                 read_capped_to_buffer(stderr, stderr_buf_clone, max_output_bytes).await;
             });
 
-            // 7. 后台 task：try_wait 轮询子进程退出码。不用阻塞 `wait()`——那会
-            //    长期持有 child 锁导致 kill 无法取到句柄；100ms 轮询对快照式
-            //    `shell.output` 语义足够。
+            // 7. 后台 task：零轮询事件驱动等待子进程退出或 kill 信号（`tokio::select!`）。
             let exit_code_clone = Arc::clone(&exit_code);
-            let wait_child = Arc::clone(&child_handle);
             tokio::spawn(async move {
-                loop {
-                    let done = {
-                        let mut guard = wait_child.lock().await;
-                        match guard.as_mut() {
-                            Some(c) => match c.try_wait() {
-                                Ok(Some(status)) => {
-                                    // Signal-terminated processes have no exit code; record -1 as exited.
-                                    let code = status.code().unwrap_or(-1);
-                                    *exit_code_clone.lock().await = Some(code);
-                                    true
-                                }
-                                Ok(None) => false,
-                                Err(_) => true, // wait 失败（进程已被杀等）→ 终止轮询
-                            },
-                            None => true, // 句柄被 kill 端取走（理论不发生）
+                let mut child = child;
+                let code = tokio::select! {
+                    wait_res = child.wait() => {
+                        match wait_res {
+                            Ok(status) => status.code().unwrap_or(-1),
+                            Err(_) => -1,
                         }
-                    };
-                    if done {
-                        break;
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
+                    _ = kill_rx => {
+                        #[cfg(unix)]
+                        if let Some(pid) = child.id() {
+                            let _ = tokio::task::spawn_blocking(move || unsafe {
+                                libc::killpg(i32::try_from(pid).unwrap_or(-1), libc::SIGKILL)
+                            })
+                            .await;
+                        }
+                        let _ = child.start_kill();
+                        match child.wait().await {
+                            Ok(status) => status.code().unwrap_or(-1),
+                            Err(_) => -1,
+                        }
+                    }
+                };
+                *exit_code_clone.lock().await = Some(code);
             });
 
             // 8. 注册到 store：已达上限先淘汰最旧条目（
@@ -240,7 +238,7 @@ impl BackgroundShellStore for InMemoryBackgroundShellStore {
                 stdout: stdout_buf,
                 stderr: stderr_buf,
                 exit_code,
-                child: child_handle,
+                kill_tx: std::sync::Mutex::new(Some(kill_tx)),
                 seq: self.next_seq.fetch_add(1, Ordering::Relaxed),
             };
             let mut shells = self.shells.lock().await;
@@ -285,26 +283,20 @@ impl BackgroundShellStore for InMemoryBackgroundShellStore {
             if exit_code.is_some() {
                 return Ok(()); // 已退出，幂等
             }
-            // 真实现：store 侧持有 child 句柄。
-            // Unix 先 killpg 整树（spawn 前 setpgid(0,0)，pgid == pid），再
-            // start_kill 兜底；Windows 直接 start_kill。
-            let mut guard = entry.child.lock().await;
-            if let Some(child) = guard.as_mut() {
-                #[cfg(unix)]
-                if let Some(pid) = child.id() {
-                    let _ = tokio::task::spawn_blocking(move || unsafe {
-                        libc::killpg(i32::try_from(pid).unwrap_or(-1), libc::SIGKILL)
-                    })
-                    .await;
-                }
-                let _ = child.start_kill();
+            if let Some(tx) = entry
+                .kill_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = tx.send(());
             }
             Ok(())
         })
     }
 }
 
-/// 淘汰最旧条目使 store 不超过 [`MAX_TRACKED_SHELLS`]。
+/// 淘汰最旧条目使 store 不超过 `MAX_TRACKED_SHELLS`。
 ///
 /// 优先淘汰最旧的已完成条目；若全部仍在运行则淘汰全局最旧条目并主动终止其进程组，
 /// 防止被淘汰条目演变为孤儿进程。
@@ -323,19 +315,14 @@ fn evict_oldest(shells: &mut HashMap<String, ShellEntry>) {
         if let Some(entry) = shells.get(&id) {
             let running = entry.exit_code.try_lock().is_ok_and(|g| g.is_none());
             if running
-                && let Ok(mut guard) = entry.child.try_lock()
-                && let Some(child) = guard.as_mut()
+                && let Some(tx) = entry
+                    .kill_tx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
             {
-                #[cfg(unix)]
-                if let Some(pid) = child.id() {
-                    // SAFETY: killpg 向目标进程组发送 SIGKILL；pid 来自 Child::id，
-                    // spawn 前 setpgid 保证 pgid == pid。同步调用非阻塞。
-                    unsafe {
-                        let _ = libc::killpg(i32::try_from(pid).unwrap_or(-1), libc::SIGKILL);
-                    }
-                }
-                let _ = child.start_kill();
-                tracing::warn!(shell_id = %id, "后台 shell 条目达上限且仍在运行：已终止被淘汰的进程");
+                let _ = tx.send(());
+                tracing::warn!(shell_id = %id, "后台 shell 条目达上限且仍在运行：已发送终止信号");
             }
         }
         shells.remove(&id);

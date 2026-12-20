@@ -344,6 +344,7 @@ impl ContextManagerImpl {
     async fn build_base_system_prompt(
         &self,
         enabled_tools: &[minicoding_core::model::ToolSchema],
+        deferred_tools: &[String],
     ) -> Result<String, RuntimeError> {
         let template_opt = self
             .prompt_ctx_template
@@ -353,6 +354,7 @@ impl ContextManagerImpl {
         match (&self.pipeline, template_opt) {
             (Some(pipeline), Some(mut ctx)) => {
                 ctx.enabled_tools = enabled_tools.to_vec();
+                ctx.deferred_tools = deferred_tools.to_vec();
                 // 自动从会话历史提取最新一条用户消息作为 `user_query`，统一服务 CLI/TUI/Server/SDK 的 `@memory` 检索。
                 let latest_user_query = {
                     let guard = self.messages.read().await;
@@ -778,7 +780,13 @@ impl ContextManager for ContextManagerImpl {
     ) -> BoxFuture<'_, Result<ChatRequest, RuntimeError>> {
         // 在 async 块外提取所需数据，避免 future 捕获 tools/config 引用
         // （其生命周期与 &self 独立，捕获会导致生命周期不匹配）。
-        let tool_schemas = tools.schemas_for_profile(config.tools.profile);
+        let tool_schemas = if config.tools.deferred_tools {
+            tools.schemas_for_request(config.tools.profile, true)
+        } else {
+            tools.schemas_for_profile(config.tools.profile)
+        };
+        let deferred_names =
+            tools.deferred_tool_names(config.tools.profile, config.tools.deferred_tools);
         let model = config.provider.model.clone();
         let compress_enabled = config.context.compress;
         let predictive_enabled = config.context.predictive_compact_enabled;
@@ -805,7 +813,9 @@ impl ContextManager for ContextManagerImpl {
             // tool schemas** 固定开销——project_doc 可达 32KiB（≈8K token）、
             // 多工具 schemas 数千 token，此前只统计 messages，小窗口模型即使
             // 压到"阈值下"实际请求仍超窗。system 构建提前到触发判定之前。
-            let base_system = self.build_base_system_prompt(&tool_schemas).await?;
+            let base_system = self
+                .build_base_system_prompt(&tool_schemas, &deferred_names)
+                .await?;
             let tools_fixed = self.count_tools_cached(&tool_schemas);
             let fixed_overhead = self.count_system_cached(&base_system) + tools_fixed;
             // 缓存固定开销供 compress 成功判据复用（见字段注释）
@@ -1024,10 +1034,11 @@ impl ContextManager for ContextManagerImpl {
         tools: &ToolRegistry,
         profile: minicoding_core::config::ToolProfile,
     ) -> BoxFuture<'_, ContextBreakdown> {
-        let tool_schemas = tools.schemas_for_profile(profile);
+        let tool_schemas = tools.schemas_for_request(profile, true);
+        let deferred_names = tools.deferred_tool_names(profile, true);
         Box::pin(async move {
             let base_system = self
-                .build_base_system_prompt(&tool_schemas)
+                .build_base_system_prompt(&tool_schemas, &deferred_names)
                 .await
                 .unwrap_or_else(|_| self.system_prompt.clone());
             let system_tokens = self.count_system_cached(&base_system);

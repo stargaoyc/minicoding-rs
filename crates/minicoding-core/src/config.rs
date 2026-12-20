@@ -270,6 +270,13 @@ pub struct ToolsConfig {
     /// 下发给 LLM 的工具暴露档位（`minimal` / `standard` / `full`，默认 `full`）。
     #[serde(default)]
     pub profile: ToolProfile,
+    /// 按需展开低频/外部工具 Schema（Deferred Tool Loading，RFC-0008 Track 1，默认 `true`）。
+    ///
+    /// 在 `ToolProfile::Full` 下首轮仅下发核心高频工具与 `tool.search`，将 `web.*`/`lsp.*`/
+    /// `shell.background/output/kill`/`memory.write`/`ui.ask`/`mcp__*` 压缩为单行名称目录，
+    /// 模型按需调用 `tool.search` 即刻展开完整 JSON Schema；设为 `false` 恢复全量首轮下发。
+    #[serde(default = "default_deferred_tools")]
+    pub deferred_tools: bool,
 }
 
 fn default_repeat_thresholds() -> Vec<u32> {
@@ -278,6 +285,10 @@ fn default_repeat_thresholds() -> Vec<u32> {
 
 fn default_parallel_reads() -> u32 {
     8
+}
+
+fn default_deferred_tools() -> bool {
+    true
 }
 
 impl Default for ToolsConfig {
@@ -291,6 +302,7 @@ impl Default for ToolsConfig {
             parallel_reads: default_parallel_reads(),
             allow_worktree_setup_hook: false,
             profile: ToolProfile::Full,
+            deferred_tools: default_deferred_tools(),
         }
     }
 }

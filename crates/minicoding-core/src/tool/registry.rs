@@ -1,18 +1,32 @@
 //! `ToolRegistry`：工具注册与按 `side_effect` 调度。
 
 use crate::model::{ToolCall, ToolError, ToolResult, ToolSchema};
+use crate::tool::deferred::{ToolSearch, is_deferrable_tool};
 use crate::tool::{Tool, ToolContext};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, RwLock};
 
 /// 工具注册表。
 ///
 /// 内部使用 `BTreeMap<String, Arc<dyn Tool>>` 保证 `schemas()` 按工具名字典序确定性输出，
 /// 避免随机哈希遍历顺序破坏 Anthropic/OpenAI 的 prompt cache 前缀命中率。
-/// `Clone` 仅浅拷贝 `Arc`，用于在异步并行只读桶中构造 `'static` future。
-#[derive(Default, Clone)]
+/// 同时维护共享的纯值 `catalog` 与 `expanded_deferred` 集合，支撑按需展开延迟工具 Schema
+/// （`tool.search`，RFC-0008 Track 1）且零 `Arc` 引用环。
+#[derive(Clone)]
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn Tool>>,
+    catalog: Arc<RwLock<BTreeMap<String, ToolSchema>>>,
+    expanded_deferred: Arc<RwLock<BTreeSet<String>>>,
+}
+
+impl Default for ToolRegistry {
+    fn default() -> Self {
+        Self {
+            tools: BTreeMap::new(),
+            catalog: Arc::new(RwLock::new(BTreeMap::new())),
+            expanded_deferred: Arc::new(RwLock::new(BTreeSet::new())),
+        }
+    }
 }
 
 impl ToolRegistry {
@@ -47,7 +61,35 @@ impl ToolRegistry {
                 "重复注册同名工具（覆盖旧实现）——MCP 刷新/扩展冲突排查入口"
             );
         }
+        let mut normalized_schema = tool.schema().clone();
+        normalized_schema.name.clone_from(&name);
+        self.catalog
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name.clone(), normalized_schema);
         self.tools.insert(name, tool);
+    }
+
+    /// 注册内置延迟工具展开元工具 `tool.search`（共享 `catalog` 与 `expanded_deferred`，零 `Arc` 环）。
+    pub fn register_tool_search(&mut self) {
+        let tool = Arc::new(ToolSearch::new(
+            Arc::clone(&self.catalog),
+            Arc::clone(&self.expanded_deferred),
+        ));
+        self.register(tool);
+    }
+
+    /// 显式展开指定延迟工具（供 `tool.search` 或调用方按需激活）。
+    pub fn expand_deferred<'a>(&self, names: impl IntoIterator<Item = &'a str>) {
+        let mut guard = self
+            .expanded_deferred
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for name in names {
+            if self.tools.contains_key(name) {
+                guard.insert(name.to_string());
+            }
+        }
     }
 
     /// 按名查找。
@@ -91,6 +133,61 @@ impl ToolRegistry {
             .cloned()
             .collect();
         if filtered.is_empty() { all } else { filtered }
+    }
+
+    /// 按 [`crate::config::ToolProfile`] 与按需延迟加载开关生成向 LLM 下发的工具 Schema 列表。
+    ///
+    /// 当 `deferred_tools == true`、`profile == ToolProfile::Full` 且注册表已启用 `tool.search` 时：
+    /// 仅下发核心高频工具、`tool.search` 与已被展开的延迟工具，将其余低频/外部工具留待按需展开；
+    /// 否则退化为 [`Self::schemas_for_profile`]。
+    #[must_use]
+    pub fn schemas_for_request(
+        &self,
+        profile: crate::config::ToolProfile,
+        deferred_tools: bool,
+    ) -> Vec<ToolSchema> {
+        if !deferred_tools
+            || !matches!(profile, crate::config::ToolProfile::Full)
+            || !self.tools.contains_key("tool.search")
+        {
+            return self.schemas_for_profile(profile);
+        }
+        let expanded = self
+            .expanded_deferred
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let all = self.schemas();
+        let active: Vec<ToolSchema> = all
+            .iter()
+            .filter(|s| !is_deferrable_tool(&s.name) || expanded.contains(&s.name))
+            .cloned()
+            .collect();
+        if active.is_empty() { all } else { active }
+    }
+
+    /// 返回当前尚未展开的延迟工具名称列表（按字典序稳定输出，供 `ToolSummaryContributor` 轻量索引提示）。
+    #[must_use]
+    pub fn deferred_tool_names(
+        &self,
+        profile: crate::config::ToolProfile,
+        deferred_tools: bool,
+    ) -> Vec<String> {
+        if !deferred_tools
+            || !matches!(profile, crate::config::ToolProfile::Full)
+            || !self.tools.contains_key("tool.search")
+        {
+            return Vec::new();
+        }
+        let expanded = self
+            .expanded_deferred
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.tools
+            .keys()
+            .filter(|name| is_deferrable_tool(name) && !expanded.contains(*name))
+            .cloned()
+            .collect()
     }
 
     /// 派发工具调用。
@@ -161,6 +258,7 @@ pub fn tool_allowed_in_profile(name: &str, profile: crate::config::ToolProfile) 
         "task.spawn",
         "skill.list",
         "skill.read",
+        "tool.search",
     ];
     match profile {
         crate::config::ToolProfile::Full => true,
@@ -175,7 +273,7 @@ impl std::fmt::Debug for ToolRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ToolRegistry")
             .field("count", &self.tools.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

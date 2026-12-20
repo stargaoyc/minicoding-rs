@@ -33,7 +33,10 @@ const MAX_DIFF_FILES: usize = 64;
 /// 单文件 diff blob 读取上限（64 KiB，对齐 Web `/workspace/read` 截断上限）。
 const MAX_DIFF_BLOB_BYTES: usize = 64 * 1024;
 
-/// Shadow Git 排除路径规范（永不纳入用户 `.git`、嵌套子代理 worktree 或大型构建产物）。
+/// Shadow Git 排除路径规范（永不纳入用户 `.git`、嵌套子代理 worktree 或任意层级的构建/依赖目录）。
+///
+/// 注：`:!node_modules` 仅排除顶层目录，对 monorepo 内嵌目录（如 `crates/minicoding-web/node_modules`）无效，
+/// 必须配合 `:(exclude,glob)**/...` 递归排除，避免每轮检查点扫描数万依赖文件导致秒级首轮延迟。
 const SHADOW_EXCLUDES: &[&str] = &[
     ":!.git",
     ":!.hg",
@@ -43,6 +46,12 @@ const SHADOW_EXCLUDES: &[&str] = &[
     ":!node_modules",
     ":!.venv",
     ":!dist",
+    ":(exclude,glob)**/.git",
+    ":(exclude,glob)**/target",
+    ":(exclude,glob)**/node_modules",
+    ":(exclude,glob)**/.venv",
+    ":(exclude,glob)**/dist",
+    ":(exclude,glob)**/__pycache__",
 ];
 
 #[derive(Default, Clone, Serialize, Deserialize)]

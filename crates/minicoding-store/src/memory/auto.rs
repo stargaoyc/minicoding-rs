@@ -103,7 +103,6 @@ pub struct AutoMemory {
     /// 历史 JSON 索引路径（SQLite 模式下仅作一次性只读迁移源）。
     index_path: Utf8PathBuf,
     /// 可选 SQLite 主存储（存在时作为单一真相源，消除双文件索引）。
-    #[cfg(feature = "sqlite")]
     sqlite: Option<std::sync::Arc<crate::SqliteStore>>,
     /// 缓存的条目列表（命中 mtime 时复用，零解析）。
     cached_entries: Mutex<Option<Vec<AutoEntry>>>,
@@ -138,7 +137,6 @@ impl AutoMemory {
         Self {
             path: dir.join(AUTO_FILE),
             index_path: dir.join(AUTO_INDEX_FILE),
-            #[cfg(feature = "sqlite")]
             sqlite: None,
             cached_entries: Mutex::new(None),
             cached_mtime: Mutex::new(None),
@@ -148,7 +146,6 @@ impl AutoMemory {
     }
 
     /// 以 `state.db` 作为主存储构造 `AutoMemory`（`auto.md` 仅作只读导出视图，RFC-0007 Track 4）。
-    #[cfg(feature = "sqlite")]
     #[must_use]
     pub fn with_sqlite(dir: &Utf8Path, sqlite: std::sync::Arc<crate::SqliteStore>) -> Self {
         Self {
@@ -166,12 +163,9 @@ impl AutoMemory {
     #[must_use]
     pub fn default_with_bundle(bundle: &crate::StorageBundle) -> Self {
         let dir = paths::memory_dir().unwrap_or_else(|_| Utf8PathBuf::from("memory"));
-        #[cfg(feature = "sqlite")]
         if let Some(sqlite) = bundle.sqlite_store() {
             return Self::with_sqlite(&dir, sqlite);
         }
-        #[cfg(not(feature = "sqlite"))]
-        let _ = bundle;
         Self::with_dir(&dir)
     }
 
@@ -180,7 +174,6 @@ impl AutoMemory {
     /// 文件不存在时返回空 `Vec`。
     #[tracing::instrument(skip(self), fields(otel.name = span_name::MEMORY_LOAD, memory.type = "auto"))]
     async fn load_entries(&self) -> Result<Vec<AutoEntry>, MemoryError> {
-        #[cfg(feature = "sqlite")]
         if let Some(ref store) = self.sqlite {
             let store_for_read = std::sync::Arc::clone(store);
             let mut entries =
@@ -344,7 +337,6 @@ impl AutoMemory {
     /// 删除失败时返回 `MemoryError`。
     pub async fn clear(&self) -> Result<(), MemoryError> {
         let _save_guard = self.save_lock.lock().await;
-        #[cfg(feature = "sqlite")]
         if let Some(ref store) = self.sqlite {
             let store_clone = std::sync::Arc::clone(store);
             tokio::task::spawn_blocking(move || store_clone.clear_auto_memories())
@@ -377,7 +369,6 @@ impl AutoMemory {
             fs::create_dir_all(parent).await?;
         }
 
-        #[cfg(feature = "sqlite")]
         let sqlite_saved = if let Some(ref store) = self.sqlite {
             let store_clone = std::sync::Arc::clone(store);
             let entries_owned = entries.to_vec();
@@ -389,8 +380,6 @@ impl AutoMemory {
         } else {
             false
         };
-        #[cfg(not(feature = "sqlite"))]
-        let sqlite_saved = false;
 
         if !sqlite_saved {
             // 非 SQLite 兜底模式：写 JSON 索引（source of truth）。

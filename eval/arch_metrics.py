@@ -1503,6 +1503,37 @@ def evaluate_invariants() -> dict[str, dict]:
         "RFC-0007 Wave 2: JSONL must be routed to read-only migration/export with CLI session export, Shadow Git must be primary undo/diff engine in Runtime/builders, and ablation.py must enforce explicit 3-mode banners & real-baseline protection",
     )
 
+    # 101. RFC-0008: Deferred Tool Loading (tool.search), Session Hygiene (limit/prune/ephemeral),
+    # Always-On PromptPipeline (no extensions feature gate), Mandatory SQLite Core,
+    # NonInteractivePrompter in exec/review, ReadOnly shadow-checkpoint skip, & zero-poll background shell
+    deferred_tool_rs = strip_test_module(read_text("crates/minicoding-core/src/tool/deferred.rs"))
+    record(
+        "rfc0008_deferred_tools_session_hygiene_mandatory_sqlite_and_zero_poll_bg",
+        "pub struct ToolSearch" in deferred_tool_rs
+        and "pub fn is_deferrable_tool(" in deferred_tool_rs
+        and "pub fn register_tool_search(" in tool_reg_rs
+        and "pub fn schemas_for_request(" in tool_reg_rs
+        and "tools.register_tool_search()" in sdk_builder
+        and "schemas_for_request(" in ctx_mgr
+        and "deferred_tool_names(" in ctx_mgr
+        and "SessionAction::Prune" in session_cmd_rs
+        and "pub fn prune_sessions_older_than_sync(" in sqlite_mod_rs
+        and "pub fn in_memory()" in bundle_rs
+        and "pub ephemeral: bool" in exec_rs
+        and "NonInteractivePrompter::new()" in exec_rs
+        and "NonInteractivePrompter::new()" in review_rs
+        and "build_runtime_fail_closed_with_ephemeral(" in review_rs
+        and '"extensions"' not in app_cargo_txt
+        and 'feature = "extensions"' not in provider_setup_rs
+        and "rusqlite = { workspace = true }" in store_cargo_txt
+        and ":(exclude,glob)**/node_modules" in checkpoint_rs
+        and "SandboxPolicy::ReadOnly" in rt_rs
+        and "tokio::select!" in shell_bg
+        and "try_wait(" not in shell_bg
+        and "WARNED_UNKNOWN_MODELS" in catalog_rs,
+        "RFC-0008: must wire tool.search deferred loading, session list/prune + exec --ephemeral, remove extensions gate, make rusqlite mandatory, force NonInteractivePrompter in exec/review, skip ReadOnly shadow capture, recursively exclude **/node_modules, deduplicate unknown model warnings, and use zero-poll tokio::select! for background shells",
+    )
+
     return checks
 
 

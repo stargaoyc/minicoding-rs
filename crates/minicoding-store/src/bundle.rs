@@ -1,8 +1,9 @@
-//! 统一存储装配工厂（`StorageBundle`）：按 [`StorageBackend`] 构造 JSONL 或 SQLite WAL 后端。
+//! 统一存储装配工厂（`StorageBundle`）：以 SQLite WAL + FTS5 为必选核心持久化后端（RFC-0008）。
 //!
-//! 让 CLI、SDK 与 Server 共用同一套后端选择逻辑与启动期同步读取接口，避免调用侧分散 `cfg(feature = "sqlite")` 分支。
+//! 历史 JSONL 目录仅通过 [`StorageBundle::open_legacy_jsonl_readonly`] 提供只读迁移导入与
+//! 列表兼容合并；导出统一由 `export_session_jsonl` / `export_session_md` 负责。
 
-use crate::{FileAuditSink, JsonlEventStore, JsonlSnapshotStore, JsonlStorage};
+use crate::{FileAuditSink, JsonlEventStore, JsonlSnapshotStore, JsonlStorage, SqliteStore};
 use camino::Utf8PathBuf;
 use minicoding_core::config::StorageBackend;
 use minicoding_core::model::{Message, SessionId};
@@ -10,7 +11,7 @@ use minicoding_core::storage::{
     AtomicSessionOutbox, AuditSink, EventRecord, EventStore, SessionListItem, SessionSnapshot,
     SnapshotStore, Storage, StorageError,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 enum BackendKind {
     Jsonl {
@@ -19,8 +20,7 @@ enum BackendKind {
         snapshot_store: Arc<JsonlSnapshotStore>,
         audit: Arc<FileAuditSink>,
     },
-    #[cfg(feature = "sqlite")]
-    Sqlite(Arc<crate::SqliteStore>),
+    Sqlite(Arc<SqliteStore>),
 }
 
 /// 统一存储四件套（`Storage` + `EventStore` + `SnapshotStore` + `AuditSink`）。
@@ -32,8 +32,7 @@ pub struct StorageBundle {
 impl std::fmt::Debug for StorageBundle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let kind = match self.inner.as_ref() {
-            BackendKind::Jsonl { .. } => "jsonl",
-            #[cfg(feature = "sqlite")]
+            BackendKind::Jsonl { .. } => "jsonl-legacy",
             BackendKind::Sqlite(_) => "sqlite",
         };
         f.debug_struct("StorageBundle")
@@ -43,59 +42,41 @@ impl std::fmt::Debug for StorageBundle {
 }
 
 impl StorageBundle {
-    /// 返回当前编译特性下的默认存储后端（启用 `sqlite` 时默认 `Sqlite`，否则回退 `Jsonl`）。
+    /// 返回必选默认存储后端（恒为 [`StorageBackend::Sqlite`]）。
     #[must_use]
     pub const fn default_backend() -> StorageBackend {
-        #[cfg(feature = "sqlite")]
-        {
-            StorageBackend::Sqlite
-        }
-        #[cfg(not(feature = "sqlite"))]
-        {
-            StorageBackend::Jsonl
-        }
+        StorageBackend::Sqlite
     }
 
-    /// 按 `backend` 构造默认路径下的存储包（读取 `minicoding_core::paths`）。
+    /// 打开默认路径下的必选 SQLite WAL 存储包（`~/.minicoding/state.db`）。
     ///
-    /// 启用 `sqlite` feature 时，SQLite WAL (`state.db`) 为唯一主持久化写后端；
-    /// 若旧配置显式指定 `storage.backend = "jsonl"`，记录弃用告警并收口至 SQLite WAL
+    /// 若旧配置显式指定 `storage.backend = "jsonl"`，进程内单次提示弃用并收口至 SQLite WAL
     /// （历史 JSONL 会话通过 [`Self::open_legacy_jsonl_readonly`] 只读导入，导出走 `export_session_jsonl`）。
-    /// 未编译 `sqlite` feature 时安全降级至 JSONL 兜底。
     ///
     /// # Errors
     /// 路径解析失败或数据库打开失败时返回 `StorageError`。
     pub fn open_default(backend: StorageBackend) -> Result<Self, StorageError> {
-        match backend {
-            StorageBackend::Jsonl => {
-                #[cfg(feature = "sqlite")]
-                {
-                    tracing::warn!(
-                        "storage.backend = \"jsonl\" is deprecated for primary writes (read-only migration/export only); routing to SQLite WAL state.db"
-                    );
-                    let db_path = minicoding_core::paths::state_db_path()?;
-                    Self::open_sqlite(&db_path)
-                }
-                #[cfg(not(feature = "sqlite"))]
-                {
-                    Self::open_legacy_jsonl_readonly()
-                }
-            }
-            StorageBackend::Sqlite => {
-                #[cfg(feature = "sqlite")]
-                {
-                    let db_path = minicoding_core::paths::state_db_path()?;
-                    Self::open_sqlite(&db_path)
-                }
-                #[cfg(not(feature = "sqlite"))]
-                {
-                    tracing::warn!(
-                        "sqlite feature disabled in this build; falling back to legacy JSONL storage"
-                    );
-                    Self::open_legacy_jsonl_readonly()
-                }
-            }
+        if matches!(backend, StorageBackend::Jsonl) {
+            static WARNED_JSONL_DEPRECATED: Once = Once::new();
+            WARNED_JSONL_DEPRECATED.call_once(|| {
+                tracing::warn!(
+                    "storage.backend = \"jsonl\" is deprecated for primary writes (read-only migration/export only); routing to SQLite WAL state.db"
+                );
+            });
         }
+        let db_path = minicoding_core::paths::state_db_path()?;
+        Self::open_sqlite(&db_path)
+    }
+
+    /// 打开纯内存 SQLite WAL + FTS5 存储包（供 `minicoding exec --ephemeral` 临时无痕执行使用，零落盘）。
+    ///
+    /// # Errors
+    /// 内存 SQLite 初始化失败时返回 `StorageError`。
+    pub fn in_memory() -> Result<Self, StorageError> {
+        let store = SqliteStore::in_memory()?;
+        Ok(Self {
+            inner: Arc::new(BackendKind::Sqlite(Arc::new(store))),
+        })
     }
 
     /// 显式打开默认路径下的历史 JSONL 存储包（仅用于只读列表合并、按需迁移导入与导出）。
@@ -121,34 +102,22 @@ impl StorageBundle {
         }
     }
 
-    /// 显式打开 SQLite WAL 存储包（未启用 `sqlite` feature 时 fail-closed 报错）。
+    /// 显式打开 SQLite WAL 存储包。
     ///
     /// # Errors
-    /// 未编译 `sqlite` feature 或数据库打开失败时返回 `StorageError`。
+    /// 数据库打开失败时返回 `StorageError`。
     pub fn open_sqlite(db_path: &camino::Utf8Path) -> Result<Self, StorageError> {
-        #[cfg(feature = "sqlite")]
-        {
-            let store = crate::SqliteStore::open(db_path)?;
-            Ok(Self {
-                inner: Arc::new(BackendKind::Sqlite(Arc::new(store))),
-            })
-        }
-        #[cfg(not(feature = "sqlite"))]
-        {
-            let _ = db_path;
-            Err(StorageError::Io(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "storage.backend = \"sqlite\" requires building with `--features sqlite`",
-            )))
-        }
+        let store = SqliteStore::open(db_path)?;
+        Ok(Self {
+            inner: Arc::new(BackendKind::Sqlite(Arc::new(store))),
+        })
     }
 
-    /// 返回当前存储包的实际后端类型（`Sqlite` 或 `Jsonl`）。
+    /// 返回当前存储包的实际后端类型（`Sqlite` 或历史只读 `Jsonl`）。
     #[must_use]
     pub fn backend(&self) -> StorageBackend {
         match self.inner.as_ref() {
             BackendKind::Jsonl { .. } => StorageBackend::Jsonl,
-            #[cfg(feature = "sqlite")]
             BackendKind::Sqlite(_) => StorageBackend::Sqlite,
         }
     }
@@ -157,7 +126,6 @@ impl StorageBundle {
     pub fn storage(&self) -> Arc<dyn Storage> {
         match self.inner.as_ref() {
             BackendKind::Jsonl { storage, .. } => Arc::clone(storage) as Arc<dyn Storage>,
-            #[cfg(feature = "sqlite")]
             BackendKind::Sqlite(s) => Arc::clone(s) as Arc<dyn Storage>,
         }
     }
@@ -168,7 +136,6 @@ impl StorageBundle {
             BackendKind::Jsonl { event_store, .. } => {
                 Arc::clone(event_store) as Arc<dyn EventStore>
             }
-            #[cfg(feature = "sqlite")]
             BackendKind::Sqlite(s) => Arc::clone(s) as Arc<dyn EventStore>,
         }
     }
@@ -179,7 +146,6 @@ impl StorageBundle {
             BackendKind::Jsonl { snapshot_store, .. } => {
                 Arc::clone(snapshot_store) as Arc<dyn SnapshotStore>
             }
-            #[cfg(feature = "sqlite")]
             BackendKind::Sqlite(s) => Arc::clone(s) as Arc<dyn SnapshotStore>,
         }
     }
@@ -188,27 +154,24 @@ impl StorageBundle {
     pub fn audit_sink(&self) -> Arc<dyn AuditSink> {
         match self.inner.as_ref() {
             BackendKind::Jsonl { audit, .. } => Arc::clone(audit) as Arc<dyn AuditSink>,
-            #[cfg(feature = "sqlite")]
             BackendKind::Sqlite(s) => Arc::clone(s) as Arc<dyn AuditSink>,
         }
     }
 
-    /// 返回底层 [`crate::SqliteStore`] 句柄（仅 SQLite 后端可用，供 `memory_fts` 全文检索复用）。
-    #[cfg(feature = "sqlite")]
+    /// 返回底层 [`crate::SqliteStore`] 句柄（供 `memory_fts` 全文检索与 `auto_memories` 复用）。
     #[must_use]
-    pub fn sqlite_store(&self) -> Option<Arc<crate::SqliteStore>> {
+    pub fn sqlite_store(&self) -> Option<Arc<SqliteStore>> {
         match self.inner.as_ref() {
             BackendKind::Jsonl { .. } => None,
             BackendKind::Sqlite(s) => Some(Arc::clone(s)),
         }
     }
 
-    /// 返回单事务原子 Outbox（仅 SQLite 后端支持；JSONL 后端返回 `None`）。
+    /// 返回单事务原子 Outbox（仅 SQLite 后端支持；历史只读 JSONL 句柄返回 `None`）。
     #[must_use]
     pub fn atomic_outbox(&self) -> Option<Arc<dyn AtomicSessionOutbox>> {
         match self.inner.as_ref() {
             BackendKind::Jsonl { .. } => None,
-            #[cfg(feature = "sqlite")]
             BackendKind::Sqlite(s) => Some(Arc::clone(s) as Arc<dyn AtomicSessionOutbox>),
         }
     }
@@ -220,7 +183,6 @@ impl StorageBundle {
     pub fn load_messages_sync(&self, session: &SessionId) -> Result<Vec<Message>, StorageError> {
         match self.inner.as_ref() {
             BackendKind::Jsonl { storage, .. } => storage.load_messages_sync(session),
-            #[cfg(feature = "sqlite")]
             BackendKind::Sqlite(s) => s.load_messages_sync(session),
         }
     }
@@ -232,7 +194,6 @@ impl StorageBundle {
     pub fn list_sessions_sync(&self) -> Result<Vec<SessionListItem>, StorageError> {
         match self.inner.as_ref() {
             BackendKind::Jsonl { storage, .. } => storage.list_sessions_sync(),
-            #[cfg(feature = "sqlite")]
             BackendKind::Sqlite(s) => s.list_sessions_sync(),
         }
     }
@@ -244,7 +205,6 @@ impl StorageBundle {
     pub fn load_events_sync(&self, session: &SessionId) -> Result<Vec<EventRecord>, StorageError> {
         match self.inner.as_ref() {
             BackendKind::Jsonl { event_store, .. } => event_store.load_events_sync(session),
-            #[cfg(feature = "sqlite")]
             BackendKind::Sqlite(s) => s.load_events_sync(session),
         }
     }
@@ -259,25 +219,24 @@ impl StorageBundle {
     ) -> Result<Option<SessionSnapshot>, StorageError> {
         match self.inner.as_ref() {
             BackendKind::Jsonl { snapshot_store, .. } => snapshot_store.load_sync(session),
-            #[cfg(feature = "sqlite")]
             BackendKind::Sqlite(s) => s.load_snapshot_sync(session),
         }
     }
 
-    /// 同步分叉会话消息到新会话 ID。
+    /// 同步分叉会话消息到新会话 ID（仅 SQLite 主库支持写入；历史 JSONL 只读句柄拒绝写入）。
     ///
     /// # Errors
-    /// 写入失败时返回 `StorageError`。
+    /// 写入失败或对只读 JSONL 句柄写入时返回 `StorageError`。
     pub fn fork_session_sync(
         &self,
         new_session_id: &SessionId,
         messages: &[Message],
     ) -> Result<(), StorageError> {
         match self.inner.as_ref() {
-            BackendKind::Jsonl { storage, .. } => {
-                storage.fork_session_sync(new_session_id, messages)
-            }
-            #[cfg(feature = "sqlite")]
+            BackendKind::Jsonl { .. } => Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::ReadOnlyFilesystem,
+                "legacy JSONL storage is read-only; fork sessions into SQLite state.db instead",
+            ))),
             BackendKind::Sqlite(s) => s.fork_session_sync(new_session_id, messages),
         }
     }
@@ -299,8 +258,22 @@ impl StorageBundle {
                 let _ = snapshot_store.delete_sync(session);
                 Ok(())
             }
-            #[cfg(feature = "sqlite")]
             BackendKind::Sqlite(s) => s.delete_session_sync(session),
+        }
+    }
+
+    /// 同步清理早于指定天数的历史会话（仅 SQLite 主库支持，`dry_run` 可先预览待清理清单）。
+    ///
+    /// # Errors
+    /// 查询或事务失败时返回 `StorageError`。
+    pub fn prune_sessions_older_than_sync(
+        &self,
+        days: u64,
+        dry_run: bool,
+    ) -> Result<Vec<SessionId>, StorageError> {
+        match self.inner.as_ref() {
+            BackendKind::Jsonl { .. } => Ok(Vec::new()),
+            BackendKind::Sqlite(s) => s.prune_sessions_older_than_sync(days, dry_run),
         }
     }
 }

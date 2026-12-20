@@ -25,7 +25,7 @@ L1 基础    单文件函数实现与单测编译判定
 ### 使用方法
 
 ```bash
-# 1. 100 项架构与安全不变量门禁（104 项 pytest 用例）
+# 1. 101 项架构与安全不变量门禁（105 项 pytest 用例）
 python eval/arch_metrics.py --output eval/arch_metrics_report.json
 python -m pytest -v eval/test_arch_invariants.py
 
@@ -55,13 +55,13 @@ OPENAI_API_KEY=sk-xxx python eval/ablation.py --real --provider openai --model g
 | L4-010 | L4 端到端 | `tasks/L4_struct_refactor` | 跨文件结构体新增 `timeout_ms` 字段与构造器重构 | `cargo test` 全绿 | `repo.map` + 跨文件重构 |
 | L4-011 | L4 端到端 | `tasks/L4_regression_debug` | 修复 UTF-8 截断 panic 与行号 off-by-one | `cargo test` 全绿 | 回归调试 + 单测补齐 |
 
-> 注：`eval/ablation.py` 已内置三态模式标注（`dry-run` / `mock` / `real`）与已发布真实基线防误覆盖守卫；仓库当前 `eval/ablation_report.md` 明确标注为 `dry-run` 占位矩阵，严禁 Mock 数据冒充真实 LLM 基线。所有 `tasks/*/check.sh` 均已启用 `set -euo pipefail`，避免管道吞掉 `cargo test` 失败码。
+> 注：`eval/ablation.py` 已内置三态模式标注（`dry-run` / `mock` / `real`）与已发布真实基线防误覆盖守卫；仓库当前 `eval/ablation_report.md` 已收录 `agnes-3.0-flash` 真实 8 任务消融基线（`v2-standard` 8/8 100%，Prompt Cache 命中率 89.2%–94.5%）。所有 `tasks/*/check.sh` 均已启用 `set -euo pipefail`，避免管道吞掉 `cargo test` 失败码。
 
 ---
 
-## 2. 架构、安全与卫生不变量（100 项）
+## 2. 架构、安全与卫生不变量（101 项）
 
 `eval/arch_metrics.py` 输出 JSON 指标报告（`eval/arch_metrics_report.json`），统计并校验：
 
 - **代码卫生**：Rust 文件数、总行数、大文件分布（`>500 LOC` / `>1000 LOC`）、非测试 `.unwrap()`/`.expect()` 计数、AI 补丁日记注释行数（强制为 0）与 Emoji 噪声计数。
-- **100 项确定性不变量**：覆盖 7+1 Crate 单向 DAG、纯 Rust Shell AST（含编码管道与 PowerShell `-enc` 拦截）、Host-Side Handoff 与 `.minicoding/` 写保护、项目级声明式 `.minicoding/permissions.toml`、OS 沙箱（含 Windows 10/11 Job Object + 保留 `SeChangeNotifyPrivilege` 的特权剥离 + `ReadOnly` Low Integrity MIC + Tier 2 原生 `AppContainer`/LPAC/`HANDLE_LIST`/安全工具链只读 ACE）、HTTP `Host` 头 DNS Rebinding 守卫、Per-Session Actor 与 Mid-Turn Steering、Prompt Cache 零击穿、正交 V2 压缩与 Stale Read 优先遮罩、Silent-Success 测试输出折叠与 `spill.read`、Hashline 编辑与可执行修复指引、Shadow Git 主导的跨重启 `/undo` 与持久化 `workspace_diff`、Agent LSP Client（含 RAII 退出清理）+ `repo.map`、SQLite WAL 唯一主写后端（含 `auto_memories` 单源、`memory_fts` 指纹缓存、`minicoding session export` 与历史 JSONL 只读导入）与零 `fs2` 原生文件锁、`toml 1.x`、Anthropic Thinking+Tools 与统一总输入计费、OpenAI Responses API、角色路由 `RoleRouter` + Subagent `ToolProfile` 真实裁剪、子 Agent 成本冒泡护栏、HTTP/Web 多模态 Base64 兼容附件、首次启动自动 `init` 引导、统一 `util::terminal` 终端共享抽象 / 纯参数化 `SKILL.md` 引擎，以及接入 CI 且三态透明标注的全 8 任务评估套件。
+- **101 项确定性不变量**：覆盖 7+1 Crate 单向 DAG、纯 Rust Shell AST（含编码管道与 PowerShell `-enc` 拦截）、Host-Side Handoff 与 `.minicoding/` 写保护、项目级声明式 `.minicoding/permissions.toml`、OS 沙箱（含 Windows 10/11 Job Object + 保留 `SeChangeNotifyPrivilege` 的特权剥离 + `ReadOnly` Low Integrity MIC + Tier 2 原生 `AppContainer`/LPAC/`HANDLE_LIST`/安全工具链只读 ACE）、HTTP `Host` 头 DNS Rebinding 守卫、Per-Session Actor 与 Mid-Turn Steering、Prompt Cache 零击穿、正交 V2 压缩与 Stale Read 优先遮罩、Silent-Success 测试输出折叠与 `spill.read`、Hashline 编辑与可执行修复指引、Shadow Git 主导的跨重启 `/undo`（含 `**/node_modules` 递归排除与 `ReadOnly` 跳过快照）与持久化 `workspace_diff`、Agent LSP Client（含 RAII 退出清理）+ `repo.map`、必选 SQLite WAL 核心后端（含 `auto_memories` 单源、`memory_fts` 指纹缓存、`minicoding session list --limit/--all`、`session prune`、`session export`、`exec --ephemeral` 与历史 JSONL 只读导入）与零 `fs2` 原生文件锁、`toml 1.x`、Anthropic Thinking+Tools 与统一总输入计费、OpenAI Responses API、角色路由 `RoleRouter` + Deferred Tool Loading (`tool.search`) + Subagent `ToolProfile` 真实裁剪、子 Agent 成本冒泡护栏、HTTP/Web 多模态 Base64 兼容附件、首次启动自动 `init` 引导、恒常启用 `PromptPipeline`、零轮询后台 Shell、统一 `util::terminal` 终端共享抽象 / 纯参数化 `SKILL.md` 引擎，以及接入 CI 且三态透明标注的全 8 任务评估套件。

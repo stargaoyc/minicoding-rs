@@ -74,14 +74,10 @@ fn print_capabilities() {
     if cfg!(feature = "lsp-client") {
         caps.push("lsp-client");
     }
-    if cfg!(feature = "extensions") {
-        caps.push("extensions");
-    }
+    caps.push("prompt-pipeline");
+    caps.push("sqlite");
     if cfg!(feature = "otel") {
         caps.push("otel");
-    }
-    if cfg!(feature = "sqlite") {
-        caps.push("sqlite");
     }
     if cfg!(feature = "tui") {
         caps.push("tui");

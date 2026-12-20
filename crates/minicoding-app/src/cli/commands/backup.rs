@@ -77,8 +77,7 @@ fn create_backup(home: &Utf8Path, output: Option<Utf8PathBuf>) -> Result<()> {
         backups_dir.join(format!("minicoding-{timestamp}.tar.gz"))
     };
 
-    // 若存在 SQLite 数据库且启用了 sqlite feature，打包前先执行 WAL checkpoint 刷回主库文件
-    #[cfg(feature = "sqlite")]
+    // 若存在 SQLite 数据库，打包前先执行 WAL checkpoint 刷回主库文件
     {
         let db_path = home.join("state.db");
         if db_path.exists()
