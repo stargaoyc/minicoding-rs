@@ -70,11 +70,11 @@ const DEFAULTS: WebProviderSettings = {
   compress: true,
 };
 
-/** 从 localStorage 读取 Web 模式设置（无配置时返回默认值）。 */
-export function loadWebSettings(): WebProviderSettings {
+/** 仅当用户在浏览器中显式保存过设置时返回配置，未保存返回 `null`（让新建会话继承 server 启动参数/config.toml）。 */
+export function loadSavedWebSettings(): WebProviderSettings | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { ...DEFAULTS };
+    if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<WebProviderSettings>;
     return {
       default: parsed.default ?? DEFAULTS.default,
@@ -87,8 +87,13 @@ export function loadWebSettings(): WebProviderSettings {
       compress: parsed.compress ?? DEFAULTS.compress,
     };
   } catch {
-    return { ...DEFAULTS };
+    return null;
   }
+}
+
+/** 从 localStorage 读取 Web 模式设置（无配置时返回默认值）。 */
+export function loadWebSettings(): WebProviderSettings {
+  return loadSavedWebSettings() ?? { ...DEFAULTS };
 }
 
 /** 保存 Web 模式设置到 localStorage。 */

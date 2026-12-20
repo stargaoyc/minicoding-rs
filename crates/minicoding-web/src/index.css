@@ -1,96 +1,71 @@
 @import "tailwindcss";
 
 /*
- * Tailwind v4 主题（Oxide 引擎，CSS-first config）
- * 双主题：浅色默认（奶白 + 樱花粉二次元）+ 科技感深色（蓝黑底 + 青蓝霓虹）
- * `dark:` 变体基于 `html.dark` class（见下方 @custom-variant）
- * 见 AGENTS.md §8.2、design.md §26.2、features.md
+ * minicoding-web 设计系统（Tailwind v4 Oxide CSS-first）
+ * 现代开发者工具美学（对标 Linear / Cursor / Vercel Geist）：
+ * - 浅色：极净中性 Slate/Zinc 纸白画布 + 克制 Indigo 主色 + 1px 细腻边框
+ * - 深色：深炭黑画布 + 沉稳分层表面 + 高可读柔和亮白文字
  */
 @custom-variant dark (&:where(.dark, .dark *));
+
 @theme {
-  /* 樱花色系 */
-  --color-sakura-50: #fff5f8;
-  --color-sakura-100: #ffe8ef;
-  --color-sakura-200: #ffcdd9;
-  --color-sakura-300: #ffa3b5;
-  --color-sakura-400: #ff7a94;
-  --color-sakura-500: #ff8fab;
-  --color-sakura-600: #f06680;
-  --color-sakura-700: #d94968;
-  --color-sakura-800: #be3b54;
-  --color-sakura-900: #a33146;
-
-  /* 天空色系 */
-  --color-sky-soft-50: #f0faff;
-  --color-sky-soft-100: #e0f5ff;
-  --color-sky-soft-200: #baeaff;
-  --color-sky-soft-300: #7ec8e3;
-  --color-sky-soft-400: #5db8d5;
-  --color-sky-soft-500: #3ba8c7;
-  --color-sky-soft-600: #2a8fb0;
-  --color-sky-soft-700: #1f7491;
-  --color-sky-soft-800: #185d75;
-  --color-sky-soft-900: #124d60;
-
-  /* 暮光色系 */
-  --color-twilight-50: #f8f5ff;
-  --color-twilight-100: #ede7ff;
-  --color-twilight-200: #dcd0ff;
-  --color-twilight-300: #b19cd9;
-  --color-twilight-400: #9b7fd1;
-  --color-twilight-500: #7a5fc3;
-  --color-twilight-600: #6649ab;
-  --color-twilight-700: #543a8d;
-  --color-twilight-800: #442f71;
-  --color-twilight-900: #37265c;
-
-  --color-risk-low: #22c55e;
-  --color-risk-medium: #f59e0b;
-  --color-risk-high: #ef4444;
+  --color-risk-low: #16a34a;
+  --color-risk-medium: #d97706;
+  --color-risk-high: #dc2626;
 
   --font-sans: "Inter", "HarmonyOS Sans", "Source Han Sans CN", "PingFang SC",
-    "Microsoft YaHei", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", "Fira Code", monospace;
+    "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular,
+    Menlo, Consolas, monospace;
 
-  --shadow-soft: 0 4px 20px rgba(255, 143, 171, 0.12);
-  --shadow-soft-lg: 0 12px 40px rgba(255, 143, 171, 0.18);
-  --shadow-card: 0 20px 60px rgba(255, 143, 171, 0.2);
+  --shadow-soft: 0 1px 3px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.03);
+  --shadow-soft-lg: 0 10px 30px rgba(15, 23, 42, 0.08), 0 4px 10px rgba(15, 23, 42, 0.04);
+  --shadow-card: 0 18px 48px rgba(15, 23, 42, 0.12);
 }
 
-/* ── 浅色默认主题（奶白底 + 樱花粉 accent，去紫） ── */
+/* ── 浅色默认主题（极净中性工程灰阶 + 深靛蓝点缀） ── */
 :root,
 html.light {
-  --color-bg: #fffaf5;
+  --color-bg: #f8fafc;
   --color-surface: #ffffff;
-  --color-surface-2: #fff1f4;
-  --color-border: #ffdde4;
-  --color-text: #3d2f3a;
-  --color-text-muted: #b48a9e;
-  --color-accent: #ff7a94;
-  --color-accent-hover: #f06680;
-  --color-accent-grad-from: #ff8fab;
-  --color-accent-grad-mid: #ffa3b5;
-  --color-accent-grad-to: #ffb3c1;
-  --glass-bg: rgba(255, 255, 255, 0.65);
-  --glass-border: rgba(255, 255, 255, 0.55);
+  --color-surface-2: #f1f5f9;
+  --color-border: #e2e8f0;
+  --color-text: #0f172a;
+  --color-text-muted: #64748b;
+  --color-accent: #4f46e5;
+  --color-accent-hover: #4338ca;
+  --color-accent-grad-from: #4f46e5;
+  --color-accent-grad-mid: #4f46e5;
+  --color-accent-grad-to: #6366f1;
+  --color-code-bg: #0f172a;
+  --color-code-header: #1e293b;
+  --color-code-text: #e2e8f0;
+  --glass-bg: rgba(255, 255, 255, 0.92);
+  --glass-border: #e2e8f0;
   color-scheme: light;
 }
 
-/* ── 暗色主题（星夜：纯黑底 + 星光白点缀 + 闪烁星点背景） ── */
+/* ── 深色主题（沉稳炭黑 IDE 质感） ── */
 html.dark {
-  --color-bg: #050507;
-  --color-surface: #0d0d13;
-  --color-surface-2: #14141c;
-  --color-border: #22222c;
-  --color-text: #ffffff;
-  --color-text-muted: #9c9caa;
-  --color-accent: #ffffff;
-  --color-accent-hover: #ffffff;
-  --color-accent-grad-from: #ffffff;
-  --color-accent-grad-mid: #f4f4f8;
-  --color-accent-grad-to: #e2e2ec;
-  --glass-bg: rgba(8, 8, 12, 0.8);
-  --glass-border: rgba(255, 255, 255, 0.08);
+  --color-bg: #09090b;
+  --color-surface: #111114;
+  --color-surface-2: #18181b;
+  --color-border: #27272a;
+  --color-text: #f4f4f5;
+  --color-text-muted: #a1a1aa;
+  --color-accent: #6366f1;
+  --color-accent-hover: #818cf8;
+  --color-accent-grad-from: #6366f1;
+  --color-accent-grad-mid: #6366f1;
+  --color-accent-grad-to: #818cf8;
+  --color-code-bg: #09090b;
+  --color-code-header: #18181b;
+  --color-code-text: #e4e4e7;
+  --glass-bg: rgba(17, 17, 20, 0.92);
+  --glass-border: #27272a;
+  --color-risk-low: #22c55e;
+  --color-risk-medium: #f59e0b;
+  --color-risk-high: #ef4444;
   color-scheme: dark;
 }
 
@@ -103,227 +78,165 @@ body,
 
 body {
   font-family: var(--font-sans);
+  background-color: var(--color-bg);
+  color: var(--color-text);
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   overflow: hidden;
 }
 
-/* ── 主题渐变底（浅色：奶白→淡粉；深色：暖紫黑） ── */
-html.light body {
-  background: linear-gradient(135deg, #fffaf5 0%, #fff3f6 55%, #ffedf3 100%);
-  background-attachment: fixed;
-  color: var(--color-text);
-}
-
-html.dark body {
-  background: linear-gradient(160deg, #050507 0%, #09090f 55%, #050507 100%);
-  color: var(--color-text);
-}
-
-/* ── 深色星光层：点状亮点（少量大星 + 小星），无雾状光晕 ── */
-html.dark body::before {
-  background-image:
-    radial-gradient(2px 2px at 8% 22%, rgba(255, 255, 255, 0.95) 50%, transparent 51%),
-    radial-gradient(1px 1px at 18% 68%, rgba(255, 255, 255, 0.5) 50%, transparent 51%),
-    radial-gradient(1px 1px at 27% 12%, rgba(255, 255, 255, 0.45) 50%, transparent 51%),
-    radial-gradient(2px 2px at 36% 84%, rgba(255, 255, 255, 0.9) 50%, transparent 51%),
-    radial-gradient(1px 1px at 44% 38%, rgba(255, 255, 255, 0.45) 50%, transparent 51%),
-    radial-gradient(1.5px 1.5px at 53% 8%, rgba(255, 255, 255, 0.6) 50%, transparent 51%),
-    radial-gradient(1px 1px at 61% 52%, rgba(255, 255, 255, 0.4) 50%, transparent 51%),
-    radial-gradient(2.5px 2.5px at 70% 30%, rgba(255, 255, 255, 0.95) 50%, transparent 51%),
-    radial-gradient(1px 1px at 78% 76%, rgba(255, 255, 255, 0.45) 50%, transparent 51%),
-    radial-gradient(1.5px 1.5px at 86% 15%, rgba(255, 255, 255, 0.6) 50%, transparent 51%),
-    radial-gradient(1px 1px at 92% 62%, rgba(255, 255, 255, 0.4) 50%, transparent 51%),
-    radial-gradient(1px 1px at 14% 92%, rgba(255, 255, 255, 0.5) 50%, transparent 51%),
-    radial-gradient(1px 1px at 65% 88%, rgba(255, 255, 255, 0.35) 50%, transparent 51%),
-    radial-gradient(2px 2px at 46% 6%, rgba(255, 255, 255, 0.85) 50%, transparent 51%);
-  animation: star-twinkle 5s ease-in-out infinite alternate;
-}
-
-@keyframes star-twinkle {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.8;
-  }
-}
-
-/* ── 全局装饰层：三色柔和光晕 ── */
-body::before {
-  content: "";
-  position: fixed;
-  inset: 0;
-  z-index: -1;
-  background-image:
-    radial-gradient(circle at 20% 20%, rgba(255, 143, 171, 0.1) 0%, transparent 45%),
-    radial-gradient(circle at 80% 30%, rgba(255, 179, 193, 0.1) 0%, transparent 45%),
-    radial-gradient(circle at 40% 80%, rgba(255, 237, 243, 0.12) 0%, transparent 50%);
-  pointer-events: none;
-}
-
-/* ── 渐变滚动条（粉→紫） ── */
+/* ── 极简克制滚动条 ── */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
-  border-radius: 4px;
 }
 ::-webkit-scrollbar-thumb {
-  background: linear-gradient(135deg, var(--color-accent-grad-from), var(--color-accent-grad-to));
-  border-radius: 4px;
+  background: color-mix(in srgb, var(--color-text-muted) 28%, transparent);
+  border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: linear-gradient(135deg, var(--color-accent), var(--color-accent-grad-to));
+  background: color-mix(in srgb, var(--color-text-muted) 48%, transparent);
 }
 
-/* 选中文本：樱花粉底 */
 ::selection {
-  background: rgba(255, 143, 171, 0.35);
-  color: var(--color-accent);
+  background: color-mix(in srgb, var(--color-accent) 22%, transparent);
+  color: inherit;
 }
-html.dark ::selection {
-  background: rgba(255, 255, 255, 0.35);
-  color: #ffffff;
-}
-
-/* ── 动画关键帧 ── */
 
 @keyframes blink {
   0%,
-  50% {
+  49% {
     opacity: 1;
   }
-  51%,
+  50%,
   100% {
     opacity: 0;
   }
 }
 
-@keyframes gradient-shift {
-  0% {
-    background-position: 0% 50%;
-  }
-  100% {
-    background-position: 100% 50%;
-  }
-}
-
-@keyframes petal-fall {
-  0% {
-    transform: translateY(-10vh) rotate(0deg);
-    opacity: 0;
-  }
-  10% {
-    opacity: 1;
-  }
-  90% {
-    opacity: 1;
-  }
-  100% {
-    transform: translateY(110vh) rotate(720deg);
-    opacity: 0;
-  }
-}
-
-@keyframes float-soft {
-  0%,
-  100% {
-    transform: translateY(0);
-  }
-  50% {
-    transform: translateY(-4px);
-  }
-}
-
-/* 流式光标动画 */
 .streaming-cursor {
   display: inline-block;
-  width: 8px;
-  height: 1.1em;
-  background: linear-gradient(180deg, var(--color-accent-grad-from), var(--color-accent-grad-mid));
+  width: 6px;
+  height: 1.05em;
+  background: var(--color-accent);
   margin-left: 2px;
   vertical-align: text-bottom;
-  border-radius: 2px;
-  animation: blink 1s infinite;
+  border-radius: 1px;
+  animation: blink 1s step-end infinite;
 }
 
-/* ── 玻璃拟态（ai_town glass-card：白玻璃 + 柔和粉色阴影） ── */
 .glass {
   background: var(--glass-bg);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   border: 1px solid var(--glass-border);
   box-shadow: var(--shadow-soft);
 }
 
-/* ── 三色渐变（樱花粉→天蓝→暮紫，渐变位移动画） ── */
 .gradient-accent {
-  background: linear-gradient(
-    135deg,
-    var(--color-accent-grad-from),
-    var(--color-accent-grad-mid) 55%,
-    var(--color-accent-grad-to)
-  );
-  background-size: 180% 180%;
-  animation: gradient-shift 8s ease-in-out infinite alternate;
-}
-.gradient-text {
-  background: linear-gradient(
-    135deg,
-    var(--color-accent-grad-from),
-    var(--color-accent-grad-mid) 55%,
-    var(--color-accent-grad-to)
-  );
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
+  background: var(--color-accent);
 }
 
-/* ── 主按钮克制光晕 ── */
+.gradient-text {
+  color: var(--color-text);
+}
+
 .accent-glow {
-  box-shadow: 0 0 14px color-mix(in srgb, var(--color-accent) 26%, transparent);
+  box-shadow: 0 1px 2px rgba(79, 70, 229, 0.22);
 }
 .accent-glow:hover {
-  box-shadow: 0 0 20px color-mix(in srgb, var(--color-accent) 40%, transparent);
+  box-shadow: 0 2px 8px rgba(79, 70, 229, 0.28);
 }
 
-/* ── 渐变描边（AI 气泡）：border-box 方案，内容直填无需包装层 ── */
 .bubble-ai {
-  border: 1px solid transparent;
-  background:
-    linear-gradient(var(--color-surface), var(--color-surface)) padding-box,
-    linear-gradient(135deg, var(--color-accent-grad-from), var(--color-accent-grad-mid) 55%, var(--color-accent-grad-to))
-      border-box;
-  box-shadow:
-    0 0 20px rgba(255, 143, 171, 0.14),
-    inset 0 0 24px color-mix(in srgb, var(--color-accent-grad-mid) 5%, transparent);
+  background: transparent;
 }
 
-/* ── 工程微网格点阵（浅色：中性石板点；深色：低对比度白点） ── */
 .dot-grid {
-  background-image: radial-gradient(circle, rgba(100, 116, 139, 0.22) 1px, transparent 1px);
+  background-image: radial-gradient(circle, rgba(100, 116, 139, 0.14) 1px, transparent 1px);
 }
 html.dark .dot-grid {
-  background-image: radial-gradient(circle, rgba(255, 255, 255, 0.35) 1px, transparent 1px);
-  opacity: 0.035;
+  background-image: radial-gradient(circle, rgba(255, 255, 255, 0.12) 1px, transparent 1px);
+  opacity: 0.22;
 }
 
-/* 深色模式光晕与卡片层次 */
-html.dark .accent-glow {
-  box-shadow: 0 0 14px rgba(255, 255, 255, 0.14), 0 0 28px rgba(226, 226, 236, 0.08);
+/* ── Markdown 正文排版（清晰工程文档层次） ── */
+.markdown-body > *:first-child {
+  margin-top: 0;
 }
-html.dark .accent-glow:hover {
-  box-shadow: 0 0 20px rgba(255, 255, 255, 0.22), 0 0 36px rgba(226, 226, 236, 0.14);
+.markdown-body > *:last-child {
+  margin-bottom: 0;
 }
-html.dark .bubble-ai {
-  box-shadow: 0 0 16px rgba(255, 255, 255, 0.07),
-    inset 0 0 24px color-mix(in srgb, var(--color-accent-grad-mid) 5%, transparent);
+.markdown-body p {
+  margin: 0.55em 0;
+  line-height: 1.7;
 }
-
-/* 柔和浮动（弹窗卡片等） */
-.animate-float {
-  animation: float-soft 3s ease-in-out infinite;
+.markdown-body h1,
+.markdown-body h2,
+.markdown-body h3,
+.markdown-body h4 {
+  margin-top: 1.15em;
+  margin-bottom: 0.45em;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--color-text);
+}
+.markdown-body h1 {
+  font-size: 1.25rem;
+}
+.markdown-body h2 {
+  font-size: 1.1rem;
+}
+.markdown-body h3 {
+  font-size: 0.975rem;
+}
+.markdown-body ul,
+.markdown-body ol {
+  margin: 0.5em 0;
+  padding-left: 1.4em;
+}
+.markdown-body ul {
+  list-style-type: disc;
+}
+.markdown-body ol {
+  list-style-type: decimal;
+}
+.markdown-body li {
+  margin: 0.25em 0;
+  line-height: 1.65;
+}
+.markdown-body blockquote {
+  margin: 0.65em 0;
+  border-left: 3px solid var(--color-border);
+  padding-left: 0.85em;
+  color: var(--color-text-muted);
+}
+.markdown-body hr {
+  margin: 1em 0;
+  border: 0;
+  border-top: 1px solid var(--color-border);
+}
+.markdown-body a {
+  color: var(--color-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.markdown-body table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.75em 0;
+  font-size: 0.8125rem;
+}
+.markdown-body th,
+.markdown-body td {
+  border: 1px solid var(--color-border);
+  padding: 0.4rem 0.65rem;
+  text-align: left;
+}
+.markdown-body th {
+  background: var(--color-surface-2);
+  font-weight: 600;
 }

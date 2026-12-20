@@ -1,4 +1,4 @@
-import { Badge } from "@/components/ui/badge";
+import { Badge } from "../ui/badge";
 
 /**
  * Plan 模式进度面板（遗留：对标 CC Plan Mode 可视化）。

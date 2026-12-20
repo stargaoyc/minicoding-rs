@@ -94,15 +94,22 @@ export function applyChatEvent(
         permissionDeniedMsg: null,
       });
       break;
+    case "step_started":
+      set({
+        isStreaming: true,
+      });
+      break;
     case "token":
-      set({ streamingText: next.streamingText + event.text });
+      set({ streamingText: next.streamingText + event.text, isStreaming: true });
       break;
     case "reasoning_delta":
-      set({ streamingReasoning: next.streamingReasoning + event.text });
+      set({ streamingReasoning: next.streamingReasoning + event.text, isStreaming: true });
       break;
     case "message_appended":
-      // 思考过程留存——把本 turn 的 reasoning 按消息 id 归档，随后清空
-      // 瞬态（此前直接清空，思考一闪即消失；后又平铺到末尾，位置不符）。
+      // 思考过程归档并清空当前 LLM 流式文本缓冲；
+      // **绝不在此将 `isStreaming` 置为 false**：多步工具调用期间（assistant 工具请求 → step_started →
+      // tool_call_started → tool 执行数十秒 → tool_call_finished → 下一轮推理）本轮 turn 仍在运行，
+      // 只有 `turn_end` 才是整轮结束的权威信号，确保用户在整个执行过程中随时可点击停止/取消且按钮不闪烁。
       set({
         streamingText: "",
         streamingReasoning: "",
@@ -110,20 +117,17 @@ export function applyChatEvent(
           ...next.reasoningByMessageId,
           ...(next.streamingReasoning.trim() ? { [event.message.id]: next.streamingReasoning } : {}),
         },
-        isStreaming: false,
       });
       effects.push("invalidate-messages");
       break;
     case "turn_end": {
       set({
         isStreaming: false,
-        // 无条件清空本 turn 的瞬态渲染：interrupted（用户终止）时后端不会补发
-        // message_appended 之外的清理事件，残留的流式文本/工具卡片会一直停在
-        // 列表最底部。无条件清空最安全。
         streamingText: "",
         streamingReasoning: "",
         activeTools: [],
       });
+      effects.push("invalidate-messages");
       // 权限请求未获响应（后端默认 300s 超时自动 Deny，不发 resolved 事件）：
       // 在 turn 结束时提示原因，避免"静默失败"
       if (event.stop_reason !== "interrupted") {
@@ -135,14 +139,13 @@ export function applyChatEvent(
           });
         }
       } else {
-        //  中断后清理 waitingPermission 横幅（此前残留，UI 一直显示
-        // "等待权限确认"而 turn 已被取消；用户无操作可消除该状态）。
         set({ waitingPermission: null });
       }
       break;
     }
     case "tool_call_started":
       set({
+        isStreaming: true,
         activeTools: [
           ...next.activeTools.filter((t) => t.callId !== event.call_id),
           {
@@ -156,6 +159,7 @@ export function applyChatEvent(
       break;
     case "tool_call_finished": {
       set({
+        isStreaming: true,
         activeTools: next.activeTools.map((t) =>
           t.callId === event.call_id
             ? {
@@ -166,12 +170,13 @@ export function applyChatEvent(
             : t,
         ),
       });
-      // 工具完成后刷新消息 + 工作区（文件改动后树/预览/diff 失效）
+      // 工具完成后仅刷新工作区与消息（由 useChat 合并落盘消息，避免高频整表 refetch 抖动）
       effects.push("invalidate-messages", "invalidate-workspace");
       break;
     }
     case "permission_requested":
       set({
+        isStreaming: true,
         waitingPermission: {
           id: event.id,
           tool: event.tool,

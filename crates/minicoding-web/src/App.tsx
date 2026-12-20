@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   ListTodo,
   Loader2,
@@ -6,7 +6,7 @@ import {
   Settings,
   ShieldAlert,
   ShieldX,
-  Square,
+  Sparkles,
   Undo2,
   Activity,
   History,
@@ -182,11 +182,14 @@ function AppInner() {
     streamingReasoning,
     reasoningByMessageId,
     isStreaming,
+    isTurnActive,
     activeTools,
     elapsedSec,
     waitingPermission,
     permissionDeniedMsg,
     planActive,
+    markTurnStarted,
+    markTurnStopped,
   } = useSSEStream(activeSessionId, {
     onPermissionRequested: (e) => {
       if (activeSessionId) {
@@ -201,25 +204,40 @@ function AppInner() {
         });
       }
     },
-    //  权限已决/回合结束 → 自动关闭弹窗（服务端超时 Deny、他端
-    // 已裁决时，pending 不再残留；否则用户点"允许"得 404 且无引导）
     onPermissionResolved: () => permissions.dismiss(),
   }, turnRunning);
   const sendMessage = useSendMessage(activeSessionId);
-  // api 层调用统一经 hooks 封装（AGENTS.md §8.3 分层令）
   const cancelTurnById = useCancelTurn();
   const undoSessionById = useUndoSession();
   const compactSessionById = useCompactSession();
   const rewindSessionById = useRewindSession();
   const steerSessionById = useSteerSession();
-  const { data: sessionCost } = useSessionCost(activeSessionId, isStreaming);
+  const [isCancelling, setIsCancelling] = useState(false);
+
+  const turnBusy = sendMessage.isPending || isTurnActive || isStreaming;
+  const { data: sessionCost } = useSessionCost(activeSessionId, turnBusy);
+
+  useEffect(() => {
+    if (!turnBusy) {
+      setIsCancelling(false);
+    }
+  }, [turnBusy]);
 
   const handleSend = useCallback(
     (text: string, attachments?: import("./api/generated").Attachment[]) => {
       if (!activeSessionId) return;
-      sendMessage.mutate(attachments && attachments.length > 0 ? { text, attachments } : text);
+      // 发消息瞬间即刻置位全回合运行态，立即展示停止按钮，消除 202 返回后的空白期
+      markTurnStarted();
+      sendMessage.mutate(
+        attachments && attachments.length > 0 ? { text, attachments } : text,
+        {
+          onError: () => {
+            markTurnStopped();
+          },
+        },
+      );
     },
-    [activeSessionId, sendMessage],
+    [activeSessionId, markTurnStarted, markTurnStopped, sendMessage],
   );
 
   const handleSteer = useCallback(
@@ -239,10 +257,44 @@ function AppInner() {
     [activeSessionId, steerSessionById],
   );
 
-  // 停止当前 turn（POST cancel；sendMessage 的 POST 阻塞至 turn 结束，取消后返回）
+  // 停止当前 turn（带状态锁与 Toast 反馈，支持工具执行中随时即时中止）
   const handleCancel = useCallback(() => {
-    cancelTurnById(activeSessionId);
-  }, [cancelTurnById, activeSessionId]);
+    if (!activeSessionId || isCancelling) return;
+    setIsCancelling(true);
+    void cancelTurnById(activeSessionId)
+      .then(() => {
+        notifyToast("已发送停止信号，正在中止当前执行…", "info", 2_500);
+      })
+      .catch((e: unknown) => {
+        setIsCancelling(false);
+        notifyToast(
+          `停止失败：${e instanceof Error ? e.message : String(e)}`,
+          "error",
+        );
+      });
+  }, [activeSessionId, cancelTurnById, isCancelling]);
+
+  // 运行中按 Esc 快捷停止（存在权限弹窗、命令面板、设置或 Diff 弹窗时不抢占 Esc）
+  useEffect(() => {
+    if (!turnBusy) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const ui = useUIStore.getState();
+      if (
+        permissions.pending ||
+        ui.commandPaletteOpen ||
+        ui.settingsOpen ||
+        ui.newSessionOpen ||
+        ui.diffOpen
+      ) {
+        return;
+      }
+      e.preventDefault();
+      handleCancel();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [turnBusy, permissions.pending, handleCancel]);
 
   const handleUndo = useCallback(() => {
     if (!activeSessionId) return;
@@ -298,25 +350,31 @@ function AppInner() {
       });
   }, [activeSessionId, rewindSessionById]);
 
-  const turnBusy = sendMessage.isPending || isStreaming;
-
   return (
-    <div className="flex h-screen w-screen overflow-hidden">
+    <div className="flex h-screen w-screen overflow-hidden bg-[var(--color-bg)]">
       <Sidebar />
 
       {/* Main chat area */}
-      <div className="flex flex-1 flex-col">
-        {/* Top bar */}
-        <div className="flex items-center justify-between border-b border-[var(--color-border)] px-4 py-2.5">
-          <div className="flex items-center gap-3">
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Top bar：固定右侧按钮槽位，绝不因运行态切换左右横跳 */}
+        <div className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--color-border)] bg-[var(--color-surface)]/85 px-4 backdrop-blur-sm">
+          <div className="flex min-w-0 items-center gap-2.5">
             {activeSessionId ? (
-              <span className="text-sm font-medium">会话 {activeSessionId.slice(-8)}</span>
+              <span className="truncate text-sm font-semibold text-[var(--color-text)]">
+                {activeSession?.summary?.trim() || `会话 ${activeSessionId.slice(-8)}`}
+              </span>
             ) : (
               <span className="text-sm text-[var(--color-text-muted)]">选择或创建一个会话</span>
             )}
+            {turnBusy && (
+              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--color-accent)]/30 bg-[var(--color-accent)]/10 px-2 py-0.5 text-[11px] font-medium text-[var(--color-accent)]">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                <span>{isCancelling ? "正在停止" : `运行中${elapsedSec > 0 ? ` · ${elapsedSec}s` : ""}`}</span>
+              </span>
+            )}
             {activeSessionId && sessionCost && (
               <span
-                className="rounded-md bg-[var(--color-surface-2)] px-2 py-0.5 font-mono text-xs text-[var(--color-text-muted)]"
+                className="hidden shrink-0 rounded-md border border-[var(--color-border)] bg-[var(--color-surface-2)] px-2 py-0.5 font-mono text-[11px] text-[var(--color-text-muted)] lg:inline-flex"
                 title={`calls=${sessionCost.llm_calls} in=${sessionCost.input_tokens} out=${sessionCost.output_tokens} cache_read=${sessionCost.cache_read_tokens}`}
               >
                 ${sessionCost.total_cost_usd.toFixed(4)} · Cache{" "}
@@ -324,12 +382,12 @@ function AppInner() {
               </span>
             )}
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
               onClick={() => setCommandPaletteOpen(true)}
               title="打开全局命令面板（Ctrl/Cmd+K）"
-              className="mr-1 hidden items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)]/80 px-2.5 py-1 text-xs text-[var(--color-text-muted)] transition-colors hover:border-[var(--color-accent)]/50 hover:text-[var(--color-text)] md:inline-flex"
+              className="mr-1 hidden items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 py-1 text-xs text-[var(--color-text-muted)] transition-colors hover:border-[var(--color-accent)]/50 hover:text-[var(--color-text)] md:inline-flex"
             >
               <Search className="h-3.5 w-3.5" />
               <span>命令</span>
@@ -344,7 +402,7 @@ function AppInner() {
               disabled={!activeSessionId || turnBusy}
               title="主动压缩上下文（V2 Compaction）"
             >
-              <Minimize2 className="h-4 w-4" />
+              <Minimize2 className="h-3.5 w-3.5" />
               压缩
             </Button>
             <Button
@@ -354,60 +412,44 @@ function AppInner() {
               disabled={!activeSessionId || turnBusy}
               title="Shadow Git 检查点回溯代码与对话（/rewind）"
             >
-              <History className="h-4 w-4" />
+              <History className="h-3.5 w-3.5" />
               回溯
             </Button>
             <Button
               variant="ghost"
               size="sm"
               onClick={handleUndo}
-              disabled={!activeSessionId}
+              disabled={!activeSessionId || turnBusy}
               title="回滚最近一步文件改动（undo）"
             >
-              <Undo2 className="h-4 w-4" />
+              <Undo2 className="h-3.5 w-3.5" />
               回滚
             </Button>
-            {/*  ：结束对话——运行中显式停止当前 turn。此前只能靠输入框
-                停止按钮（isStreaming 时），用户对"前一个对话未结束就发送下一个
-                是否卡死"有疑虑：后端 send_message 已预占取消卡死 turn，此处
-                提供显式入口，确认状态后再发送下一条。 */}
-            {turnBusy && (
-              <Button
-                variant="danger"
-                size="sm"
-                onClick={handleCancel}
-                disabled={!activeSessionId}
-                title="结束当前对话（停止正在运行的 turn）"
-              >
-                <Square className="h-4 w-4" />
-                结束对话
-              </Button>
-            )}
             <Button
               variant="ghost"
               size="sm"
               onClick={toggleTaskPanel}
               disabled={!activeSessionId || tasks.length === 0}
             >
-              <ListTodo className="h-4 w-4" />
+              <ListTodo className="h-3.5 w-3.5" />
               任务
               {tasks.length > 0 && (
-                <span className="ml-1 text-xs text-[var(--color-accent-hover)]">{tasks.length}</span>
+                <span className="ml-0.5 rounded bg-[var(--color-surface-2)] px-1 font-mono text-[11px] text-[var(--color-text)]">
+                  {tasks.length}
+                </span>
               )}
             </Button>
-            {/* ：可观测性——运行流程按钮（打开 TracePanel 时间线） */}
             <Button
-              variant="ghost"
+              variant={traceOpen ? "secondary" : "ghost"}
               size="sm"
               onClick={() => traceSetOpen(!traceOpen)}
               disabled={!activeSessionId}
-              title="Agent Loop 运行流程（可观测性 / 回放）"
+              title="Agent Loop 运行日志（可观测性 / 回放）"
             >
-              <Activity className="h-4 w-4" />
-              运行流程
+              <Activity className="h-3.5 w-3.5" />
+              运行日志
             </Button>
-            {/* 设置按钮：Tauri 模式修改 config.toml + keyring；Web 模式修改 localStorage */}
-            <Button variant="ghost" size="sm" onClick={() => setSettingsOpen(true)} title="设置">
+            <Button variant="ghost" size="icon" onClick={() => setSettingsOpen(true)} title="设置">
               <Settings className="h-4 w-4" />
             </Button>
           </div>
@@ -423,51 +465,35 @@ function AppInner() {
               streamingText={streamingText}
               streamingReasoning={streamingReasoning}
               reasoningByMessageId={reasoningByMessageId}
-              isStreaming={isStreaming}
+              isStreaming={turnBusy}
               isLoading={isLoading}
               activeTools={activeTools}
               onQuickPrompt={handleSend}
             />
-            {/* 发送错误提示 */}
             {sendMessage.isError && (
-              <div className="border-t border-[var(--color-risk-high)]/30 bg-[var(--color-risk-high)]/10 px-4 py-2 text-sm text-[var(--color-risk-high)]">
+              <div className="border-t border-[var(--color-risk-high)]/30 bg-[var(--color-risk-high)]/10 px-4 py-2 text-xs text-[var(--color-risk-high)]">
                 发送失败：
                 {sendMessage.error instanceof Error
                   ? sendMessage.error.message
                   : String(sendMessage.error)}
               </div>
             )}
-            {/* 权限等待横幅：工具正在等待用户在弹窗中确认（替代笼统的"正在思考"） */}
             {waitingPermission && (
-              <div className="flex items-center gap-2 border-t border-[var(--color-risk-medium)]/40 bg-[var(--color-risk-medium)]/10 px-4 py-2 text-sm text-[var(--color-risk-medium)]">
+              <div className="flex items-center gap-2 border-t border-[var(--color-risk-medium)]/35 bg-[var(--color-risk-medium)]/10 px-4 py-2 text-xs text-[var(--color-risk-medium)]">
                 <ShieldAlert className="h-4 w-4 shrink-0" />
                 <span>
                   等待权限确认：
-                  <code className="rounded bg-[var(--color-surface-2)] px-1.5 py-0.5 text-xs">
+                  <code className="rounded bg-[var(--color-surface)] px-1.5 py-0.5 font-mono text-[11px]">
                     {waitingPermission.tool}
                   </code>
-                  <span className="ml-1">请在权限弹窗中选择允许或拒绝（超时将自动拒绝）</span>
+                  <span className="ml-1">请在弹窗中按 Y 允许或 N/Esc 拒绝</span>
                 </span>
               </div>
             )}
-            {/* 权限被拒提示（用户拒绝或超时自动拒绝，turn 结束时判定） */}
             {permissionDeniedMsg && !waitingPermission && (
-              <div className="flex items-center gap-2 border-t border-[var(--color-risk-high)]/30 bg-[var(--color-risk-high)]/10 px-4 py-2 text-sm text-[var(--color-risk-high)]">
+              <div className="flex items-center gap-2 border-t border-[var(--color-risk-high)]/30 bg-[var(--color-risk-high)]/10 px-4 py-2 text-xs text-[var(--color-risk-high)]">
                 <ShieldX className="h-4 w-4 shrink-0" />
                 <span>{permissionDeniedMsg}</span>
-              </div>
-            )}
-            {/* "运行中" 指示器：POST 请求进行中但 SSE 还未开始流式输出 */}
-            {sendMessage.isPending && !isStreaming && (
-              <div className="flex items-center gap-2 border-t border-[var(--color-border)] px-4 py-2 text-sm text-[var(--color-text-muted)]">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                <span>正在思考…</span>
-                {elapsedSec > 0 && <span className="text-xs">已等待 {elapsedSec}s</span>}
-                {elapsedSec >= 60 && (
-                  <span className="text-xs text-[var(--color-risk-medium)]">
-                    （长时间无输出：可能等待权限确认，或 LLM 无响应，可点右侧停止）
-                  </span>
-                )}
               </div>
             )}
             <ChatInput
@@ -475,7 +501,7 @@ function AppInner() {
               onSteer={handleSteer}
               onCancel={handleCancel}
               isStreaming={turnBusy}
-              // 运行中自动切换为 Mid-Turn Steering 模式（Enter 实时纠偏，不中断当前工具）
+              isCancelling={isCancelling}
               sendDisabled={turnBusy}
             />
           </>
@@ -520,11 +546,11 @@ function EmptyState({
 }) {
   return (
     <div className="flex flex-1 flex-col items-center justify-center gap-5 px-6">
-      <div className="gradient-accent accent-glow flex h-16 w-16 items-center justify-center rounded-2xl text-2xl font-bold text-white dark:text-[#141418]">
-        m
+      <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--color-accent)] text-white shadow-md">
+        <Sparkles className="h-7 w-7" />
       </div>
       <div className="space-y-1.5 text-center">
-        <h1 className="gradient-text text-2xl font-bold">minicoding</h1>
+        <h1 className="text-2xl font-bold tracking-tight text-[var(--color-text)]">minicoding</h1>
         <p className="text-sm text-[var(--color-text-muted)]">
           安全优先的 Rust AI Coding Agent · 终端 / Web / 桌面
         </p>

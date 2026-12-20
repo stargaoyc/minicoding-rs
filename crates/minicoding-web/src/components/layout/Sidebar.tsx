@@ -1,6 +1,17 @@
-import { motion, AnimatePresence } from "framer-motion";
 import { useMemo, useState } from "react";
-import { Plus, MessageSquare, PanelLeftClose, PanelLeft, Sun, Moon, Search, Trash2, Check, X } from "lucide-react";
+import {
+  Plus,
+  MessageSquare,
+  PanelLeftClose,
+  PanelLeft,
+  Sun,
+  Moon,
+  Search,
+  Sparkles,
+  Trash2,
+  Check,
+  X,
+} from "lucide-react";
 import { Button } from "../ui/button";
 import { Badge } from "../ui/badge";
 import { ScrollArea } from "../ui/scroll-area";
@@ -9,7 +20,7 @@ import { useSetPermissionMode } from "../../hooks/useTurnControl";
 import { useUIStore, PERMISSION_MODE_OPTIONS } from "../../stores/ui";
 import { notifyToast } from "../../stores/toast";
 import { isTauri } from "../../api/tauri";
-import { loadWebSettings } from "../../stores/webSettings";
+import { loadSavedWebSettings } from "../../stores/webSettings";
 import type { CreateSessionBody } from "../../api/client";
 import { cn, formatTime, truncate } from "../../lib/utils";
 import type { SessionMeta, PermissionMode } from "../../api/generated";
@@ -78,21 +89,23 @@ export function Sidebar() {
     mode: SessionModeKey = "auto",
     dangerConfirmed = false,
   ) => {
-    // Web 模式：从 localStorage 读取 provider 配置注入会话创建请求
+    // Web 模式：仅当用户在设置面板中显式保存过覆盖项时才透传；否则留空让 server 沿用 CLI 参数 / config.toml
     // Tauri 模式：sidecar 启动时已读 config.toml，无需注入
     let body: CreateSessionBody | undefined;
     if (!isTauri()) {
-      const settings = loadWebSettings();
-      body = {
-        provider: settings.default,
-        api_base: settings.api_base,
-        model: settings.model,
-        timeout_sec: settings.timeout_sec,
-        max_retries: settings.max_retries,
-        small_model: settings.small_model,
-        turn_timeout_sec: settings.turn_timeout_sec,
-        compress: settings.compress,
-      };
+      const settings = loadSavedWebSettings();
+      if (settings) {
+        body = {
+          provider: settings.default,
+          api_base: settings.api_base,
+          model: settings.model,
+          timeout_sec: settings.timeout_sec,
+          max_retries: settings.max_retries,
+          small_model: settings.small_model,
+          turn_timeout_sec: settings.turn_timeout_sec,
+          compress: settings.compress,
+        };
+      }
     }
     if (mode === "accept_edits") {
       body = { ...body, permission_mode: "accept_edits" };
@@ -118,7 +131,7 @@ export function Sidebar() {
 
   if (sidebarCollapsed) {
     return (
-      <div className="flex w-14 flex-col items-center gap-2 border-r border-[var(--color-border)] py-3">
+      <div className="flex w-14 shrink-0 flex-col items-center gap-2 border-r border-[var(--color-border)] bg-[var(--color-surface)] py-3">
         <Button variant="ghost" size="icon" onClick={toggleSidebar} title="展开侧栏">
           <PanelLeft className="h-4 w-4" />
         </Button>
@@ -138,16 +151,16 @@ export function Sidebar() {
   }
 
   return (
-    <div className="flex w-72 flex-col border-r border-[var(--color-border)] glass">
+    <div className="flex w-72 shrink-0 flex-col border-r border-[var(--color-border)] bg-[var(--color-surface)]">
       {/* Header */}
-      <div className="flex items-center justify-between px-4 py-3">
+      <div className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--color-border)] px-3.5">
         <div className="flex items-center gap-2">
-          <div className="gradient-accent accent-glow flex h-7 w-7 items-center justify-center rounded-lg text-xs font-bold text-white dark:text-[#141418]">
-            m
+          <div className="flex h-6 w-6 items-center justify-center rounded-md bg-[var(--color-accent)] text-white shadow-2xs">
+            <Sparkles className="h-3.5 w-3.5" />
           </div>
-          <span className="gradient-text text-sm font-semibold">minicoding</span>
+          <span className="text-sm font-semibold tracking-tight text-[var(--color-text)]">minicoding</span>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-0.5">
           <Button
             variant="ghost"
             size="icon"
@@ -163,10 +176,11 @@ export function Sidebar() {
       </div>
 
       {/* 新建会话 + 会话过滤搜索 */}
-      <div className="space-y-2 px-3 pb-2">
+      <div className="space-y-2 p-3 pb-2">
         <Button
           className="w-full justify-start"
-          variant="secondary"
+          variant="default"
+          size="sm"
           onClick={() => setNewSessionOpen(true)}
           disabled={createSession.isPending}
         >
@@ -179,7 +193,7 @@ export function Sidebar() {
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="搜索会话…"
-            className="w-full rounded-md border border-[var(--color-border)] bg-[var(--color-surface)] py-1 pr-7 pl-8 text-xs text-[var(--color-text)] placeholder-[var(--color-text-muted)] outline-none focus:border-[var(--color-accent)]"
+            className="w-full rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)] py-1.5 pr-7 pl-8 text-xs text-[var(--color-text)] placeholder-[var(--color-text-muted)] outline-none focus:border-[var(--color-accent)]"
           />
           {searchQuery && (
             <button
@@ -194,28 +208,26 @@ export function Sidebar() {
         </div>
       </div>
 
-      {/* 会话列表 */}
-      <ScrollArea className="flex-1 px-2">
+      {/* 会话列表（移除 framer-motion layout，彻底消除 10s 轮询列表抖动） */}
+      <ScrollArea className="flex-1 px-2 py-1">
         {isLoading ? (
-          <div className="px-3 py-8 text-center text-sm text-[var(--color-text-muted)]">
+          <div className="px-3 py-8 text-center text-xs text-[var(--color-text-muted)]">
             加载中…
           </div>
         ) : filteredSessions.length > 0 ? (
-          <div className="space-y-1">
-            <AnimatePresence initial={false}>
-              {filteredSessions.map((s) => (
-                <SessionItem
-                  key={s.id}
-                  session={s}
-                  active={s.id === activeSessionId}
-                  onClick={() => setActiveSession(s.id)}
-                  onDelete={() => handleDeleteSession(s.id)}
-                />
-              ))}
-            </AnimatePresence>
+          <div className="space-y-0.5">
+            {filteredSessions.map((s) => (
+              <SessionItem
+                key={s.id}
+                session={s}
+                active={s.id === activeSessionId}
+                onClick={() => setActiveSession(s.id)}
+                onDelete={() => handleDeleteSession(s.id)}
+              />
+            ))}
           </div>
         ) : (
-          <div className="px-3 py-8 text-center text-sm text-[var(--color-text-muted)]">
+          <div className="px-3 py-8 text-center text-xs text-[var(--color-text-muted)]">
             {searchQuery.trim() ? "无匹配会话" : "暂无会话"}
           </div>
         )}
@@ -258,17 +270,13 @@ function SessionItem({
   }, [session]);
 
   return (
-    <motion.div
-      layout
-      initial={{ opacity: 0, y: -4 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0 }}
+    <div
       onMouseLeave={() => setConfirmDelete(false)}
       className={cn(
-        "group flex w-full items-start gap-1 rounded-lg px-2.5 py-2 transition-all",
+        "group flex w-full items-start gap-1 rounded-lg px-2.5 py-2 transition-colors",
         active
-          ? "bg-[var(--color-accent)]/15 ring-1 ring-[var(--color-accent)]/40 shadow-[0_0_16px_color-mix(in_srgb,var(--color-accent-grad-mid)_15%,transparent)]"
-          : "hover:bg-[var(--color-surface-2)]",
+          ? "bg-[var(--color-accent)]/10 text-[var(--color-text)] ring-1 ring-[var(--color-accent)]/25"
+          : "text-[var(--color-text-muted)] hover:bg-[var(--color-surface-2)] hover:text-[var(--color-text)]",
       )}
     >
       <button
@@ -280,13 +288,13 @@ function SessionItem({
           <MessageSquare
             className={cn(
               "h-3.5 w-3.5 shrink-0",
-              active ? "text-[var(--color-accent-hover)]" : "text-[var(--color-text-muted)]",
+              active ? "text-[var(--color-accent)]" : "text-[var(--color-text-muted)]",
             )}
           />
-          <span className={cn("flex-1 truncate text-sm", active && "text-[var(--color-text)]")}>
+          <span className={cn("flex-1 truncate text-xs", active ? "font-medium text-[var(--color-text)]" : "text-[var(--color-text)]/90")}>
             {name}
           </span>
-          <span className="text-[10px] text-[var(--color-text-muted)]">
+          <span className="shrink-0 text-[10px] text-[var(--color-text-muted)]">
             {formatTime(session.last_message_at)}
           </span>
         </div>
@@ -337,7 +345,7 @@ function SessionItem({
           <Trash2 className="h-3.5 w-3.5" />
         </button>
       )}
-    </motion.div>
+    </div>
   );
 }
 
@@ -396,7 +404,7 @@ function PermissionModeSwitcher({ sessionId }: { sessionId: string | null }) {
               className={cn(
                 "rounded-md px-2 py-1 text-[10px] font-medium transition-colors",
                 active
-                  ? "bg-[var(--color-accent)]/20 text-[var(--color-accent-hover)] ring-1 ring-[var(--color-accent)]/40"
+                  ? "bg-[var(--color-accent)]/12 text-[var(--color-accent)] ring-1 ring-[var(--color-accent)]/30"
                   : "text-[var(--color-text-muted)] hover:bg-[var(--color-surface-2)] hover:text-[var(--color-text)]",
               )}
               title={opt.hint}

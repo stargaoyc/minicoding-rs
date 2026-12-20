@@ -12,7 +12,12 @@ import {
   restartApp,
 } from "../../api/tauri";
 import { useServerConfig, useSetApiToken } from "../../hooks/useTurnControl";
-import { loadServerToken, loadWebSettings, saveServerToken } from "../../stores/webSettings";
+import {
+  loadSavedWebSettings,
+  loadServerToken,
+  loadWebSettings,
+  saveServerToken,
+} from "../../stores/webSettings";
 import { cn } from "../../lib/utils";
 // 拆分：常量与子组件外置
 import { DEFAULTS, INPUT_CLASS, PARAM_DEFAULTS, PROVIDER_OPTIONS } from "./constants";
@@ -98,9 +103,10 @@ export function SetupDialog() {
   useEffect(() => {
     if (!visible) return;
 
-    // Web 模式：localStorage 为主，参数缺失时用 server 默认兜底
+    // Web 模式：有 localStorage 覆盖时优先加载，未保存时从 server `GET /config` 回填真实启动参数
     if (!isTauri()) {
-      const settings = loadWebSettings();
+      const saved = loadSavedWebSettings();
+      const settings = saved ?? loadWebSettings();
       setProvider(settings.default || DEFAULTS.value);
       setApiBase(settings.api_base || DEFAULTS.api_base);
       setModel(settings.model || DEFAULTS.model);
@@ -110,9 +116,20 @@ export function SetupDialog() {
       setSmallModel(settings.small_model ?? "");
       setTurnTimeoutSec(settings.turn_timeout_sec ?? PARAM_DEFAULTS.turn_timeout_sec);
       setCompress(settings.compress ?? PARAM_DEFAULTS.compress);
-      // server 兜底：localStorage 缺失时读取 server 真实默认值
+      // server 兜底：未在浏览器保存过覆盖配置时，回填 server 真实运行的 provider/api_base/model
       fetchServerConfig()
         .then((cfg) => {
+          if (!saved) {
+            if (cfg.provider_kind) setProvider(cfg.provider_kind);
+            if (cfg.api_base) setApiBase(cfg.api_base);
+            if (cfg.model) setModel(cfg.model);
+            setTimeoutSec(cfg.timeout_sec);
+            setMaxRetries(cfg.max_retries);
+            setSmallModel(cfg.small_model ?? "");
+            setTurnTimeoutSec(cfg.turn_timeout_sec);
+            setCompress(cfg.compress);
+            return;
+          }
           setTimeoutSec((prev) => (settings.timeout_sec ? prev : cfg.timeout_sec));
           setMaxRetries((prev) => (settings.max_retries ? prev : cfg.max_retries));
           setSmallModel((prev) => (prev || cfg.small_model) ?? "");

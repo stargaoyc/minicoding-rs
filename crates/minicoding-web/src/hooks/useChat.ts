@@ -116,8 +116,8 @@ export function useSendMessage(sessionId: string | null) {
         qc.setQueryData(["messages", sessionId], context.prev);
       }
     },
-    // POST 成功后 invalidate（SSE message_appended 也会 invalidate，这里兜底）
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["messages", sessionId] }),
+    // POST 返回 202 Accepted 即可；实际消息由 SSE `message_appended` 原地合并，避免立刻 refetch 引发列表闪烁。
+    onSuccess: () => {},
   });
 }
 
@@ -155,12 +155,15 @@ export function useSSEStream(
   const qc = useQueryClient();
   // SSE 归约状态集中在单一对象（归约逻辑在 chatReducer.ts，可 record/replay 测试）
   const [chatState, setChatState] = useState<ChatStreamState>(initialChatState);
+  /** 整个 Agent 回合是否运行中（跨多步工具调用/等待审批保持 true，仅在 turn_end 或切会话时归 false）。 */
+  const [isTurnActive, setIsTurnActive] = useState(false);
   const { streamingText, streamingReasoning, reasoningByMessageId, isStreaming, activeTools, waitingPermission, permissionDeniedMsg, planActive } =
     chatState;
   // 归约用最新状态引用（handleEvent 闭包稳定，不随状态重建订阅）
   const chatStateRef = useRef<ChatStreamState>(initialChatState);
   const waitingRef = useRef<WaitingPermission | null>(null);
-  // turn 开始时刻（`turn_streaming_started` 或首个 `tool_call_started`），供 elapsed 计时
+  const workspaceInvalidateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // turn 开始时刻（发消息或首个 SSE 活跃事件），供 elapsed 连续计时不归零
   const turnStartedAt = useRef<number | null>(null);
   const subRef = useRef<ReturnType<typeof subscribeEvents> | null>(null);
   const optsRef = useRef(options);
@@ -195,7 +198,7 @@ export function useSSEStream(
     [],
   );
 
-  /** 副作用映射：reducer 产出的失效指令 → TanStack Query invalidate。 */
+  /** 副作用映射：对 workspace 失效做 300ms 防抖合并，避免多步工具连续刷新引发侧栏抖动。 */
   const runEffects = useCallback(
     (effects: ChatEffect[]) => {
       for (const e of effects) {
@@ -204,10 +207,16 @@ export function useSSEStream(
             qc.invalidateQueries({ queryKey: ["messages", sessionId] });
             break;
           case "invalidate-workspace":
-            qc.invalidateQueries({ queryKey: ["workspace", "root", sessionId] });
-            qc.invalidateQueries({ queryKey: ["workspace", "list", sessionId] });
-            qc.invalidateQueries({ queryKey: ["workspace", "diff", sessionId] });
-            qc.invalidateQueries({ queryKey: ["workspace", "file", sessionId] });
+            if (workspaceInvalidateTimerRef.current) {
+              clearTimeout(workspaceInvalidateTimerRef.current);
+            }
+            workspaceInvalidateTimerRef.current = setTimeout(() => {
+              workspaceInvalidateTimerRef.current = null;
+              void qc.invalidateQueries({ queryKey: ["workspace", "root", sessionId] });
+              void qc.invalidateQueries({ queryKey: ["workspace", "list", sessionId] });
+              void qc.invalidateQueries({ queryKey: ["workspace", "diff", sessionId] });
+              void qc.invalidateQueries({ queryKey: ["workspace", "file", sessionId] });
+            }, 300);
             break;
           case "invalidate-sessions":
             qc.invalidateQueries({ queryKey: ["sessions"] });
@@ -222,8 +231,22 @@ export function useSSEStream(
     (event: EventDto) => {
       // 可观测性——记录事件到 trace store（Agent Loop 全流程回放）
       useTraceStore.getState().push(event);
-      if (event.type === "turn_streaming_started") {
-        turnStartedAt.current = Date.now();
+      if (
+        event.type === "turn_streaming_started" ||
+        event.type === "token" ||
+        event.type === "reasoning_delta" ||
+        event.type === "step_started" ||
+        event.type === "tool_call_started" ||
+        event.type === "tool_call_finished" ||
+        event.type === "permission_requested"
+      ) {
+        if (turnStartedAt.current === null) {
+          turnStartedAt.current = Date.now();
+        }
+        setIsTurnActive(true);
+      } else if (event.type === "turn_end") {
+        turnStartedAt.current = null;
+        setIsTurnActive(false);
       }
       // 权限模式切换（SSE 事件）同步到 UI store——侧栏模式切换器据此刻画高亮
       if (event.type === "permission_mode_changed") {
@@ -232,14 +255,36 @@ export function useSSEStream(
       const { state, effects } = applyChatEvent(chatStateRef.current, event);
       chatStateRef.current = state;
       setChatState(state);
-      // 真实用户消息已落盘——先剥乐观占位再失效，消除短暂重复渲染窗口
-      if (event.type === "message_appended") {
-        qc.setQueryData<import("../api/generated").Message[]>(
-          ["messages", sessionId],
-          (old) => old?.filter((m) => !m.id.startsWith("optimistic-")),
-        );
+
+      // 原地合并落盘消息到 React Query 缓存：消除"先删 optimistic 再等 HTTP 拉回"的 50ms 空白跳动，
+      // 也不再每步触发整表 GET /sessions/{id} 引起高频重绘抖动（仅在 turn_end / 配置变更等边界做兜底对账）。
+      if (event.type === "message_appended" && sessionId) {
+        qc.setQueryData<Message[]>(["messages", sessionId], (old) => {
+          const base = old ?? [];
+          const incoming = event.message;
+          if (base.some((m) => m.id === incoming.id)) {
+            return base.map((m) => (m.id === incoming.id ? incoming : m));
+          }
+          if (incoming.role === "user") {
+            const cleaned = base.filter((m) => !m.id.startsWith("optimistic-"));
+            return [...cleaned, incoming];
+          }
+          return [...base, incoming];
+        });
       }
-      runEffects(effects);
+
+      // `message_appended` 与 `tool_call_finished` 已由 SSE 原地更新，跳过冗余的 `invalidate-messages`
+      // 以根治多步工具调用过程中的滚动跳动与列表闪烁；`turn_end` 统一做一次完整对账。
+      const filteredEffects =
+        event.type === "message_appended" || event.type === "tool_call_finished"
+          ? effects.filter((e) => e !== "invalidate-messages")
+          : effects;
+      runEffects(filteredEffects);
+      if (event.type === "turn_end") {
+        void qc.invalidateQueries({ queryKey: ["messages", sessionId] });
+        void qc.invalidateQueries({ queryKey: ["turn-running", sessionId] });
+        void qc.invalidateQueries({ queryKey: ["sessions"] });
+      }
       if (event.type === "permission_requested") {
         waitingRef.current = state.waitingPermission;
         optsRef.current?.onPermissionRequested?.(state.waitingPermission!);
@@ -277,8 +322,13 @@ export function useSSEStream(
   );
 
   useEffect(() => {
+    // 切换会话或置空时重置瞬态流式状态与 trace，防止上一会话的运行态或残留文本串台
+    chatStateRef.current = initialChatState;
+    setChatState(initialChatState);
+    waitingRef.current = null;
+    turnStartedAt.current = null;
+    setIsTurnActive(false);
     if (!sessionId) return;
-    // 切换会话时清空上一条会话的可观测性日志
     useTraceStore.getState().clear();
     // 拉取未决权限快照，恢复丢失的弹窗（`PermissionRequested` 是瞬态事件，
     // SSE 断线/事件丢失时重放不可用，见 server `sse.rs`）。幂等：同 pid
@@ -317,12 +367,18 @@ export function useSSEStream(
         refreshPending();
       },
     );
-    return () => subRef.current?.close();
-  }, [sessionId, handleEvent, handlePermissionRequested]);
+    return () => {
+      subRef.current?.close();
+      if (workspaceInvalidateTimerRef.current) {
+        clearTimeout(workspaceInvalidateTimerRef.current);
+        workspaceInvalidateTimerRef.current = null;
+      }
+    };
+  }, [sessionId, handleEvent, handlePermissionRequested, qc]);
 
-  // 权限弹窗兜底轮询：仅在活跃生成或存在未决权限时每 5s 拉一次快照（空闲与后台标签页不空转），
+  // 权限弹窗兜底轮询：仅在活跃回合或存在未决权限时每 5s 拉一次快照（空闲与后台标签页不空转），
   // 若远端已裁决或超时导致 pending 清空，同步关闭前端陈旧弹窗。
-  const shouldPollPending = isStreaming || waitingPermission !== null;
+  const shouldPollPending = isTurnActive || isStreaming || waitingPermission !== null;
   useEffect(() => {
     if (!sessionId || !shouldPollPending) return;
     const pollTimer = setInterval(() => {
@@ -360,43 +416,71 @@ export function useSSEStream(
     return () => clearInterval(pollTimer);
   }, [sessionId, shouldPollPending, handlePermissionRequested]);
 
-  // turn 进行中 elapsed 秒数（1s tick；无事件期间用户可感知"还在运行"而非"卡死"）
+  // turn 进行中 elapsed 秒数（按整轮 isTurnActive 连续计时，多步工具切换时不归零跳动）
   const [elapsedSec, setElapsedSec] = useState(0);
   useEffect(() => {
-    if (!isStreaming || turnStartedAt.current === null) {
+    if (!isTurnActive) {
       setElapsedSec(0);
       return;
+    }
+    if (turnStartedAt.current === null) {
+      turnStartedAt.current = Date.now();
     }
     const timer = setInterval(() => {
       setElapsedSec(Math.floor((Date.now() - (turnStartedAt.current ?? Date.now())) / 1000));
     }, 1000);
     return () => clearInterval(timer);
-  }, [isStreaming]);
+  }, [isTurnActive]);
 
-  //  外部 turn 运行信号同步——SSE 断线/刷新后 `turn_running` 轮询
-  // 为 true 而前端 isStreaming 为 false（turn_streaming_started 事件丢失），
-  // 恢复"运行中"指示，避免用户误以为空闲再发消息排队。SSE 事件驱动的
-  // turn_end 仍优先（reducer 置 false），此同步只做 true 方向的恢复。
+  // 外部 turn 运行信号同步（页面刷新 / SSE 断线重连后恢复运行态与停止按钮）
   useEffect(() => {
-    if (turnRunning && !chatStateRef.current.isStreaming) {
-      setChatState((prev) => {
-        if (prev.isStreaming) return prev;
-        const next = { ...prev, isStreaming: true };
-        chatStateRef.current = next;
-        return next;
-      });
+    if (turnRunning) {
+      if (turnStartedAt.current === null) {
+        turnStartedAt.current = Date.now();
+      }
+      setIsTurnActive(true);
+      if (!chatStateRef.current.isStreaming) {
+        setChatState((prev) => {
+          if (prev.isStreaming) return prev;
+          const next = { ...prev, isStreaming: true };
+          chatStateRef.current = next;
+          return next;
+        });
+      }
     }
   }, [turnRunning]);
+
+  /** 发送消息（202 Accepted）后立即置位全回合运行态，消除 POST 返回到首个 SSE 事件间的停止按钮空白窗口。 */
+  const markTurnStarted = useCallback(() => {
+    if (turnStartedAt.current === null) {
+      turnStartedAt.current = Date.now();
+    }
+    setIsTurnActive(true);
+    setChatState((prev) => {
+      const next = { ...prev, permissionDeniedMsg: null };
+      chatStateRef.current = next;
+      return next;
+    });
+  }, []);
+
+  /** 发送消息失败时复位乐观运行态。 */
+  const markTurnStopped = useCallback(() => {
+    turnStartedAt.current = null;
+    setIsTurnActive(false);
+  }, []);
 
   return {
     streamingText,
     streamingReasoning,
     reasoningByMessageId,
     isStreaming,
+    isTurnActive,
     activeTools,
     elapsedSec,
     waitingPermission,
     permissionDeniedMsg,
     planActive,
+    markTurnStarted,
+    markTurnStopped,
   };
 }

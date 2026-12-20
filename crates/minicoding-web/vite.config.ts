@@ -1,3 +1,4 @@
+import { dirname, resolve } from "node:path";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
@@ -7,6 +8,11 @@ import tailwindcss from "@tailwindcss/vite";
 // 通过 `VITE_API_BASE` 环境变量可覆盖（如 Tauri sidecar 动态端口）。
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  resolve: {
+    alias: {
+      "@": resolve(dirname(import.meta.filename ?? "."), "./src"),
+    },
+  },
   server: {
     port: 5173,
     // 开发模式代理 API/SSE 到 minicoding-server，避免 CORS

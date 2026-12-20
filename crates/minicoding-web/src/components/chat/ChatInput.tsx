@@ -6,7 +6,7 @@ import {
   type ClipboardEvent,
   type KeyboardEvent,
 } from "react";
-import { Paperclip, Send, Square, TriangleAlert, X } from "lucide-react";
+import { CornerDownLeft, Loader2, Paperclip, Send, Square, TriangleAlert, X } from "lucide-react";
 import { Button } from "../ui/button";
 import { cn } from "../../lib/utils";
 import { bytesToBase64 } from "../../lib/message";
@@ -28,8 +28,10 @@ interface ChatInputProps {
   /** 轮中实时纠偏回调（`POST /sessions/{id}/steer`）：运行中按 Enter 直接注入纠偏而非阻塞。 */
   onSteer?: (text: string) => void;
   onCancel?: () => void;
-  /** 流式生成中（显示停止按钮）。 */
+  /** 回合运行中（跨多步工具调用始终为 true，右侧固定显示红色停止按钮）。 */
   isStreaming: boolean;
+  /** 已点击停止，等待后端确认中止。 */
+  isCancelling?: boolean;
   /** 运行中禁止发送普通消息（若提供 `onSteer` 则切换为轮中纠偏模式）。 */
   sendDisabled?: boolean;
   /** 输入框硬禁用（会话不可用等场景）。 */
@@ -75,6 +77,7 @@ export function ChatInput({
   onSteer,
   onCancel,
   isStreaming,
+  isCancelling = false,
   sendDisabled,
   disabled,
 }: ChatInputProps) {
@@ -231,100 +234,129 @@ export function ChatInput({
   };
 
   return (
-    <div className="border-t border-[var(--color-border)] p-4">
-      {blockedHint && (
-        <div className="mb-2 flex items-center gap-1.5 rounded-md border border-[var(--color-risk-medium)]/40 bg-[var(--color-risk-medium)]/10 px-2.5 py-1.5 text-[11px] text-[var(--color-risk-medium)]">
-          <TriangleAlert className="h-3 w-3 shrink-0" />
-          {blockedHint}
-        </div>
-      )}
-      {images.length > 0 && (
-        <div className="mb-2 flex flex-wrap gap-1.5">
-          {images.map((img, idx) => (
-            <span
-              key={`${img.name}-${idx}`}
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--color-border)] bg-[var(--color-surface-2)] px-2 py-0.5 text-xs text-[var(--color-text-muted)]"
-            >
-              <span>
-                {img.name} ({Math.max(1, Math.round(img.sizeBytes / 1024))} KiB)
-              </span>
-              <button
-                type="button"
-                onClick={() => setImages((prev) => prev.filter((_, i) => i !== idx))}
-                className="hover:text-[var(--color-text)]"
-                aria-label={`移除附件 ${img.name}`}
+    <div className="border-t border-[var(--color-border)] bg-[var(--color-bg)]/85 px-4 py-3 backdrop-blur-sm">
+      <div className="mx-auto max-w-3xl">
+        {blockedHint && (
+          <div className="mb-2 flex items-center gap-1.5 rounded-lg border border-[var(--color-risk-medium)]/35 bg-[var(--color-risk-medium)]/10 px-2.5 py-1.5 text-xs text-[var(--color-risk-medium)]">
+            <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
+            {blockedHint}
+          </div>
+        )}
+        {images.length > 0 && (
+          <div className="mb-2 flex flex-wrap gap-1.5">
+            {images.map((img, idx) => (
+              <span
+                key={`${img.name}-${idx}`}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-0.5 text-xs text-[var(--color-text-muted)]"
               >
-                <X className="h-3 w-3" />
-              </button>
-            </span>
-          ))}
-        </div>
-      )}
-      <div
-        className={cn(
-          "glass flex items-end gap-1.5 rounded-2xl px-3 py-2 transition-all",
-          "focus-within:border-[var(--color-accent)]/60",
-          "focus-within:shadow-[0_0_20px_color-mix(in_srgb,var(--color-accent-grad-from)_18%,transparent)]",
+                <span>
+                  {img.name} ({Math.max(1, Math.round(img.sizeBytes / 1024))} KiB)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setImages((prev) => prev.filter((_, i) => i !== idx))}
+                  className="hover:text-[var(--color-text)]"
+                  aria-label={`移除附件 ${img.name}`}
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            ))}
+          </div>
         )}
-      >
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept="image/png,image/jpeg,image/webp,image/gif"
-          multiple
-          className="hidden"
-          onChange={(e) => {
-            if (e.target.files) void appendImageFiles(e.target.files);
-            e.target.value = "";
-          }}
-        />
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          disabled={disabled || sendDisabled}
-          onClick={() => fileInputRef.current?.click()}
-          title="附加图片（PNG/JPEG/WebP/GIF，≤ 4 MiB；亦支持 Ctrl+V 直接粘贴截图）"
-        >
-          <Paperclip className="h-4 w-4" />
-        </Button>
-        <textarea
-          ref={textareaRef}
-          value={text}
-          onChange={handleChange}
-          onKeyDown={handleKey}
-          onPaste={handlePaste}
-          placeholder={
-            sendDisabled
-              ? onSteer
-                ? "正在运行…输入补充要求按 Enter 实时纠偏（/steer），或点右侧停止"
-                : "正在运行…可提前输入下一条消息（完成后发送；或点停止打断）"
-              : "输入消息或粘贴截图，Enter 发送，Shift+Enter 换行…"
-          }
-          rows={1}
-          disabled={disabled}
+        <div
           className={cn(
-            "flex-1 resize-none bg-transparent text-sm leading-relaxed outline-none",
-            "max-h-32 min-h-[1.5rem] placeholder:text-[var(--color-text-muted)]",
-            "disabled:opacity-50",
+            "flex items-end gap-1.5 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 py-2 shadow-[var(--shadow-soft)] transition-colors",
+            "focus-within:border-[var(--color-accent)]",
           )}
-          style={{ height: "auto" }}
-        />
-        {isStreaming ? (
-          <Button variant="danger" size="icon" onClick={onCancel} title="取消生成">
-            <Square className="h-4 w-4" />
-          </Button>
-        ) : (
+        >
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files) void appendImageFiles(e.target.files);
+              e.target.value = "";
+            }}
+          />
           <Button
+            type="button"
+            variant="ghost"
             size="icon"
-            onClick={handleSend}
-            disabled={!canSend}
-            title={sendDisabled ? "运行中，可点击停止打断后发送" : "发送"}
-            className="accent-glow"
+            disabled={disabled || sendDisabled}
+            onClick={() => fileInputRef.current?.click()}
+            title="附加图片（PNG/JPEG/WebP/GIF，≤ 4 MiB；亦支持 Ctrl+V 粘贴截图）"
           >
-            <Send className="h-4 w-4" />
+            <Paperclip className="h-4 w-4" />
           </Button>
-        )}
+          <textarea
+            ref={textareaRef}
+            value={text}
+            onChange={handleChange}
+            onKeyDown={handleKey}
+            onPaste={handlePaste}
+            placeholder={
+              isStreaming
+                ? onSteer
+                  ? "运行中… 输入补充要求按 Enter 实时纠偏，或点右侧停止（Esc）"
+                  : "正在运行… 可点击右侧停止按钮随时中止"
+                : "描述你的开发任务，Enter 发送，Shift+Enter 换行，Ctrl+V 粘贴截图…"
+            }
+            rows={1}
+            disabled={disabled}
+            className={cn(
+              "flex-1 resize-none bg-transparent py-1 text-sm leading-relaxed text-[var(--color-text)] outline-none",
+              "max-h-32 min-h-[1.5rem] placeholder:text-[var(--color-text-muted)]/80",
+              "disabled:opacity-50",
+            )}
+            style={{ height: "auto" }}
+          />
+          {isStreaming ? (
+            <div className="flex shrink-0 items-center gap-1.5">
+              {onSteer && text.trim().length > 0 && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={handleSend}
+                  title="发送轮中纠偏指令（Enter）"
+                  className="h-8 px-2.5"
+                >
+                  <CornerDownLeft className="h-3.5 w-3.5" />
+                  纠偏
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="danger"
+                size="sm"
+                onClick={onCancel}
+                disabled={isCancelling}
+                title="停止当前执行（Esc）"
+                className="h-8 px-3"
+              >
+                {isCancelling ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Square className="h-3 w-3 fill-current" />
+                )}
+                <span>{isCancelling ? "停止中" : "停止"}</span>
+              </Button>
+            </div>
+          ) : (
+            <Button
+              type="button"
+              size="icon"
+              onClick={handleSend}
+              disabled={!canSend}
+              title="发送（Enter）"
+            >
+              <Send className="h-4 w-4" />
+            </Button>
+          )}
+        </div>
       </div>
     </div>
   );

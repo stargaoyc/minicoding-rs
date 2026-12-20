@@ -66,7 +66,7 @@ describe("useSSEStream + mock EventSource", () => {
     expect(denied?.detail).toContain("Operation not permitted");
   });
 
-  it("token 增量累积，message_appended 后清空瞬态", async () => {
+  it("token 增量累积，message_appended 清空文本缓冲但保持运行态，直到 turn_end 结束", async () => {
     const { result } = await setupStream();
     const es = sources[0];
     const happy = (await import("../test/sseFixtures")).happyTurn;
@@ -77,9 +77,16 @@ describe("useSSEStream + mock EventSource", () => {
     act(() => es.emit(JSON.stringify(happy[2])));
     await waitFor(() => expect(result.current.streamingText).toBe("你好，这是"));
 
+    // message_appended 清空流式文本缓冲，但不应提前结束 turn（多步工具调用期间仍需允许随时停止）
     act(() => es.emit(JSON.stringify(happy[4]))); // message_appended
     await waitFor(() => expect(result.current.streamingText).toBe(""));
-    expect(result.current.isStreaming).toBe(false);
+    expect(result.current.isStreaming).toBe(true);
+    expect(result.current.isTurnActive).toBe(true);
+
+    // 只有收到 turn_end 才正式结束运行态
+    act(() => es.emit(JSON.stringify(happy[5]))); // turn_end
+    await waitFor(() => expect(result.current.isStreaming).toBe(false));
+    expect(result.current.isTurnActive).toBe(false);
   });
 });
 

@@ -1,6 +1,5 @@
 import { memo, useState } from "react";
-import { motion } from "framer-motion";
-import { Check, ChevronDown, ChevronUp, Copy, ShieldAlert, User, Bot, Wrench } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, Copy, ShieldAlert, Sparkles, User, Wrench } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import type { Message, ToolCall } from "../../api/generated";
 import { cn, formatTime } from "../../lib/utils";
@@ -13,6 +12,7 @@ import {
   formatToolResultSummary,
   sandboxDenyLabel,
 } from "../../lib/message";
+import { describeToolAction } from "./ToolActivityGroup";
 
 /** 工具结果超过该长度默认折叠（用户反馈"工具调用结果太长占屏"，可展开查看全文）。 */
 const TOOL_RESULT_COLLAPSE_THRESHOLD = 300;
@@ -67,51 +67,7 @@ function CollapsibleText({ text, error }: { text: string; error?: boolean }) {
   );
 }
 
-const ROLE_CONFIG = {
-  user: {
-    icon: User,
-    label: "你",
-    bg: "bg-[var(--color-accent)]/10",
-    iconBg: "gradient-accent",
-  },
-  assistant: {
-    icon: Bot,
-    label: "AI",
-    bg: "bubble-ai",
-    iconBg: "gradient-accent",
-  },
-  system: {
-    icon: Wrench,
-    label: "系统",
-    bg: "bg-amber-500/5",
-    iconBg: "bg-amber-500/20",
-  },
-  tool: {
-    icon: Wrench,
-    label: "工具",
-    bg: "bg-[var(--color-surface-2)]/50",
-    iconBg: "bg-[var(--color-surface)]",
-  },
-} as const;
-
-/** 工具输入参数摘要：优先取关键字段（path/command/target 等），否则 JSON 截断。 */
-function summarizeInput(input: unknown): string {
-  if (typeof input !== "object" || input === null || Array.isArray(input)) {
-    const json = JSON.stringify(input);
-    return json.length > 60 ? `${json.slice(0, 60)}…` : json;
-  }
-  const record = input as Record<string, unknown>;
-  for (const key of ["path", "command", "target", "query", "pattern"] as const) {
-    const v = record[key];
-    if (typeof v === "string" && v.trim()) {
-      return v.length > 48 ? `${key}=${v.slice(0, 48)}…` : `${key}=${v}`;
-    }
-  }
-  const json = JSON.stringify(input);
-  return json.length > 80 ? `${json.slice(0, 80)}…` : json;
-}
-
-/** 带语言标签与一键复制按钮的 Markdown 代码块（对标主流 AI 编程客户端）。 */
+/** 带语言标签与一键复制按钮的深色高对比 Markdown 代码块。 */
 function CodeBlock({ language, code }: { language: string; code: string }) {
   const [copied, setCopied] = useState(false);
   const handleCopy = () => {
@@ -127,42 +83,46 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
       });
   };
   return (
-    <div className="my-2 overflow-hidden rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]">
-      <div className="flex items-center justify-between border-b border-[var(--color-border)] bg-[var(--color-surface)]/70 px-3 py-1 text-[10px] text-[var(--color-text-muted)]">
-        <span className="font-mono uppercase">{language || "text"}</span>
+    <div className="my-2.5 overflow-hidden rounded-lg border border-[var(--color-border)] bg-[var(--color-code-bg)] text-[var(--color-code-text)]">
+      <div className="flex items-center justify-between border-b border-white/10 bg-[var(--color-code-header)] px-3 py-1.5 text-[11px] text-slate-300">
+        <span className="font-mono text-[10px] tracking-wider uppercase">{language || "code"}</span>
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-[var(--color-surface-2)] hover:text-[var(--color-text)]"
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-300 transition-colors hover:bg-white/10 hover:text-white"
           title="复制代码"
         >
           {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
           <span>{copied ? "已复制" : "复制"}</span>
         </button>
       </div>
-      <code className="block overflow-x-auto p-3 font-mono text-xs leading-relaxed">{code}</code>
+      <code className="block overflow-x-auto p-3.5 font-mono text-xs leading-relaxed">{code}</code>
     </div>
   );
 }
 
-/** 工具调用列表（`Message.tool_calls`，LLM 发出的工具请求，见 api.md §2.4）。 */
+/** 紧凑内联工具调用列表（当 assistant 消息自带正文且未被外层合并时使用）。 */
 function ToolCallList({ calls }: { calls: ToolCall[] }) {
   return (
-    <div className="space-y-1.5">
-      {calls.map((tc) => (
-        <div
-          key={tc.id}
-          className="flex items-start gap-2 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-2"
-        >
-          <Wrench className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--color-accent)]" />
-          <div className="min-w-0">
-            <span className="text-xs font-medium text-[var(--color-text)]">{tc.name}</span>
-            <span className="ml-2 text-[11px] text-[var(--color-text-muted)]">
-              {summarizeInput(tc.input)}
-            </span>
+    <div className="mt-2 space-y-1">
+      {calls.map((tc) => {
+        const meta = describeToolAction(tc.name, tc.input);
+        const ActionIcon = meta.icon;
+        return (
+          <div
+            key={tc.id}
+            className="flex items-center gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-2)]/70 px-2.5 py-1.5 text-xs"
+          >
+            <ActionIcon className="h-3.5 w-3.5 shrink-0 text-[var(--color-text-muted)]" />
+            <span className="font-medium text-[var(--color-text)]">{meta.verb}</span>
+            {meta.target && (
+              <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--color-text-muted)]">
+                {meta.target}
+              </span>
+            )}
           </div>
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }
@@ -170,36 +130,34 @@ function ToolCallList({ calls }: { calls: ToolCall[] }) {
 function MessageBubbleInner({
   message,
   isStreaming,
+  hideToolCalls = false,
 }: {
   message: Message;
   isStreaming?: boolean;
+  /** 外层 MessageList 已将工具调用聚合为 ToolActivityGroup 时置 true，防重复渲染。 */
+  hideToolCalls?: boolean;
 }) {
-  const config = ROLE_CONFIG[message.role] ?? ROLE_CONFIG.assistant;
-  const Icon = config.icon;
   const text = extractText(message);
   const images = extractImages(message);
   const persistedThinking = message.role === "assistant" ? extractThinking(message) : "";
-  // 合并 `message.tool_calls` 顶层字段 + `content` 中的 `tool_use` 块并按 id 去重，
-  // 既修复纯 content `tool_use` 空白问题，又避免双写场景下重复渲染与 React key 冲突。
   const seenToolIds = new Set<string>();
   const toolCalls: ToolCall[] = [];
-  for (const tc of message.tool_calls ?? []) {
-    if (!seenToolIds.has(tc.id)) {
-      seenToolIds.add(tc.id);
-      toolCalls.push(tc);
+  if (!hideToolCalls) {
+    for (const tc of message.tool_calls ?? []) {
+      if (!seenToolIds.has(tc.id)) {
+        seenToolIds.add(tc.id);
+        toolCalls.push(tc);
+      }
     }
-  }
-  for (const b of message.content) {
-    if (b.type === "tool_use" && !seenToolIds.has(b.id)) {
-      seenToolIds.add(b.id);
-      toolCalls.push({ id: b.id, name: b.name, input: b.input });
+    for (const b of message.content) {
+      if (b.type === "tool_use" && !seenToolIds.has(b.id)) {
+        seenToolIds.add(b.id);
+        toolCalls.push({ id: b.id, name: b.name, input: b.input });
+      }
     }
   }
 
-  // 工具结果消息（role=tool）：无任何可显示内容（如纯 JSON `{}`）时不渲染
-  // 空白气泡（用户反馈"工具调用输出是空的，不如不显示"）
   const toolResult = message.role === "tool" ? extractToolResultSummary(message) : null;
-  //  沙箱拒绝结构化信息（持久化在 tool_result 块 metadata 中）
   const sandboxDenied =
     message.role === "tool"
       ? (message.content.find(
@@ -210,38 +168,98 @@ function MessageBubbleInner({
     return null;
   }
 
-  return (
-    <motion.div
-      initial={{ opacity: 0, y: 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.15 }}
-      className={cn("flex gap-3 rounded-xl px-4 py-3", config.bg)}
-    >
-      {/* Avatar */}
-      <div
-        className={cn(
-          "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg",
-          config.iconBg,
-        )}
-      >
-        <Icon className="h-4 w-4 text-[var(--color-text)] dark:text-[#141418]" />
+  // 用户消息：右对齐柔和灰阶圆角卡片，信息边界清晰、绝不刺眼
+  if (message.role === "user") {
+    return (
+      <div className="flex justify-end">
+        <div className="max-w-[85%] rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface-2)] px-4 py-2.5 text-sm leading-relaxed text-[var(--color-text)] shadow-[var(--shadow-soft)]">
+          <div className="mb-1 flex items-center justify-end gap-1.5 text-[11px] text-[var(--color-text-muted)]">
+            <span>{formatTime(message.created_at)}</span>
+            <span className="inline-flex items-center gap-1 font-medium text-[var(--color-text)]/80">
+              <User className="h-3 w-3" />你
+            </span>
+          </div>
+          {images.length > 0 && (
+            <div className="mb-2 flex flex-wrap gap-2">
+              {images.map((img, idx) => (
+                <img
+                  key={`${message.id}-img-${idx}`}
+                  src={`data:${img.mime};base64,${img.data}`}
+                  alt={`附件图片 ${idx + 1}`}
+                  className="max-h-48 max-w-xs rounded-lg border border-[var(--color-border)] object-contain"
+                />
+              ))}
+            </div>
+          )}
+          {text && <div className="whitespace-pre-wrap break-words">{text}</div>}
+        </div>
       </div>
+    );
+  }
 
-      {/* Content */}
-      <div className="flex-1 space-y-1 overflow-hidden">
+  // 独立工具结果消息（孤立回退 / 单测直渲染）
+  if (message.role === "tool") {
+    return (
+      <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)] px-3.5 py-2.5 text-xs">
+        <div className="mb-1 flex items-center gap-1.5 text-[11px] text-[var(--color-text-muted)]">
+          <Wrench className="h-3.5 w-3.5" />
+          <span className="font-medium">工具输出</span>
+          <span>· {formatTime(message.created_at)}</span>
+        </div>
+        {sandboxDenied ? (
+          <div className="rounded-md border border-[var(--color-risk-high)]/35 bg-[var(--color-risk-high)]/5 px-2.5 py-2 text-xs">
+            <span className="mr-1.5 inline-flex items-center gap-1 font-medium text-[var(--color-risk-high)]">
+              <ShieldAlert className="h-3.5 w-3.5" />
+              沙箱拒绝 · {sandboxDenyLabel(sandboxDenied.kind)}
+            </span>
+            <span
+              className="whitespace-pre-wrap break-all font-mono text-[var(--color-risk-high)]/90"
+              title={sandboxDenied.detail}
+            >
+              {sandboxDenied.detail}
+            </span>
+          </div>
+        ) : toolResult ? (
+          <div
+            className={cn(
+              "rounded-md border px-2.5 py-2 font-mono text-xs",
+              toolResult.isError
+                ? "border-[var(--color-risk-high)]/35 bg-[var(--color-risk-high)]/5 text-[var(--color-risk-high)]"
+                : "border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-text-muted)]",
+            )}
+          >
+            <CollapsibleText
+              text={formatToolResultSummary(toolResult.text, toolResult.isError)}
+              error={toolResult.isError}
+            />
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
+  // AI / 系统消息：无多余外框，专注代码与工程正文阅读（零入场位移跳动）
+  return (
+    <div className="flex gap-3 px-1 py-1">
+      <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-accent)] shadow-2xs">
+        <Sparkles className="h-3.5 w-3.5" />
+      </div>
+      <div className="min-w-0 flex-1 space-y-1.5">
         <div className="flex items-center gap-2">
-          <span className="text-xs font-medium text-[var(--color-text-muted)]">{config.label}</span>
-          <span className="text-[10px] text-[var(--color-text-muted)]/60">
+          <span className="text-xs font-semibold text-[var(--color-text)]">
+            {message.role === "system" ? "系统" : "minicoding"}
+          </span>
+          <span className="text-[11px] text-[var(--color-text-muted)]">
             {formatTime(message.created_at)}
           </span>
         </div>
-        <div className="prose prose-invert max-w-none text-sm leading-relaxed">
+        <div className="markdown-body text-sm text-[var(--color-text)]">
           {persistedThinking && (
-            <details className="mb-2 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)]/60 px-2.5 py-1.5 text-xs text-[var(--color-text-muted)]">
-              <summary className="cursor-pointer select-none font-medium">
-                思考过程（{persistedThinking.length} 字符）
+            <details className="mb-2.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-2)]/60 px-3 py-2 text-xs text-[var(--color-text-muted)]">
+              <summary className="cursor-pointer select-none font-medium text-[var(--color-text)]/80">
+                推理过程（{persistedThinking.length} 字符）
               </summary>
-              <pre className="mt-1.5 whitespace-pre-wrap break-words font-sans text-xs leading-relaxed">
+              <pre className="mt-2 max-h-60 overflow-y-auto whitespace-pre-wrap break-words font-sans text-xs leading-relaxed">
                 {persistedThinking}
               </pre>
             </details>
@@ -258,23 +276,10 @@ function MessageBubbleInner({
               ))}
             </div>
           )}
-          {sandboxDenied ? (
-            <div className="rounded-md border border-[var(--color-risk-high)]/40 bg-[var(--color-risk-high)]/5 px-2.5 py-2 text-xs">
-              <span className="mr-1.5 inline-flex items-center gap-1 font-medium text-[var(--color-risk-high)]">
-                <ShieldAlert className="h-3.5 w-3.5" />
-                沙箱拒绝 · {sandboxDenyLabel(sandboxDenied.kind)}
-              </span>
-              <span
-                className="whitespace-pre-wrap break-all text-[var(--color-risk-high)]/90"
-                title={sandboxDenied.detail}
-              >
-                {sandboxDenied.detail}
-              </span>
-            </div>
-          ) : text ? (
+          {text ? (
             <>
               {isStreaming ? (
-                <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-[var(--color-text)]">
+                <pre className="whitespace-pre-wrap font-sans text-sm leading-[1.7] text-[var(--color-text)]">
                   {text}
                 </pre>
               ) : (
@@ -287,7 +292,7 @@ function MessageBubbleInner({
                         return <CodeBlock language={langMatch?.[1] ?? ""} code={raw} />;
                       }
                       return (
-                        <code className="rounded bg-[var(--color-surface)] px-1.5 py-0.5 font-mono text-xs">
+                        <code className="rounded bg-[var(--color-surface-2)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--color-text)]">
                           {children}
                         </code>
                       );
@@ -297,42 +302,19 @@ function MessageBubbleInner({
                   {text}
                 </ReactMarkdown>
               )}
-              {/* ：assistant 消息既有文本又有工具调用时，工具调用一并展示
-                   （此前 `text ? : toolCalls` 二选一，工具调用被吞掉） */}
-              {toolCalls.length > 0 && (
-                <div className="mt-2">
-                  <ToolCallList calls={toolCalls} />
-                </div>
-              )}
+              {toolCalls.length > 0 && <ToolCallList calls={toolCalls} />}
             </>
-          ) : message.role === "tool" && toolResult ? (
-            <div
-              className={cn(
-                "rounded-md border px-2.5 py-2 text-xs",
-                toolResult.isError
-                  ? "border-[var(--color-risk-high)]/40 bg-[var(--color-risk-high)]/5 text-[var(--color-risk-high)]"
-                  : "border-[var(--color-border)] bg-[var(--color-bg)] text-[var(--color-text-muted)]",
-              )}
-            >
-              <span className="mr-1.5 text-[var(--color-text-muted)]">
-                {toolResult.isError ? "✗" : "✓"}
-              </span>
-              {/* ：工具结果可读化摘要（fs.write→"已写入 path（N 字节）"等） */}
-              <CollapsibleText text={formatToolResultSummary(toolResult.text, toolResult.isError)} error={toolResult.isError} />
-            </div>
           ) : toolCalls.length > 0 ? (
             <ToolCallList calls={toolCalls} />
           ) : images.length > 0 ? null : (
-            <span className="text-[var(--color-text-muted)] italic">
-              {message.role === "assistant"
-                ? "（无文本内容：工具请求被拒或模型未输出）"
-                : "（无文本内容）"}
+            <span className="text-xs italic text-[var(--color-text-muted)]">
+              （工具请求被拒或无文本输出）
             </span>
           )}
           {isStreaming && <span className="streaming-cursor" />}
         </div>
       </div>
-    </motion.div>
+    </div>
   );
 }
 

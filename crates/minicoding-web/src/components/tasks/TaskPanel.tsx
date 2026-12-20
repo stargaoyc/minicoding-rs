@@ -27,14 +27,16 @@ export function TaskPanel({ tasks, open, onClose }: TaskPanelProps) {
           animate={{ x: 0, opacity: 1 }}
           exit={{ x: 320, opacity: 0 }}
           transition={{ type: "spring", damping: 25, stiffness: 300 }}
-          className="flex w-80 flex-col border-l border-[var(--color-border)] glass"
+          className="flex w-80 shrink-0 flex-col border-l border-[var(--color-border)] bg-[var(--color-surface)]"
         >
           {/* Header */}
-          <div className="flex items-center justify-between px-4 py-3">
+          <div className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--color-border)] px-4">
             <div className="flex items-center gap-2">
-              <ListTodo className="h-4 w-4 text-[var(--color-accent-hover)]" />
+              <ListTodo className="h-4 w-4 text-[var(--color-accent)]" />
               <span className="text-sm font-semibold">任务面板</span>
-              <span className="text-xs text-[var(--color-text-muted)]">{tasks.length}</span>
+              <span className="rounded bg-[var(--color-surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-text-muted)]">
+                {tasks.length}
+              </span>
             </div>
             <Button variant="ghost" size="icon" onClick={onClose} className="h-7 w-7">
               <X className="h-3.5 w-3.5" />
@@ -71,13 +73,10 @@ function TaskItem({ task }: { task: Task }) {
   const subItems = splitTaskContent(task.content);
 
   return (
-    <motion.div
-      layout
-      initial={{ opacity: 0, y: -4 }}
-      animate={{ opacity: 1, y: 0 }}
+    <div
       className={cn(
-        "rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] p-3",
-        task.status === "inprogress" && "ring-1 ring-[var(--color-risk-medium)]/30",
+        "rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/60 p-3",
+        task.status === "inprogress" && "border-[var(--color-accent)]/40 bg-[var(--color-accent)]/5",
       )}
     >
       <div className="flex items-start gap-2.5">
@@ -120,7 +119,7 @@ function TaskItem({ task }: { task: Task }) {
           )}
         </div>
       </div>
-    </motion.div>
+    </div>
   );
 }
 

@@ -129,24 +129,34 @@ impl LlmProvider for BlockingProvider {
     }
 }
 
-/// 构造指向临时 sessions 目录的 runner。
-fn make_runner(provider: Arc<dyn LlmProvider>, dir: &std::path::Path) -> InProcessSubagentRunner {
-    let sessions = camino::Utf8PathBuf::from_path_buf(dir.to_owned())
-        .expect("tempdir path is UTF-8 on linux test env");
-    InProcessSubagentRunner::new(
+/// 构造指向临时 SQLite 存储的 runner（并返回底层 `SqliteStore` 供持久化断言复用）。
+fn make_runner_with_store(
+    provider: Arc<dyn LlmProvider>,
+    dir: &std::path::Path,
+) -> (InProcessSubagentRunner, Arc<SqliteStore>) {
+    let workdir = camino::Utf8PathBuf::from_path_buf(dir.to_owned())
+        .expect("tempdir path is UTF-8 on test env");
+    let store =
+        Arc::new(SqliteStore::open(&workdir.join("state.db")).expect("open temp sqlite store"));
+    let runner = InProcessSubagentRunner::new(
         provider,
         Arc::new(CountingTokenizer),
         "test system prompt".to_string(),
-        Arc::new(SqliteStore::in_memory().expect("in-memory sqlite")),
+        store.clone(),
         Arc::new(minicoding_core::policy::NonInteractivePrompter::new()),
         Arc::new(BuiltinPolicy::new()),
         Arc::new(minicoding_core::storage::NoopAudit),
         None,
         minicoding_core::config::RuntimeConfig::default(),
-        sessions,
+        workdir,
         // 测试默认 Default 模式；Plan 传播由 builder 集成测试覆盖
         PermissionMode::Default,
-    )
+    );
+    (runner, store)
+}
+
+fn make_runner(provider: Arc<dyn LlmProvider>, dir: &std::path::Path) -> InProcessSubagentRunner {
+    make_runner_with_store(provider, dir).0
 }
 
 fn spec() -> SubagentSpec {
@@ -155,8 +165,10 @@ fn spec() -> SubagentSpec {
 
 #[tokio::test]
 async fn spawn_returns_summary_and_completed() {
+    use minicoding_core::storage::Storage as _;
+
     let tmp = tempfile::tempdir().unwrap();
-    let runner = make_runner(
+    let (runner, store) = make_runner_with_store(
         Arc::new(ScriptedProvider::new(&["子代理探查完成：找到 3 处引用"])),
         tmp.path(),
     );
@@ -168,9 +180,20 @@ async fn spawn_returns_summary_and_completed() {
     assert_eq!(result.summary, "子代理探查完成：找到 3 处引用");
     // usage 累计 > 0：子上下文含 user + assistant 消息。
     assert!(result.token_used > 0);
-    // 子会话独立持久化到父 sessions_dir（审计可回溯）。
-    let entries = std::fs::read_dir(tmp.path().join("sessions")).unwrap();
-    assert!(entries.count() > 0, "子会话应落盘到父 sessions_dir");
+    // 子会话独立持久化到 SQLite state.db（审计可回溯）。
+    assert!(
+        tmp.path().join("state.db").exists(),
+        "子会话 SQLite 数据库应落盘"
+    );
+    let persisted = store
+        .list_sessions()
+        .await
+        .expect("list persisted subagent sessions");
+    assert_eq!(persisted.len(), 1, "应持久化 1 条独立子会话");
+    assert!(
+        persisted[0].message_count >= 2,
+        "子会话应包含 user + assistant 消息"
+    );
 }
 
 #[tokio::test]

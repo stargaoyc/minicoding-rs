@@ -35,13 +35,12 @@ export function useSetApiToken() {
   return useCallback((token: string) => setApiToken(token), []);
 }
 
-/** 取消当前 turn。失败静默降级为 console.warn（取消失败仅影响 UX 不影响正确性）。 */
+/** 取消当前 turn。返回是否请求成功，由调用方给出非阻塞反馈。 */
 export function useCancelTurn() {
-  return useCallback((sessionId: string | null) => {
-    if (!sessionId) return;
-    cancelTurn(sessionId).catch(() => {
-      console.warn("cancel failed");
-    });
+  return useCallback(async (sessionId: string | null): Promise<boolean> => {
+    if (!sessionId) return false;
+    await cancelTurn(sessionId);
+    return true;
   }, []);
 }
 

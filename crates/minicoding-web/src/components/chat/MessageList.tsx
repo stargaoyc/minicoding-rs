@@ -1,20 +1,26 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { AnimatePresence } from "framer-motion";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowDown, Brain, Loader2, Sparkles } from "lucide-react";
 import { MessageBubble } from "./MessageBubble";
+import { ToolActivityGroup, type ToolStepItem } from "./ToolActivityGroup";
 import { ScrollArea } from "../ui/scroll-area";
-import type { Message, ToolResult, ToolContent, SandboxDenyInfo as SandboxDenyInfoDto } from "../../api/generated";
+import type { Message, ToolCall } from "../../api/generated";
 import type { ActiveTool } from "../../hooks/useChat";
-import { extractThinking, sandboxDenyLabel, summarizeToolContent, formatToolResultSummary } from "../../lib/message";
-import type { JsonValue } from "../../api/generated/bindings/serde_json/JsonValue";
+import {
+  extractImages,
+  extractText,
+  extractThinking,
+  extractToolResultSummary,
+} from "../../lib/message";
 
 interface MessageListProps {
-  /** 当前会话 ID（用于"打开会话默认跳到底部"的一次性标记）。 */
+  /** 当前会话 ID（用于“打开会话直跳到底部”）。 */
   sessionId: string;
   messages: Message[] | undefined;
   streamingText: string;
   streamingReasoning: string;
-  /** ：已完成的思考过程存档（按消息 id 关联，渲染在对应 assistant 消息处）。 */
+  /** 已完成的思考过程存档（按消息 id 关联）。 */
   reasoningByMessageId?: Record<string, string>;
+  /** 整个回合是否活跃（含多步工具调用与等待响应）。 */
   isStreaming: boolean;
   isLoading: boolean;
   activeTools: ActiveTool[];
@@ -41,6 +47,167 @@ const STARTER_PROMPTS = [
   },
 ] as const;
 
+type DisplayItem =
+  | { kind: "message"; id: string; message: Message; hideToolCalls?: boolean }
+  | { kind: "tools"; id: string; steps: ToolStepItem[] };
+
+function collectToolCalls(message: Message): ToolCall[] {
+  const seen = new Set<string>();
+  const out: ToolCall[] = [];
+  for (const tc of message.tool_calls ?? []) {
+    if (!seen.has(tc.id)) {
+      seen.add(tc.id);
+      out.push(tc);
+    }
+  }
+  for (const b of message.content) {
+    if (b.type === "tool_use" && !seen.has(b.id)) {
+      seen.add(b.id);
+      out.push({ id: b.id, name: b.name, input: b.input });
+    }
+  }
+  return out;
+}
+
+function extractSandboxDenied(m: Message) {
+  return (
+    m.content.find((b): b is Extract<typeof b, { type: "tool_result" }> => b.type === "tool_result")
+      ?.metadata?.sandbox_denied ?? null
+  );
+}
+
+/**
+ * 将平铺的持久化消息（assistant tool_calls + tool results）与实时 activeTools
+ * 按 `call_id` 精确配对并合并连续步骤组，消除满屏大卡片与双份渲染跳动。
+ */
+function groupDisplayItems(messages: Message[], activeTools: ActiveTool[]): DisplayItem[] {
+  const toolResultByCallId = new Map<
+    string,
+    {
+      msgId: string;
+      text: string;
+      isError: boolean;
+      sandboxDenied: ReturnType<typeof extractSandboxDenied>;
+    }
+  >();
+  for (const m of messages) {
+    if (m.role !== "tool") continue;
+    const summary = extractToolResultSummary(m);
+    const callId =
+      m.tool_call_id ??
+      m.content.find((b): b is Extract<typeof b, { type: "tool_result" }> => b.type === "tool_result")
+        ?.call_id;
+    if (callId) {
+      toolResultByCallId.set(callId, {
+        msgId: m.id,
+        text: summary.text,
+        isError: summary.isError,
+        sandboxDenied: extractSandboxDenied(m),
+      });
+    }
+  }
+
+  const activeByCallId = new Map<string, ActiveTool>();
+  for (const t of activeTools) {
+    activeByCallId.set(t.callId, t);
+  }
+
+  const items: DisplayItem[] = [];
+  const consumedToolMsgIds = new Set<string>();
+  const representedCallIds = new Set<string>();
+
+  const pushToolSteps = (idPrefix: string, newSteps: ToolStepItem[]) => {
+    if (newSteps.length === 0) return;
+    const prev = items[items.length - 1];
+    if (prev && prev.kind === "tools") {
+      prev.steps.push(...newSteps);
+    } else {
+      items.push({ kind: "tools", id: `tools-${idPrefix}`, steps: [...newSteps] });
+    }
+  };
+
+  for (const msg of messages) {
+    if (msg.role === "tool") {
+      if (consumedToolMsgIds.has(msg.id)) continue;
+      const callId =
+        msg.tool_call_id ??
+        msg.content.find((b): b is Extract<typeof b, { type: "tool_result" }> => b.type === "tool_result")
+          ?.call_id;
+      if (callId && representedCallIds.has(callId)) continue;
+      items.push({ kind: "message", id: msg.id, message: msg });
+      continue;
+    }
+
+    if (msg.role === "assistant") {
+      const calls = collectToolCalls(msg);
+      const hasText = extractText(msg).trim().length > 0;
+      const hasImages = extractImages(msg).length > 0;
+      const hasThinking = extractThinking(msg).trim().length > 0;
+
+      if (calls.length > 0) {
+        if (hasText || hasImages || hasThinking) {
+          items.push({ kind: "message", id: msg.id, message: msg, hideToolCalls: true });
+        }
+        const steps: ToolStepItem[] = calls.map((tc) => {
+          representedCallIds.add(tc.id);
+          const persisted = toolResultByCallId.get(tc.id);
+          const live = activeByCallId.get(tc.id);
+          if (persisted) {
+            consumedToolMsgIds.add(persisted.msgId);
+            return {
+              callId: tc.id,
+              tool: tc.name,
+              input: tc.input,
+              status: persisted.isError || persisted.sandboxDenied ? "err" : "ok",
+              resultText: persisted.text,
+              isError: persisted.isError,
+              sandboxDenied: persisted.sandboxDenied,
+            };
+          }
+          if (live) {
+            return {
+              callId: tc.id,
+              tool: tc.name,
+              input: live.input ?? tc.input,
+              status: live.status,
+              result: live.result,
+              isError: live.result?.is_error,
+              sandboxDenied: live.result?.metadata?.sandbox_denied ?? null,
+            };
+          }
+          return {
+            callId: tc.id,
+            tool: tc.name,
+            input: tc.input,
+            status: "running",
+          };
+        });
+        pushToolSteps(msg.id, steps);
+        continue;
+      }
+    }
+
+    items.push({ kind: "message", id: msg.id, message: msg });
+  }
+
+  const trailingSteps: ToolStepItem[] = activeTools
+    .filter((t) => !representedCallIds.has(t.callId))
+    .map((t) => ({
+      callId: t.callId,
+      tool: t.tool,
+      input: t.input,
+      status: t.status,
+      result: t.result,
+      isError: t.result?.is_error,
+      sandboxDenied: t.result?.metadata?.sandbox_denied ?? null,
+    }));
+  if (trailingSteps.length > 0) {
+    pushToolSteps("live", trailingSteps);
+  }
+
+  return items;
+}
+
 export function MessageList({
   sessionId,
   messages,
@@ -52,70 +219,86 @@ export function MessageList({
   activeTools,
   onQuickPrompt,
 }: MessageListProps) {
-  const bottomRef = useRef<HTMLDivElement>(null);
-  // 记录已做过"打开即跳底"的会话：切换会话/重新挂载时重置并再次跳底
+  const scrollRef = useRef<HTMLDivElement>(null);
   const scrolledSessionRef = useRef<string | null>(null);
+  const isAtBottomRef = useRef(true);
+  const [showScrollBtn, setShowScrollBtn] = useState(false);
 
-  // 自动滚动到底部；仅当用户本来就接近底部（<120px）时跟随，
-  // 否则会强制把阅读历史中的用户拉到底部（也是"抖动"的一种来源）。
-  // `force`（用户刚发送消息）时无视 nearBottom，必定跳转到底部。
-  const scrollToBottom = useCallback((smooth: boolean, force = false) => {
-    const bottom = bottomRef.current;
-    if (!bottom) return;
-    const viewport = bottom.closest(".overflow-y-auto");
-    if (!viewport) {
-      bottom.scrollIntoView({ behavior: smooth ? "smooth" : "auto" });
-      return;
-    }
-    const nearBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 120;
-    if (force || nearBottom) {
-      bottom.scrollIntoView({ behavior: smooth ? "smooth" : "auto" });
-    }
+  const jumpToBottom = useCallback((force = false) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (!force && !isAtBottomRef.current) return;
+    requestAnimationFrame(() => {
+      const node = scrollRef.current;
+      if (!node) return;
+      node.scrollTop = node.scrollHeight;
+      isAtBottomRef.current = true;
+      setShowScrollBtn(false);
+    });
   }, []);
 
-  // 新消息/工具卡片变化时平滑滚动到底部（频率低，动画不被打断）。
-  // 最后一条是 user 消息 = 用户刚发送（乐观更新已插入），强制跳转到底部
-  // （用户反馈"新输入对话后页面不跳转到最下面"）。
+  const handleScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distance < 96;
+    isAtBottomRef.current = nearBottom;
+    setShowScrollBtn(!nearBottom);
+  }, []);
+
+  const displayItems = useMemo(
+    () => groupDisplayItems(messages ?? [], activeTools),
+    [messages, activeTools],
+  );
+
   useEffect(() => {
-    if (!messages?.length) return;
+    if (!messages?.length && activeTools.length === 0) return;
     if (scrolledSessionRef.current !== sessionId) {
-      // 打开会话：默认跳到最新消息（用户反馈"打开对话停在开头"），无动画直跳
       scrolledSessionRef.current = sessionId;
-      scrollToBottom(false, true);
+      isAtBottomRef.current = true;
+      jumpToBottom(true);
       return;
     }
-    const last = messages[messages.length - 1];
+    const last = messages?.[messages.length - 1];
     const force = last?.role === "user";
-    scrollToBottom(true, force);
-  }, [messages, activeTools, sessionId, scrollToBottom]);
+    jumpToBottom(force);
+  }, [messages, activeTools, sessionId, jumpToBottom]);
 
-  // 流式 token 增量时**瞬时**滚动（无动画）——每 token 触发 smooth 滚动
-  // 会导致滚动动画持续被打断重启，视觉上"一抖一抖"（用户反馈）
   useEffect(() => {
-    scrollToBottom(false);
-  }, [streamingText, scrollToBottom]);
+    if (streamingText.length > 0 || streamingReasoning.length > 0) {
+      jumpToBottom(false);
+    }
+  }, [streamingText, streamingReasoning, jumpToBottom]);
 
   if (isLoading) {
     return (
-      <div className="flex flex-1 items-center justify-center">
-        <div className="text-sm text-[var(--color-text-muted)]">加载消息…</div>
+      <div className="flex flex-1 items-center justify-center gap-2 text-xs text-[var(--color-text-muted)]">
+        <Loader2 className="h-4 w-4 animate-spin" />
+        <span>加载会话记录…</span>
       </div>
     );
   }
 
-  const hasMessages = messages && messages.length > 0;
-  const hasStreaming = isStreaming && streamingText.length > 0;
+  const hasContent =
+    displayItems.length > 0 ||
+    streamingText.length > 0 ||
+    streamingReasoning.length > 0 ||
+    isStreaming;
 
-  if (!hasMessages && !hasStreaming && activeTools.length === 0) {
+  if (!hasContent) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-6 px-6 text-center">
-        <div className="gradient-accent flex h-14 w-14 items-center justify-center rounded-2xl text-xl font-bold text-white dark:text-[#141418]">
-          m
+        <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[var(--color-accent)] text-white shadow-sm">
+          <Sparkles className="h-6 w-6" />
         </div>
-        <div className="space-y-1">
-          <h2 className="text-lg font-semibold">开始新对话</h2>
+        <div className="space-y-1.5">
+          <h2 className="text-lg font-semibold text-[var(--color-text)]">开始新对话</h2>
           <p className="text-xs text-[var(--color-text-muted)]">
-            输入指令或选择下方快捷模板，按 <kbd className="rounded border border-[var(--color-border)] bg-[var(--color-surface-2)] px-1 py-0.5 font-mono text-[10px]">Ctrl/⌘ K</kbd> 打开命令面板
+            输入开发需求或选择下方模板，按{" "}
+            <kbd className="rounded border border-[var(--color-border)] bg-[var(--color-surface)] px-1.5 py-0.5 font-mono text-[10px]">
+              Ctrl/⌘ K
+            </kbd>{" "}
+            打开命令面板
           </p>
         </div>
         {onQuickPrompt && (
@@ -125,9 +308,9 @@ export function MessageList({
                 key={item.title}
                 type="button"
                 onClick={() => onQuickPrompt(item.prompt)}
-                className="flex flex-col gap-1 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)]/80 p-3 text-left transition-all hover:border-[var(--color-accent)]/50 hover:bg-[var(--color-surface-2)]"
+                className="flex flex-col gap-1 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)] p-3.5 text-left shadow-[var(--shadow-soft)] transition-colors hover:border-[var(--color-accent)]/50 hover:bg-[var(--color-surface-2)]/60"
               >
-                <span className="text-xs font-medium text-[var(--color-text)]">{item.title}</span>
+                <span className="text-xs font-semibold text-[var(--color-text)]">{item.title}</span>
                 <span className="line-clamp-2 text-[11px] leading-relaxed text-[var(--color-text-muted)]">
                   {item.prompt}
                 </span>
@@ -140,78 +323,77 @@ export function MessageList({
   }
 
   return (
-    <ScrollArea className="flex-1 px-4 py-4">
-      <div className="mx-auto max-w-3xl space-y-3">
-        <AnimatePresence initial={false}>
-          {messages?.map((msg) => (
-            <div key={msg.id} className="space-y-3">
-              {/* 思考过程内联显示：若消息已持久化 ContentBlock::Thinking（由 MessageBubble 渲染），此处不再重复 */}
-              {reasoningByMessageId?.[msg.id] && !extractThinking(msg) && (
-                <ReasoningBlock text={reasoningByMessageId[msg.id]} defaultOpen={false} />
-              )}
-              <MessageBubble message={msg} />
-            </div>
-          ))}
-        </AnimatePresence>
-
-        {/* 工具调用卡片（本 turn 的进度，见 useChat.ts `activeTools`） */}
-        {activeTools.length > 0 && <ToolCallList tools={activeTools} />}
-
-        {/* 思考过程（reasoning/thinking 增量，默认展开；模型不支持时不出现） */}
-        {streamingReasoning.length > 0 && <ReasoningBlock text={streamingReasoning} />}
-
-        {/* 流式中暂无任何输出（模型未发文本/思考/工具）时占位，避免误以为卡死 */}
-        {isStreaming &&
-          streamingText.length === 0 &&
-          streamingReasoning.length === 0 &&
-          activeTools.length === 0 && (
-            <div className="flex items-center gap-2 px-1 text-xs text-[var(--color-text-muted)]">
-              <span className="streaming-cursor" />🤔 思考中…
-            </div>
+    <div className="relative flex min-h-0 flex-1 flex-col">
+      <ScrollArea ref={scrollRef} onScroll={handleScroll} className="flex-1 px-4 py-5">
+        <div className="mx-auto max-w-3xl space-y-4">
+          {displayItems.map((item) =>
+            item.kind === "tools" ? (
+              <ToolActivityGroup key={item.id} steps={item.steps} />
+            ) : (
+              <div key={item.id} className="space-y-2.5">
+                {reasoningByMessageId?.[item.message.id] && !extractThinking(item.message) && (
+                  <ReasoningBlock
+                    text={reasoningByMessageId[item.message.id]}
+                    defaultOpen={false}
+                  />
+                )}
+                <MessageBubble message={item.message} hideToolCalls={item.hideToolCalls} />
+              </div>
+            ),
           )}
 
-        {/* 流式生成中的临时消息 */}
-        {hasStreaming && (
-          <MessageBubble
-            message={
-              {
-                id: "streaming",
-                role: "assistant",
-                content: [{ type: "text", text: streamingText }],
-                tool_calls: [],
-                tool_call_id: null,
-                created_at: new Date().toISOString(),
-                metadata: {
-                  tokens: null,
-                  pinned: false,
-                  summarized: false,
-                  source: "llm",
-                  compressed_range: null,
-                },
-              } as Message
-            }
-            isStreaming
-          />
-        )}
+          {streamingReasoning.length > 0 && <ReasoningBlock text={streamingReasoning} />}
 
-        <div ref={bottomRef} />
-      </div>
-    </ScrollArea>
+          {streamingText.length > 0 && (
+            <MessageBubble
+              message={
+                {
+                  id: "streaming",
+                  role: "assistant",
+                  content: [{ type: "text", text: streamingText }],
+                  tool_calls: [],
+                  tool_call_id: null,
+                  created_at: new Date().toISOString(),
+                  metadata: {
+                    tokens: null,
+                    pinned: false,
+                    summarized: false,
+                    source: "llm",
+                    compressed_range: null,
+                  },
+                } as Message
+              }
+              isStreaming
+            />
+          )}
+
+          {isStreaming &&
+            streamingText.length === 0 &&
+            streamingReasoning.length === 0 &&
+            !activeTools.some((t) => t.status === "running") && (
+              <div className="flex items-center gap-2 px-1 py-1 text-xs text-[var(--color-text-muted)]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--color-accent)]" />
+                <span>正在推理与规划下一步…</span>
+              </div>
+            )}
+        </div>
+      </ScrollArea>
+
+      {showScrollBtn && (
+        <button
+          type="button"
+          onClick={() => jumpToBottom(true)}
+          className="absolute right-6 bottom-4 inline-flex items-center gap-1 rounded-full border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-1.5 text-xs font-medium text-[var(--color-text)] shadow-md transition-colors hover:bg-[var(--color-surface-2)]"
+        >
+          <ArrowDown className="h-3.5 w-3.5" />
+          <span>最新位置</span>
+        </button>
+      )}
+    </div>
   );
 }
 
-/**
- * 思考过程块（reasoning/thinking）。
- *
- * `details` **默认展开**（`open`）：思考过程逐 token 流式更新，用户可实时
- * 看到 AI 推理（用户反馈"AI 输出栏没有显示思考过程"）。为防长思考（如
- * DeepSeek  上千字）逐 token 全量重渲染导致页面卡顿，`pre` 限高
- * `max-h-64` + 内部滚动——页面高度不随思考增长，无滚动抖动。
- * 用户可点击 `summary` 手动收起。思考过程为瞬态数据，刷新后不保留。
- */
 function ReasoningBlock({ text, defaultOpen = true }: { text: string; defaultOpen?: boolean }) {
-  //  性能：收起时只渲染前 200 字符摘要——长思考（如 DeepSeek 上千字）折叠态
-  // 不渲染全文，减少 DOM 体积（此前 `<details>` 收起只是 CSS 隐藏，全文仍在 DOM）。
   const COLLAPSE_LIMIT = 200;
   const [open, setOpen] = useState(defaultOpen);
   const collapsedText = text.length > COLLAPSE_LIMIT ? `${text.slice(0, COLLAPSE_LIMIT)}…` : text;
@@ -219,245 +401,20 @@ function ReasoningBlock({ text, defaultOpen = true }: { text: string; defaultOpe
     <details
       open={open}
       onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}
-      className="rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)]/40 px-3 py-2"
+      className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)]/85 px-3 py-2 shadow-[var(--shadow-soft)]"
     >
-      <summary className="cursor-pointer select-none text-xs text-[var(--color-text-muted)]">
-        💭 思考过程
+      <summary className="flex cursor-pointer select-none items-center gap-1.5 text-xs font-medium text-[var(--color-text-muted)]">
+        <Brain className="h-3.5 w-3.5 text-[var(--color-accent)]" />
+        <span>思考过程</span>
         {text.length > COLLAPSE_LIMIT && (
-          <span className="ml-1 text-[10px] text-[var(--color-text-muted)]/60">
+          <span className="text-[10px] font-normal text-[var(--color-text-muted)]/75">
             {open ? "（点击收起）" : `（${text.length} 字符，点击展开）`}
           </span>
         )}
       </summary>
-      <pre className="mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-[var(--color-text-muted)]">
+      <pre className="mt-2 max-h-60 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-[var(--color-text-muted)]">
         {open ? text : collapsedText}
       </pre>
     </details>
   );
-}
-
-/**
- * 工具调用卡片列表：进行中显示 spinner，完成后显示 ✓/✗ 与结果摘要。
- * 让用户能区分"正在执行工具 / 已完成 / 失败"，而不是笼统的"思考中"。
- */
-function ToolCallList({ tools }: { tools: ActiveTool[] }) {
-  return (
-    <div className="space-y-1.5">
-      {tools.map((t) => (
-        <ToolCallCard key={t.callId} tool={t} />
-      ))}
-    </div>
-  );
-}
-
-function ToolCallCard({ tool }: { tool: ActiveTool }) {
-  const { callId, tool: name, status, result } = tool;
-
-  let icon: string;
-  let iconClass: string;
-  let statusLabel: string;
-  switch (status) {
-    case "running":
-      icon = "◌";
-      iconClass = "animate-spin text-[var(--color-risk-medium)]";
-      statusLabel = "执行中";
-      break;
-    case "ok":
-      icon = "✓";
-      iconClass = "text-[var(--color-risk-low)]";
-      statusLabel = "完成";
-      break;
-    case "err":
-      icon = "✗";
-      iconClass = "text-[var(--color-risk-high)]";
-      statusLabel = "失败";
-      break;
-  }
-
-  // 工具输入摘要（`tool_call_started` 事件携带）——shell.run 显示命令、
-  // fs.write 显示路径，而非仅工具名（可读性修复）。
-  const inputSummary = summarizeToolInput(name, tool.input);
-
-  // 结果摘要（截断，失败时优先展示错误）；fs.write 等结果可读化
-  const summary = formatToolResultSummary(
-    summarizeToolContent(
-      result && typeof result === "object" && "content" in result
-        ? (result as { content?: ToolContent }).content
-        : undefined,
-    ),
-    result?.is_error ?? false,
-  );
-
-  //  沙箱拒绝卡片：结构化 metadata.sandbox_denied 存在时渲染专属样式，
-  // 前端只做展示（C-30 判定在后端，不可被前端绕过）
-  const denied =
-    result && typeof result === "object" && "metadata" in result
-      ? ((result as { metadata?: { sandbox_denied?: SandboxDenyInfoDto | null } }).metadata
-          ?.sandbox_denied ?? null)
-      : null;
-
-  return (
-    <div
-      className={`rounded-lg border px-3 py-2 ${
-        denied
-          ? "border-[var(--color-risk-high)]/50 bg-[var(--color-risk-high)]/5"
-          : "border-[var(--color-border)] bg-[var(--color-surface)]/60"
-      }`}
-    >
-      <div className="flex items-center gap-2 text-xs">
-        <span className={`${iconClass} text-sm leading-none`}>{icon}</span>
-        <span className="font-mono text-[var(--color-text)]">{name}</span>
-        <span className="text-[10px] text-[var(--color-text-muted)]">{callId.slice(-6)}</span>
-        {denied ? (
-          <span className="ml-auto rounded bg-[var(--color-risk-high)]/15 px-1.5 py-0.5 text-[10px] font-medium text-[var(--color-risk-high)]">
-            🛡 沙箱拒绝 · {sandboxDenyLabel(denied.kind)}
-          </span>
-        ) : (
-          <span className="ml-auto text-[10px] text-[var(--color-text-muted)]">{statusLabel}</span>
-        )}
-      </div>
-      {denied && (
-        <p
-          className="mt-1 line-clamp-2 break-all text-[11px] text-[var(--color-risk-high)]/90"
-          title={denied.detail}
-        >
-          {denied.detail}
-        </p>
-      )}
-      {/* ：工具输入摘要（shell.run→命令、fs.write→路径），提升工具卡片可读性 */}
-      {inputSummary && (
-        <p className="mt-1 truncate font-mono text-[11px] text-[var(--color-text)]" title={inputSummary}>
-          {inputSummary}
-        </p>
-      )}
-      {/* ：按工具名本地渲染结构化结果（零协议改动，前端内置 renderer）。
-           fs.glob → 文件列表；task.list / plan.list → 表格；其余工具回落文本摘要。 */}
-      {status === "ok" && result && renderStructuredToolResult(name, result)}
-      {(!result || status !== "ok") && summary && (
-        <p className="mt-1 line-clamp-2 text-[11px] text-[var(--color-text-muted)]">{summary}</p>
-      )}
-    </div>
-  );
-}
-
-/**
- * ：工具输入摘要——按工具类型提取关键参数，提升工具卡片可读性。
- * - shell.run → `$ <command>`
- * - fs.write/fs.edit/fs.delete → `<path>`
- * - fs.read/fs.list/fs.grep → `<path>`
- * - git.apply → `<path>`
- * - 其余 → 关键字段（path/command/query/pattern）或 JSON 截断
- */
-function summarizeToolInput(name: string, input: JsonValue | undefined): string {
-  if (input === undefined || input === null) return "";
-  if (typeof input !== "object" || Array.isArray(input)) {
-    const json = JSON.stringify(input);
-    return json.length > 80 ? `${json.slice(0, 80)}…` : json;
-  }
-  const record = input as Record<string, unknown>;
-  const str = (v: unknown): string | null =>
-    typeof v === "string" && v.trim() ? v.trim() : null;
-
-  if (name === "shell.run" || name === "shell.background") {
-    const cmd = str(record.command);
-    if (cmd) return `$ ${cmd.length > 100 ? `${cmd.slice(0, 100)}…` : cmd}`;
-  }
-  for (const key of ["path", "target", "query", "pattern"] as const) {
-    const v = str(record[key]);
-    if (v) return v.length > 100 ? `${v.slice(0, 100)}…` : v;
-  }
-  const json = JSON.stringify(input);
-  return json.length > 80 ? `${json.slice(0, 80)}…` : json;
-}
-
-/**
- * 工具结果本地渲染器：按工具名 + 内容类型投影为结构化卡片。
- * 与后端 `Tool::render_output`（`RenderIntent`）语义一致；后端未提供该工具的
- * renderer 时（理想是 MCP 三方可扩展）回落文本摘要。见 `design.md` §7。
- */
-function renderStructuredToolResult(name: string, result: ToolResult): ReactNode {
-  const content = result && "content" in result ? result.content : undefined;
-  if (!content) return null;
-
-  // fs.glob：文本每行一个相对路径 → 文件列表
-  if (name === "fs.glob" && content.type === "text") {
-    const lines = content.content.split("\n").filter((l) => l.length > 0);
-    if (lines.length === 0) return null;
-    return (
-      <ul className="mt-1.5 space-y-0.5 border-t border-[var(--color-border)]/60 pt-1.5">
-        {lines.slice(0, 20).map((line) => (
-          <li key={line} className="truncate font-mono text-[11px] text-[var(--color-text-muted)]">
-            📄 {line}
-          </li>
-        ))}
-        {lines.length > 20 && (
-          <li className="text-[10px] text-[var(--color-text-muted)]">… 共 {lines.length} 项</li>
-        )}
-      </ul>
-    );
-  }
-
-  // task.list / plan.list：JSON 数组 → 表格
-  if ((name === "task.list" || name === "plan.list") && content.type === "json") {
-    const value = content.content as Record<string, unknown> | null;
-    if (!value) return null;
-    const headers =
-      name === "task.list"
-        ? ["id", "status", "content"]
-        : ["tool", "prompt"];
-    const rows = extractTableRows(name, value);
-    if (rows.length === 0) return null;
-    return (
-      <table className="mt-1.5 w-full border-collapse border-t border-[var(--color-border)]/60 text-left text-[11px]">
-        <thead>
-          <tr>
-            {headers.map((h) => (
-              <th
-                key={h}
-                className="px-1.5 py-0.5 font-medium text-[var(--color-text-muted)]"
-              >
-                {h}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.slice(0, 50).map((row, i) => (
-            <tr key={i} className="border-t border-[var(--color-border)]/40">
-              {row.map((cell, j) => (
-                <td key={j} className="px-1.5 py-0.5 font-mono text-[var(--color-text-muted)]">
-                  {cell}
-                </td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    );
-  }
-
-  return null; // 回落外层文本摘要
-}
-
-/** 从 JSON 结果提取表格行（task.list: tasks[] / plan.list: allowed_prompts[]）。 */
-function extractTableRows(name: string, value: Record<string, unknown>): string[][] {
-  const list =
-    name === "task.list"
-      ? value.tasks
-      : name === "plan.list"
-        ? value.allowed_prompts
-        : undefined;
-  if (!Array.isArray(list)) return [];
-  if (name === "task.list") {
-    return (list as Array<Record<string, unknown>>)
-      .map((t) => [
-        String(t.id ?? ""),
-        String(t.status ?? ""),
-        String(t.content ?? ""),
-      ]);
-  }
-  return (list as Array<Record<string, unknown>>).map((p) => [
-    String(p.tool ?? ""),
-    String(p.prompt ?? ""),
-  ]);
 }
