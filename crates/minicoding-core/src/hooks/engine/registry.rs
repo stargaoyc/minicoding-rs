@@ -335,6 +335,9 @@ pub fn build_registry_from_config(
         }
     }
 
+    // 默认内置供应链防线：自动注册 `ScanMcpInjection`（仅匹配 `PostToolUse(mcp__*)`，非 MCP 零开销）。
+    registry.register(Arc::new(super::ScanMcpInjection::new()));
+
     registry
 }
 

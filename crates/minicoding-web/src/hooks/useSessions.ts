@@ -1,10 +1,10 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { createSession, listSessions, type CreateSessionBody } from "../api/client";
+import { createSession, deleteSession, listSessions, type CreateSessionBody } from "../api/client";
 
 /**
  * 会话列表 hook（TanStack Query 管理服务端状态，见 AGENTS.md §8.5）。
  *
- * `useSessions` 拉取列表；`useCreateSession` 创建后自动 invalidate 列表缓存。
+ * `useSessions` 拉取列表；`useCreateSession` / `useDeleteSession` 变更后自动刷新列表缓存。
  */
 export function useSessions() {
   return useQuery({
@@ -19,6 +19,14 @@ export function useCreateSession() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (config?: CreateSessionBody) => createSession(config),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["sessions"] }),
+  });
+}
+
+export function useDeleteSession() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (sessionId: string) => deleteSession(sessionId),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["sessions"] }),
   });
 }

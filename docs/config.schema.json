@@ -64,6 +64,11 @@
               "model": { "type": "string" }
             }
           }
+        },
+        "supports_vision": {
+          "type": ["boolean", "null"],
+          "default": null,
+          "description": "Explicitly override multimodal vision capability for custom OpenAI-compatible gateways."
         }
       }
     },
@@ -101,7 +106,8 @@
         "repeat_guard_thresholds": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "default": [3, 5, 8] },
         "parallel_reads": { "type": "integer", "minimum": 0, "default": 8 },
         "allow_worktree_setup_hook": { "type": "boolean", "default": false },
-        "profile": { "type": "string", "enum": ["minimal", "standard", "full"], "default": "full" }
+        "profile": { "type": "string", "enum": ["minimal", "standard", "full"], "default": "full" },
+        "deferred_tools": { "type": "boolean", "default": true }
       }
     },
     "storage": {
@@ -109,7 +115,7 @@
       "additionalProperties": false,
       "properties": {
         "dir": { "type": "string", "default": "~/.minicoding/sessions" },
-        "backend": { "type": "string", "enum": ["jsonl", "sqlite"], "default": "jsonl" }
+        "backend": { "type": "string", "enum": ["jsonl", "sqlite"], "default": "sqlite" }
       }
     },
     "hooks": {

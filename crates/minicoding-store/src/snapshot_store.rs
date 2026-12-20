@@ -27,6 +27,12 @@ impl JsonlSnapshotStore {
         // `{session}.snapshot.json.tmp-{pid}-{n}` 垃圾（此前永不清理）。tmp
         // 文件恒非合法 snapshot（final 在 `{session}.snapshot.json`），删除安全。
         Self::cleanup_stale_tmp(&base_dir);
+        Self::open_readonly(base_dir)
+    }
+
+    /// 以只读方式绑定快照目录（不创建目录、不清理临时文件，零磁盘副作用）。
+    #[must_use]
+    pub const fn open_readonly(base_dir: Utf8PathBuf) -> Self {
         Self { base_dir }
     }
 

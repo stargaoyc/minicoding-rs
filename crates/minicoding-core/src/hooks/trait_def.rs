@@ -315,6 +315,16 @@ impl HookOutput {
         }
     }
 
+    /// 创建"挂起交由人工确认"输出（`PreToolUse` 强制降级为 `Ask`，即便 Auto Mode 或策略放行也暂停等待人工批准）。
+    #[must_use]
+    pub fn defer(reason: impl Into<String>) -> Self {
+        Self {
+            decision: HookDecision::Defer,
+            reason: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
     /// 创建"注入上下文"输出。
     #[must_use]
     pub fn inject(context: impl Into<String>) -> Self {
@@ -335,6 +345,8 @@ pub enum HookDecision {
     Deny,
     /// 仍走交互（`PreToolUse` 把决策权交回 Prompter）。
     Ask,
+    /// 显式挂起等待人工决策（`PreToolUse` 强制覆盖策略/Auto Mode 的 `Allow`，转入人工审批，RFC-0009）。
+    Defer,
     /// 不干预（默认）。
     #[default]
     Continue,

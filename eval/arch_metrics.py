@@ -740,16 +740,16 @@ def evaluate_invariants() -> dict[str, dict]:
         "ToolOutputSpillMiddleware must spill oversized outputs privately, skip fs.read/sandbox_denied, and wire into SDK & Server",
     )
 
-    # 63. MCP Deferred Tool Discovery collapses >15 remote tools into mcp.search_tools + mcp.call_tool
-    mcp_deferred_rs = strip_test_module(read_text("crates/minicoding-tools/src/mcp/client/deferred.rs"))
+    # 63. MCP Deferred Tool Discovery unified behind single tool.search (zero duplicate BM25 / McpCallTool)
+    deferred_core_rs = strip_test_module(read_text("crates/minicoding-core/src/tool/deferred.rs"))
     record(
         "mcp_deferred_tool_discovery_wired",
-        "pub struct McpSearchToolsTool" in mcp_deferred_rs
-        and "pub struct McpCallTool" in mcp_deferred_rs
-        and "DEFAULT_DEFERRED_THRESHOLD" in mcp_setup_rs
-        and "McpSearchToolsTool::new(" in mcp_setup_rs
-        and "McpCallTool::new(" in mcp_setup_rs,
-        "MCP client setup must collapse large tool catalogs behind mcp.search_tools + mcp.call_tool",
+        'name.starts_with("mcp__")' in deferred_core_rs
+        and "pub struct ToolSearch" in deferred_core_rs
+        and "rt.register_dynamic_tool(wrapper)" in mcp_setup_rs
+        and not (REPO_ROOT / "crates/minicoding-tools/src/mcp/client/deferred.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-tools/src/mcp/server/tool_search.rs").exists(),
+        "MCP tools must be registered directly and deferred through unified core tool.search without duplicate McpSearchToolsTool/McpCallTool",
     )
 
     # 64. Linux Bubblewrap (--unshare-net + read-only VCS overlay) sandbox backend integrated into driver detection
@@ -1176,7 +1176,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and "parent_stats.merge(&result.cost_stats)" in spawn_rs
         and "format_actionable_hashline_error(" in fs_mod_txt
         and "format_hashline_error_redacted(" in fs_edit_rs
-        and "context_breakdown_for_profile" in rt_rs
+        and "context_breakdown_for_request" in rt_rs
         and "extractThinking" in msg_bubble_tsx
         and ".petal" not in index_css,
         "Deep v2.3 closure: Host-Side Handoff & PowerShell -enc protection, unified Anthropic usage, fallible SSE errors, subagent cost rollup, actionable Hashline errors, profile-aware /context, and Web Thinking + clean CSS",
@@ -1532,6 +1532,74 @@ def evaluate_invariants() -> dict[str, dict]:
         and "try_wait(" not in shell_bg
         and "WARNED_UNKNOWN_MODELS" in catalog_rs,
         "RFC-0008: must wire tool.search deferred loading, session list/prune + exec --ephemeral, remove extensions gate, make rusqlite mandatory, force NonInteractivePrompter in exec/review, skip ReadOnly shadow capture, recursively exclude **/node_modules, deduplicate unknown model warnings, and use zero-poll tokio::select! for background shells",
+    )
+
+    # 102. Schema Parity, Zero-Side-Effect Legacy JSONL, True Ephemeral Zero-Footprint,
+    # Context Breakdown Deferred Parity, Windows `dir` Harmless Switch & Fresh README
+    config_schema_json = read_text("docs/config.schema.json")
+    readme_md = read_text("README.md")
+    event_store_rs = strip_test_module(read_text("crates/minicoding-store/src/event_store.rs"))
+    snapshot_store_rs = strip_test_module(read_text("crates/minicoding-store/src/snapshot_store.rs"))
+    record(
+        "schema_parity_readonly_legacy_jsonl_true_ephemeral_and_context_parity",
+        '"deferred_tools"' in core_cfg
+        and '"deferred_tools"' in config_schema_json
+        and '"default": "sqlite"' in core_cfg
+        and '"default": "sqlite"' in config_schema_json
+        and "pub fn open_readonly(" in jsonl_rs
+        and "pub const fn open_readonly(" in event_store_rs
+        and "pub const fn open_readonly(" in snapshot_store_rs
+        and "JsonlStorage::open_readonly(" in bundle_rs
+        and "if !ephemeral {" in sdk_builder
+        and "fn context_breakdown_for_request(" in ctx_mgr
+        and "context_breakdown_for_request(" in rt_rs
+        and "fn is_safe_windows_dir_switch(" in shell_ast_analyzer
+        and "NDJSON" not in readme_md
+        and "参数化 TOML Recipe" not in readme_md
+        and "RFC (0001–0008)" in readme_md,
+        "config_json_schema & docs/config.schema.json must stay in sync (deferred_tools + sqlite default), legacy JSONL readonly open must never mkdir sessions/, ephemeral runs must skip shadow checkpoint writes, /context must honor deferred_tools, Windows dir switches must be harmless, and README must not advertise removed NDJSON/TOML recipes",
+    )
+
+    # 103. RFC-0009: Auto Mode safety classifier, HookDecision::Defer + actionable errors,
+    # supply-chain MCP SHA-256 pinning & ScanMcpInjection PostToolUse hook,
+    # cross-session ProgressContributor + progress.update, empty feature/legacy cleanup,
+    # and flagship Web/Desktop UX (CommandPalette, Toaster, Auto Mode UI, session search/delete, keyboard approval)
+    hooks_trait_rs = strip_test_module(read_text("crates/minicoding-core/src/hooks/trait_def.rs"))
+    hooks_builtin_rs = strip_test_module(read_text("crates/minicoding-core/src/hooks/engine/builtin.rs"))
+    hooks_registry_rs = strip_test_module(read_text("crates/minicoding-core/src/hooks/engine/registry.rs"))
+    mcp_trait_rs = strip_test_module(read_text("crates/minicoding-core/src/mcp/trait_def.rs"))
+    progress_contrib_rs = strip_test_module(read_text("crates/minicoding-core/src/prompt/contributors/progress.rs"))
+    progress_tool_rs = strip_test_module(read_text("crates/minicoding-core/src/tool/progress.rs"))
+    web_app_tsx = read_text("crates/minicoding-web/src/App.tsx")
+    web_sidebar_tsx = read_text("crates/minicoding-web/src/components/layout/Sidebar.tsx")
+    web_perm_tsx = read_text("crates/minicoding-web/src/components/permission/PermissionDialog.tsx")
+    web_ui_ts = read_text("crates/minicoding-web/src/stores/ui.ts")
+    record(
+        "rfc0009_auto_mode_defer_supply_chain_progress_and_flagship_web_ux",
+        "PermissionMode::Auto" in builtin
+        and "Defer" in hooks_trait_rs
+        and "pub struct ScanMcpInjection" in hooks_builtin_rs
+        and "ScanMcpInjection::new()" in hooks_registry_rs
+        and "pub sha256: Option<String>" in mcp_trait_rs
+        and "fn verify_stdio_binary_sha256(" in mcp_rmcp
+        and "pub struct ProgressContributor" in progress_contrib_rs
+        and "pub struct ProgressUpdate" in progress_tool_rs
+        and "ProgressContributor" in provider_setup_rs
+        and "pub supports_vision: Option<bool>" in core_cfg
+        and '"memory"' not in app_cargo_txt
+        and '"hooks"' not in app_cargo_txt
+        and '"file-undo"' not in app_cargo_txt
+        and "set_cancel_token" not in tui_app_rs
+        and not (REPO_ROOT / "crates/minicoding-app/src/sdk/store.rs").exists()
+        and (REPO_ROOT / "crates/minicoding-web/src/components/layout/CommandPalette.tsx").exists()
+        and (REPO_ROOT / "crates/minicoding-web/src/components/ui/Toaster.tsx").exists()
+        and "window.alert(" not in web_app_tsx
+        and "CommandPalette" in web_app_tsx
+        and "Toaster" in web_app_tsx
+        and 'key: "auto"' in web_ui_ts
+        and "useDeleteSession" in web_sidebar_tsx
+        and "onKeyDown" in web_perm_tsx,
+        "RFC-0009: must implement Auto Mode classifier, HookDecision::Defer, MCP SHA-256 pinning & ScanMcpInjection hook, ProgressContributor + progress.update, supports_vision override, empty feature & deprecated cleanup, and flagship Web/Desktop UX (CommandPalette, Toaster without window.alert, Auto Mode, session search/delete, keyboard permission approval)",
     )
 
     return checks

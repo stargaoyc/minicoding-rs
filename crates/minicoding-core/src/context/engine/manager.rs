@@ -1034,8 +1034,17 @@ impl ContextManager for ContextManagerImpl {
         tools: &ToolRegistry,
         profile: minicoding_core::config::ToolProfile,
     ) -> BoxFuture<'_, ContextBreakdown> {
-        let tool_schemas = tools.schemas_for_request(profile, true);
-        let deferred_names = tools.deferred_tool_names(profile, true);
+        self.context_breakdown_for_request(tools, profile, true)
+    }
+
+    fn context_breakdown_for_request(
+        &self,
+        tools: &ToolRegistry,
+        profile: minicoding_core::config::ToolProfile,
+        deferred_tools: bool,
+    ) -> BoxFuture<'_, ContextBreakdown> {
+        let tool_schemas = tools.schemas_for_request(profile, deferred_tools);
+        let deferred_names = tools.deferred_tool_names(profile, deferred_tools);
         Box::pin(async move {
             let base_system = self
                 .build_base_system_prompt(&tool_schemas, &deferred_names)

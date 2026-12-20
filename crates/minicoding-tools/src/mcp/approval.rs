@@ -504,6 +504,14 @@ fn transport_fingerprint(cfg: &McpServerConfig) -> String {
             }
         }
     }
+    if let Some(ver) = &cfg.version {
+        hasher.update(b"\x01ver:");
+        hasher.update(ver.as_bytes());
+    }
+    if let Some(digest) = &cfg.sha256 {
+        hasher.update(b"\x01sha256:");
+        hasher.update(digest.trim().to_ascii_lowercase().as_bytes());
+    }
     format!("{:x}", hasher.finalize())
 }
 
@@ -558,6 +566,8 @@ mod tests {
             required: false,
             enabled_tools: None,
             trust_read_only_hint: false,
+            version: None,
+            sha256: None,
         }
     }
 

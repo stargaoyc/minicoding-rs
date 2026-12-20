@@ -43,7 +43,7 @@ pub struct ToolSearch {
 }
 
 impl ToolSearch {
-    /// 由 [`crate::tool::ToolRegistry::build_tool_search`] 构造，共享纯值目录与展开集合（零 `Arc` 环）。
+    /// 由 [`crate::tool::ToolRegistry::register_tool_search`] 构造，共享纯值目录与展开集合（零 `Arc` 环）。
     #[must_use]
     pub(crate) fn new(
         catalog: Arc<RwLock<BTreeMap<String, ToolSchema>>>,
@@ -104,6 +104,7 @@ impl Tool for ToolSearch {
         SideEffect::None
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute(
         &self,
         params: serde_json::Value,
@@ -111,119 +112,134 @@ impl Tool for ToolSearch {
     ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
         let catalog = Arc::clone(&self.catalog);
         let expanded = Arc::clone(&self.expanded);
-        Box::pin(async move {
-            let input: ToolSearchInput = serde_json::from_value(params)
-                .map_err(|e| ToolError::InvalidInput(format!("invalid tool.search input: {e}")))?;
-            let limit = input.top_k.unwrap_or(DEFAULT_TOP_K).clamp(1, MAX_TOP_K);
-
-            let snapshot: Vec<ToolSchema> = {
-                let guard = catalog
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard
-                    .values()
-                    .filter(|s| is_deferrable_tool(&s.name))
-                    .cloned()
-                    .collect()
-            };
-
-            if snapshot.is_empty() {
-                return Ok(ToolResult::ok_text(
-                    "No deferred tools are registered in this session.",
-                ));
-            }
-
-            let mut matched: Vec<ToolSchema> = Vec::new();
-            let mut seen = BTreeSet::new();
-
-            // 1. 精确名称优先匹配
-            for req_name in &input.names {
-                let trimmed = req_name.trim();
-                if let Some(found) = snapshot.iter().find(|s| s.name == trimmed)
-                    && seen.insert(found.name.clone())
-                {
-                    matched.push(found.clone());
-                }
-            }
-
-            // 2. 关键词打分检索（名称权重 x3、参数键 x2、描述 x1，CJK + ASCII 兼容）
-            if let Some(q) = input
-                .query
-                .as_deref()
-                .map(str::trim)
-                .filter(|q| !q.is_empty())
-            {
-                let q_tokens = tokenize_query(q);
-                if !q_tokens.is_empty() {
-                    let mut scored: Vec<(usize, &ToolSchema)> = snapshot
-                        .iter()
-                        .filter(|s| !seen.contains(&s.name))
-                        .filter_map(|s| {
-                            let score = score_schema(s, &q_tokens);
-                            (score > 0).then_some((score, s))
-                        })
-                        .collect();
-                    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-                    for (_, schema) in scored.into_iter().take(limit.saturating_sub(matched.len()))
-                    {
-                        if seen.insert(schema.name.clone()) {
-                            matched.push(schema.clone());
-                        }
-                    }
-                }
-            }
-
-            // 3. 若既未传 names 也未传 query，列出全部延迟工具摘要（不展开）
-            if input.names.is_empty() && input.query.as_deref().is_none_or(|q| q.trim().is_empty())
-            {
-                let summary: Vec<serde_json::Value> = snapshot
-                    .iter()
-                    .map(|s| {
-                        json!({
-                            "name": s.name,
-                            "description": s.description.lines().next().unwrap_or(""),
-                        })
-                    })
-                    .collect();
-                let payload = json!({
-                    "expanded": [],
-                    "available_deferred": summary,
-                    "hint": "Call tool.search with `names` or `query` to expand full schemas."
-                });
-                return Ok(ToolResult::ok_text(
-                    serde_json::to_string_pretty(&payload).unwrap_or_default(),
-                ));
-            }
-
-            // 4. 将命中工具标记为已展开，下一轮 LLM 请求自动携带完整 JSON Schema
-            {
-                let mut exp = expanded
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for s in &matched {
-                    exp.insert(s.name.clone());
-                }
-            }
-
-            let expanded_names: Vec<&str> = matched.iter().map(|s| s.name.as_str()).collect();
-            let payload = json!({
-                "expanded": expanded_names,
-                "schemas": matched,
-                "note": if expanded_names.is_empty() {
-                    "No deferred tools matched your query."
-                } else {
-                    "Expanded tools are now loaded into your active toolset and ready to call."
-                }
-            });
-            Ok(ToolResult::ok_text(
-                serde_json::to_string_pretty(&payload).unwrap_or_default(),
-            ))
-        })
+        Box::pin(async move { execute_tool_search(params, &catalog, &expanded) })
     }
 
     fn render_output(&self, result: &ToolResult) -> RenderIntent {
         RenderIntent::default_for(result)
     }
+}
+
+fn execute_tool_search(
+    params: serde_json::Value,
+    catalog: &RwLock<BTreeMap<String, ToolSchema>>,
+    expanded: &RwLock<BTreeSet<String>>,
+) -> Result<ToolResult, ToolError> {
+    let input: ToolSearchInput = serde_json::from_value(params)
+        .map_err(|e| ToolError::InvalidInput(format!("invalid tool.search input: {e}")))?;
+    let limit = input.top_k.unwrap_or(DEFAULT_TOP_K).clamp(1, MAX_TOP_K);
+
+    let snapshot: Vec<ToolSchema> = {
+        let guard = catalog
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .values()
+            .filter(|s| is_deferrable_tool(&s.name))
+            .cloned()
+            .collect()
+    };
+
+    if snapshot.is_empty() {
+        return Ok(ToolResult::ok_text(
+            "No deferred tools are registered in this session.",
+        ));
+    }
+
+    // 若既未传 names 也未传 query，列出全部延迟工具摘要（不展开）
+    if input.names.is_empty() && input.query.as_deref().is_none_or(|q| q.trim().is_empty()) {
+        let summary: Vec<serde_json::Value> = snapshot
+            .iter()
+            .map(|s| {
+                json!({
+                    "name": s.name,
+                    "description": s.description.lines().next().unwrap_or(""),
+                })
+            })
+            .collect();
+        let payload = json!({
+            "expanded": [],
+            "available_deferred": summary,
+            "hint": "Call tool.search with `names` or `query` to expand full schemas."
+        });
+        return Ok(ToolResult::ok_text(
+            serde_json::to_string_pretty(&payload).unwrap_or_default(),
+        ));
+    }
+
+    let matched = match_deferred_tools(&snapshot, &input, limit);
+    {
+        let mut exp = expanded
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for s in &matched {
+            exp.insert(s.name.clone());
+        }
+    }
+
+    let expanded_names: Vec<&str> = matched.iter().map(|s| s.name.as_str()).collect();
+    let suggestions: Vec<&str> = if expanded_names.is_empty() {
+        snapshot.iter().take(3).map(|s| s.name.as_str()).collect()
+    } else {
+        Vec::new()
+    };
+    let payload = json!({
+        "expanded": expanded_names,
+        "schemas": matched,
+        "suggestions": suggestions,
+        "note": if expanded_names.is_empty() {
+            "No deferred tools matched your query. Call `tool.search` with empty args to inspect all available deferred tools, or retry with one of the suggested exact `names`."
+        } else {
+            "Expanded tools are now loaded into your active toolset and ready to call."
+        }
+    });
+    Ok(ToolResult::ok_text(
+        serde_json::to_string_pretty(&payload).unwrap_or_default(),
+    ))
+}
+
+fn match_deferred_tools(
+    snapshot: &[ToolSchema],
+    input: &ToolSearchInput,
+    limit: usize,
+) -> Vec<ToolSchema> {
+    let mut matched: Vec<ToolSchema> = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for req_name in &input.names {
+        let trimmed = req_name.trim();
+        if let Some(found) = snapshot.iter().find(|s| s.name == trimmed)
+            && seen.insert(found.name.clone())
+        {
+            matched.push(found.clone());
+        }
+    }
+
+    if let Some(q) = input
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+    {
+        let q_tokens = tokenize_query(q);
+        if !q_tokens.is_empty() {
+            let mut scored: Vec<(usize, &ToolSchema)> = snapshot
+                .iter()
+                .filter(|s| !seen.contains(&s.name))
+                .filter_map(|s| {
+                    let score = score_schema(s, &q_tokens);
+                    (score > 0).then_some((score, s))
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+            for (_, schema) in scored.into_iter().take(limit.saturating_sub(matched.len())) {
+                if seen.insert(schema.name.clone()) {
+                    matched.push(schema.clone());
+                }
+            }
+        }
+    }
+    matched
 }
 
 fn score_schema(schema: &ToolSchema, query_tokens: &[String]) -> usize {

@@ -50,6 +50,12 @@ impl JsonlEventStore {
     #[must_use]
     pub fn new(base_dir: Utf8PathBuf) -> Self {
         let _ = std::fs::create_dir_all(base_dir.as_std_path());
+        Self::open_readonly(base_dir)
+    }
+
+    /// 以只读方式绑定事件目录（不创建目录，不产生磁盘副作用）。
+    #[must_use]
+    pub const fn open_readonly(base_dir: Utf8PathBuf) -> Self {
         Self { base_dir }
     }
 

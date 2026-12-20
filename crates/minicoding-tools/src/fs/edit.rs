@@ -187,7 +187,7 @@ impl Tool for FsEdit {
                     Ok(u) => u,
                     Err(crate::fs::TextReplaceError::NotFound) => {
                         return Ok(ToolResult::err_text(format!(
-                            "old_string not found in {}",
+                            "old_string not found in {}: call `fs.read` with `with_hashes=true` to inspect exact lines and retry using Hashline (`checksum` + `start_line`/`end_line`).",
                             args.path
                         )));
                     }

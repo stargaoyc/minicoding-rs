@@ -11,10 +11,14 @@ import {
   Activity,
   History,
   Minimize2,
+  Search,
+  Plus,
 } from "lucide-react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { GridBackground } from "./components/GridBackground";
 import { Sidebar } from "./components/layout/Sidebar";
+import { CommandPalette } from "./components/layout/CommandPalette";
+import { Toaster } from "./components/ui/Toaster";
 import { MessageList } from "./components/chat/MessageList";
 import { PlanPanel } from "./components/chat/PlanPanel";
 import { ChatInput } from "./components/chat/ChatInput";
@@ -24,6 +28,7 @@ import { SetupDialog } from "./components/setup/SetupDialog";
 import { FilePreview } from "./components/workspace/FilePreview";
 import { TracePanel } from "./components/trace/TracePanel";
 import { Button } from "./components/ui/button";
+import { notifyToast } from "./stores/toast";
 import {
   useMessages,
   useSendMessage,
@@ -82,6 +87,7 @@ function DesktopGate() {
   const setApiTokenClient = useSetApiToken();
 
   const phase = useDesktopStore((s) => s.phase);
+  const loadingStage = useDesktopStore((s) => s.loadingStage);
   const apiBase = useDesktopStore((s) => s.apiBase);
   const error = useDesktopStore((s) => s.error);
   const init = useDesktopStore((s) => s.init);
@@ -105,7 +111,7 @@ function DesktopGate() {
   }, [setApiTokenClient]);
 
   if (phase === "loading") {
-    return <LoadingScreen />;
+    return <LoadingScreen stage={loadingStage} />;
   }
 
   if (phase === "error") {
@@ -121,12 +127,12 @@ function DesktopGate() {
   );
 }
 
-/** 加载屏（初始化 sidecar 期间显示）。 */
-function LoadingScreen() {
+/** 加载屏（初始化 sidecar 期间显示细粒度阶段提示）。 */
+function LoadingScreen({ stage }: { stage: string }) {
   return (
     <div className="flex h-screen w-screen flex-col items-center justify-center gap-3">
       <Loader2 className="h-8 w-8 animate-spin text-[var(--color-accent-hover)]" />
-      <p className="text-sm text-[var(--color-text-muted)]">正在初始化…</p>
+      <p className="text-sm text-[var(--color-text-muted)]">{stage}</p>
     </div>
   );
 }
@@ -150,7 +156,14 @@ function ErrorScreen({ message, onRetry }: { message: string; onRetry: () => voi
 }
 
 function AppInner() {
-  const { activeSessionId, taskPanelOpen, toggleTaskPanel, setSettingsOpen } = useUIStore();
+  const {
+    activeSessionId,
+    taskPanelOpen,
+    toggleTaskPanel,
+    setSettingsOpen,
+    setCommandPaletteOpen,
+    setNewSessionOpen,
+  } = useUIStore();
   const traceOpen = useTraceStore((s) => s.open);
   const traceSetOpen = useTraceStore((s) => s.setOpen);
   const permissions = usePermissions();
@@ -212,9 +225,16 @@ function AppInner() {
   const handleSteer = useCallback(
     (text: string) => {
       if (!activeSessionId) return;
-      steerSessionById(activeSessionId, text).catch((e) => {
-        console.warn("steer failed:", e);
-      });
+      steerSessionById(activeSessionId, text)
+        .then(() => {
+          notifyToast("已注入轮中纠偏指令", "info", 2_000);
+        })
+        .catch((e: unknown) => {
+          notifyToast(
+            `纠偏失败：${e instanceof Error ? e.message : String(e)}`,
+            "error",
+          );
+        });
     },
     [activeSessionId, steerSessionById],
   );
@@ -224,21 +244,25 @@ function AppInner() {
     cancelTurnById(activeSessionId);
   }, [cancelTurnById, activeSessionId]);
 
-  // 回滚最近一步文件改动——服务端路由此前已就绪
-  // 但 Web 前端零消费（四形态能力矩阵漂移）。失败文件以 toast 式 alert 兜底展示。
   const handleUndo = useCallback(() => {
     if (!activeSessionId) return;
     undoSessionById(activeSessionId)
       .then((r) => {
         if (r.failed_files.length > 0) {
-          console.warn("[undo] 冲突未回滚:", r.failed_files);
-          window.alert(
-            `已回滚 ${r.restored_files.length} 个文件；${r.failed_files.length} 个冲突未回滚（详见控制台）`,
+          notifyToast(
+            `已回滚 ${r.restored_files.length} 个文件；${r.failed_files.length} 个文件存在冲突未覆盖`,
+            "warning",
+            5_000,
           );
+        } else {
+          notifyToast(`已回滚 ${r.restored_files.length} 个文件改动`, "success");
         }
       })
-      .catch(() => {
-        console.warn("undo failed");
+      .catch((e: unknown) => {
+        notifyToast(
+          `回滚失败：${e instanceof Error ? e.message : String(e)}`,
+          "error",
+        );
       });
   }, [activeSessionId, undoSessionById]);
 
@@ -246,10 +270,17 @@ function AppInner() {
     if (!activeSessionId) return;
     compactSessionById(activeSessionId)
       .then((r) => {
-        console.info("[compact] done:", r);
+        const saved = Math.max(0, r.tokens_before - r.tokens_after);
+        notifyToast(
+          `上下文已压缩：${r.tokens_before} → ${r.tokens_after} tokens（节省 ${saved}）`,
+          "success",
+        );
       })
-      .catch((e) => {
-        console.warn("compact failed:", e);
+      .catch((e: unknown) => {
+        notifyToast(
+          `压缩失败：${e instanceof Error ? e.message : String(e)}`,
+          "error",
+        );
       });
   }, [activeSessionId, compactSessionById]);
 
@@ -257,10 +288,13 @@ function AppInner() {
     if (!activeSessionId) return;
     rewindSessionById(activeSessionId, 1, "both")
       .then((r) => {
-        console.info("[rewind] restored checkpoint:", r.checkpoint_id);
+        notifyToast(`已回溯至检查点 ${r.checkpoint_id.slice(-8)}`, "success");
       })
-      .catch((e) => {
-        console.warn("rewind failed:", e);
+      .catch((e: unknown) => {
+        notifyToast(
+          `回溯失败：${e instanceof Error ? e.message : String(e)}`,
+          "error",
+        );
       });
   }, [activeSessionId, rewindSessionById]);
 
@@ -291,6 +325,18 @@ function AppInner() {
             )}
           </div>
           <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setCommandPaletteOpen(true)}
+              title="打开全局命令面板（Ctrl/Cmd+K）"
+              className="mr-1 hidden items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)]/80 px-2.5 py-1 text-xs text-[var(--color-text-muted)] transition-colors hover:border-[var(--color-accent)]/50 hover:text-[var(--color-text)] md:inline-flex"
+            >
+              <Search className="h-3.5 w-3.5" />
+              <span>命令</span>
+              <kbd className="rounded bg-[var(--color-surface-2)] px-1 font-mono text-[10px]">
+                ⌘K
+              </kbd>
+            </button>
             <Button
               variant="ghost"
               size="sm"
@@ -380,6 +426,7 @@ function AppInner() {
               isStreaming={isStreaming}
               isLoading={isLoading}
               activeTools={activeTools}
+              onQuickPrompt={handleSend}
             />
             {/* 发送错误提示 */}
             {sendMessage.isError && (
@@ -433,7 +480,10 @@ function AppInner() {
             />
           </>
         ) : (
-          <EmptyState />
+          <EmptyState
+            onNewSession={() => setNewSessionOpen(true)}
+            onOpenPalette={() => setCommandPaletteOpen(true)}
+          />
         )}
 
         {/* 工作区文件预览（底部滑出面板） */}
@@ -448,25 +498,46 @@ function AppInner() {
 
       {/* 可观测性：Agent Loop 运行流程时间线面板 */}
       <TracePanel />
+
+      {/* 全局命令面板（Cmd/Ctrl+K）与非阻塞 Toast 通知栈 */}
+      <CommandPalette
+        turnBusy={turnBusy}
+        onCompact={handleCompact}
+        onRewind={handleRewind}
+        onUndo={handleUndo}
+      />
+      <Toaster />
     </div>
   );
 }
 
-function EmptyState() {
+function EmptyState({
+  onNewSession,
+  onOpenPalette,
+}: {
+  onNewSession: () => void;
+  onOpenPalette: () => void;
+}) {
   return (
-    <div className="flex flex-1 flex-col items-center justify-center gap-4">
-      <div className="gradient-accent accent-glow flex h-20 w-20 items-center justify-center rounded-3xl text-3xl font-bold text-white dark:text-[#141418]">
+    <div className="flex flex-1 flex-col items-center justify-center gap-5 px-6">
+      <div className="gradient-accent accent-glow flex h-16 w-16 items-center justify-center rounded-2xl text-2xl font-bold text-white dark:text-[#141418]">
         m
       </div>
-      <div className="space-y-2 text-center">
+      <div className="space-y-1.5 text-center">
         <h1 className="gradient-text text-2xl font-bold">minicoding</h1>
         <p className="text-sm text-[var(--color-text-muted)]">
-          AI 编程助手 · Rust 实现 · 终端 / Web / 桌面
+          安全优先的 Rust AI Coding Agent · 终端 / Web / 桌面
         </p>
       </div>
-      <div className="flex flex-col gap-1.5 text-center text-xs text-[var(--color-text-muted)]">
-        <p>点击左侧"新建会话"开始对话</p>
-        <p>支持流式输出、权限确认、任务管理</p>
+      <div className="flex items-center gap-2.5">
+        <Button onClick={onNewSession} size="sm">
+          <Plus className="h-4 w-4" />
+          新建会话
+        </Button>
+        <Button variant="secondary" size="sm" onClick={onOpenPalette}>
+          <Search className="h-3.5 w-3.5" />
+          命令面板（Ctrl/⌘ K）
+        </Button>
       </div>
     </div>
   );

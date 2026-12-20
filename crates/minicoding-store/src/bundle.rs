@@ -81,12 +81,27 @@ impl StorageBundle {
 
     /// 显式打开默认路径下的历史 JSONL 存储包（仅用于只读列表合并、按需迁移导入与导出）。
     ///
+    /// 若历史 `sessions/` 目录不存在，直接返回 `NotFound` 而绝不创建空目录（零磁盘副作用）。
+    ///
     /// # Errors
-    /// 默认路径解析失败时返回 `StorageError`。
+    /// 默认路径解析失败或历史 JSONL 目录不存在时返回 `StorageError`。
     pub fn open_legacy_jsonl_readonly() -> Result<Self, StorageError> {
         let sessions_dir = minicoding_core::paths::sessions_dir()?;
+        if !sessions_dir.as_std_path().is_dir() {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "legacy sessions directory does not exist",
+            )));
+        }
         let audit_path = minicoding_core::paths::audit_log_path()?;
-        Ok(Self::jsonl(sessions_dir, audit_path))
+        Ok(Self {
+            inner: Arc::new(BackendKind::Jsonl {
+                storage: Arc::new(JsonlStorage::open_readonly(sessions_dir.clone())),
+                event_store: Arc::new(JsonlEventStore::open_readonly(sessions_dir.clone())),
+                snapshot_store: Arc::new(JsonlSnapshotStore::open_readonly(sessions_dir)),
+                audit: Arc::new(FileAuditSink::new(audit_path)),
+            }),
+        })
     }
 
     /// 显式构造 JSONL 存储包。

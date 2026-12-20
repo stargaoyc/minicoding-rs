@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "minicoding",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "identifier": "com.minicoding.desktop",
   "build": {
     "frontendDist": "../minicoding-web/dist"
@@ -10,10 +10,10 @@
     "windows": [
       {
         "title": "minicoding",
-        "width": 1024,
-        "height": 768,
-        "minWidth": 800,
-        "minHeight": 600,
+        "width": 1280,
+        "height": 820,
+        "minWidth": 900,
+        "minHeight": 640,
         "resizable": true,
         "fullscreen": false
       }

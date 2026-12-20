@@ -6,7 +6,7 @@ import { isTauri, selectWorkspaceDir } from "../../api/tauri";
 import { cn } from "../../lib/utils";
 
 /** 会话安全模式（新建会话时选定，映射到 `permission_mode`/`preset`/`plan_mode`）。 */
-export type SessionModeKey = "default" | "accept_edits" | "plan" | "full_access";
+export type SessionModeKey = "default" | "accept_edits" | "auto" | "plan" | "full_access";
 
 const MODE_OPTIONS: {
   key: SessionModeKey;
@@ -22,12 +22,17 @@ const MODE_OPTIONS: {
   {
     key: "accept_edits",
     label: "编辑自动",
-    desc: "工作区内文件编辑自动执行，命令仍确认（推荐）",
+    desc: "工作区内文件编辑自动执行，命令仍确认",
+  },
+  {
+    key: "auto",
+    label: "智能自动（推荐）",
+    desc: "安全分类器自动放行编辑与本地构建/测试，高危/删改操作回退人工审批",
   },
   {
     key: "plan",
     label: "先规划",
-    desc: "先写 plan.md 拆分任务，批准后执行（适合大任务）",
+    desc: "严格只读，先写 plan.md 拆分任务，批准后执行",
   },
   {
     key: "full_access",

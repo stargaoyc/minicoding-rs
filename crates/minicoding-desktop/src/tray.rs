@@ -34,8 +34,9 @@ pub fn init(app: &AppHandle) -> Result<()> {
 /// 创建系统托盘图标 + 右键菜单。
 fn setup_tray(app: &AppHandle) -> Result<()> {
     let show = MenuItem::with_id(app, "show", "显示窗口", true, None::<&str>)?;
+    let open_logs = MenuItem::with_id(app, "open_logs", "打开日志目录", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &open_logs, &quit])?;
 
     // 获取窗口图标，缺失时用空白图标兜底（不 panic）
     let icon = app
@@ -54,6 +55,16 @@ fn setup_tray(app: &AppHandle) -> Result<()> {
                     let _ = window.show();
                     let _ = window.set_focus();
                 }
+            }
+            "open_logs" => {
+                use tauri_plugin_shell::ShellExt;
+                let log_dir = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("logs")))
+                    .unwrap_or_else(std::env::temp_dir);
+                let _ = std::fs::create_dir_all(&log_dir);
+                #[allow(deprecated)]
+                let _ = app.shell().open(log_dir.to_string_lossy().as_ref(), None);
             }
             "quit" => {
                 app.exit(0);

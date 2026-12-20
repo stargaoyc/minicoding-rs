@@ -106,6 +106,10 @@ pub struct ProviderConfig {
     /// 未配置的角色自动回退至主 provider。
     #[serde(default)]
     pub roles: std::collections::HashMap<ModelRole, RoleProviderConfig>,
+    /// 显式覆盖当前模型的多模态视觉能力判定（`None` = 按内置模型目录自动推导；
+    /// 设为 `Some(true)` 可让自定义 `OpenAI` 兼容网关模型如 `agnes-3.0-flash`/`qwen3-vl` 透传图片附件）。
+    #[serde(default)]
+    pub supports_vision: Option<bool>,
 }
 
 /// 单个故障转移或角色化备选 provider 配置（`[[provider.fallbacks]]` / `[provider.roles.*]`）。
@@ -154,6 +158,7 @@ impl Default for ProviderConfig {
             small: None,
             fallbacks: Vec::new(),
             roles: std::collections::HashMap::new(),
+            supports_vision: None,
         }
     }
 }
@@ -685,6 +690,11 @@ pub fn config_json_schema() -> serde_json::Value {
                             }
                         },
                         "default": {}
+                    },
+                    "supports_vision": {
+                        "type": ["boolean", "null"],
+                        "default": null,
+                        "description": "Explicitly override multimodal vision capability for custom OpenAI-compatible gateways."
                     }
                 }
             },
@@ -722,7 +732,8 @@ pub fn config_json_schema() -> serde_json::Value {
                     "repeat_guard_thresholds": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "default": [3, 5, 8] },
                     "parallel_reads": { "type": "integer", "minimum": 0, "default": 8 },
                     "allow_worktree_setup_hook": { "type": "boolean", "default": false },
-                    "profile": { "type": "string", "enum": ["minimal", "standard", "full"], "default": "full" }
+                    "profile": { "type": "string", "enum": ["minimal", "standard", "full"], "default": "full" },
+                    "deferred_tools": { "type": "boolean", "default": true }
                 }
             },
             "storage": {
@@ -730,7 +741,7 @@ pub fn config_json_schema() -> serde_json::Value {
                 "additionalProperties": false,
                 "properties": {
                     "dir": { "type": "string", "default": "~/.minicoding/sessions" },
-                    "backend": { "type": "string", "enum": ["jsonl", "sqlite"], "default": "jsonl" }
+                    "backend": { "type": "string", "enum": ["jsonl", "sqlite"], "default": "sqlite" }
                 }
             },
             "hooks": {
@@ -907,11 +918,26 @@ command = "git status --short"
             .as_object()
             .expect("schema top-level properties");
         let default_json = serde_json::to_value(RuntimeConfig::default()).expect("serialize");
-        for key in default_json.as_object().expect("default object").keys() {
+        for (section, val) in default_json.as_object().expect("default object") {
             assert!(
-                props.contains_key(key),
-                "config_json_schema missing top-level RuntimeConfig section `{key}`"
+                props.contains_key(section),
+                "config_json_schema missing top-level RuntimeConfig section `{section}`"
             );
+            if let Some(sub_obj) = val.as_object()
+                && let Some(sub_props) =
+                    props[section].get("properties").and_then(|p| p.as_object())
+            {
+                for sub_key in sub_obj.keys() {
+                    if section == "hooks" && !sub_props.contains_key(sub_key) {
+                        // hooks allows dynamic event arrays via additionalProperties
+                        continue;
+                    }
+                    assert!(
+                        sub_props.contains_key(sub_key),
+                        "config_json_schema missing nested field `{section}.{sub_key}`"
+                    );
+                }
+            }
         }
     }
 }

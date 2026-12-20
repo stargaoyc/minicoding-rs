@@ -82,9 +82,6 @@ ts-rs = { workspace = true, optional = true }
 
 [features]
 default = [
-    "memory",
-    "hooks",
-    "file-undo",
     "sandbox",
     "mcp",
     "web",
@@ -94,9 +91,6 @@ default = [
     "sqlite",
     "lsp-client",
 ]
-memory = []
-hooks = []
-file-undo = []
 sandbox = ["dep:minicoding-sandbox"]
 cred-keyring = ["dep:keyring"]
 mcp = ["minicoding-tools/mcp"]
@@ -111,8 +105,6 @@ serve = [
     "dep:tower",
     "dep:tower-http",
     "sandbox",
-    "hooks",
-    "file-undo",
     "web",
     "cred-keyring",
 ]
@@ -121,8 +113,6 @@ tui = [
     "dep:ratatui",
     "dep:crossterm",
     "sandbox",
-    "hooks",
-    "file-undo",
     "web",
 ]
 otel = [
@@ -133,9 +123,6 @@ otel = [
 ]
 ts = ["dep:ts-rs", "minicoding-core/ts", "minicoding-protocol/ts", "serve"]
 full = [
-    "memory",
-    "hooks",
-    "file-undo",
     "sandbox",
     "mcp",
     "serve",

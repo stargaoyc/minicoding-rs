@@ -386,17 +386,18 @@ impl Runtime {
         self.ctx.compact_with_focus(focus).await
     }
 
-    /// 获取当前上下文各部分 token 占用透视（`/context`，与 `config.tools.profile` 实际下发工具集一致）。
+    /// 获取当前上下文各部分 token 占用透视（`/context`，与 `config.tools.profile` 与 `deferred_tools` 实际下发口径一致）。
     #[must_use]
     pub async fn context_breakdown(&self) -> crate::context::ContextBreakdown {
-        let profile = self
-            .config
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .tools
-            .profile;
+        let (profile, deferred_tools) = {
+            let cfg = self
+                .config
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (cfg.tools.profile, cfg.tools.deferred_tools)
+        };
         self.ctx
-            .context_breakdown_for_profile(&self.tools, profile)
+            .context_breakdown_for_request(&self.tools, profile, deferred_tools)
             .await
     }
 

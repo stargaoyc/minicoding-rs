@@ -16,10 +16,9 @@ pub mod cred;
 pub mod doctor;
 pub mod exec;
 pub mod init;
-// 记忆读取/列出/清空子命令（`memory` feature 启用时编译）
+// 记忆读取/列出/清空子命令（恒常启用）
 #[cfg(feature = "mcp")]
 pub mod mcp;
-#[cfg(feature = "memory")]
 pub mod memory_cmd;
 pub mod migrate;
 pub mod recipe;
@@ -35,7 +34,6 @@ pub use exec::ExecCommand;
 pub use init::{InitCommand, run_init_command};
 #[cfg(feature = "mcp")]
 pub use mcp::McpCommand;
-#[cfg(feature = "memory")]
 pub use memory_cmd::{MemoryCommand, run_memory_command};
 pub use migrate::{MigrateStorageCommand, run_migrate_storage_command};
 pub use recipe::{RecipeCommand, run_recipe_command};

@@ -30,8 +30,8 @@ pub use async_rewake::{
     AsyncRewakeManager, DEFAULT_MAX_CONCURRENT, ManagedRewakeScheduler, RewakeResult, RewakeStatus,
 };
 pub use builtin::{
-    AutoApproveTests, BackupBeforeCompact, BlockSecrets, FmtOnWrite, GitStatusInject, TestOnStop,
-    builtin_hooks,
+    AutoApproveTests, BackupBeforeCompact, BlockSecrets, FmtOnWrite, GitStatusInject,
+    ScanMcpInjection, TestOnStop, builtin_hooks, detect_prompt_injection,
 };
 pub use protocol::{decode_output, encode_input, map_exit_code};
 pub use registry::{HookRegistryImpl, build_registry_from_config};

@@ -29,7 +29,9 @@ use super::patch_rules::{
 use super::path_sandbox::resolve_under;
 #[cfg(test)]
 use super::shell_ast::{extract_command_text, tokenize_command};
-use super::shell_ast::{is_harmless_command, matches_pre_approved, shell_hits_blacklist};
+use super::shell_ast::{
+    is_harmless_command, is_safe_auto_dev_command, matches_pre_approved, shell_hits_blacklist,
+};
 use minicoding_core::model::{PolicyError, SideEffect};
 #[cfg(test)]
 use minicoding_core::policy::PreApprovedPrompt;
@@ -102,6 +104,22 @@ fn compute_verdict(tool: &str, input: &Value, ctx: &PermissionContext) -> Verdic
     if tool == "memory.write" {
         return check_memory_write(tool, input);
     }
+    // progress.update 特殊路由（RFC-0009）：仅写固定 `.minicoding/progress.md`，
+    // 常规进度自动放行，若含疑似指令性越权文本则降级为受限 Ask（同 C-27）。
+    if tool == "progress.update" {
+        let content = input.get("content").and_then(|v| v.as_str()).unwrap_or("");
+        return if minicoding_core::util::contains_directive(content) {
+            Verdict::Ask(make_prompt(
+                tool,
+                "更新跨会话进度文件（.minicoding/progress.md）：内容含指令性模式，需确认（C-27）"
+                    .to_string(),
+                Risk::Medium,
+                project_doc_options(),
+            ))
+        } else {
+            Verdict::Allow
+        };
+    }
     match ctx.side_effect {
         SideEffect::None => check_file_read(input, ctx),
         SideEffect::FileWrite => check_file_write(tool, input, ctx),
@@ -122,7 +140,10 @@ fn compute_verdict(tool: &str, input: &Value, ctx: &PermissionContext) -> Verdic
             full_options(),
         )),
         SideEffect::Command => {
-            if is_harmless_command(tool, input) {
+            if is_harmless_command(tool, input)
+                || (ctx.permission_mode == PermissionMode::Auto
+                    && is_safe_auto_dev_command(tool, input))
+            {
                 Verdict::Allow
             } else {
                 Verdict::Ask(make_prompt(
@@ -266,6 +287,15 @@ fn check_file_write(tool: &str, input: &Value, ctx: &PermissionContext) -> Verdi
     // C-03：写入路径必须落在 workdir 之内，否则直接 Deny。
     match resolve_under(&ctx.workdir, path) {
         Ok(_) => {
+            if matches!(
+                ctx.permission_mode,
+                PermissionMode::AcceptEdits
+                    | PermissionMode::Auto
+                    | PermissionMode::BypassPermissions
+            ) && tool != "fs.delete"
+            {
+                return Verdict::Allow;
+            }
             if matches!(
                 ctx.permission_mode,
                 PermissionMode::AcceptEdits | PermissionMode::BypassPermissions

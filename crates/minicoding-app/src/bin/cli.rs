@@ -83,8 +83,7 @@ enum Command {
     /// 独立上下文只读 Code Review Sensor（审查当前工作区或相对基线的 git diff）。
     #[command(name = "review")]
     Review(ReviewCommand),
-    /// 记忆管理（list/read/clear；`memory` feature）。
-    #[cfg(feature = "memory")]
+    /// 记忆管理（list/read/clear）。
     #[command(name = "memory")]
     Memory(minicoding_app::cli::commands::MemoryCommand),
 }
@@ -326,7 +325,6 @@ fn main() -> Result<()> {
             let code = commands::run_review_command(review_cmd).context("review 子命令失败")?;
             std::process::exit(code);
         }
-        #[cfg(feature = "memory")]
         Some(Command::Memory(mem_cmd)) => {
             commands::run_memory_command(mem_cmd).context("memory 子命令失败")?;
             return Ok(());

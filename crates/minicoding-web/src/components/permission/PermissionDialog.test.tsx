@@ -4,7 +4,7 @@
  * 组件只产出决策回调（`onResolve(choice)`），回传后端由调用方经
  * `resolvePermission` 完成（C-01：前端不短路权限检查）。
  */
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { PermissionDialog } from "./PermissionDialog";
 
@@ -68,5 +68,30 @@ describe("PermissionDialog", () => {
     expect(screen.getByText("Diff 预览")).toBeTruthy();
     expect(screen.getByText("-let x = 1;")).toBeTruthy();
     expect(screen.getByText("+let x = 2;")).toBeTruthy();
+  });
+
+  it("支持 Y/N/Esc 键盘快捷键审批，并在缺失 allow_always 时拦截 A 键（C-23）", () => {
+    const onResolve = vi.fn();
+    render(
+      <PermissionDialog
+        pending={{
+          id: "perm-t4",
+          sessionId: "sess-test",
+          tool: "fs.edit",
+          summary: "编辑 AGENTS.md",
+          risk: "high",
+          options: ["allow_once", "deny_once"],
+        }}
+        onResolve={onResolve}
+      />,
+    );
+    fireEvent.keyDown(window, { key: "a" });
+    expect(onResolve).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(window, { key: "y" });
+    expect(onResolve).toHaveBeenCalledWith("allow");
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onResolve).toHaveBeenCalledWith("deny");
   });
 });

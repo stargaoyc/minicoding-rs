@@ -17,41 +17,23 @@ use minicoding_providers::{
 use minicoding_store::{AutoMemory, ProjectDocLoaderImpl, inject_project_doc_sync};
 use std::sync::Arc;
 
-/// 构造带审计与 OS 沙箱的 `HookRegistry`（供 CLI/SDK/Server 单一装配根复用）。
+/// 构造带审计与 OS 沙箱的 `HookRegistry`（供 CLI/SDK/Server 单一装配根复用，恒常启用）。
 #[must_use]
 pub fn build_hook_registry_with_audit(
     cfg: &minicoding_core::config::HooksConfig,
     sandbox_pair: Option<&(Arc<dyn SandboxDriver>, SandboxPolicy)>,
     audit: Arc<dyn AuditSink>,
 ) -> Option<Arc<dyn HookRegistry>> {
-    #[cfg(feature = "hooks")]
-    {
-        Some(Arc::new(
-            minicoding_core::hooks::build_registry_from_config(
-                cfg,
-                sandbox_pair.map(|(d, p)| (d, p)),
-            )
+    Some(Arc::new(
+        minicoding_core::hooks::build_registry_from_config(cfg, sandbox_pair.map(|(d, p)| (d, p)))
             .with_audit(audit),
-        ) as Arc<dyn HookRegistry>)
-    }
-    #[cfg(not(feature = "hooks"))]
-    {
-        let _ = (cfg, sandbox_pair, audit);
-        None
-    }
+    ) as Arc<dyn HookRegistry>)
 }
 
-/// 构造 `AsyncRewakeScheduler`（`hooks` feature 开启时返回受控调度器，否则返回 Noop）。
+/// 构造 `AsyncRewakeScheduler`（恒常启用受控调度器）。
 #[must_use]
 pub fn build_rewake_scheduler() -> Arc<dyn minicoding_core::hooks::AsyncRewakeScheduler> {
-    #[cfg(feature = "hooks")]
-    {
-        Arc::new(minicoding_core::hooks::ManagedRewakeScheduler::new())
-    }
-    #[cfg(not(feature = "hooks"))]
-    {
-        Arc::new(minicoding_core::hooks::NoopAsyncRewakeScheduler)
-    }
+    Arc::new(minicoding_core::hooks::ManagedRewakeScheduler::new())
 }
 
 /// 构造标准 `PromptPipeline` 与 `PromptContext` 模板（恒常启用，供 CLI/SDK/Server 复用）。
@@ -93,6 +75,9 @@ pub fn build_prompt_pipeline(
         auto_contrib = auto_contrib.with_sqlite_store(sqlite);
     }
     contributors.push(Arc::new(auto_contrib));
+    contributors.push(Arc::new(
+        minicoding_core::prompt::contributors::ProgressContributor,
+    ));
     let pipeline = Arc::new(minicoding_core::prompt::PromptPipeline::with_contributors(
         contributors,
     ));
@@ -173,11 +158,13 @@ fn build_single_provider(
     api_base: &str,
     api_key: &str,
     model: &str,
+    supports_vision: Option<bool>,
 ) -> Result<Arc<dyn LlmProvider>, minicoding_core::model::LlmError> {
     match kind {
-        OPENAI_PROVIDER_ID => Ok(Arc::new(OpenAiProvider::with_name(
-            name, api_base, api_key, model,
-        )?)),
+        OPENAI_PROVIDER_ID => Ok(Arc::new(
+            OpenAiProvider::with_name(name, api_base, api_key, model)?
+                .with_supports_vision(supports_vision),
+        )),
         OPENAI_RESPONSES_PROVIDER_ID => Ok(Arc::new(OpenAiResponsesProvider::with_name(
             name, api_base, api_key, model,
         )?)),
@@ -220,6 +207,7 @@ pub(crate) fn build_main_provider(
         &cfg.api_base,
         &cfg.api_key,
         &cfg.model,
+        cfg.supports_vision,
     )?;
     if cfg.fallbacks.is_empty() {
         return Ok(primary);
@@ -232,7 +220,14 @@ pub(crate) fn build_main_provider(
         let fb_kind = fb.kind.as_deref().unwrap_or(kind);
         let fb_base = fb.api_base.as_deref().unwrap_or(&cfg.api_base);
         let fb_key = fb.api_key.as_deref().unwrap_or(&cfg.api_key);
-        match build_single_provider(fb_kind, fb.name.clone(), fb_base, fb_key, &fb.model) {
+        match build_single_provider(
+            fb_kind,
+            fb.name.clone(),
+            fb_base,
+            fb_key,
+            &fb.model,
+            cfg.supports_vision,
+        ) {
             Ok(p) => chain.push(p),
             Err(e) => {
                 tracing::warn!(
@@ -290,6 +285,7 @@ pub(crate) fn build_role_router(
             r_base,
             r_key,
             &role_cfg.model,
+            cfg.supports_vision,
         ) {
             Ok(p) => {
                 let wrapped: Arc<dyn LlmProvider> =

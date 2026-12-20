@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { ShieldAlert, ShieldCheck, ShieldX } from "lucide-react";
 import { Button } from "../ui/button";
@@ -45,13 +46,14 @@ const RISK_CONFIG: Record<
 const ALL_CHOICES: {
   value: PermissionChoice;
   label: string;
+  shortcut: string;
   variant: "default" | "secondary" | "danger";
   requires: string;
 }[] = [
-  { value: "allow", label: "允许", variant: "default", requires: "allow_once" },
-  { value: "allow_always", label: "始终允许", variant: "secondary", requires: "allow_always" },
-  { value: "deny", label: "拒绝", variant: "danger", requires: "deny_once" },
-  { value: "deny_always", label: "始终拒绝", variant: "danger", requires: "deny_always" },
+  { value: "allow", label: "允许", shortcut: "Y", variant: "default", requires: "allow_once" },
+  { value: "allow_always", label: "始终允许", shortcut: "A", variant: "secondary", requires: "allow_always" },
+  { value: "deny", label: "拒绝", shortcut: "N", variant: "danger", requires: "deny_once" },
+  { value: "deny_always", label: "始终拒绝", shortcut: "D", variant: "danger", requires: "deny_always" },
 ];
 
 interface PermissionDialogProps {
@@ -99,6 +101,26 @@ function PermissionContent({
   const choices = ALL_CHOICES.filter(
     (c) => !pending.options?.length || pending.options.includes(c.requires),
   );
+
+  // 键盘流审批：Y/Enter 允许、A 始终允许（仅在 options 开放时生效，严格遵守 C-23）、N/Esc 拒绝
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (key === "escape" || key === "n") {
+        e.preventDefault();
+        onResolve("deny");
+      } else if ((key === "y" || key === "enter") && choices.some((c) => c.value === "allow")) {
+        e.preventDefault();
+        onResolve("allow");
+      } else if (key === "a" && choices.some((c) => c.value === "allow_always")) {
+        e.preventDefault();
+        onResolve("allow_always");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [choices, onResolve]);
 
   return (
     <>
@@ -160,9 +182,15 @@ function PermissionContent({
             variant={c.variant}
             size="sm"
             onClick={() => onResolve(c.value)}
-            className={cn(c.value === "allow" && "col-span-2")}
+            className={cn(c.value === "allow" && "col-span-2", "justify-between")}
           >
-            {c.label}
+            <span>{c.label}</span>
+            <kbd
+              aria-hidden="true"
+              className="rounded bg-black/20 px-1.5 py-0.5 font-mono text-[10px] opacity-80"
+            >
+              {c.shortcut}
+            </kbd>
           </Button>
         ))}
       </div>

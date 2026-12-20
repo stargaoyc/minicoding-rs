@@ -7,7 +7,9 @@ pub(crate) mod parser;
 
 #[cfg(test)]
 pub(crate) use analyzer::{extract_command_text, tokenize_command};
-pub(crate) use analyzer::{is_harmless_command, matches_pre_approved, shell_hits_blacklist};
+pub(crate) use analyzer::{
+    is_harmless_command, is_safe_auto_dev_command, matches_pre_approved, shell_hits_blacklist,
+};
 #[cfg(test)]
 pub(crate) use parser::parse_program;
 

@@ -176,6 +176,10 @@ export function listSessions(): Promise<{ sessions: SessionMeta[] }> {
   return http<{ sessions: SessionMeta[] }>("/sessions");
 }
 
+export function deleteSession(sessionId: string): Promise<void> {
+  return http<void>(`/sessions/${sessionId}`, { method: "DELETE" });
+}
+
 export function getSession(sessionId: string): Promise<{
   session_id: string;
   messages: Message[];

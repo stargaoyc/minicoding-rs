@@ -75,10 +75,17 @@ pub(super) fn merge_decision(
                 tracing::debug!("hook Allow ignored due to builtin blacklist Deny (C-21)");
                 return;
             }
-            // Allow 把 Ask/Continue 升级为 Allow；不降级已有 Deny
-            if result.decision != HookDecision::Deny {
+            // Allow 把 Ask/Continue 升级为 Allow；不降级已有 Deny 或 Defer
+            if !matches!(result.decision, HookDecision::Deny | HookDecision::Defer) {
                 result.decision = HookDecision::Allow;
                 result.reason = reason;
+            }
+        }
+        HookDecision::Defer => {
+            // Defer 强制人工挂起审批：高于 Allow/Ask/Continue，仅低于 Deny（不可覆盖硬拒绝）
+            if result.decision != HookDecision::Deny {
+                result.decision = HookDecision::Defer;
+                result.reason = reason.or_else(|| result.reason.take());
             }
         }
         HookDecision::Ask => {

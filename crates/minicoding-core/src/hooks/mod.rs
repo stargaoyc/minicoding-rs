@@ -23,8 +23,9 @@ pub mod trait_def;
 pub use engine::{
     AsyncRewakeManager, AutoApproveTests, BackupBeforeCompact, BlockSecrets,
     DEFAULT_MAX_CONCURRENT, FmtOnWrite, GitStatusInject, HookRegistryImpl, ManagedRewakeScheduler,
-    RewakeResult, RewakeStatus, ScriptHook, TestOnStop, build_registry_from_config, builtin_hooks,
-    decode_output, encode_input, map_exit_code,
+    RewakeResult, RewakeStatus, ScanMcpInjection, ScriptHook, TestOnStop,
+    build_registry_from_config, builtin_hooks, decode_output, detect_prompt_injection,
+    encode_input, map_exit_code,
 };
 pub use trait_def::{
     AsyncRewakeScheduler, AsyncRewakeSpec, DispatchConfig, DispatchResult, Hook, HookDecision,

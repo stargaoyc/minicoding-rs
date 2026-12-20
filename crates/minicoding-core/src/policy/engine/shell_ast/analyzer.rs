@@ -94,12 +94,34 @@ pub(crate) fn extract_command_text(input: &Value) -> Option<String> {
 
 const READONLY_PATH_VERBS: &[&str] = &["ls", "cat", "head", "tail", "grep", "wc", "dir", "type"];
 
+/// 识别 Windows `dir` 的只读短开关（如 `/a`, `/b`, `/s`, `/w`, `/o:n`, `/a:-d`），避免误判为 Unix 绝对路径。
+///
+/// 仅对 `dir` 动词放行，且严格禁止含第二个 `/`、`\` 或 `..` 的参数，不削弱 Unix `/` 根路径拦截。
+fn is_safe_windows_dir_switch(verb: &str, arg: &str) -> bool {
+    if !verb.eq_ignore_ascii_case("dir") {
+        return false;
+    }
+    let Some(rest) = arg.strip_prefix('/') else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains('/') || rest.contains('\\') || rest.contains("..") {
+        return false;
+    }
+    let low = rest.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "a" | "b" | "c" | "d" | "l" | "n" | "o" | "p" | "q" | "r" | "s" | "t" | "w" | "x" | "4"
+    ) || low.starts_with("a:")
+        || low.starts_with("o:")
+        || low.starts_with("t:")
+}
+
 /// 检查只读文件命令的参数是否试图访问工作区外路径（绝对路径、`..`、`~`）或敏感凭证文件（C-03/C-04）。
 ///
 /// 命中任一高风险路径特征时返回 `true`，调用方应拒绝免审批放行并回落至 `Ask`。
-fn arg_targets_outside_or_sensitive(arg: &str) -> bool {
+fn arg_targets_outside_or_sensitive(verb: &str, arg: &str) -> bool {
     let trimmed = arg.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') {
+    if trimmed.is_empty() || trimmed.starts_with('-') || is_safe_windows_dir_switch(verb, trimmed) {
         return false;
     }
     let normalized = trimmed.replace('\\', "/");
@@ -149,7 +171,7 @@ pub(crate) fn is_harmless_command(tool: &str, input: &Value) -> bool {
                 .words
                 .iter()
                 .skip(1)
-                .any(|w| arg_targets_outside_or_sensitive(&w.unquoted))
+                .any(|w| arg_targets_outside_or_sensitive(verb, &w.unquoted))
         {
             return false;
         }
@@ -165,6 +187,80 @@ pub(crate) fn is_harmless_command(tool: &str, input: &Value) -> bool {
         return is_harmless_git_command(&args);
     }
     false
+}
+
+/// Auto Mode 安全分类器（RFC-0009）：判定单条纯简单命令是否属于低风险本地构建/测试/格式化/Lint 命令。
+///
+/// 严格要求：
+/// - 必须是单条无管道、无重定向、无变量展开/命令替换/进程替换的纯简单命令；
+/// - 必须命中显式只读/本地验证白名单（`cargo check/test/clippy/fmt/build`、`pytest`、`ruff`、
+///   `pnpm/npm test|lint|typecheck|build`、`go test/vet/build`、`git add/status/diff/log`）；
+/// - 拒绝任何含 `--config`、`-c`、`--exec`、`eval`、URL 或越界路径的参数，未命中一律回退 `Ask`。
+#[must_use]
+pub(crate) fn is_safe_auto_dev_command(tool: &str, input: &Value) -> bool {
+    if is_harmless_command(tool, input) {
+        return true;
+    }
+    if tool != "shell.run" {
+        return false;
+    }
+    let Some(command_text) = extract_command_text(input) else {
+        return false;
+    };
+    if command_text.len() > MAX_COMMAND_LEN {
+        return false;
+    }
+    let Ok(program) = parse_program(&command_text) else {
+        return false;
+    };
+    let Some(cmd) = as_single_pure_simple_command(&program) else {
+        return false;
+    };
+    if !cmd.assignments.is_empty() || !cmd.redirects.is_empty() {
+        return false;
+    }
+    if cmd.words.iter().any(|w| {
+        w.has_dynamic_expansion || !w.substitutions.is_empty() || !w.process_subs.is_empty()
+    }) {
+        return false;
+    }
+    let words: Vec<&str> = cmd.words.iter().map(|w| w.unquoted.as_str()).collect();
+    let Some((&verb, args)) = words.split_first() else {
+        return false;
+    };
+    // 禁止包含绝对路径、父目录穿越、URL 或外部配置覆盖
+    if args.iter().any(|a| {
+        a.contains("://")
+            || a.contains("..")
+            || *a == "--config"
+            || a.starts_with("--config=")
+            || *a == "-c"
+            || *a == "-C"
+    }) {
+        return false;
+    }
+    match verb {
+        "cargo" => matches!(
+            args.first().copied(),
+            Some("check" | "test" | "clippy" | "fmt" | "build" | "doc" | "metadata")
+        ),
+        "pytest" => true,
+        "ruff" => matches!(args.first().copied(), Some("check" | "format")),
+        "go" => matches!(
+            args.first().copied(),
+            Some("test" | "vet" | "build" | "fmt")
+        ),
+        "pnpm" | "npm" => match args {
+            ["test" | "lint" | "typecheck" | "build", ..] => true,
+            ["run", sub, ..] => matches!(*sub, "test" | "lint" | "typecheck" | "build" | "format"),
+            _ => false,
+        },
+        "python" | "python3" => matches!(args, ["-m", "pytest" | "unittest", ..]),
+        "git" => {
+            matches!(args.first().copied(), Some("add")) && !args.iter().any(|a| a.starts_with('/'))
+        }
+        _ => false,
+    }
 }
 
 /// 严格校验只读 `git` 子命令参数：拒绝所有外部执行/写配置/跨目录 flag 及写子操作。

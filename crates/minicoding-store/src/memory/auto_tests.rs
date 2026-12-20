@@ -24,7 +24,10 @@ async fn add_entry_creates_files() {
         .unwrap();
     assert_eq!(count, 1);
     assert!(tmp.path().join(AUTO_FILE).exists());
-    assert!(tmp.path().join(AUTO_INDEX_FILE).exists());
+    assert!(
+        !tmp.path().join(AUTO_INDEX_FILE).exists(),
+        "SQLite 单源模式不再写出双份 auto.index.json"
+    );
 }
 
 #[tokio::test]
@@ -617,14 +620,13 @@ async fn concurrent_saves_leave_consistent_file_pair() {
         h.await.unwrap().expect("add_entry 应成功");
     }
 
-    let index_bytes = std::fs::read(tmp.path().join(AUTO_INDEX_FILE)).unwrap();
-    let disk_entries: Vec<AutoEntry> = serde_json::from_slice(&index_bytes)
-        .expect("auto.index.json 应为合法 JSON（未被并发写撕裂）");
+    let stored_entries = mem.load_entries().await.expect("SQLite entries readable");
+    assert_eq!(stored_entries.len(), 16);
     let disk_md = std::fs::read_to_string(tmp.path().join(AUTO_FILE)).unwrap();
     assert_eq!(
         disk_md.trim_end(),
-        render_entries(&disk_entries).trim_end(),
-        "正文必须与索引渲染一致（同一次 save 的原子产物）"
+        render_entries(&stored_entries).trim_end(),
+        "只读导出视图 auto.md 必须与 SQLite 主表一致（同一次 save_lock 原子产物）"
     );
 }
 

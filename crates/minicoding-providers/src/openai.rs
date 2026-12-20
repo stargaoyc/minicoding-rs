@@ -33,6 +33,8 @@ pub struct OpenAiProvider {
     model: String,
     client: reqwest::Client,
     tokenizer: Arc<TiktokenTokenizer>,
+    /// 显式视觉能力覆盖（`None` = 查内置模型目录，`Some(v)` = 强制覆盖，供自定义网关模型使用）。
+    supports_vision_override: Option<bool>,
 }
 
 impl std::fmt::Debug for OpenAiProvider {
@@ -95,7 +97,15 @@ impl OpenAiProvider {
             model: model_str,
             client,
             tokenizer: Arc::new(tokenizer),
+            supports_vision_override: None,
         })
+    }
+
+    /// 显式覆盖多模态视觉能力（用于未知自定义 `OpenAI` 兼容网关模型，如 `agnes-3.0-flash`）。
+    #[must_use]
+    pub const fn with_supports_vision(mut self, supports_vision: Option<bool>) -> Self {
+        self.supports_vision_override = supports_vision;
+        self
     }
 
     /// 构造 POST 请求体（OpenAI chat completions 格式，`stream: true`）。
@@ -110,8 +120,9 @@ impl OpenAiProvider {
         } else {
             &req.params.model
         };
-        let supports_vision =
-            minicoding_core::provider::lookup_model(model).is_some_and(|spec| spec.supports_vision);
+        let supports_vision = self.supports_vision_override.unwrap_or_else(|| {
+            minicoding_core::provider::lookup_model(model).is_some_and(|spec| spec.supports_vision)
+        });
 
         let mut messages = Vec::with_capacity(req.messages.len() + 1);
         if !req.system.is_empty() {

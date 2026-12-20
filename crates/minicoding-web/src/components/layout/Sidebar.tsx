@@ -1,12 +1,13 @@
 import { motion, AnimatePresence } from "framer-motion";
 import { useMemo, useState } from "react";
-import { Plus, MessageSquare, PanelLeftClose, PanelLeft, Sun, Moon } from "lucide-react";
+import { Plus, MessageSquare, PanelLeftClose, PanelLeft, Sun, Moon, Search, Trash2, Check, X } from "lucide-react";
 import { Button } from "../ui/button";
 import { Badge } from "../ui/badge";
 import { ScrollArea } from "../ui/scroll-area";
-import { useSessions, useCreateSession } from "../../hooks/useSessions";
+import { useSessions, useCreateSession, useDeleteSession } from "../../hooks/useSessions";
 import { useSetPermissionMode } from "../../hooks/useTurnControl";
 import { useUIStore, PERMISSION_MODE_OPTIONS } from "../../stores/ui";
+import { notifyToast } from "../../stores/toast";
 import { isTauri } from "../../api/tauri";
 import { loadWebSettings } from "../../stores/webSettings";
 import type { CreateSessionBody } from "../../api/client";
@@ -16,19 +17,14 @@ import type { SessionModeKey } from "./NewSessionDialog";
 import { WorkspacePanel } from "../workspace/WorkspacePanel";
 import { NewSessionDialog } from "./NewSessionDialog";
 
-/**
- * ：新建会话的 SessionModeKey → 切换器 PermissionMode 映射。
- * 创建会话时 `default`/`accept_edits`/`plan`/`full_access` 分别走后端
- * `permission_mode`/`plan_mode`/`preset` 字段，与左侧切换器的四模式
- * 一一对应（`plan_mode: true` 映射为 `plan`；`preset: full-access` 映射为
- * `bypass_permissions`）。
- */
 function modeToPermissionMode(mode: SessionModeKey): PermissionMode {
   switch (mode) {
     case "default":
       return "default";
     case "accept_edits":
       return "accept_edits";
+    case "auto":
+      return "auto";
     case "plan":
       return "plan";
     case "full_access":
@@ -39,13 +35,47 @@ function modeToPermissionMode(mode: SessionModeKey): PermissionMode {
 export function Sidebar() {
   const { data: sessions, isLoading } = useSessions();
   const createSession = useCreateSession();
-  const { activeSessionId, setActiveSession, sidebarCollapsed, toggleSidebar, theme, toggleTheme, setPermissionMode } =
-    useUIStore();
-  const [newSessionOpen, setNewSessionOpen] = useState(false);
+  const deleteSessionMut = useDeleteSession();
+  const {
+    activeSessionId,
+    setActiveSession,
+    sidebarCollapsed,
+    toggleSidebar,
+    theme,
+    toggleTheme,
+    setPermissionMode,
+    newSessionOpen,
+    setNewSessionOpen,
+  } = useUIStore();
+  const [searchQuery, setSearchQuery] = useState("");
+
+  const filteredSessions = useMemo(() => {
+    if (!sessions) return [];
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return sessions;
+    return sessions.filter((s) => {
+      const text = [s.id, s.summary ?? "", ...s.tasks.map((t) => t.content)].join(" ").toLowerCase();
+      return text.includes(q);
+    });
+  }, [sessions, searchQuery]);
+
+  const handleDeleteSession = (sessionId: string) => {
+    deleteSessionMut.mutate(sessionId, {
+      onSuccess: () => {
+        if (activeSessionId === sessionId) {
+          setActiveSession(null);
+        }
+        notifyToast("已删除会话", "success", 2_000);
+      },
+      onError: (e) => {
+        notifyToast(`删除会话失败：${e instanceof Error ? e.message : String(e)}`, "error");
+      },
+    });
+  };
 
   const handleNewSession = (
     workdir?: string,
-    mode: SessionModeKey = "accept_edits",
+    mode: SessionModeKey = "auto",
     dangerConfirmed = false,
   ) => {
     // Web 模式：从 localStorage 读取 provider 配置注入会话创建请求
@@ -64,30 +94,24 @@ export function Sidebar() {
         compress: settings.compress,
       };
     }
-    // 权限模式 → CreateSessionBody（accept_edits 走 permission_mode；plan 走 plan_mode；
-    // full-access 走 preset）
     if (mode === "accept_edits") {
       body = { ...body, permission_mode: "accept_edits" };
+    } else if (mode === "auto") {
+      body = { ...body, permission_mode: "auto" };
     } else if (mode === "plan") {
       body = { ...body, plan_mode: true };
     } else if (mode === "full_access") {
-      //   C-22 二次确认贯通——此前只发 preset 不带 confirm_danger，
-      // 后端强制校验恒 400，Web/Desktop 上"全自动·沙箱外"永远创建失败。
       body = { ...body, preset: "full-access", confirm_danger: dangerConfirmed };
     }
     if (workdir) {
       body = { ...body, workdir };
     }
     createSession.mutate(body, {
-      // 创建成功才关对话框并切换会话；失败时保持打开并显示错误
-      // （2026-08-24 用户反馈：此前失败被静默吞掉，表现为"点了确认没反应"）
       onSuccess: (resp) => {
         setNewSessionOpen(false);
         setActiveSession(resp.session_id);
-        //  新建会话选定的权限模式同步到 UI store（此前左下角切换器
-        // 一直显示"默认"——`permission_mode` 只在运行时切换时更新，创建时的
-        // `permission_mode: accept_edits`/`plan_mode`/preset 从未回写 store）。
         setPermissionMode(modeToPermissionMode(mode));
+        notifyToast("已创建新会话", "success", 2_000);
       },
     });
   };
@@ -138,8 +162,8 @@ export function Sidebar() {
         </div>
       </div>
 
-      {/* 新建会话：先选目录再建对话 */}
-      <div className="px-3 pb-2">
+      {/* 新建会话 + 会话过滤搜索 */}
+      <div className="space-y-2 px-3 pb-2">
         <Button
           className="w-full justify-start"
           variant="secondary"
@@ -149,6 +173,25 @@ export function Sidebar() {
           <Plus className="h-4 w-4" />
           {createSession.isPending ? "创建中…" : "新建会话"}
         </Button>
+        <div className="relative flex items-center">
+          <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--color-text-muted)]" />
+          <input
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="搜索会话…"
+            className="w-full rounded-md border border-[var(--color-border)] bg-[var(--color-surface)] py-1 pr-7 pl-8 text-xs text-[var(--color-text)] placeholder-[var(--color-text-muted)] outline-none focus:border-[var(--color-accent)]"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery("")}
+              className="absolute right-2 text-[var(--color-text-muted)] hover:text-[var(--color-text)]"
+              aria-label="清空搜索"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          )}
+        </div>
       </div>
 
       {/* 会话列表 */}
@@ -157,22 +200,23 @@ export function Sidebar() {
           <div className="px-3 py-8 text-center text-sm text-[var(--color-text-muted)]">
             加载中…
           </div>
-        ) : sessions && sessions.length > 0 ? (
+        ) : filteredSessions.length > 0 ? (
           <div className="space-y-1">
             <AnimatePresence initial={false}>
-              {sessions.map((s) => (
+              {filteredSessions.map((s) => (
                 <SessionItem
                   key={s.id}
                   session={s}
                   active={s.id === activeSessionId}
                   onClick={() => setActiveSession(s.id)}
+                  onDelete={() => handleDeleteSession(s.id)}
                 />
               ))}
             </AnimatePresence>
           </div>
         ) : (
           <div className="px-3 py-8 text-center text-sm text-[var(--color-text-muted)]">
-            暂无会话
+            {searchQuery.trim() ? "无匹配会话" : "暂无会话"}
           </div>
         )}
       </ScrollArea>
@@ -198,14 +242,14 @@ function SessionItem({
   session,
   active,
   onClick,
+  onDelete,
 }: {
   session: SessionMeta;
   active: boolean;
   onClick: () => void;
+  onDelete: () => void;
 }) {
-  // 会话显示名：优先 summary（首条消息摘要）；为空时用第一个任务的内容
-  //（截断）；都为空才回退到 ID 后 6 位（用户反馈：不要用 DWG8H47J 这类代码
-  // 当名称，用任务摘要）。
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const name = useMemo(() => {
     if (session.summary && session.summary.trim().length > 0) return session.summary;
     const firstTask = session.tasks[0]?.content;
@@ -214,37 +258,86 @@ function SessionItem({
   }, [session]);
 
   return (
-    <motion.button
+    <motion.div
       layout
       initial={{ opacity: 0, y: -4 }}
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0 }}
-      onClick={onClick}
+      onMouseLeave={() => setConfirmDelete(false)}
       className={cn(
-        "group flex w-full flex-col gap-1 rounded-lg px-3 py-2.5 text-left transition-all",
+        "group flex w-full items-start gap-1 rounded-lg px-2.5 py-2 transition-all",
         active
           ? "bg-[var(--color-accent)]/15 ring-1 ring-[var(--color-accent)]/40 shadow-[0_0_16px_color-mix(in_srgb,var(--color-accent-grad-mid)_15%,transparent)]"
           : "hover:bg-[var(--color-surface-2)]",
       )}
     >
-      <div className="flex items-center gap-2">
-        <MessageSquare
-          className={cn(
-            "h-3.5 w-3.5 shrink-0",
-            active ? "text-[var(--color-accent-hover)]" : "text-[var(--color-text-muted)]",
-          )}
-        />
-        <span className={cn("flex-1 truncate text-sm", active && "text-[var(--color-text)]")}>
-          {name}
-        </span>
-        <span className="text-[10px] text-[var(--color-text-muted)]">
-          {formatTime(session.last_message_at)}
-        </span>
-      </div>
-      <div className="flex items-center gap-1.5 pl-5">
-        {session.tasks.length > 0 && <Badge variant="default">{session.tasks.length} 任务</Badge>}
-      </div>
-    </motion.button>
+      <button
+        type="button"
+        onClick={onClick}
+        className="flex min-w-0 flex-1 flex-col gap-1 text-left"
+      >
+        <div className="flex items-center gap-2">
+          <MessageSquare
+            className={cn(
+              "h-3.5 w-3.5 shrink-0",
+              active ? "text-[var(--color-accent-hover)]" : "text-[var(--color-text-muted)]",
+            )}
+          />
+          <span className={cn("flex-1 truncate text-sm", active && "text-[var(--color-text)]")}>
+            {name}
+          </span>
+          <span className="text-[10px] text-[var(--color-text-muted)]">
+            {formatTime(session.last_message_at)}
+          </span>
+        </div>
+        {session.tasks.length > 0 && (
+          <div className="flex items-center gap-1.5 pl-5">
+            <Badge variant="default">{session.tasks.length} 任务</Badge>
+          </div>
+        )}
+      </button>
+
+      {confirmDelete ? (
+        <div className="flex shrink-0 items-center gap-0.5 pt-0.5">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setConfirmDelete(false);
+              onDelete();
+            }}
+            className="rounded p-1 text-[var(--color-risk-high)] hover:bg-[var(--color-risk-high)]/15"
+            title="确认删除此会话"
+          >
+            <Check className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setConfirmDelete(false);
+            }}
+            className="rounded p-1 text-[var(--color-text-muted)] hover:bg-[var(--color-surface)]"
+            title="取消"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setConfirmDelete(true);
+          }}
+          className="shrink-0 rounded p-1 text-[var(--color-text-muted)] opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[var(--color-risk-high)]/15 hover:text-[var(--color-risk-high)]"
+          title="删除会话"
+          aria-label="删除会话"
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+        </button>
+      )}
+    </motion.div>
   );
 }
 
@@ -275,10 +368,14 @@ function PermissionModeSwitcher({ sessionId }: { sessionId: string | null }) {
     setSwitching(true);
     try {
       await setMode(sessionId, mode, mode === "bypass_permissions" ? true : undefined);
-      // 乐观同步（后端成功回传前先高亮；SSE permission_mode_changed 会再次同步）
       setPermissionMode(mode);
+      const label = PERMISSION_MODE_OPTIONS.find((o) => o.key === mode)?.label ?? mode;
+      notifyToast(`权限模式已切换为「${label}」`, "success", 2_000);
     } catch (e) {
-      console.error("permission mode switch failed:", e);
+      notifyToast(
+        `权限模式切换失败：${e instanceof Error ? e.message : String(e)}`,
+        "error",
+      );
     } finally {
       setSwitching(false);
     }
@@ -287,21 +384,22 @@ function PermissionModeSwitcher({ sessionId }: { sessionId: string | null }) {
   return (
     <div className="border-t border-[var(--color-border)] px-3 py-2">
       <div className="mb-1.5 text-[10px] font-medium text-[var(--color-text-muted)]">权限模式</div>
-      <div className="grid grid-cols-4 gap-1">
+      <div className="flex flex-wrap gap-1">
         {PERMISSION_MODE_OPTIONS.map((opt) => {
           const active = opt.key === permissionMode;
           return (
             <button
               key={opt.key}
+              type="button"
               disabled={switching}
               onClick={() => void handleClick(opt.key)}
               className={cn(
-                "rounded-md px-1 py-1 text-[10px] font-medium transition-colors",
+                "rounded-md px-2 py-1 text-[10px] font-medium transition-colors",
                 active
                   ? "bg-[var(--color-accent)]/20 text-[var(--color-accent-hover)] ring-1 ring-[var(--color-accent)]/40"
                   : "text-[var(--color-text-muted)] hover:bg-[var(--color-surface-2)] hover:text-[var(--color-text)]",
               )}
-              title={opt.label}
+              title={opt.hint}
             >
               {opt.label}
             </button>

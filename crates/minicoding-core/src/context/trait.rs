@@ -150,6 +150,16 @@ pub trait ContextManager: Send + Sync {
         self.context_breakdown(tools)
     }
 
+    /// 按 [`crate::config::ToolProfile`] 与 `deferred_tools` 开关精确统计上下文各部分 token 占比。
+    fn context_breakdown_for_request(
+        &self,
+        tools: &ToolRegistry,
+        profile: crate::config::ToolProfile,
+        _deferred_tools: bool,
+    ) -> BoxFuture<'_, ContextBreakdown> {
+        self.context_breakdown_for_profile(tools, profile)
+    }
+
     /// 运行期切换模型后同步更新上下文窗口与输出预留（供 `/model` 与 `ModelSwitch` 使用）。
     fn set_context_window(&self, _context_window: usize, _max_output: Option<usize>) {}
 }

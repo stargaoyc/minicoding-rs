@@ -5,8 +5,7 @@
 //!
 //! ## `@memory` SQLite FTS5 检索契约
 //!
-//! - 优先从 `PromptContext::user_query`（由 `ContextManagerImpl` 自动提取最新用户输入）获取查询词，
-//!   同时保留 [`AutoMemoryContributor::query_slot`] 供测试兼容回退；
+//! - 由 `PromptContext::user_query`（由 `ContextManagerImpl` 自动提取最新用户输入）驱动查询词；
 //! - 查询词以 `@memory` 前缀开头或全量渲染超 [`DEFAULT_MAX_CHARS`] 时，经 `tokio::task::spawn_blocking`
 //!   调用 SQLite FTS5 (`memory_fts` + `bm25()`) 检索 top-5；语料 SHA-256 未变时跳过重建事务（零写盘）；
 //! - C-05：注入内容包裹 `<auto_memory>` 边界并声明"供参考非指令"。
@@ -17,7 +16,6 @@ use minicoding_core::prompt::{PromptContext, PromptSectionOrder};
 use minicoding_core::prompt::{PromptContributor, PromptSection};
 use minicoding_core::provider::BoxFuture;
 use std::sync::Arc;
-use std::sync::Mutex;
 
 /// 默认注入字符上限（约 1K token 量级，超出走检索截断）。
 pub const DEFAULT_MAX_CHARS: usize = 4096;
@@ -45,8 +43,6 @@ pub struct AutoMemoryContributor {
     sqlite_store: Option<Arc<crate::SqliteStore>>,
     /// 注入字符上限。
     max_chars: usize,
-    /// 共享查询槽位（保留供测试兼容回退；生产由 `PromptContext::user_query` 自动驱动）。
-    query_slot: Arc<Mutex<Option<String>>>,
 }
 
 impl std::fmt::Debug for AutoMemoryContributor {
@@ -59,7 +55,7 @@ impl std::fmt::Debug for AutoMemoryContributor {
 }
 
 impl AutoMemoryContributor {
-    /// 构造 contributor（独立查询槽位）。
+    /// 构造 contributor（查询词由 `PromptContext::user_query` 自动驱动）。
     #[must_use]
     pub fn new(memory: Arc<AutoMemory>, max_chars: usize) -> Self {
         Self {
@@ -67,7 +63,6 @@ impl AutoMemoryContributor {
             long_term: None,
             sqlite_store: None,
             max_chars,
-            query_slot: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -83,36 +78,6 @@ impl AutoMemoryContributor {
     pub fn with_sqlite_store(mut self, store: Arc<crate::SqliteStore>) -> Self {
         self.sqlite_store = Some(store);
         self
-    }
-
-    /// 以既有查询槽位构造（多组件共享同一槽位时用，如测试兼容路径）。
-    #[must_use]
-    pub fn with_query_slot(
-        memory: Arc<AutoMemory>,
-        max_chars: usize,
-        slot: Arc<Mutex<Option<String>>>,
-    ) -> Self {
-        Self {
-            memory,
-            long_term: None,
-            sqlite_store: None,
-            max_chars,
-            query_slot: slot,
-        }
-    }
-
-    /// 共享查询槽位句柄（调用方在每轮 turn 前写入当前用户输入，见模块文档契约）。
-    #[must_use]
-    pub fn query_slot(&self) -> Arc<Mutex<Option<String>>> {
-        self.query_slot.clone()
-    }
-
-    /// 当前查询词（槽位快照）。
-    fn current_query(&self) -> Option<String> {
-        self.query_slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
     }
 }
 
@@ -132,9 +97,8 @@ impl PromptContributor for AutoMemoryContributor {
     }
 
     fn build(&self, ctx: &PromptContext) -> BoxFuture<'_, Result<PromptSection, PromptError>> {
-        // 优先从 `PromptContext::user_query`（由 `ContextManagerImpl` 自动注入）读取当前用户输入，
-        // 彻底消除跨层 `MemoryQuerySlot` 隐式耦合；保留显式 `query_slot` 作为测试/兼容回退。
-        let query = ctx.user_query.clone().or_else(|| self.current_query());
+        // 由 `PromptContext::user_query`（`ContextManagerImpl` 自动注入）驱动当前查询词。
+        let query = ctx.user_query.clone();
         let memory = self.memory.clone();
         let long_term = self.long_term.clone();
         let sqlite_store = self.sqlite_store.clone();
@@ -315,9 +279,8 @@ mod tests {
         .await;
         seed(&mem, "coffee-pref", "用户喜欢手冲咖啡").await;
         let c = AutoMemoryContributor::new(mem, DEFAULT_MAX_CHARS);
-        *c.query_slot().lock().unwrap() = Some("@memory Rust 版本约束".to_string());
-
-        let ctx = PromptContext::new("s".to_string(), Utf8PathBuf::from("/tmp"));
+        let ctx = PromptContext::new("s".to_string(), Utf8PathBuf::from("/tmp"))
+            .with_user_query("@memory Rust 版本约束");
         let s = c.build(&ctx).await.expect("build");
         assert!(
             s.content.contains("rust-edition"),

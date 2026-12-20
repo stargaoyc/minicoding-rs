@@ -283,7 +283,10 @@ impl RmcpClient {
         let transport_kind = Self::transport_kind(&cfg.transport);
 
         let service = match &cfg.transport {
-            McpTransport::Stdio { .. } => {
+            McpTransport::Stdio { command, .. } => {
+                if let Some(expected_sha256) = cfg.sha256.as_deref() {
+                    verify_stdio_binary_sha256(&cfg.name, command, expected_sha256)?;
+                }
                 let cmd = Self::build_command_for_scope(&cfg.transport, cfg.scope)?;
                 let transport = TokioChildProcess::new(cmd).map_err(|e| McpError::StartFailed {
                     server: cfg.name.clone(),
@@ -858,6 +861,94 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     .find_map(|engine| engine.decode(s).ok())
 }
 
+/// 解析 stdio MCP 命令对应的实际可执行文件路径（支持绝对/相对路径与 `PATH` 搜索）。
+fn resolve_command_binary_path(command: &str) -> Option<std::path::PathBuf> {
+    let raw = std::path::Path::new(command);
+    if raw.components().count() > 1 || raw.is_absolute() {
+        return raw.is_file().then(|| raw.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    #[cfg(windows)]
+    let exts: Vec<String> = std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_string())
+        .split(';')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(command);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            for ext in &exts {
+                let with_ext = dir.join(format!("{command}{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 供应链完整性守卫：在启动 stdio MCP server 前校验可执行文件的 SHA-256 摘要（fail-closed）。
+fn verify_stdio_binary_sha256(
+    server: &str,
+    command: &str,
+    expected_raw: &str,
+) -> Result<(), McpError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+
+    let expected = expected_raw
+        .trim()
+        .strip_prefix("sha256:")
+        .unwrap_or(expected_raw.trim())
+        .to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(McpError::StartFailed {
+            server: server.to_string(),
+            reason: format!(
+                "invalid sha256 pin `{expected_raw}`: expected 64 hex characters (optional `sha256:` prefix)"
+            ),
+        });
+    }
+
+    let bin_path = resolve_command_binary_path(command).ok_or_else(|| McpError::StartFailed {
+        server: server.to_string(),
+        reason: format!("unable to resolve MCP binary `{command}` for SHA-256 verification"),
+    })?;
+    let mut file = std::fs::File::open(&bin_path).map_err(|e| McpError::StartFailed {
+        server: server.to_string(),
+        reason: format!("failed to open MCP binary `{}`: {e}", bin_path.display()),
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| McpError::StartFailed {
+            server: server.to_string(),
+            reason: format!("failed to hash MCP binary `{}`: {e}", bin_path.display()),
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = format!("{:x}", hasher.finalize());
+    if actual != expected {
+        return Err(McpError::StartFailed {
+            server: server.to_string(),
+            reason: format!(
+                "MCP binary SHA-256 mismatch for `{}`: expected {expected}, got {actual}",
+                bin_path.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -962,6 +1053,8 @@ mod tests {
             required: false,
             enabled_tools: None,
             trust_read_only_hint: false,
+            version: None,
+            sha256: None,
         }
     }
 
@@ -982,6 +1075,8 @@ mod tests {
             required: false,
             enabled_tools: None,
             trust_read_only_hint: false,
+            version: None,
+            sha256: None,
         };
         assert_eq!(RmcpClient::transport_kind(&stdio_cfg.transport), "stdio");
 
@@ -1117,6 +1212,8 @@ mod tests {
             required: false,
             enabled_tools: None,
             trust_read_only_hint: false,
+            version: None,
+            sha256: None,
         };
         let err =
             RmcpClient::build_http_config(&cfg).expect_err("stdio transport should be rejected");
@@ -1160,5 +1257,29 @@ mod tests {
         assert!(validate_mcp_http_url("srv", "http://169.254.169.254/latest/meta-data/").is_err());
         assert!(validate_mcp_http_url("srv", "http://[::ffff:169.254.169.254]/").is_err());
         assert!(validate_mcp_http_url("srv", "file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn stdio_binary_sha256_verification_matches_and_rejects_tampered() {
+        use sha2::{Digest, Sha256};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin = tmp.path().join("fake-mcp-server.bin");
+        let content = b"minicoding-mcp-supply-chain-test-binary";
+        std::fs::write(&bin, content).expect("write fake bin");
+        let expected = format!("{:x}", Sha256::digest(content));
+
+        let bin_str = bin.to_str().expect("utf8");
+        assert!(verify_stdio_binary_sha256("srv", bin_str, &expected).is_ok());
+        assert!(verify_stdio_binary_sha256("srv", bin_str, &format!("sha256:{expected}")).is_ok());
+
+        let mismatch = verify_stdio_binary_sha256("srv", bin_str, &"0".repeat(64));
+        assert!(
+            matches!(mismatch, Err(McpError::StartFailed { ref reason, .. }) if reason.contains("SHA-256 mismatch")),
+            "expected mismatch error: {mismatch:?}"
+        );
+
+        let missing = verify_stdio_binary_sha256("srv", "/nonexistent/mcp-bin-xyz", &expected);
+        assert!(matches!(missing, Err(McpError::StartFailed { .. })));
     }
 }

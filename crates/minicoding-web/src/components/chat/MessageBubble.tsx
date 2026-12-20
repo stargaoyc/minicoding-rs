@@ -1,9 +1,10 @@
 import { memo, useState } from "react";
 import { motion } from "framer-motion";
-import { ChevronDown, ChevronUp, User, Bot, Wrench } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, Copy, ShieldAlert, User, Bot, Wrench } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import type { Message, ToolCall } from "../../api/generated";
 import { cn, formatTime } from "../../lib/utils";
+import { notifyToast } from "../../stores/toast";
 import {
   extractImages,
   extractText,
@@ -108,6 +109,40 @@ function summarizeInput(input: unknown): string {
   }
   const json = JSON.stringify(input);
   return json.length > 80 ? `${json.slice(0, 80)}…` : json;
+}
+
+/** 带语言标签与一键复制按钮的 Markdown 代码块（对标主流 AI 编程客户端）。 */
+function CodeBlock({ language, code }: { language: string; code: string }) {
+  const [copied, setCopied] = useState(false);
+  const handleCopy = () => {
+    void navigator.clipboard
+      ?.writeText(code)
+      .then(() => {
+        setCopied(true);
+        notifyToast("代码已复制到剪贴板", "success", 1_800);
+        window.setTimeout(() => setCopied(false), 1_500);
+      })
+      .catch(() => {
+        notifyToast("复制失败：当前环境不支持剪贴板写入", "warning");
+      });
+  };
+  return (
+    <div className="my-2 overflow-hidden rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]">
+      <div className="flex items-center justify-between border-b border-[var(--color-border)] bg-[var(--color-surface)]/70 px-3 py-1 text-[10px] text-[var(--color-text-muted)]">
+        <span className="font-mono uppercase">{language || "text"}</span>
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-[var(--color-surface-2)] hover:text-[var(--color-text)]"
+          title="复制代码"
+        >
+          {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+          <span>{copied ? "已复制" : "复制"}</span>
+        </button>
+      </div>
+      <code className="block overflow-x-auto p-3 font-mono text-xs leading-relaxed">{code}</code>
+    </div>
+  );
 }
 
 /** 工具调用列表（`Message.tool_calls`，LLM 发出的工具请求，见 api.md §2.4）。 */
@@ -225,8 +260,9 @@ function MessageBubbleInner({
           )}
           {sandboxDenied ? (
             <div className="rounded-md border border-[var(--color-risk-high)]/40 bg-[var(--color-risk-high)]/5 px-2.5 py-2 text-xs">
-              <span className="mr-1.5 font-medium text-[var(--color-risk-high)]">
-                🛡 沙箱拒绝 · {sandboxDenyLabel(sandboxDenied.kind)}
+              <span className="mr-1.5 inline-flex items-center gap-1 font-medium text-[var(--color-risk-high)]">
+                <ShieldAlert className="h-3.5 w-3.5" />
+                沙箱拒绝 · {sandboxDenyLabel(sandboxDenied.kind)}
               </span>
               <span
                 className="whitespace-pre-wrap break-all text-[var(--color-risk-high)]/90"
@@ -244,18 +280,18 @@ function MessageBubbleInner({
               ) : (
                 <ReactMarkdown
                   components={{
-                    code: ({ children, className }) => (
-                      <code
-                        className={cn(
-                          "rounded px-1.5 py-0.5 text-xs",
-                          className?.includes("language-")
-                            ? "block bg-[var(--color-bg)] p-3"
-                            : "bg-[var(--color-surface)]",
-                        )}
-                      >
-                        {children}
-                      </code>
-                    ),
+                    code: ({ children, className }) => {
+                      const raw = String(children).replace(/\n$/, "");
+                      const langMatch = /language-([^\s]+)/.exec(className ?? "");
+                      if (langMatch || raw.includes("\n")) {
+                        return <CodeBlock language={langMatch?.[1] ?? ""} code={raw} />;
+                      }
+                      return (
+                        <code className="rounded bg-[var(--color-surface)] px-1.5 py-0.5 font-mono text-xs">
+                          {children}
+                        </code>
+                      );
+                    },
                   }}
                 >
                   {text}

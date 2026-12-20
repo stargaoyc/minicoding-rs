@@ -38,14 +38,11 @@ pub mod cred;
 pub mod mcp_setup;
 pub(crate) mod provider_setup;
 mod session_load;
-mod store;
 mod stream;
 pub mod subagent;
 
 pub use subagent::{InProcessSubagentRunner, MAX_CONCURRENT_SUBAGENTS};
 
-#[allow(deprecated)]
-pub use store::InMemoryStorage;
 pub use stream::DeltaStream;
 
 use anyhow::Result;
@@ -215,8 +212,7 @@ impl Client {
 /// - `prompter` = `NonInteractivePrompter`（恒 `Deny`，C-01 默认安全）
 /// - `policy` = `BuiltinPolicy`（C-02 内置黑名单优先级最高）
 /// - `audit` = `NoopAudit`（SDK 默认不落盘审计；调用方可注入 `FileAuditSink`）
-/// - `storage` = `InMemoryStorage`（SDK 默认内存存储，不写盘；调用方可注入
-///   `JsonlStorage` 启用持久化）
+/// - `storage` = 内存 SQLite（`SqliteStore::in_memory()`，不写盘；调用方可注入持久化 `SqliteStore`）
 /// - `tools` = 只读工具组（`fs.read`/`fs.list`/`fs.glob`/`fs.grep`）+ `task.*`
 /// - `context_manager` = `SimpleContextManager`（无压缩；调用方可注入
 ///   `ContextManagerImpl` 启用 4 级压缩，见 `minicoding-context`）
@@ -331,9 +327,9 @@ impl ClientBuilder {
         self
     }
 
-    /// 设置存储（默认 `InMemoryStorage`，不写盘）。
+    /// 设置存储（默认内存 SQLite `SqliteStore::in_memory()`，不写盘）。
     ///
-    /// 注入 `minicoding_storage::JsonlStorage` 启用 JSONL 持久化（崩溃安全）。
+    /// 注入持久化 `minicoding_store::SqliteStore` 即可启用 WAL 落盘持久化。
     #[must_use]
     pub fn storage(mut self, s: Arc<dyn Storage>) -> Self {
         self.storage = Some(s);
@@ -413,10 +409,14 @@ impl ClientBuilder {
             .context_manager
             .unwrap_or_else(|| Arc::new(SimpleContextManager::new(system_prompt)));
 
-        // 构造存储（默认 InMemoryStorage，不写盘）。
-        let storage: Arc<dyn Storage> = self
-            .storage
-            .unwrap_or_else(|| Arc::new(InMemoryStorage::new()));
+        // 构造存储（默认内存 SQLite，不写盘，统一核心存储引擎）。
+        let storage: Arc<dyn Storage> = match self.storage {
+            Some(s) => s,
+            None => Arc::new(
+                minicoding_store::SqliteStore::in_memory()
+                    .map_err(|e| SdkError::Build(format!("in-memory sqlite init failed: {e}")))?,
+            ),
+        };
 
         // 构造审计 sink（默认 NoopAudit，不落盘）。
         let audit: Arc<dyn AuditSink> = self.audit.unwrap_or_else(|| Arc::new(NoopAudit));
@@ -719,9 +719,9 @@ mod tests {
     }
 
     #[test]
-    fn in_memory_storage_basic() {
+    fn in_memory_sqlite_default_storage_basic() {
         use minicoding_core::model::Message;
-        let storage = InMemoryStorage::new();
+        let storage = minicoding_store::SqliteStore::in_memory().expect("in-memory sqlite");
         let sid = "test-session";
         let msg = Message::user_text("hello");
         let rt = tokio::runtime::Runtime::new().unwrap();

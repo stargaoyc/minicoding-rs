@@ -20,6 +20,8 @@ import {
   useSwitchWorkspace,
 } from "../../hooks/useWorkspace";
 import { useUIStore } from "../../stores/ui";
+import { isTauri, selectWorkspaceDir } from "../../api/tauri";
+import { notifyToast } from "../../stores/toast";
 import { cn, displayPath } from "../../lib/utils";
 import type { WorkspaceListEntry, WorkspaceFileChange } from "../../api/generated";
 
@@ -37,22 +39,43 @@ import type { WorkspaceListEntry, WorkspaceFileChange } from "../../api/generate
 export function WorkspacePanel({ sessionId }: { sessionId: string | null }) {
   const [open, setOpen] = useState(false);
   const { data: root } = useWorkspaceRoot(sessionId);
+  const { data: diffData } = useWorkspaceDiff(sessionId);
+  const diffOpen = useUIStore((s) => s.diffOpen);
+  const setDiffOpen = useUIStore((s) => s.setDiffOpen);
 
   if (!sessionId) return null;
 
+  const changedCount = diffData?.entries.reduce((sum, e) => sum + e.files.length, 0) ?? 0;
+
   return (
     <div className="border-t border-[var(--color-border)]">
-      <button
-        onClick={() => setOpen((o) => !o)}
-        className="flex w-full items-center gap-2 px-4 py-2.5 text-left text-xs font-medium text-[var(--color-text-muted)] hover:bg-[var(--color-surface-2)] transition-colors"
-      >
-        {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-        <FolderGit2 className="h-3.5 w-3.5" />
-        项目工作区
-        {root && (
-          <span className="truncate text-[10px] text-[var(--color-text-muted)]">{root.name}</span>
-        )}
-      </button>
+      <div className="flex items-center">
+        <button
+          type="button"
+          onClick={() => setOpen((o) => !o)}
+          className="flex min-w-0 flex-1 items-center gap-2 px-4 py-2.5 text-left text-xs font-medium text-[var(--color-text-muted)] transition-colors hover:bg-[var(--color-surface-2)]"
+        >
+          {open ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
+          <FolderGit2 className="h-3.5 w-3.5 shrink-0" />
+          <span className="shrink-0">工作区</span>
+          {root && (
+            <span className="truncate text-[10px] text-[var(--color-text-muted)]">{root.name}</span>
+          )}
+        </button>
+        <button
+          type="button"
+          onClick={() => setDiffOpen(true)}
+          title="查看本会话文件改动（Shadow Git Diff）"
+          className="mr-2 inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[10px] text-[var(--color-text-muted)] transition-colors hover:bg-[var(--color-surface-2)] hover:text-[var(--color-text)]"
+        >
+          <FileDiff className="h-3 w-3" />
+          {changedCount > 0 && (
+            <span className="rounded bg-[var(--color-accent)]/20 px-1 font-mono text-[9px] text-[var(--color-accent-hover)]">
+              {changedCount}
+            </span>
+          )}
+        </button>
+      </div>
 
       {open && (
         <motion.div
@@ -61,21 +84,31 @@ export function WorkspacePanel({ sessionId }: { sessionId: string | null }) {
           exit={{ height: 0, opacity: 0 }}
           className="overflow-hidden"
         >
-          <WorkspaceBody sessionId={sessionId} />
+          <WorkspaceBody sessionId={sessionId} onOpenDiff={() => setDiffOpen(true)} />
         </motion.div>
       )}
+
+      <DiffDialog sessionId={sessionId} open={diffOpen} onClose={() => setDiffOpen(false)} />
     </div>
   );
 }
 
 /** 工作区主体：根路径条 + 文件树 + 操作按钮。 */
-function WorkspaceBody({ sessionId }: { sessionId: string }) {
+function WorkspaceBody({ sessionId, onOpenDiff }: { sessionId: string; onOpenDiff: () => void }) {
   const { data: root, isLoading: rootLoading } = useWorkspaceRoot(sessionId);
   const switchWs = useSwitchWorkspace(sessionId);
   const [target, setTarget] = useState("");
   const [switching, setSwitching] = useState(false);
   const [switchError, setSwitchError] = useState<string | null>(null);
-  const [diffOpen, setDiffOpen] = useState(false);
+
+  const handlePickFolder = async () => {
+    try {
+      const picked = await selectWorkspaceDir();
+      if (picked) setTarget(picked);
+    } catch (e) {
+      setSwitchError(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   const handleSwitch = async () => {
     const path = target.trim();
@@ -88,6 +121,7 @@ function WorkspaceBody({ sessionId }: { sessionId: string }) {
         setSwitchError("用户拒绝了切换请求");
       } else {
         setTarget("");
+        notifyToast(`已切换工作区至 ${path}`, "success", 2_500);
       }
     } catch (e) {
       setSwitchError(e instanceof Error ? e.message : String(e));
@@ -112,15 +146,15 @@ function WorkspaceBody({ sessionId }: { sessionId: string }) {
             size="icon"
             className="h-5 w-5"
             title="打开文件改动（diff）"
-            onClick={() => setDiffOpen(true)}
+            onClick={onOpenDiff}
           >
             <FileDiff className="h-3 w-3" />
           </Button>
         </div>
       ) : null}
 
-      {/* 切换工作区 */}
-      <div className="flex items-center gap-1.5">
+      {/* 切换工作区（桌面端提供原生目录选择器） */}
+      <div className="flex items-center gap-1">
         <input
           value={target}
           onChange={(e) => setTarget(e.target.value)}
@@ -128,6 +162,18 @@ function WorkspaceBody({ sessionId }: { sessionId: string }) {
           placeholder="输入绝对路径切换工作区…"
           className="min-w-0 flex-1 rounded-md border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-1 text-[10px] text-[var(--color-text)] outline-none focus:border-[var(--color-accent)]"
         />
+        {isTauri() && (
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-6 w-6 shrink-0"
+            title="选择本地目录"
+            disabled={switching}
+            onClick={() => void handlePickFolder()}
+          >
+            <FolderOpen className="h-3 w-3" />
+          </Button>
+        )}
         <Button
           variant="secondary"
           size="sm"
@@ -156,8 +202,6 @@ function WorkspaceBody({ sessionId }: { sessionId: string }) {
       <ScrollArea className="max-h-56">
         <FileTree sessionId={sessionId} path="" depth={0} />
       </ScrollArea>
-
-      <DiffDialog sessionId={sessionId} open={diffOpen} onClose={() => setDiffOpen(false)} />
     </div>
   );
 }
@@ -289,8 +333,19 @@ function DiffDialog({
   } | null>(null);
 
   useEffect(() => {
-    if (!open) setSelected(null);
-  }, [open]);
+    if (!open) {
+      setSelected(null);
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 

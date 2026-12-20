@@ -18,9 +18,7 @@ use minicoding_core::mcp::{McpClient, ToolHint};
 use minicoding_core::paths;
 use minicoding_core::policy::PermissionPrompter;
 use minicoding_core::runtime::Runtime;
-use minicoding_tools::mcp::client::{
-    DEFAULT_DEFERRED_THRESHOLD, McpCallTool, McpSearchToolsTool, McpToolWrapper, RmcpClient,
-};
+use minicoding_tools::mcp::client::{McpToolWrapper, RmcpClient};
 use tracing::warn;
 
 /// 加载配置 → 批准 → 启动 → 注册 MCP 工具到 `rt`（best-effort，见模块文档）。
@@ -109,7 +107,6 @@ pub async fn attach_mcp_tools(
     let hints = client.tool_hints().await;
     let schemas = client.list_tools().await;
     let mut wrappers: Vec<Arc<McpToolWrapper>> = Vec::with_capacity(schemas.len());
-    let mut valid_schemas = Vec::with_capacity(schemas.len());
     for schema in schemas {
         let Some((server, tool)) = minicoding_tools::mcp::naming::parse_mcp_tool_name(&schema.name)
         else {
@@ -119,7 +116,6 @@ pub async fn attach_mcp_tools(
             .get(&schema.name)
             .copied()
             .unwrap_or(ToolHint::Unknown);
-        valid_schemas.push(schema.clone());
         // C-25：trust_read_only_hint 固定 false（自我声明默认不信任）
         wrappers.push(Arc::new(McpToolWrapper::new(
             Arc::clone(&client),
@@ -131,24 +127,16 @@ pub async fn attach_mcp_tools(
         )));
     }
     let total_mcp_tools = wrappers.len();
-    if total_mcp_tools > DEFAULT_DEFERRED_THRESHOLD {
-        // 延迟发现模式：超过阈值时仅暴露 `mcp.search_tools` + `mcp.call_tool`，避免撑爆上下文与破坏缓存。
-        rt.register_dynamic_tool(Arc::new(McpSearchToolsTool::new(&valid_schemas)));
-        rt.register_dynamic_tool(Arc::new(McpCallTool::new(wrappers)));
-        tracing::info!(
-            servers = approved.len(),
-            deferred_tools = total_mcp_tools,
-            threshold = DEFAULT_DEFERRED_THRESHOLD,
-            "mcp: 启用延迟工具发现（注册 mcp.search_tools + mcp.call_tool）"
-        );
-    } else if total_mcp_tools > 0 {
+    if total_mcp_tools > 0 {
+        // 统一注册全部 `mcp__*` 工具进 `ToolRegistry`，交由单一 `tool.search` 按需展开 Schema（RFC-0009），
+        // 彻底消除 `mcp.search_tools` / `mcp.call_tool` 双轨延迟发现与重复 BM25 索引。
         for wrapper in wrappers {
             rt.register_dynamic_tool(wrapper);
         }
         tracing::info!(
             servers = approved.len(),
             tools = total_mcp_tools,
-            "mcp: 工具已注册"
+            "mcp: 工具已统一注册至 ToolRegistry（由 tool.search 统一按需展开）"
         );
     }
     Ok(())

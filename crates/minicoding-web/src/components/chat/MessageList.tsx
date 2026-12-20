@@ -18,7 +18,28 @@ interface MessageListProps {
   isStreaming: boolean;
   isLoading: boolean;
   activeTools: ActiveTool[];
+  /** 点击空会话快捷引导提示词时直接发送。 */
+  onQuickPrompt?: (prompt: string) => void;
 }
+
+const STARTER_PROMPTS = [
+  {
+    title: "理解仓库架构",
+    prompt: "用 repo.map 和目录概览帮我梳理当前项目的模块分层与核心入口。",
+  },
+  {
+    title: "审查当前改动",
+    prompt: "运行只读 git diff，审查当前未提交改动中的边界条件与潜在回归。",
+  },
+  {
+    title: "运行测试并排错",
+    prompt: "执行项目测试套件，若发现失败用例请定位根因并提出最小修复方案。",
+  },
+  {
+    title: "规划重构步骤",
+    prompt: "先读取相关文件，为接下来的重构制定分步计划并列出影响面与验证方式。",
+  },
+] as const;
 
 export function MessageList({
   sessionId,
@@ -29,6 +50,7 @@ export function MessageList({
   isStreaming,
   isLoading,
   activeTools,
+  onQuickPrompt,
 }: MessageListProps) {
   const bottomRef = useRef<HTMLDivElement>(null);
   // 记录已做过"打开即跳底"的会话：切换会话/重新挂载时重置并再次跳底
@@ -86,14 +108,33 @@ export function MessageList({
 
   if (!hasMessages && !hasStreaming && activeTools.length === 0) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-4 text-center">
-        <div className="gradient-accent flex h-16 w-16 items-center justify-center rounded-2xl text-2xl font-bold text-white">
+      <div className="flex flex-1 flex-col items-center justify-center gap-6 px-6 text-center">
+        <div className="gradient-accent flex h-14 w-14 items-center justify-center rounded-2xl text-xl font-bold text-white dark:text-[#141418]">
           m
         </div>
         <div className="space-y-1">
           <h2 className="text-lg font-semibold">开始新对话</h2>
-          <p className="text-sm text-[var(--color-text-muted)]">输入消息开始与 AI 编程助手对话</p>
+          <p className="text-xs text-[var(--color-text-muted)]">
+            输入指令或选择下方快捷模板，按 <kbd className="rounded border border-[var(--color-border)] bg-[var(--color-surface-2)] px-1 py-0.5 font-mono text-[10px]">Ctrl/⌘ K</kbd> 打开命令面板
+          </p>
         </div>
+        {onQuickPrompt && (
+          <div className="grid w-full max-w-2xl grid-cols-1 gap-2.5 sm:grid-cols-2">
+            {STARTER_PROMPTS.map((item) => (
+              <button
+                key={item.title}
+                type="button"
+                onClick={() => onQuickPrompt(item.prompt)}
+                className="flex flex-col gap-1 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)]/80 p-3 text-left transition-all hover:border-[var(--color-accent)]/50 hover:bg-[var(--color-surface-2)]"
+              >
+                <span className="text-xs font-medium text-[var(--color-text)]">{item.title}</span>
+                <span className="line-clamp-2 text-[11px] leading-relaxed text-[var(--color-text-muted)]">
+                  {item.prompt}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
     );
   }

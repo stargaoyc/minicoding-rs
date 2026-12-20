@@ -1,9 +1,10 @@
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
 import { motion } from "framer-motion";
-import { ExternalLink, Trash2 } from "lucide-react";
+import { Check, Copy, ExternalLink, X } from "lucide-react";
 import { useWorkspaceFile, useWorkspaceRoot } from "../../hooks/useWorkspace";
 import { useUIStore } from "../../stores/ui";
 import { isTauri, openWorkspaceFile } from "../../api/tauri";
+import { notifyToast } from "../../stores/toast";
 import { Button } from "../ui/button";
 
 /**
@@ -18,6 +19,21 @@ export function FilePreview({ sessionId }: { sessionId: string | null }) {
   const { previewPath, previewOpen, setPreview } = useUIStore();
   const { data: root } = useWorkspaceRoot(sessionId);
   const { data, isLoading, isError } = useWorkspaceFile(sessionId, previewPath);
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = useCallback(() => {
+    if (!data?.content) return;
+    void navigator.clipboard
+      ?.writeText(data.content)
+      .then(() => {
+        setCopied(true);
+        notifyToast("已复制文件内容", "success", 2_000);
+        window.setTimeout(() => setCopied(false), 1_500);
+      })
+      .catch(() => {
+        notifyToast("复制失败：当前环境不支持剪贴板写入", "warning");
+      });
+  }, [data?.content]);
 
   const handleOpenExternal = useCallback(() => {
     if (!isTauri() || !previewPath) return;
@@ -25,7 +41,10 @@ export function FilePreview({ sessionId }: { sessionId: string | null }) {
       ? `${root.path.replace(/[\\/]+$/, "")}/${previewPath.replace(/^[\\/]+/, "")}`
       : previewPath;
     void openWorkspaceFile(absPath).catch((e: unknown) => {
-      console.warn("open workspace file failed", e);
+      notifyToast(
+        `打开外部编辑器失败：${e instanceof Error ? e.message : String(e)}`,
+        "error",
+      );
     });
   }, [previewPath, root?.path]);
 
@@ -49,6 +68,18 @@ export function FilePreview({ sessionId }: { sessionId: string | null }) {
             {data.size} B{data.truncated ? " · 已截断（≤ 64 KiB）" : ""}
           </span>
         )}
+        {data && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-6 px-2 text-[10px]"
+            onClick={handleCopy}
+            title="复制文件内容"
+          >
+            {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+            {copied ? "已复制" : "复制"}
+          </Button>
+        )}
         {isTauri() && (
           <Button
             variant="ghost"
@@ -67,7 +98,7 @@ export function FilePreview({ sessionId }: { sessionId: string | null }) {
           onClick={() => setPreview(null)}
           title="关闭预览"
         >
-          <Trash2 className="h-3 w-3" />
+          <X className="h-3.5 w-3.5" />
         </Button>
       </div>
 

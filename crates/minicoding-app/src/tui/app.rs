@@ -219,8 +219,6 @@ pub struct App {
     // 任务列表（由 `Event::TaskUpdated` 维护）
     tasks: Vec<Task>,
     task_panel_state: ratatui::widgets::ListState,
-    /// Deprecated compatibility handle; Ctrl-C cancels via `UiCommand::CancelTurn`.
-    cancel_token: Option<tokio_util::sync::CancellationToken>,
     /// 输入历史持久化文件路径（`~/.minicoding/tui-history.txt`），由 main.rs 设置。
     /// 每次 submit 后 best-effort 追加保存，重开 TUI 时恢复。
     history_file: Option<camino::Utf8PathBuf>,
@@ -267,7 +265,6 @@ impl App {
             panel_mode: PanelMode::Off,
             tasks: Vec::new(),
             task_panel_state: ratatui::widgets::ListState::default(),
-            cancel_token: None,
             history_file: None,
             scroll_offset: 0,
             theme: Theme::default(),
@@ -480,11 +477,6 @@ impl App {
                 self.handle_key(key);
             }
         }
-    }
-
-    /// 注入当前 Runtime 的取消 token（build 后调用；切换会话重建 Runtime 后需重设）。
-    pub fn set_cancel_token(&mut self, token: tokio_util::sync::CancellationToken) {
-        self.cancel_token = Some(token);
     }
 
     /// 注入恢复会话的历史消息到聊天区。

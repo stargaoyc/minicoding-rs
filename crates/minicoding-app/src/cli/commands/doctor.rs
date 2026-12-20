@@ -47,18 +47,9 @@ pub fn run_doctor_command(cmd: &DoctorCommand) {
     print_capabilities();
 }
 
-/// 打印编译期启用的能力清单（按 `cfg!(feature = ...)` 实报）。
+/// 打印编译期启用的能力清单（核心常驻能力 + 可选 feature 实报）。
 fn print_capabilities() {
-    let mut caps: Vec<&str> = Vec::new();
-    if cfg!(feature = "memory") {
-        caps.push("memory");
-    }
-    if cfg!(feature = "hooks") {
-        caps.push("hooks");
-    }
-    if cfg!(feature = "file-undo") {
-        caps.push("file-undo");
-    }
+    let mut caps: Vec<&str> = vec!["sqlite", "memory", "hooks", "shadow-git", "prompt-pipeline"];
     if cfg!(feature = "sandbox") {
         caps.push("sandbox");
     }
@@ -74,20 +65,13 @@ fn print_capabilities() {
     if cfg!(feature = "lsp-client") {
         caps.push("lsp-client");
     }
-    caps.push("prompt-pipeline");
-    caps.push("sqlite");
     if cfg!(feature = "otel") {
         caps.push("otel");
     }
     if cfg!(feature = "tui") {
         caps.push("tui");
     }
-    let joined = if caps.is_empty() {
-        "(none)".to_string()
-    } else {
-        caps.join(" ")
-    };
-    println!("capabilities:    {joined}");
+    println!("capabilities:    {}", caps.join(" "));
 }
 
 /// 打印安全自检报告。

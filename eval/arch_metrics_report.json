@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 338,
-    "total_rust_loc": 108807,
+    "rust_file_count": 337,
+    "total_rust_loc": 108778,
     "god_files_gt_1000_loc": 15,
-    "large_files_501_1000_loc": 49,
+    "large_files_501_1000_loc": 48,
     "max_file": {
       "path": "crates/minicoding-core/src/runtime/rt.rs",
-      "loc": 1689
+      "loc": 1690
     },
     "ai_diary_comment_lines": 0,
     "top_ai_diary_files": [],
@@ -15,8 +15,8 @@
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 101,
-    "total": 101,
+    "passed": 103,
+    "total": 103,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -269,7 +269,7 @@
       },
       "mcp_deferred_tool_discovery_wired": {
         "passed": true,
-        "detail": "MCP client setup must collapse large tool catalogs behind mcp.search_tools + mcp.call_tool"
+        "detail": "MCP tools must be registered directly and deferred through unified core tool.search without duplicate McpSearchToolsTool/McpCallTool"
       },
       "sandbox_bubblewrap_unshare_net_backend": {
         "passed": true,
@@ -369,7 +369,7 @@
       },
       "windows_job_memory_limit_smart_init_ablation_and_hygiene": {
         "passed": true,
-        "detail": "Windows sandbox must enforce Job memory cap, doctor must probe WSL/Docker, init must detect stack, ablation.py must exist, and builtin.rs must be <500 LOC (found 359)"
+        "detail": "Windows sandbox must enforce Job memory cap, doctor must probe WSL/Docker, init must detect stack, ablation.py must exist, and builtin.rs must be <500 LOC (found 389)"
       },
       "v2_3_deep_security_and_telemetry_closure": {
         "passed": true,
@@ -422,6 +422,14 @@
       "rfc0008_deferred_tools_session_hygiene_mandatory_sqlite_and_zero_poll_bg": {
         "passed": true,
         "detail": "RFC-0008: must wire tool.search deferred loading, session list/prune + exec --ephemeral, remove extensions gate, make rusqlite mandatory, force NonInteractivePrompter in exec/review, skip ReadOnly shadow capture, recursively exclude **/node_modules, deduplicate unknown model warnings, and use zero-poll tokio::select! for background shells"
+      },
+      "schema_parity_readonly_legacy_jsonl_true_ephemeral_and_context_parity": {
+        "passed": true,
+        "detail": "config_json_schema & docs/config.schema.json must stay in sync (deferred_tools + sqlite default), legacy JSONL readonly open must never mkdir sessions/, ephemeral runs must skip shadow checkpoint writes, /context must honor deferred_tools, Windows dir switches must be harmless, and README must not advertise removed NDJSON/TOML recipes"
+      },
+      "rfc0009_auto_mode_defer_supply_chain_progress_and_flagship_web_ux": {
+        "passed": true,
+        "detail": "RFC-0009: must implement Auto Mode classifier, HookDecision::Defer, MCP SHA-256 pinning & ScanMcpInjection hook, ProgressContributor + progress.update, supports_vision override, empty feature & deprecated cleanup, and flagship Web/Desktop UX (CommandPalette, Toaster without window.alert, Auto Mode, session search/delete, keyboard permission approval)"
       }
     }
   }

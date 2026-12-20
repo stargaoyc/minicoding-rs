@@ -53,6 +53,12 @@ impl JsonlStorage {
     #[must_use]
     pub fn new(base_dir: Utf8PathBuf) -> Self {
         let _ = std::fs::create_dir_all(base_dir.as_std_path());
+        Self::open_readonly(base_dir)
+    }
+
+    /// 以只读方式绑定目录（不创建目录，避免在纯 SQLite 安装中污染 `~/.minicoding/sessions`）。
+    #[must_use]
+    pub fn open_readonly(base_dir: Utf8PathBuf) -> Self {
         Self {
             base_dir,
             index_cache: Arc::new(Mutex::new(None)),

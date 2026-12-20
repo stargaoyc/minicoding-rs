@@ -107,7 +107,8 @@ pub fn assemble_sdk_tool_registry(
     minicoding_tools::register_repo_map_tool(&mut tools);
     #[cfg(feature = "lsp-client")]
     minicoding_tools::register_lsp_tools(&mut tools, minicoding_tools::LspClientManager::shared());
-    // 6f. 注册延迟工具按需展开元工具（tool.search，RFC-0008 Track 1：首轮仅暴露核心高频工具，按需展开 web/lsp/mcp/bg 等）
+    // 6f. 注册跨会话进度更新工具（progress.update）与延迟工具展开元工具（tool.search）
+    tools.register(Arc::new(minicoding_core::tool::ProgressUpdate::new()));
     tools.register_tool_search();
     tools
 }
@@ -654,12 +655,12 @@ fn inner_build_runtime(
 
     // 11c. 注入独立 Shadow Git 检查点存储作为唯一主撤销/Diff 引擎（RFC-0007 Track 6：
     //      覆盖 fs.* 与 shell.run 且跨重启持久，避免生产期双存 50 MiB 内存文件副本）；
-    //      仅当 Shadow Git 初始化失败且启用 `file-undo` 时回退纯内存 `FileChangeJournal`。
-    if let Ok(cp_store) = minicoding_store::ShadowGitCheckpointStore::open_default() {
-        builder = builder.checkpoint_store(Arc::new(cp_store));
-    } else {
-        #[cfg(feature = "file-undo")]
-        {
+    //      无痕模式（ephemeral）跳过落盘检查点以保证 `~/.minicoding/` 零写入副作用；
+    //      常规模式下仅当 Shadow Git 初始化失败且启用 `file-undo` 时回退纯内存 `FileChangeJournal`。
+    if !ephemeral {
+        if let Ok(cp_store) = minicoding_store::ShadowGitCheckpointStore::open_default() {
+            builder = builder.checkpoint_store(Arc::new(cp_store));
+        } else {
             let journal: Arc<dyn minicoding_core::journal::Journal> = Arc::new(
                 minicoding_core::journal::FileChangeJournal::new(Some(workdir_path.clone())),
             );
@@ -667,17 +668,13 @@ fn inner_build_runtime(
         }
     }
 
-    // 11d. 注入 Hook 注册表（`hooks` feature 启用时）
-    //      `hook_registry` 在 4c 步预构建（`Option<Arc<dyn>>`；ctx 侧已复用同一实例）。
-    #[cfg(feature = "hooks")]
-    {
-        if let Some(registry) = &hook_registry {
-            let hook_count = registry.count();
-            if hook_count > 0 {
-                tracing::info!(hook_count, "hooks 已加载并注入 Runtime");
-            }
-            builder = builder.hook_registry(registry.clone());
+    // 11d. 注入 Hook 注册表（恒常启用；`hook_registry` 在 4c 步预构建，ctx 侧已复用同一实例）。
+    if let Some(registry) = &hook_registry {
+        let hook_count = registry.count();
+        if hook_count > 0 {
+            tracing::info!(hook_count, "hooks 已加载并注入 Runtime");
         }
+        builder = builder.hook_registry(registry.clone());
     }
 
     if let Some(s) = session {

@@ -5,12 +5,13 @@ import type { PermissionMode } from "../api/generated";
 /** 主题类型（暗色/亮色切换）。 */
 type Theme = "dark" | "light";
 
-/** 权限模式选项（4 个常用模式，与 NewSessionDialog 对齐）。 */
-export const PERMISSION_MODE_OPTIONS: { key: PermissionMode; label: string }[] = [
-  { key: "default", label: "默认" },
-  { key: "accept_edits", label: "编辑自动" },
-  { key: "plan", label: "规划" },
-  { key: "bypass_permissions", label: "全自动" },
+/** 权限模式选项（5 个模式：含 RFC-0009 安全分类器兜底的 Auto Mode，与 NewSessionDialog 对齐）。 */
+export const PERMISSION_MODE_OPTIONS: { key: PermissionMode; label: string; hint: string }[] = [
+  { key: "default", label: "默认", hint: "所有编辑与命令均需确认" },
+  { key: "accept_edits", label: "编辑自动", hint: "工作区内编辑自动放行，命令确认" },
+  { key: "auto", label: "智能自动", hint: "安全分类器自动放行编辑与本地构建/测试，高危回退确认" },
+  { key: "plan", label: "规划", hint: "严格只读，先规划再执行" },
+  { key: "bypass_permissions", label: "全自动", hint: "仅限隔离容器内使用" },
 ];
 
 /** UI 全局状态（客户端状态，不进 TanStack Query，见 AGENTS.md §8.5）。 */
@@ -25,6 +26,12 @@ interface UIState {
   theme: Theme;
   /** 设置弹窗是否打开（手动触发，与 desktop store 的 needs-config 独立）。 */
   settingsOpen: boolean;
+  /** 全局命令面板（Cmd/Ctrl+K）是否打开。 */
+  commandPaletteOpen: boolean;
+  /** 新建会话弹窗是否打开（支持从侧栏与命令面板共同打开）。 */
+  newSessionOpen: boolean;
+  /** 会话文件改动 Diff 弹窗是否打开（支持从工作区面板与顶栏/命令面板打开）。 */
+  diffOpen: boolean;
   /** 工作区文件预览：当前预览的相对路径（null = 关闭预览）。 */
   previewPath: string | null;
   /** 预览面板是否展开。 */
@@ -37,6 +44,10 @@ interface UIState {
   toggleTheme: () => void;
   setTheme: (theme: Theme) => void;
   setSettingsOpen: (open: boolean) => void;
+  setCommandPaletteOpen: (open: boolean) => void;
+  toggleCommandPalette: () => void;
+  setNewSessionOpen: (open: boolean) => void;
+  setDiffOpen: (open: boolean) => void;
   setPreview: (path: string | null, open?: boolean) => void;
   setPermissionMode: (mode: PermissionMode) => void;
 }
@@ -64,6 +75,9 @@ export const useUIStore = create<UIState>((set) => ({
   sidebarCollapsed: false,
   theme: getInitialTheme(),
   settingsOpen: false,
+  commandPaletteOpen: false,
+  newSessionOpen: false,
+  diffOpen: false,
   previewPath: null,
   previewOpen: false,
   permissionMode: "default",
@@ -71,6 +85,10 @@ export const useUIStore = create<UIState>((set) => ({
   toggleTaskPanel: () => set((s) => ({ taskPanelOpen: !s.taskPanelOpen })),
   toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
   setSettingsOpen: (open) => set({ settingsOpen: open }),
+  setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
+  toggleCommandPalette: () => set((s) => ({ commandPaletteOpen: !s.commandPaletteOpen })),
+  setNewSessionOpen: (open) => set({ newSessionOpen: open }),
+  setDiffOpen: (open) => set({ diffOpen: open }),
   setPreview: (path, open) => set(() => ({ previewPath: path, previewOpen: open ?? path != null })),
   setPermissionMode: (mode) => set({ permissionMode: mode }),
   setTheme: (theme) => {

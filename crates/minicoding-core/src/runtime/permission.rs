@@ -197,7 +197,7 @@ impl Runtime {
 
         // 3. PreToolUse Hook（policy.check 之后、工具执行前）
         let mut effective_call = call.clone();
-        let pre_decision = self
+        let (pre_decision, deferred_reason) = self
             .run_pre_tool_use_hook(
                 call,
                 side_effect,
@@ -211,7 +211,7 @@ impl Runtime {
         //     策略检查并与原 verdict 取严（Deny > Ask > Allow）——用户批准的是原始
         //     输入，Hook 改写后的输入必须重新过黑名单/路径策略，否则批准 A 执行 B。
         let input_modified = effective_call.input != call.input;
-        let verdict = if input_modified {
+        let mut verdict = if input_modified {
             match self
                 .policy
                 .check(&call.name, &effective_call.input, &perm_ctx)
@@ -235,6 +235,22 @@ impl Runtime {
         } else {
             verdict
         };
+        // PreToolUse 返回 HookDecision::Defer 时，将非硬拒绝的 Allow 强制挂起升级为 Ask 交由人工审批（RFC-0009）。
+        if let Some(reason) = deferred_reason
+            && matches!(verdict, Verdict::Allow)
+        {
+            verdict = Verdict::Ask(crate::policy::PermissionPrompt {
+                id: format!("defer-{}", ulid::Ulid::new()),
+                tool: call.name.clone(),
+                summary: format!("PreToolUse Hook 请求人工确认: {reason}"),
+                risk: crate::policy::Risk::Medium,
+                options: vec![
+                    crate::policy::PromptOption::AllowOnce,
+                    crate::policy::PromptOption::DenyOnce,
+                ],
+                preview: None,
+            });
+        }
         // 合并后 verdict 可能升级为 Deny：重建 dispatch_cfg/is_hard_deny（硬拒绝语义），
         // 保证 C-21（builtin Deny 不被 Hook Allow 覆盖）对改写后输入同样成立
         let dispatch_cfg = if input_modified {
@@ -302,9 +318,17 @@ impl Runtime {
                 unreachable!("AllowAlways/DenyAlways must be collapsed in resolve_decision")
             }
             Decision::Deny(msg) => {
-                // 拒绝路径同样发 ToolCallStarted/Finished：
-                // SSE 消费者视角此前"凭空出现一条错误结果"，无卡片/终态事件。
-                let result = ToolResult::err_text(format!("permission denied: {msg}"));
+                // 拒绝路径同样发 ToolCallStarted/Finished，并附带结构化教学式纠偏建议（RFC-0009）。
+                let guidance = match call.name.as_str() {
+                    "shell.run" | "shell.background" => {
+                        "\n[hint: For read-only exploration prefer `fs.list`, `fs.glob`, `fs.grep`, `fs.read`, or `repo.map` without invoking a shell; otherwise narrow the command or ask the user to approve.]"
+                    }
+                    "fs.write" | "fs.edit" | "fs.multiedit" | "fs.delete" => {
+                        "\n[hint: Ensure the target path is relative inside the workspace and not a protected VCS/config file, or request explicit user confirmation.]"
+                    }
+                    _ => "",
+                };
+                let result = ToolResult::err_text(format!("permission denied: {msg}{guidance}"));
                 self.emit_denied_lifecycle(&call.id, &call.name, &call.input, &result);
                 Ok((call.id.clone(), result))
             }
@@ -392,7 +416,7 @@ impl Runtime {
         verdict: &Verdict,
         dispatch_cfg: &DispatchConfig,
         effective_call: &mut ToolCall,
-    ) -> Result<Option<Decision>, RuntimeError> {
+    ) -> Result<(Option<Decision>, Option<String>), RuntimeError> {
         // 命名澄清：当前 BuiltinPolicy 的 `Verdict::Deny`
         // 恰好只产 L0 黑名单拒绝，故"策略 Deny ⇒ 硬拒绝、Hook Allow 不可翻案"
         // 成立。但这是对策略行为的**约定**而非类型保证——Plan 门/路径越界 Deny
@@ -410,6 +434,7 @@ impl Runtime {
             return Err(RuntimeError::Hook(fatal.to_string()));
         }
         // C-21：builtin_deny 时 Hook 的 Allow 被忽略（dispatch 已处理）
+        let mut deferred_reason: Option<String> = None;
         let pre_decision = match result.decision {
             HookDecision::Deny => {
                 let reason = result
@@ -420,6 +445,13 @@ impl Runtime {
             HookDecision::Allow if !is_hard_deny => {
                 // Hook 升级 Ask→Allow（不降级已有 Allow）
                 Some(Decision::Allow)
+            }
+            HookDecision::Defer if !is_hard_deny => {
+                deferred_reason =
+                    Some(result.reason.unwrap_or_else(|| {
+                        "deferred to human review by PreToolUse hook".to_string()
+                    }));
+                None
             }
             _ => None, // Continue/Ask/Allow(builtin_deny) 不直接给决策
         };
@@ -476,7 +508,7 @@ impl Runtime {
                 tracing::debug!(tool = %call.name, "asyncRewake rejected by scheduler");
             }
         }
-        Ok(pre_decision)
+        Ok((pre_decision, deferred_reason))
     }
 
     /// 解析为最终决策（PreToolUse 未直出决策时）。
@@ -920,10 +952,31 @@ impl Runtime {
         let mut hook_input = self
             .build_hook_input(HookEvent::PostToolUse, call, side_effect, None)
             .await;
+        let output_preview: String = match &result.content {
+            crate::model::ToolContent::Text(t) => {
+                crate::policy::redact(&t.chars().take(4096).collect::<String>())
+            }
+            crate::model::ToolContent::Json(v) => {
+                crate::policy::redact(&v.to_string().chars().take(4096).collect::<String>())
+            }
+            crate::model::ToolContent::Image { .. } => String::new(),
+            crate::model::ToolContent::Mixed(parts) => {
+                let joined = parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        crate::model::ToolContent::Text(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                crate::policy::redact(&joined.chars().take(4096).collect::<String>())
+            }
+        };
         hook_input.extras = serde_json::json!({
             "is_error": result.is_error,
             "output_bytes": result.metadata.bytes,
             "truncated": result.metadata.truncated,
+            "output_preview": output_preview,
         });
         let out = self
             .hook_registry

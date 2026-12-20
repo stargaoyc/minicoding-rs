@@ -51,6 +51,8 @@ export interface ProviderInput {
 interface DesktopState {
   /** 当前启动阶段。 */
   phase: DesktopPhase;
+  /** 细粒度启动进度提示（替代通用"正在初始化…"）。 */
+  loadingStage: string;
   /** sidecar 启动后的 API base（`http://127.0.0.1:{port}`）；Web 模式为空串。 */
   apiBase: string;
   /** 错误信息（`phase === 'error'` 时非空）。 */
@@ -100,6 +102,7 @@ function isProviderUnconfigured(provider: ProviderConfig, apiKey: string | null)
 
 export const useDesktopStore = create<DesktopState>((set, get) => ({
   phase: "loading",
+  loadingStage: "正在检查本地配置…",
   apiBase: "",
   error: null,
   restartRequired: false,
@@ -138,7 +141,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       return;
     }
 
-    set({ phase: "loading", error: null });
+    set({ phase: "loading", loadingStage: "正在读取本地配置与凭证…", error: null });
     try {
       const provider = await getProviderConfig();
       const apiKey = await loadApiKey();
@@ -148,6 +151,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
         return;
       }
 
+      set({ loadingStage: "正在启动本地安全执行引擎（sidecar）…" });
       // 配置就绪，启动 sidecar
       const session = await startSession();
       const base = `http://127.0.0.1:${session.port}`;

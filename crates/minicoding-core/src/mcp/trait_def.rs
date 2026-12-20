@@ -85,6 +85,12 @@ pub struct McpServerConfig {
     /// 声明下只读工具也按 `Command` 处理（串行 + Ask，走完整权限链）。
     #[serde(default)]
     pub trust_read_only_hint: bool,
+    /// 可选声明的 server 版本锁定标识（供应链治理：纳入项目审批指纹，版本变更需重新批准）。
+    #[serde(default)]
+    pub version: Option<String>,
+    /// 可选 stdio 可执行文件 SHA-256 十六进制摘要（供应链治理：启动前校验二进制完整性，不匹配即 fail-closed 拒绝）。
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 fn default_startup_timeout() -> u64 {
