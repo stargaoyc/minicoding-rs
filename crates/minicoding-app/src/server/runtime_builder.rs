@@ -273,6 +273,7 @@ pub fn build_runtime_with_storage(
             auto_memory.clone(),
             long_term_store.clone(),
             &skill_store,
+            &storage_bundle,
         )
     };
 

@@ -325,6 +325,11 @@ fn inner_build_runtime(
             Err(_) => Arc::new(minicoding_core::skill::NoopSkillStore),
         };
 
+    // 4b. 按 config.storage.backend 构造统一存储包（SQLite WAL 默认，供会话与 FTS5 记忆共用）。
+    let storage_bundle =
+        StorageBundle::open_default(config.storage.backend).context("初始化存储后端失败")?;
+    let audit: Arc<dyn AuditSink> = storage_bundle.audit_sink();
+
     let prompt_pipeline = if system.is_some() {
         None
     } else {
@@ -333,13 +338,9 @@ fn inner_build_runtime(
             auto_memory.clone(),
             long_term_store.clone(),
             &skill_store,
+            &storage_bundle,
         )
     };
-
-    // 4b. 按 config.storage.backend 构造统一存储包（JSONL 或 SQLite WAL，含审计 sink）。
-    let storage_bundle =
-        StorageBundle::open_default(config.storage.backend).context("初始化存储后端失败")?;
-    let audit: Arc<dyn AuditSink> = storage_bundle.audit_sink();
 
     // 4c. 预构造沙箱对 + Hook registry（提前到 ctx 构造前）：
     //     ContextManagerImpl 需注入 Hook registry 以派发 PreCompact/PostCompact
@@ -663,18 +664,6 @@ fn inner_build_runtime(
             }
             builder = builder.hook_registry(registry.clone());
         }
-    }
-
-    // 11e. 注入 ExtensionHost（`extensions` feature 启用时）
-    //      `BundledExtensionHost` 管理进程内 first-party 扩展生命周期。
-    //      当前 M8 阶段仅注入空 host（无扩展加载），后续可从
-    //      `~/.minicoding/extensions/` 加载扩展并 `load_with_extension`。
-    //      `shutdown_all` 由 CLI 在会话退出前通过持有的 `Arc<BundledExtensionHost>` 调用。
-    #[cfg(feature = "extensions")]
-    {
-        let host: Arc<minicoding_core::extension::BundledExtensionHost> =
-            Arc::new(minicoding_core::extension::BundledExtensionHost::new());
-        builder = builder.extension_host(host);
     }
 
     if let Some(s) = session {

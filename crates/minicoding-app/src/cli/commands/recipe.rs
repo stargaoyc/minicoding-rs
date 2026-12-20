@@ -1,15 +1,14 @@
-//! 参数化声明式工作流配方（`minicoding recipe list|run`，TOML Recipes，RFC-0003 Stage 6）。
+//! 参数化声明式工作流（`minicoding recipe list|run`，全面收口至参数化 `SKILL.md`，RFC-0006 Track 7）。
 //!
-//! 借鉴 Goose Recipes，但采用已有纯 Rust `toml` 依赖（零已归档 YAML 依赖）：
-//! - 扫描 `<workdir>/.minicoding/recipes/*.toml`（项目级优先）与 `~/.minicoding/recipes/*.toml`（用户级）；
-//! - 配方声明 `name`、`description`、`sandbox`、`verify_command`、`params` 与 `prompt_template`；
-//! - `recipe run <name> --param k=v` 严格校验必填参数、渲染模板后复用 `exec` 子命令的非交互
-//!   fail-closed 沙箱执行链路与 Verification Gate。
+//! - 统一由 `DiskSkillStore` 扫描 `<workdir>/.minicoding/skills/<name>/SKILL.md`（项目级优先）
+//!   与 `~/.minicoding/skills/<name>/SKILL.md`（用户级），不再维护独立的 `.minicoding/recipes/*.toml`；
+//! - `SKILL.md` frontmatter 支持 `params`（如 `crate*, severity=all`）、`sandbox` 与 `verify_command`；
+//! - `recipe run <name> --param k=v` 复用 `minicoding_core::skill::render_template` 校验必填参数与渲染模板，
+//!   随后经 `exec` 非交互 fail-closed 沙箱链路与 Verification Gate 执行。
 
 use anyhow::{Context, Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use clap::{Args, Subcommand};
-use minicoding_core::paths;
 use minicoding_core::skill::{SkillParam, SkillStore, render_template};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -17,19 +16,10 @@ use std::fmt::Write as _;
 
 use crate::cli::commands::exec::{ExecCommand, OutputFormat, SandboxArg, run_exec_command};
 
-/// 单个配方参数声明。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RecipeParam {
-    pub name: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub required: bool,
-    #[serde(default)]
-    pub default: Option<String>,
-}
+/// 配方参数声明（与 `minicoding_core::skill::SkillParam` 统一）。
+pub type RecipeParam = SkillParam;
 
-/// 声明式 TOML 工作流配方规格。
+/// 参数化工作流规格（映射自参数化 `SKILL.md`）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecipeSpec {
     pub name: String,
@@ -61,15 +51,15 @@ pub struct RecipeCommand {
 /// `recipe` 操作类型。
 #[derive(Subcommand, Debug)]
 pub enum RecipeAction {
-    /// 列出当前工作区与用户目录下所有可用 TOML 配方。
+    /// 列出当前工作区与用户目录下所有可用参数化 `SKILL.md` 工作流。
     List {
         /// 工作目录（默认当前目录）。
         #[arg(long, default_value = ".")]
         workdir: String,
     },
-    /// 按名称渲染并执行指定 TOML 配方（非交互，复用 fail-closed `exec` 沙箱链路）。
+    /// 按名称渲染并执行指定参数化 `SKILL.md` 工作流（非交互，复用 fail-closed `exec` 沙箱链路）。
     Run {
-        /// 配方名称。
+        /// 技能 / 工作流名称。
         name: String,
         /// 模板参数（可重复，格式 `key=value`）。
         #[arg(long = "param", value_name = "KEY=VALUE")]
@@ -86,18 +76,12 @@ pub enum RecipeAction {
     },
 }
 
-/// 加载项目级与用户级全部工作流（同时发现参数化 `SKILL.md` 与兼容 `.minicoding/recipes/*.toml`）。
-///
-/// 同名优先级：项目级 `recipes/*.toml` > 用户级 `recipes/*.toml` > `SKILL.md`。
+/// 从 `DiskSkillStore` 加载全部参数化 `SKILL.md` 工作流（项目级覆盖用户级，按名称字典序确定性返回）。
 #[must_use]
 pub fn load_recipes(workdir: &Utf8Path) -> Vec<RecipeSpec> {
     let mut by_name: BTreeMap<String, RecipeSpec> = BTreeMap::new();
-    // 1. 统一从 DiskSkillStore 吸收具备参数/沙箱或可执行模板的 SKILL.md 工作流
     if let Ok(skill_store) = minicoding_store::skills::DiskSkillStore::new(&workdir.to_owned()) {
         for info in skill_store.list_skills() {
-            if info.params.is_empty() && info.sandbox.is_none() && info.verify_command.is_none() {
-                continue;
-            }
             if let Ok(Some(skill)) = skill_store.get_skill(&info.name) {
                 by_name.insert(
                     skill.name.clone(),
@@ -106,64 +90,17 @@ pub fn load_recipes(workdir: &Utf8Path) -> Vec<RecipeSpec> {
                         description: skill.description,
                         sandbox: skill.sandbox.unwrap_or_else(default_recipe_sandbox),
                         verify_command: skill.verify_command,
-                        params: skill
-                            .params
-                            .into_iter()
-                            .map(|p| RecipeParam {
-                                name: p.name,
-                                description: p.description,
-                                required: p.required,
-                                default: p.default,
-                            })
-                            .collect(),
+                        params: skill.params,
                         prompt_template: skill.instructions,
                     },
                 );
             }
         }
     }
-    // 2. 兼容加载 legacy TOML recipes（同名时优先覆盖）
-    if let Ok(home) = paths::minicoding_home() {
-        load_recipes_from_dir(&home.join("recipes"), &mut by_name);
-    }
-    load_recipes_from_dir(&workdir.join(".minicoding").join("recipes"), &mut by_name);
     by_name.into_values().collect()
 }
 
-/// 单个配方文件最大读取字节数（64 KiB，防恶意超大配方文件 `DoS`）。
-const MAX_RECIPE_FILE_BYTES: u64 = 64 * 1024;
-
-fn load_recipes_from_dir(dir: &Utf8Path, out: &mut BTreeMap<String, RecipeSpec>) {
-    let Ok(entries) = std::fs::read_dir(dir.as_std_path()) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_RECIPE_FILE_BYTES {
-            continue;
-        }
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        match toml::from_str::<RecipeSpec>(&raw) {
-            Ok(spec) if !spec.name.trim().is_empty() => {
-                out.insert(spec.name.clone(), spec);
-            }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "failed to parse recipe toml");
-            }
-        }
-    }
-}
-
-/// 校验必填参数并渲染配方提示词模板（复用 `minicoding_core::skill::render_template` 单一引擎）。
+/// 校验必填参数并渲染工作流提示词模板（复用 `minicoding_core::skill::render_template` 单一引擎）。
 ///
 /// # Errors
 /// 当必填参数缺失时返回错误。
@@ -172,17 +109,7 @@ pub fn render_recipe_prompt(
     spec: &RecipeSpec,
     provided: &HashMap<String, String>,
 ) -> Result<String> {
-    let skill_params: Vec<SkillParam> = spec
-        .params
-        .iter()
-        .map(|p| SkillParam {
-            name: p.name.clone(),
-            description: p.description.clone(),
-            required: p.required,
-            default: p.default.clone(),
-        })
-        .collect();
-    let mut rendered = render_template(&spec.prompt_template, &skill_params, provided, &spec.name)
+    let mut rendered = render_template(&spec.prompt_template, &spec.params, provided, &spec.name)
         .map_err(|e| anyhow::anyhow!("recipe {e}"))?;
     if let Some(ref verify_cmd) = spec.verify_command
         && !verify_cmd.trim().is_empty()
@@ -232,7 +159,7 @@ pub fn run_recipe_command(cmd: &RecipeCommand) -> Result<i32> {
             let recipes = load_recipes(&wd);
             if recipes.is_empty() {
                 println!(
-                    "No recipes found. Place *.toml files under .minicoding/recipes/ or ~/.minicoding/recipes/."
+                    "No parameterized skills found. Place SKILL.md under .minicoding/skills/<name>/ or ~/.minicoding/skills/<name>/."
                 );
             } else {
                 for r in recipes {
@@ -283,23 +210,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_and_renders_toml_recipe_with_defaults_and_required_check() {
-        let raw = r#"
-name = "fix-lint"
-description = "Run clippy and fix warnings in target crate"
-sandbox = "workspace-write"
-verify_command = "cargo clippy --workspace -- -D warnings"
-prompt_template = "Inspect crate {{crate}} and resolve {{severity}} warnings."
+    fn loads_and_renders_parameterized_skill_markdown() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let skill_dir = tmp.path().join(".minicoding/skills/fix-lint");
+        std::fs::create_dir_all(&skill_dir).expect("mkdir");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: fix-lint\ndescription: Run clippy and fix warnings\nsandbox: workspace-write\nverify_command: cargo clippy --workspace -- -D warnings\nparams: crate*, severity=all\n---\nInspect crate {{crate}} and resolve {{severity}} warnings.\n",
+        )
+        .expect("write SKILL.md");
 
-[[params]]
-name = "crate"
-required = true
+        let wd = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8");
+        let loaded = load_recipes(&wd);
+        let spec = loaded
+            .into_iter()
+            .find(|r| r.name == "fix-lint")
+            .expect("skill loaded as recipe");
+        assert_eq!(spec.sandbox, "workspace-write");
 
-[[params]]
-name = "severity"
-default = "all"
-"#;
-        let spec: RecipeSpec = toml::from_str(raw).expect("parse toml");
         let missing = render_recipe_prompt(&spec, &HashMap::new());
         assert!(missing.is_err(), "missing required param must fail");
 

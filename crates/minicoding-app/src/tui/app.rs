@@ -19,8 +19,8 @@
 //!
 //! 权限弹窗以覆盖层渲染在中心区域。
 
-/// 输入历史容量上限（持久化文件与内存同步裁剪，防无限增长）。
-const HISTORY_LIMIT: usize = 200;
+/// 输入历史容量上限（复用 `minicoding_core::util::terminal::INPUT_HISTORY_LIMIT`）。
+const HISTORY_LIMIT: usize = minicoding_core::util::terminal::INPUT_HISTORY_LIMIT;
 
 use camino::Utf8PathBuf;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -506,19 +506,7 @@ impl App {
     /// 过滤空行、去重保留尾部（与提交语义一致），容量上限 [`HISTORY_LIMIT`]。
     pub fn set_input_history(&mut self, history: Vec<String>) {
         self.input.history =
-            history
-                .into_iter()
-                .filter(|s| !s.trim().is_empty())
-                .fold(Vec::new(), |mut acc, s| {
-                    if acc.last().is_none_or(|l| l != &s) {
-                        acc.push(s);
-                    }
-                    acc
-                });
-        if self.input.history.len() > HISTORY_LIMIT {
-            let overflow = self.input.history.len() - HISTORY_LIMIT;
-            self.input.history.drain(..overflow);
-        }
+            minicoding_core::util::terminal::normalize_history_lines(history, HISTORY_LIMIT);
         self.input.history_idx = None;
     }
 
@@ -722,19 +710,16 @@ impl App {
         }
     }
 
-    /// 持久化输入历史到文件（best-effort：文件不可写时静默跳过）。
+    /// 持久化输入历史到文件（复用 `minicoding_core::util::terminal::save_input_history`）。
     fn persist_input_history(&self) {
         let Some(path) = &self.history_file else {
             return;
         };
-        let history = &self.input.history;
-        if history.is_empty() {
-            return;
-        }
-        // 写全部历史（0600 私有权限，覆盖写，保持最新 200 条）
-        let content = history.join("\n") + "\n";
-        if let Err(e) = minicoding_core::util::write_private(path.as_std_path(), content.as_bytes())
-        {
+        if let Err(e) = minicoding_core::util::terminal::save_input_history(
+            path,
+            &self.input.history,
+            HISTORY_LIMIT,
+        ) {
             tracing::warn!("保存输入历史失败: {e}");
         }
     }
@@ -1026,7 +1011,10 @@ impl App {
             Line::from(vec![
                 Span::styled("权限请求 ", Style::default().add_modifier(Modifier::BOLD)),
                 Span::styled(
-                    format!("[{:?}]", pending.prompt.risk),
+                    format!(
+                        "[{}]",
+                        minicoding_core::util::terminal::permission_risk_label(pending.prompt.risk)
+                    ),
                     Style::default().fg(risk_color),
                 ),
             ]),
@@ -1039,14 +1027,19 @@ impl App {
                 Style::default().fg(Color::DarkGray),
             ));
             for diff_line in preview_lines {
-                let style = if diff_line.starts_with('+') && !diff_line.starts_with("+++") {
-                    Style::default().fg(Color::Green)
-                } else if diff_line.starts_with('-') && !diff_line.starts_with("---") {
-                    Style::default().fg(Color::Red)
-                } else if diff_line.starts_with("@@") {
-                    Style::default().fg(Color::Cyan)
-                } else {
-                    Style::default().fg(Color::Gray)
+                let style = match minicoding_core::util::terminal::classify_diff_line(diff_line) {
+                    minicoding_core::util::terminal::DiffLineKind::Added => {
+                        Style::default().fg(Color::Green)
+                    }
+                    minicoding_core::util::terminal::DiffLineKind::Removed => {
+                        Style::default().fg(Color::Red)
+                    }
+                    minicoding_core::util::terminal::DiffLineKind::Hunk => {
+                        Style::default().fg(Color::Cyan)
+                    }
+                    minicoding_core::util::terminal::DiffLineKind::Context => {
+                        Style::default().fg(Color::Gray)
+                    }
                 };
                 text.push(Line::styled(diff_line.to_string(), style));
             }
@@ -1054,7 +1047,10 @@ impl App {
         text.push(Line::raw(""));
         text.push(Line::from(format!("选项: {}", options.join(" / "))));
         text.push(Line::styled(
-            "[y] 允许  [n] 拒绝  [Esc] 拒绝",
+            format!(
+                "{}  [Esc] 拒绝",
+                minicoding_core::util::terminal::permission_shortcuts_hint(&pending.prompt.options)
+            ),
             Style::default().fg(Color::Cyan),
         ));
         let block = Block::default()
@@ -1065,14 +1061,9 @@ impl App {
     }
 }
 
-/// 选项标签。
+/// 选项标签（复用 `minicoding_core::util::terminal::permission_option_label` 单一事实源）。
 fn option_label(opt: PromptOption) -> String {
-    match opt {
-        PromptOption::AllowOnce => "允许一次".to_string(),
-        PromptOption::AllowAlways => "始终允许".to_string(),
-        PromptOption::DenyOnce => "拒绝一次".to_string(),
-        PromptOption::DenyAlways => "始终拒绝".to_string(),
-    }
+    minicoding_core::util::terminal::permission_option_label(opt).to_string()
 }
 
 /// `/help` 的 System 行列表（复用 `minicoding_core::util::slash::help_lines` 单一事实来源）。
@@ -1081,171 +1072,5 @@ fn help_lines() -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::pedantic)]
-    use super::*;
-
-    #[test]
-    fn input_state_insert_and_backspace() {
-        let mut s = InputState::default();
-        s.insert_char('你');
-        s.insert_char('好');
-        assert_eq!(s.buffer, "你好");
-        assert_eq!(s.cursor, 6); // 2 个中文字符 = 6 字节
-        s.backspace();
-        assert_eq!(s.buffer, "你");
-        assert_eq!(s.cursor, 3);
-    }
-
-    #[test]
-    fn input_state_cursor_movement() {
-        let mut s = InputState::default();
-        s.insert_char('a');
-        s.insert_char('b');
-        s.insert_char('c');
-        assert_eq!(s.cursor, 3);
-        s.cursor_left();
-        assert_eq!(s.cursor, 2);
-        s.cursor_left();
-        assert_eq!(s.cursor, 1);
-        s.cursor_right();
-        assert_eq!(s.cursor, 2);
-        s.cursor_home();
-        assert_eq!(s.cursor, 0);
-        s.cursor_end();
-        assert_eq!(s.cursor, 3);
-    }
-
-    #[test]
-    fn input_state_submit_records_history() {
-        let mut s = InputState::default();
-        s.insert_char('h');
-        s.insert_char('i');
-        let text = s.submit();
-        assert_eq!(text.as_deref(), Some("hi"));
-        assert!(s.buffer.is_empty(), "expected empty: s.buffer");
-        assert_eq!(s.history, vec!["hi".to_string()]);
-        // 重复内容不重复记录
-        s.insert_char('h');
-        s.insert_char('i');
-        s.submit();
-        assert_eq!(s.history.len(), 1);
-    }
-
-    #[test]
-    fn input_state_submit_empty_returns_none() {
-        let mut s = InputState::default();
-        s.insert_char(' ');
-        assert!(s.submit().is_none());
-    }
-
-    #[test]
-    fn input_state_history_navigation() {
-        let mut s = InputState {
-            buffer: "first".to_string(),
-            cursor: 5,
-            history: Vec::new(),
-            history_idx: None,
-        };
-        s.submit();
-        s.buffer = "second".to_string();
-        s.cursor = 6;
-        s.submit();
-        assert_eq!(s.history.len(), 2);
-        // 从空缓冲按上 → 最近一条
-        s.history_prev();
-        assert_eq!(s.buffer, "second");
-        s.history_prev();
-        assert_eq!(s.buffer, "first");
-        s.history_next();
-        assert_eq!(s.buffer, "second");
-        s.history_next();
-        assert!(s.buffer.is_empty(), "expected empty: s.buffer");
-    }
-
-    #[test]
-    fn input_state_cursor_col_counts_chars_not_bytes() {
-        let mut s = InputState::default();
-        s.insert_char('a');
-        s.insert_char('中');
-        s.insert_char('b');
-        // 光标在末尾：3 个字符
-        assert_eq!(s.cursor_col(), 3);
-        s.cursor_left();
-        assert_eq!(s.cursor_col(), 2);
-    }
-
-    // ===== 斜杠命令（F3）状态机测试 =====
-
-    /// 构造无 Runtime 依赖的 App（斜杠命令为纯 UI 路径，无需桥接在位）。
-    fn make_app() -> App {
-        let (ui_tx, _ui_rx) = mpsc::channel::<UiCommand>(16);
-        App::new(ui_tx, Vec::new(), "test-session".to_string())
-    }
-
-    /// 模拟键入文本后回车提交。
-    fn type_and_submit(app: &mut App, text: &str) {
-        for c in text.chars() {
-            app.input.insert_char(c);
-        }
-        app.submit_input();
-    }
-
-    #[test]
-    fn slash_help_pushes_system_help_lines() {
-        let mut app = make_app();
-        type_and_submit(&mut app, "/help");
-        assert!(
-            app.lines
-                .iter()
-                .any(|l| matches!(l, ChatLine::System(s) if s.contains("/clear"))),
-            "帮助应含 /clear 条目: {:?}",
-            app.lines
-        );
-        // 命令不启动 turn
-        assert!(!app.is_turning);
-    }
-
-    #[test]
-    fn slash_unknown_command_shows_hint() {
-        let mut app = make_app();
-        type_and_submit(&mut app, "/frobnicate");
-        assert!(
-            app.lines.iter().any(|l| matches!(
-                l,
-                ChatLine::System(s) if s.contains("未知命令: /frobnicate")
-            )),
-            "应有未知命令提示: {:?}",
-            app.lines
-        );
-        assert!(!app.is_turning);
-    }
-
-    #[test]
-    fn slash_clear_empties_chat_lines_only() {
-        let mut app = make_app();
-        type_and_submit(&mut app, "/help");
-        assert!(!app.lines.is_empty());
-        type_and_submit(&mut app, "/clear");
-        assert!(app.lines.is_empty(), "clear 应清空聊天区: {:?}", app.lines);
-        assert!(!app.is_turning, "clear 不启动 turn");
-    }
-
-    #[test]
-    fn slash_runtime_commands_dispatch_to_bridge() {
-        //  /tokens /status /model /plan /undo 已接线——经 bridge 调
-        // Runtime，不再降级为"暂不支持"。测试用无接收方的 channel，
-        // try_send 静默失败不 panic（桥接缺失时的安全行为），状态栏更新。
-        let mut app = make_app();
-        for raw in ["/tokens", "/status", "/model gpt-x", "/plan", "/undo 2"] {
-            type_and_submit(&mut app, raw);
-        }
-        let degraded = app
-            .lines
-            .iter()
-            .filter(|l| matches!(l, ChatLine::System(s) if s.contains("当前版本 TUI 暂不支持")))
-            .count();
-        assert_eq!(degraded, 0, "斜杠命令不再降级为暂不支持: {:?}", app.lines);
-        assert!(!app.is_turning);
-    }
-}
+#[path = "app_tests.rs"]
+mod tests;

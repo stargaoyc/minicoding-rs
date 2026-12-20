@@ -16,7 +16,6 @@ extern crate self as minicoding_core;
 pub mod agent;
 pub mod config;
 pub mod context;
-pub mod extension;
 pub mod hooks;
 pub mod journal;
 pub mod mcp;
@@ -44,11 +43,6 @@ pub mod prelude {
     pub use crate::context::{
         CompactionSummary, ContextBreakdown, ContextManager, ContextSnapshot,
     };
-    pub use crate::extension::{
-        Capability, Extension, ExtensionCarrier, ExtensionHost, ExtensionId, ExtensionInfo,
-        ExtensionManifest, KeyBinding, NoopExtensionHost, NoopRegistrar, Registrar, SlashCommand,
-        StatusItem,
-    };
     pub use crate::hooks::{
         AsyncRewakeSpec, DispatchConfig, DispatchResult, Hook, HookDecision, HookError, HookEvent,
         HookInput, HookMatcher, HookOutput, HookRegistry, NoopHookRegistry, OnHookError,
@@ -62,12 +56,12 @@ pub mod prelude {
     pub use crate::memory::{MemoryStore, ProjectDocLoader};
     pub use crate::metrics;
     pub use crate::model::{
-        Attachment, ContentBlock, ContextHint, ExtensionError, Isolation, JournalError, LlmError,
-        McpError, MemoryError, MergeStrategy, Message, MessageMeta, MessageSource, PolicyError,
-        PromptError, Role, RuntimeError, Session, SessionId, SessionMeta, SideEffect, StopReason,
-        StorageError, SubagentResult, SubagentSpec, SubagentType, Task, TaskStatus, Thoroughness,
-        ToolCall, ToolCallId, ToolContent, ToolError, ToolResult, ToolResultMeta, ToolSchema,
-        TurnOutcome, UserInput, WorktreeSpec,
+        Attachment, ContentBlock, ContextHint, Isolation, JournalError, LlmError, McpError,
+        MemoryError, MergeStrategy, Message, MessageMeta, MessageSource, PolicyError, PromptError,
+        Role, RuntimeError, Session, SessionId, SessionMeta, SideEffect, StopReason, StorageError,
+        SubagentResult, SubagentSpec, SubagentType, Task, TaskStatus, Thoroughness, ToolCall,
+        ToolCallId, ToolContent, ToolError, ToolResult, ToolResultMeta, ToolSchema, TurnOutcome,
+        UserInput, WorktreeSpec,
     };
     pub use crate::policy::{
         Decision, NoopPolicy, NoopPrompter, PermissionContext, PermissionMode, PermissionPolicy,
@@ -76,7 +70,7 @@ pub mod prelude {
     };
     pub use crate::prompt::{
         GitInfo, MemoryBlock, Platform, ProjectDoc, PromptContext, PromptContributor,
-        PromptPipeline, PromptSection, PromptSectionOrder, SystemPrompt,
+        PromptPipeline, PromptSection, PromptSectionOrder, SystemPrompt, builtin_contributors,
     };
     pub use crate::provider::{
         BoxFuture, Capabilities, ChatRequest, Delta, GenerationParams, LlmProvider, Tokenizer,
@@ -98,11 +92,8 @@ pub mod prelude {
         SessionSnapshot, SessionState, SnapshotStore, Storage, try_persist,
     };
     pub use crate::tool::{
-        SpillRead, Tool, ToolCallRequest, ToolContext, ToolGroup, ToolMiddleware, ToolNext,
+        SpillRead, Tool, ToolCallRequest, ToolContext, ToolMiddleware, ToolNext,
         ToolOutputSpillMiddleware, ToolPipeline, ToolRegistry,
     };
     pub use crate::util::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
-    // 注：`util::slash::SlashCommand` 不入 prelude——与 `extension::SlashCommand`
-    // （扩展清单按键绑定）同名，双导出会产生歧义；前端显式
-    // `use minicoding_core::util::slash::{self, SlashCommand}` 引入。
 }

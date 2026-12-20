@@ -62,6 +62,7 @@ pub fn build_prompt_pipeline(
     auto_memory: Arc<AutoMemory>,
     long_term_store: Arc<dyn MemoryStore>,
     skill_store: &Arc<dyn minicoding_core::skill::SkillStore>,
+    storage_bundle: &minicoding_store::StorageBundle,
 ) -> Option<(
     Arc<minicoding_core::prompt::PromptPipeline>,
     minicoding_core::prompt::PromptContext,
@@ -85,14 +86,19 @@ pub fn build_prompt_pipeline(
                     layers: project_rules.layers,
                 })
                 .with_skills(skill_store.list_skills());
-        let mut contributors = minicoding_core::extension::builtin_contributors(&identity);
-        contributors.push(Arc::new(
-            minicoding_store::auto_contributor::AutoMemoryContributor::new(
-                auto_memory,
-                minicoding_store::auto_contributor::DEFAULT_MAX_CHARS,
-            )
-            .with_long_term_store(long_term_store),
-        ));
+        let mut contributors = minicoding_core::prompt::builtin_contributors(&identity);
+        let mut auto_contrib = minicoding_store::auto_contributor::AutoMemoryContributor::new(
+            auto_memory,
+            minicoding_store::auto_contributor::DEFAULT_MAX_CHARS,
+        )
+        .with_long_term_store(long_term_store);
+        #[cfg(feature = "sqlite")]
+        if let Some(sqlite) = storage_bundle.sqlite_store() {
+            auto_contrib = auto_contrib.with_sqlite_store(sqlite);
+        }
+        #[cfg(not(feature = "sqlite"))]
+        let _ = storage_bundle;
+        contributors.push(Arc::new(auto_contrib));
         let pipeline = Arc::new(minicoding_core::prompt::PromptPipeline::with_contributors(
             contributors,
         ));
@@ -100,7 +106,13 @@ pub fn build_prompt_pipeline(
     }
     #[cfg(not(feature = "extensions"))]
     {
-        let _ = (workdir, auto_memory, long_term_store, skill_store);
+        let _ = (
+            workdir,
+            auto_memory,
+            long_term_store,
+            skill_store,
+            storage_bundle,
+        );
         None
     }
 }

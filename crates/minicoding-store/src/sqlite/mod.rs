@@ -72,6 +72,13 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_session ON audit_log (session_id, id);
 
+CREATE TABLE IF NOT EXISTS memory_docs (
+    doc_id      TEXT PRIMARY KEY,
+    category    TEXT NOT NULL,
+    topic       TEXT NOT NULL,
+    raw_content TEXT NOT NULL
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
     doc_id UNINDEXED,
     category,
@@ -161,23 +168,67 @@ impl SqliteStore {
         topic: &str,
         content: &str,
     ) -> Result<(), StorageError> {
+        let indexed_topic = space_cjk_for_fts(topic);
+        let indexed_content = space_cjk_for_fts(content);
         let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction().map_err(sqlite_io_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO memory_docs (doc_id, category, topic, raw_content) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![doc_id, category, topic, content],
+        )
+        .map_err(sqlite_io_err)?;
         tx.execute("DELETE FROM memory_fts WHERE doc_id = ?1", params![doc_id])
             .map_err(sqlite_io_err)?;
         tx.execute(
             "INSERT INTO memory_fts (doc_id, category, topic, content) VALUES (?1, ?2, ?3, ?4)",
-            params![doc_id, category, topic, content],
+            params![doc_id, category, indexed_topic, indexed_content],
         )
         .map_err(sqlite_io_err)?;
         tx.commit().map_err(sqlite_io_err)?;
         Ok(())
     }
 
-    /// 使用 SQLite FTS5 `MATCH` 与 `bm25()` 检索记忆条目。
+    /// 单事务全量替换 `memory_docs` 与 `memory_fts` 语料（供 `AutoMemory` + `long_term` 同步检索，消除陈旧条目）。
+    ///
+    /// # Errors
+    /// 数据库事务写入失败时返回 `StorageError`。
+    pub fn replace_memory_corpus(
+        &self,
+        docs: &[(String, String, String, String)],
+    ) -> Result<(), StorageError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction().map_err(sqlite_io_err)?;
+        tx.execute("DELETE FROM memory_docs", [])
+            .map_err(sqlite_io_err)?;
+        tx.execute("DELETE FROM memory_fts", [])
+            .map_err(sqlite_io_err)?;
+        for (doc_id, category, topic, raw_content) in docs {
+            let indexed_topic = space_cjk_for_fts(topic);
+            let indexed_content = space_cjk_for_fts(raw_content);
+            tx.execute(
+                "INSERT INTO memory_docs (doc_id, category, topic, raw_content) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![doc_id, category, topic, raw_content],
+            )
+            .map_err(sqlite_io_err)?;
+            tx.execute(
+                "INSERT INTO memory_fts (doc_id, category, topic, content) VALUES (?1, ?2, ?3, ?4)",
+                params![doc_id, category, indexed_topic, indexed_content],
+            )
+            .map_err(sqlite_io_err)?;
+        }
+        tx.commit().map_err(sqlite_io_err)?;
+        Ok(())
+    }
+
+    /// 使用 SQLite FTS5 `MATCH` 与 `bm25()` 检索记忆条目（返回无损原文并按分数升序 + `doc_id` 稳定排序）。
     ///
     /// # Errors
     /// 查询执行失败时返回 `StorageError`。
@@ -197,8 +248,12 @@ impl SqliteStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn
             .prepare(
-                "SELECT doc_id, category, topic, content, bm25(memory_fts) AS score \
-                 FROM memory_fts WHERE memory_fts MATCH ?1 ORDER BY score ASC LIMIT ?2",
+                "SELECT f.doc_id, COALESCE(d.category, f.category), COALESCE(d.topic, f.topic), \
+                        COALESCE(d.raw_content, f.content), bm25(memory_fts) AS score \
+                 FROM memory_fts f \
+                 LEFT JOIN memory_docs d ON d.doc_id = f.doc_id \
+                 WHERE memory_fts MATCH ?1 \
+                 ORDER BY score ASC, f.doc_id ASC LIMIT ?2",
             )
             .map_err(sqlite_io_err)?;
         let rows = stmt
@@ -1063,6 +1118,23 @@ fn sanitize_fts_query(raw: &str) -> String {
     terms.join(" OR ")
 }
 
+/// 在 CJK 字符两侧补空格以便 FTS5 `unicode61` 逐字建索引，同时保留英文/数字词完整。
+fn space_cjk_for_fts(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 2);
+    for ch in text.chars() {
+        if is_cjk_char(ch) {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            out.push(ch);
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn is_cjk_char(ch: char) -> bool {
     matches!(
         ch,
@@ -1158,11 +1230,15 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].doc_id, "m2");
 
-        // CJK 查询应按字切分并安全转义特殊符号，不报 FTS5 语法错
+        // CJK 查询与入库均自动按字切分并安全转义特殊符号，返回无损原文
         store
-            .upsert_memory_doc("m3", "pref", "并发 锁", "异 步 编 程 优 先 使 用 锁 隔 离")
+            .upsert_memory_doc("m3", "pref", "并发锁", "异步编程优先使用锁隔离")
             .unwrap();
         let cjk_hits = store.search_memory("并发锁:写法*", 5).unwrap();
-        assert!(cjk_hits.iter().any(|h| h.doc_id == "m3"));
+        assert!(
+            cjk_hits
+                .iter()
+                .any(|h| h.doc_id == "m3" && h.content == "异步编程优先使用锁隔离")
+        );
     }
 }

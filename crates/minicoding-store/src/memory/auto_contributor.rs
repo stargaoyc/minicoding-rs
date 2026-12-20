@@ -49,9 +49,12 @@ pub struct AutoMemoryContributor {
     memory: Arc<AutoMemory>,
     /// 可选长期记忆快照源（`@memory` 检索语料包含 `long_term` 分节）。
     long_term: Option<Arc<dyn MemoryStore>>,
+    /// 可选持久化 SQLite FTS5 句柄（`state.db::memory_fts` 单一检索真相源）。
+    #[cfg(feature = "sqlite")]
+    sqlite_store: Option<Arc<crate::SqliteStore>>,
     /// 注入字符上限。
     max_chars: usize,
-    /// 共享查询槽位（B3 契约，见模块文档）。
+    /// 共享查询槽位（保留供测试兼容回退；生产由 `PromptContext::user_query` 自动驱动）。
     query_slot: Arc<Mutex<Option<String>>>,
 }
 
@@ -71,6 +74,8 @@ impl AutoMemoryContributor {
         Self {
             memory,
             long_term: None,
+            #[cfg(feature = "sqlite")]
+            sqlite_store: None,
             max_chars,
             query_slot: Arc::new(Mutex::new(None)),
         }
@@ -83,7 +88,15 @@ impl AutoMemoryContributor {
         self
     }
 
-    /// 以既有查询槽位构造（多组件共享同一槽位时用，如 SDK Client ↔ contributor）。
+    /// 注入持久化 SQLite 存储（使 `@memory` 检索直接同步并查询 `state.db` 中的 `memory_fts`）。
+    #[cfg(feature = "sqlite")]
+    #[must_use]
+    pub fn with_sqlite_store(mut self, store: Arc<crate::SqliteStore>) -> Self {
+        self.sqlite_store = Some(store);
+        self
+    }
+
+    /// 以既有查询槽位构造（多组件共享同一槽位时用，如测试兼容路径）。
     #[must_use]
     pub fn with_query_slot(
         memory: Arc<AutoMemory>,
@@ -93,6 +106,8 @@ impl AutoMemoryContributor {
         Self {
             memory,
             long_term: None,
+            #[cfg(feature = "sqlite")]
+            sqlite_store: None,
             max_chars,
             query_slot: slot,
         }
@@ -134,6 +149,8 @@ impl PromptContributor for AutoMemoryContributor {
         let query = ctx.user_query.clone().or_else(|| self.current_query());
         let memory = self.memory.clone();
         let long_term = self.long_term.clone();
+        #[cfg(feature = "sqlite")]
+        let sqlite_store = self.sqlite_store.clone();
         let max_chars = self.max_chars;
         Box::pin(async move {
             // 加载失败不阻塞 system 构建（best effort，与 loader 口径一致）。
@@ -176,6 +193,18 @@ impl PromptContributor for AutoMemoryContributor {
                 } else {
                     raw_query
                 };
+                #[cfg(feature = "sqlite")]
+                let corpus = match sqlite_store {
+                    Some(store) => super::retrieval::MemoryRetrieval::from_sqlite_and_markdown(
+                        store,
+                        &long_term_md,
+                        &auto_md,
+                    ),
+                    None => {
+                        super::retrieval::MemoryRetrieval::from_markdown(&long_term_md, &auto_md)
+                    }
+                };
+                #[cfg(not(feature = "sqlite"))]
                 let corpus =
                     super::retrieval::MemoryRetrieval::from_markdown(&long_term_md, &auto_md);
                 let hits = corpus.search(q, RETRIEVAL_TOP_K);
@@ -183,8 +212,6 @@ impl PromptContributor for AutoMemoryContributor {
                     truncate_chars(&auto_md, max_chars)
                 } else {
                     retrieved_hint = true;
-                    //   BM25 检索 top-5 整节文本可达数万字符，
-                    // 远超 max_chars（4K），须截断以保持预算稳定。
                     truncate_chars(&hits.join("\n\n"), max_chars)
                 }
             } else {
@@ -193,7 +220,7 @@ impl PromptContributor for AutoMemoryContributor {
 
             let mut body = String::from(AUTO_MEMORY_DECLARATION);
             if retrieved_hint {
-                body.push_str("\n[mode: BM25 retrieval top-");
+                body.push_str("\n[mode: SQLite FTS5 BM25 retrieval top-");
                 body.push_str(&RETRIEVAL_TOP_K.to_string());
                 body.push(']');
             }

@@ -275,17 +275,31 @@ jobs:
         run: cargo clippy -p minicoding-desktop --features desktop -- -D warnings
 
   arch-invariants:
-    name: architecture & security invariants
+    name: architecture, security & eval smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install pytest
-        run: python3 -m pip install --no-cache-dir pytest
-      - name: Collect metrics & verify architecture invariants
+      - name: Install pytest & ruff
+        run: python3 -m pip install --no-cache-dir pytest ruff
+      - name: Verify architecture invariants & Python lint
         run: |
+          ruff check eval/
           python3 eval/arch_metrics.py --output eval/arch_metrics_report.json
           python3 -m pytest -v eval/test_arch_invariants.py
+      - name: Outer-harness 8-task mock eval smoke
+        run: |
+          cargo build -p minicoding-app --bin minicoding
+          python3 eval/mock_server.py &
+          MOCK_PID=$!
+          trap "kill $MOCK_PID 2>/dev/null || true" EXIT
+          sleep 1
+          python3 eval/runner.py
+          python3 -c 'import json, sys; rs = json.load(open("eval/results.json")); ok = sum(1 for r in rs if r["passed"]); print(f"Mock eval: {ok}/{len(rs)}"); sys.exit(0 if ok == len(rs) and len(rs) >= 8 else 1)'

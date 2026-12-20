@@ -14,9 +14,11 @@
 //! 同时保留分段信息供 `OTel` span 记录每段 token 数。
 
 pub mod context;
+pub mod contributors;
 pub mod pipeline;
 pub mod trait_def;
 
 pub use context::{GitInfo, MemoryBlock, Platform, ProjectDoc, PromptContext};
+pub use contributors::builtin_contributors;
 pub use pipeline::{EPHEMERAL_SYSTEM_DELIMITER, PromptPipeline, SystemPrompt};
 pub use trait_def::{PromptContributor, PromptSection, PromptSectionOrder};

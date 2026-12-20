@@ -179,10 +179,11 @@ async fn handle_ui_command(
         },
         UiCommand::Tokens => {
             let ctx = handle.runtime().context();
-            let msg = format!(
-                "消息 {} 条 / token {}（压缩触发比例阈值由上下文预算决定）",
+            let msg = minicoding_core::util::terminal::format_tokens_summary(
                 ctx.message_count(),
-                ctx.token_count()
+                ctx.token_count(),
+                None,
+                None,
             );
             rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()
         }
@@ -191,13 +192,15 @@ async fn handle_ui_command(
             #[allow(clippy::cast_precision_loss)]
             let cost_usd = (status.cost_usd_micros as f64) / 1_000_000.0;
             let cache_pct = f64::from(status.cache_hit_pct_x10) / 10.0;
-            let msg = format!(
-                "模型: {} | 工作目录: {} | 权限模式: {:?} | 阶段: {:?} | 成本: ${cost_usd:.4} (Cache {cache_pct:.1}%) | 会话: {}",
-                status.model,
-                status.workdir,
+            let phase = format!("{:?}", status.phase);
+            let msg = minicoding_core::util::terminal::format_session_status(
+                &status.model,
+                status.workdir.as_str(),
                 status.permission_mode,
-                status.phase,
-                status.session_id
+                &phase,
+                cost_usd,
+                cache_pct,
+                &status.session_id,
             );
             rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()
         }

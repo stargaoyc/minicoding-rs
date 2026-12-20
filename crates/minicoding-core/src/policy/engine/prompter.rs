@@ -96,23 +96,33 @@ impl PermissionPrompter for InteractivePrompter {
             let deny_always_offered = req
                 .options
                 .contains(&minicoding_core::policy::PromptOption::DenyAlways);
-            eprintln!("[permission] {} (risk: {:?})", req.summary, req.risk);
+            eprintln!(
+                "[permission] {} (risk: {})",
+                req.summary,
+                minicoding_core::util::terminal::permission_risk_label(req.risk)
+            );
             if let Some(ref diff) = req.preview {
                 eprintln!("[permission diff preview]");
                 for line in diff.lines() {
-                    if line.starts_with('+') && !line.starts_with("+++") {
-                        eprintln!("  \x1b[32m{line}\x1b[0m");
-                    } else if line.starts_with('-') && !line.starts_with("---") {
-                        eprintln!("  \x1b[31m{line}\x1b[0m");
-                    } else if line.starts_with("@@") {
-                        eprintln!("  \x1b[36m{line}\x1b[0m");
-                    } else {
-                        eprintln!("  {line}");
+                    match minicoding_core::util::terminal::classify_diff_line(line) {
+                        minicoding_core::util::terminal::DiffLineKind::Added => {
+                            eprintln!("  \x1b[32m{line}\x1b[0m");
+                        }
+                        minicoding_core::util::terminal::DiffLineKind::Removed => {
+                            eprintln!("  \x1b[31m{line}\x1b[0m");
+                        }
+                        minicoding_core::util::terminal::DiffLineKind::Hunk => {
+                            eprintln!("  \x1b[36m{line}\x1b[0m");
+                        }
+                        minicoding_core::util::terminal::DiffLineKind::Context => {
+                            eprintln!("  {line}");
+                        }
                     }
                 }
             }
+            let hint = minicoding_core::util::terminal::permission_shortcuts_hint(&req.options);
             if allow_always_offered && deny_always_offered {
-                eprintln!("[permission] [y]允许 / [a]始终允许 / [n]拒绝 / [N]始终拒绝");
+                eprintln!("[permission] {hint}");
                 match tokio::task::spawn_blocking(move || read_ynad(true)).await {
                     Ok(Some(
                         d @ (Decision::Allow | Decision::AllowAlways | Decision::DenyAlways(_)),
@@ -120,13 +130,13 @@ impl PermissionPrompter for InteractivePrompter {
                     _ => Decision::Deny("denied by user".to_string()),
                 }
             } else if allow_always_offered {
-                eprintln!("[permission] [y]允许 / [a]始终允许 / [n/N]拒绝");
+                eprintln!("[permission] {hint}");
                 match tokio::task::spawn_blocking(move || read_ynad(false)).await {
                     Ok(Some(d @ (Decision::Allow | Decision::AllowAlways))) => d,
                     _ => Decision::Deny("denied by user".to_string()),
                 }
             } else {
-                eprintln!("[permission] allow? [y/N] ");
+                eprintln!("[permission] {hint} [y/N]");
                 match tokio::task::spawn_blocking(read_yes_no).await {
                     Ok(true) => Decision::Allow,
                     Ok(false) => Decision::Deny("denied by user".to_string()),

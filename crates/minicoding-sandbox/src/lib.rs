@@ -9,7 +9,7 @@
 //!   默认不开——需系统 libseccomp C 库头文件，见 `seccomp` 模块文档）；
 //! - **macOS**：`sandbox_init(3)` FFI（Seatbelt，10.5+ 内置）——文件系统隔离；
 //! - **Windows**：`windows-sys` crate（Job Object + UI 限制，MIT/Apache-2.0）——
-//!   进程级遏制（文件系统隔离需 AppContainer，作为后续增强）。
+//!   进程级遏制（文件系统隔离需 `AppContainer`，作为后续增强）。
 //!
 //! **不使用** `sandbox-run`（EUPL-1.2 许可证不合规，违反 AGENTS.md §2.7）。
 //!
@@ -43,9 +43,11 @@ mod seccomp;
 #[cfg(target_os = "macos")]
 mod macos;
 
-/// Windows 10/11 沙箱驱动（Job Object + 受限令牌/Low Integrity MIC + Win10/11 能力动态探测）。
+/// Windows 10/11 沙箱驱动（Job Object + 受限令牌/Low Integrity MIC + 原生 `AppContainer`）。
 #[cfg(target_os = "windows")]
 pub mod windows;
+#[cfg(target_os = "windows")]
+pub mod windows_appcontainer;
 
 pub use denial::{DenialDetector, PLATFORM_SIGNATURES, SandboxCircuitBreaker};
 pub use driver::{DriverKind, detect_driver, detect_driver_kind};

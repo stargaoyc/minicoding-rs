@@ -83,6 +83,17 @@ pub trait CheckpointStore: Send + Sync {
         &self,
         session_id: &SessionId,
     ) -> BoxFuture<'_, Result<Vec<CheckpointRecord>, JournalError>>;
+
+    /// 计算会话自首个检查点以来至当前工作区的持久化文件差异（同时覆盖 `fs.*` 与 `shell.run` 改动，经 C-04 脱敏）。
+    ///
+    /// 默认返回空列表；[`ShadowGitCheckpointStore`] 通过 `git diff-tree` 提供跨重启持久化差异视图。
+    fn diff_session(
+        &self,
+        _session_id: &SessionId,
+        _workdir: &Utf8Path,
+    ) -> BoxFuture<'_, Result<Vec<crate::journal::DiffEntry>, JournalError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// 无操作检查点存储（测试或禁用时的安全默认兜底）。

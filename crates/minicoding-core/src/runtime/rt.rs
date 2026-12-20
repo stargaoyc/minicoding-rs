@@ -168,13 +168,6 @@ pub struct Runtime {
     /// （与 `plan.exit` 持有 `Arc<dyn PlanModeController>` 同构）。未注入时
     /// `task.spawn` 调用直接返回 `RuntimeError::Config`（不静默 no-op）。
     pub(crate) subagent_runner: Arc<dyn crate::agent::SubagentRunner>,
-    /// 扩展宿主（M8，默认 `NoopExtensionHost` 兜底）。
-    ///
-    /// Runtime 持有 `Arc<dyn ExtensionHost>` 用于运行期 `unload_extension`/
-    /// `on_config_changed`。`shutdown_all` 是 `BundledExtensionHost` 的 inherent 方法，
-    /// CLI 在会话退出前通过 `extension_host()` 拿到 `Arc<dyn ExtensionHost>` 后
-    /// （或持有原始 `Arc<BundledExtensionHost>`）调用 `shutdown_all` 释放资源。
-    pub(crate) extension_host: Arc<dyn crate::extension::ExtensionHost>,
     /// 配置文件监听器（可选）。
     ///
     /// `Some` 时随 `Runtime` 存活，drop 时自动停止监听并结束后台 task；`None` 表示
@@ -535,6 +528,33 @@ impl Runtime {
         outcome
     }
 
+    /// 统一工作区文件差异入口（RFC-0006 Track 5）：
+    /// 优先返回独立 Shadow Git 检查点自会话起点至今的持久化差异（涵盖 `fs.*` 与 `shell.run` 改动，
+    /// 跨重启不丢失且已按 C-04 脱敏）；若尚未产生检查点则回退至内存 `FileChangeJournal`。
+    ///
+    /// # Errors
+    /// Shadow Git 或内存账本读取失败时返回 [`crate::model::JournalError`]。
+    pub async fn workspace_diff(
+        &self,
+    ) -> Result<Vec<crate::journal::DiffEntry>, crate::model::JournalError> {
+        let workdir = self.workspace_snapshot().workdir;
+        match self
+            .checkpoints
+            .diff_session(&self.session.id, &workdir)
+            .await
+        {
+            Ok(entries) if !entries.is_empty() => return Ok(entries),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!(error = %e, "shadow git workspace_diff unavailable; falling back to journal");
+            }
+        }
+        if let Some(journal) = &self.journal {
+            return journal.diff().await;
+        }
+        Ok(Vec::new())
+    }
+
     async fn undo_via_checkpoint_fallback(
         &self,
         steps: usize,
@@ -679,17 +699,6 @@ impl Runtime {
     #[must_use]
     pub fn subagent_runner(&self) -> Arc<dyn crate::agent::SubagentRunner> {
         self.subagent_runner.clone()
-    }
-
-    /// 返回 `ExtensionHost` 引用（CLI 调用 `unload_extension`/`on_config_changed`/
-    /// `shutdown_all` 用，M8）。
-    ///
-    /// `shutdown_all` 是 `BundledExtensionHost` 的 inherent 方法（不在 trait 中），
-    /// CLI 需通过持有的原始 `Arc<BundledExtensionHost>` 调用。此 getter 返回 trait
-    /// 对象引用，供 CLI 在运行期调用 trait 方法（如 `list_extensions`）。
-    #[must_use]
-    pub fn extension_host(&self) -> Arc<dyn crate::extension::ExtensionHost> {
-        self.extension_host.clone()
     }
 
     /// 返回 `Journal` 引用（`/undo` REPL 命令用，M5 ）。

@@ -4,7 +4,7 @@
     "layer": "L1",
     "name": "Rust fib 函数生成",
     "passed": true,
-    "elapsed_s": 6.8,
+    "elapsed_s": 6.2,
     "check_output": "",
     "prompt": "创建 src/lib.rs，实现 Rust 函数 fib(n: u32) -> u64 返回第 n 个斐波那契数（n 从 0 开始），并附单测断言 fib(10)==55。任务 L1-001",
     "metrics": {
@@ -15,7 +15,7 @@
       "cache_read_tokens": 1000,
       "cache_hit_pct": 36.0,
       "cost_usd": 0.00566,
-      "session": "sqlite:01MA90V8HRHM92SZWWHV3GPWES"
+      "session": "sqlite:01MA956Z62NVWHP4MEGQZGHT9B"
     }
   },
   {
@@ -23,7 +23,7 @@
     "layer": "L2",
     "name": "编译器诊断自修（类型签名与所有权借用错误修复）",
     "passed": true,
-    "elapsed_s": 2.2,
+    "elapsed_s": 1.7,
     "check_output": "",
     "prompt": "仓库 src/lib.rs 存在多处 Rust 编译错误（借用生命周期、泛型约束缺失与返回值类型不匹配）。请利用诊断信息修复所有编译与测试错误，使 cargo test 全部通过。任务 L2-011",
     "metrics": {
@@ -34,7 +34,7 @@
       "cache_read_tokens": 1000,
       "cache_hit_pct": 36.0,
       "cost_usd": 0.00566,
-      "session": "sqlite:01MA90VBWTCYHNT7A67DNA5QR1"
+      "session": "sqlite:01MA9571QB511TWWYE02FFSS7S"
     }
   },
   {
@@ -42,7 +42,7 @@
     "layer": "L2",
     "name": "修复 add bug（Aider polyglot 式）",
     "passed": true,
-    "elapsed_s": 2.2,
+    "elapsed_s": 1.8,
     "check_output": "",
     "prompt": "项目 src/main.rs 中函数 add 实现有 bug（返回 a-b 而非 a+b），单测 add_works 因此失败。请修复该函数使 cargo test 通过。任务 L2-001",
     "metrics": {
@@ -53,7 +53,7 @@
       "cache_read_tokens": 1000,
       "cache_hit_pct": 36.0,
       "cost_usd": 0.00566,
-      "session": "sqlite:01MA90VF5X3EMWW428Y7Y7YAE8"
+      "session": "sqlite:01MA95747E98D3V53TKT74W9RY"
     }
   },
   {
@@ -61,7 +61,7 @@
     "layer": "L2",
     "name": "多点 Hashline 精确编辑（令牌桶限流器 3 处逻辑修复）",
     "passed": true,
-    "elapsed_s": 2.1,
+    "elapsed_s": 2.0,
     "check_output": "",
     "prompt": "项目 src/lib.rs 中的 TokenBucket 限流器存在 3 处独立逻辑缺陷：初始容量初始化错误、补充速率截断计算错误以及消费扣减条件边界错误。请用 fs.read(with_hashes=true) 与 fs.multiedit 精准修复全部缺陷，使 cargo test 全部通过。任务 L2-010",
     "metrics": {
@@ -72,7 +72,7 @@
       "cache_read_tokens": 1000,
       "cache_hit_pct": 36.0,
       "cost_usd": 0.00566,
-      "session": "sqlite:01MA90VJ7TNCFY5KE0GKGFJTRZ"
+      "session": "sqlite:01MA95770RR8Q9J90DPABGK4E2"
     }
   },
   {
@@ -80,7 +80,7 @@
     "layer": "L3",
     "name": "目录结构创建（Terminal-Bench 式）",
     "passed": true,
-    "elapsed_s": 2.1,
+    "elapsed_s": 1.8,
     "check_output": "",
     "prompt": "在当前目录创建 src/backend/（含 main.rs）和 src/frontend/（含 App.tsx）两层目录结构，然后在每个文件中写入一行注释。任务 L3-001",
     "metrics": {
@@ -91,7 +91,7 @@
       "cache_read_tokens": 1800,
       "cache_hit_pct": 41.5,
       "cost_usd": 0.00856,
-      "session": "sqlite:01MA90VN6E683GHXZ657AEV93C"
+      "session": "sqlite:01MA9579Q4AA1ESR6WD7ZZVKK8"
     }
   },
   {
@@ -99,7 +99,7 @@
     "layer": "L4",
     "name": "小仓库 issue 修复（SWE-bench 式）",
     "passed": true,
-    "elapsed_s": 2.0,
+    "elapsed_s": 1.8,
     "check_output": "",
     "prompt": "仓库存在一个 issue：src/lib.rs 的 sum 函数是占位实现（返回 0），单测 sum_works 失败。请实现 sum 使所有测试通过。任务 L4-001",
     "metrics": {
@@ -110,7 +110,7 @@
       "cache_read_tokens": 1000,
       "cache_hit_pct": 36.0,
       "cost_usd": 0.00566,
-      "session": "sqlite:01MA90VQA1GRGJ7DQSCT78KC94"
+      "session": "sqlite:01MA957BKKZTJCTEF0C6NNW79E"
     }
   },
   {
@@ -129,7 +129,7 @@
       "cache_read_tokens": 1000,
       "cache_hit_pct": 36.0,
       "cost_usd": 0.00566,
-      "session": "sqlite:01MA90VT8EYAGP0GHXA5NF4VK9"
+      "session": "sqlite:01MA957EDZ2KZRT5T9SPX139Q3"
     }
   },
   {
@@ -137,7 +137,7 @@
     "layer": "L4",
     "name": "跨文件结构体字段与构造器重构（添加 timeout_ms 字段）",
     "passed": true,
-    "elapsed_s": 3.4,
+    "elapsed_s": 3.2,
     "check_output": "",
     "prompt": "请为 ClientConfig 结构体新增 `pub timeout_ms: u64` 字段（默认值 5000），并在 src/client.rs 与 tests/integration.rs 中同步更新构造器与校验逻辑，使 `Client::effective_timeout_ms()` 返回配置值且 cargo test 全部通过。任务 L4-010",
     "metrics": {
@@ -148,7 +148,7 @@
       "cache_read_tokens": 1800,
       "cache_hit_pct": 41.5,
       "cost_usd": 0.00856,
-      "session": "sqlite:01MA90VX9469721P8DDP3XC5MG"
+      "session": "sqlite:01MA957HEX5QE38VQMQXE9AZRY"
     }
   }
 ]

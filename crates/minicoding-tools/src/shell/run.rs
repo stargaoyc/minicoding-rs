@@ -108,6 +108,44 @@ impl Tool for ShellRun {
                 .map_or(default_timeout, |t| t.min(default_timeout))
                 .max(Duration::from_millis(50));
 
+            // 若当前 OS 沙箱驱动支持原生隔离启动（如 Win10/11 AppContainer `CreateProcessW`），
+            // 直接走驱动原生启动路径并保持完全一致的超时、取消、有界读取与脱敏语义。
+            if let (Some(driver), Some(policy)) = (sandbox_driver.as_ref(), sandbox_policy.as_ref())
+            {
+                let mut env_map = std::collections::HashMap::new();
+                for name in minicoding_core::tool::SAFE_ENV_WHITELIST {
+                    if let Ok(value) = std::env::var(name) {
+                        env_map.insert((*name).to_string(), value);
+                    }
+                }
+                let spec = minicoding_core::sandbox::SandboxedCommandSpec {
+                    program: if cfg!(windows) {
+                        "cmd.exe".to_string()
+                    } else {
+                        "sh".to_string()
+                    },
+                    args: if cfg!(windows) {
+                        vec!["/C".to_string(), args.command.clone()]
+                    } else {
+                        vec!["-c".to_string(), args.command.clone()]
+                    },
+                    workdir: workdir.clone(),
+                    env: env_map,
+                };
+                if let Some(proc) = driver
+                    .spawn_sandboxed(policy, &spec)
+                    .map_err(|e| ToolError::Exec(format!("sandbox spawn failed: {e}")))?
+                {
+                    return run_driver_sandboxed_process(
+                        proc,
+                        timeout,
+                        max_output_bytes,
+                        canceller,
+                    )
+                    .await;
+                }
+            }
+
             let mut command = super::build_shell_command(&args.command, workdir.as_str());
             // C-04：仅传递白名单 env，凭证变量绝不下传子进程。
             for name in minicoding_core::tool::SAFE_ENV_WHITELIST {
@@ -210,41 +248,13 @@ impl Tool for ShellRun {
             let out_bytes = drain_pipes(stdout_task, child_pid).await;
             let err_bytes = drain_pipes(stderr_task, child_pid).await;
 
-            let stdout = String::from_utf8_lossy(&out_bytes).into_owned();
-            let stderr = String::from_utf8_lossy(&err_bytes).into_owned();
-            let mut combined = stdout;
-            if !stderr.is_empty() {
-                if !combined.is_empty() {
-                    combined.push_str("\n--- stderr ---\n");
-                }
-                combined.push_str(&stderr);
-            }
-
-            // 统一经 minicoding_core::policy::redact 脱敏，再叠加 JSON 键值边界脱敏。
-            let combined = redact_secrets(&minicoding_core::policy::redact(&combined));
-
-            // 流式上限截断标记（cap 触顶即视为截断）+ 显示层二次截断
-            let stream_truncated = out_bytes.len() >= cap || err_bytes.len() >= cap;
-            let (text, truncated) = {
-                let (t, tr) = truncate_chars(combined, MAX_OUTPUT_CHARS);
-                (t, tr || stream_truncated)
-            };
-
-            let mut result_text = String::new();
-            match status.code() {
-                Some(0) => {}
-                Some(code) => {
-                    let _ = writeln!(result_text, "[exit code: {code}]");
-                }
-                None => result_text.push_str("[terminated by signal]\n"),
-            }
-            result_text.push_str(&text);
-
-            let bytes = result_text.len();
-            let mut result = ToolResult::ok_text(result_text);
-            result.metadata.truncated = truncated;
-            result.metadata.bytes = bytes;
-            Ok(result)
+            let status_code = status.code();
+            Ok(finalize_shell_output(
+                &out_bytes,
+                &err_bytes,
+                cap,
+                status_code,
+            ))
         })
     }
 
@@ -258,6 +268,125 @@ impl Tool for ShellRun {
             _ => RenderIntent::default_for(result),
         }
     }
+}
+
+/// 统一消费驱动原生启动的隔离进程（如 Win10/11 `AppContainer`）：有界读取 + 超时/取消强杀 + 统一脱敏。
+async fn run_driver_sandboxed_process(
+    mut proc: minicoding_core::sandbox::SandboxedProcess,
+    timeout: Duration,
+    cap: usize,
+    canceller: minicoding_core::tool::CancellationToken,
+) -> Result<ToolResult, ToolError> {
+    let stdout_file = proc.stdout.take();
+    let stderr_file = proc.stderr.take();
+    let handle = std::sync::Arc::new(proc.handle);
+
+    let out_task = tokio::task::spawn_blocking(move || read_std_capped(stdout_file, cap));
+    let err_task = tokio::task::spawn_blocking(move || read_std_capped(stderr_file, cap));
+
+    let wait_handle = std::sync::Arc::clone(&handle);
+    let mut wait_task = tokio::task::spawn_blocking(move || wait_handle.wait_exit_code());
+
+    let exit_code = tokio::select! {
+        () = canceller.cancelled() => {
+            let _ = handle.kill();
+            out_task.abort();
+            err_task.abort();
+            wait_task.abort();
+            return Err(ToolError::Cancelled);
+        }
+        waited = tokio::time::timeout(timeout, &mut wait_task) => {
+            match waited {
+                Ok(Ok(Ok(code))) => code,
+                Ok(Ok(Err(e))) => return Err(ToolError::Exec(format!("sandbox wait failed: {e}"))),
+                Ok(Err(e)) => return Err(ToolError::Exec(format!("sandbox wait join error: {e}"))),
+                Err(_) => {
+                    let _ = handle.kill();
+                    out_task.abort();
+                    err_task.abort();
+                    return Err(ToolError::Timeout(timeout));
+                }
+            }
+        }
+    };
+
+    let out_bytes = tokio::time::timeout(PIPE_DRAIN_GRACE, out_task)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    let err_bytes = tokio::time::timeout(PIPE_DRAIN_GRACE, err_task)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+
+    Ok(finalize_shell_output(
+        &out_bytes, &err_bytes, cap, exit_code,
+    ))
+}
+
+fn read_std_capped(file: Option<std::fs::File>, cap: usize) -> Vec<u8> {
+    use std::io::Read as _;
+    let Some(mut f) = file else {
+        return Vec::new();
+    };
+    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
+    let mut chunk = [0u8; 8192];
+    loop {
+        match f.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = n.min(cap - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+    buf
+}
+
+fn finalize_shell_output(
+    out_bytes: &[u8],
+    err_bytes: &[u8],
+    cap: usize,
+    exit_code: Option<i32>,
+) -> ToolResult {
+    let stdout = String::from_utf8_lossy(out_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(err_bytes).into_owned();
+    let mut combined = stdout;
+    if !stderr.is_empty() {
+        if !combined.is_empty() {
+            combined.push_str("\n--- stderr ---\n");
+        }
+        combined.push_str(&stderr);
+    }
+
+    // 统一经 minicoding_core::policy::redact 脱敏，再叠加 JSON 键值边界脱敏。
+    let combined = redact_secrets(&minicoding_core::policy::redact(&combined));
+
+    let stream_truncated = out_bytes.len() >= cap || err_bytes.len() >= cap;
+    let (text, truncated) = {
+        let (t, tr) = truncate_chars(combined, MAX_OUTPUT_CHARS);
+        (t, tr || stream_truncated)
+    };
+
+    let mut result_text = String::new();
+    match exit_code {
+        Some(0) => {}
+        Some(code) => {
+            let _ = writeln!(result_text, "[exit code: {code}]");
+        }
+        None => result_text.push_str("[terminated by signal]\n"),
+    }
+    result_text.push_str(&text);
+
+    let bytes = result_text.len();
+    let mut result = ToolResult::ok_text(result_text);
+    result.metadata.truncated = truncated;
+    result.metadata.bytes = bytes;
+    result
 }
 
 /// 按字符数执行头尾保留（Head+Tail）截断，超出则省略中间段并附加截断标记（C-07）。

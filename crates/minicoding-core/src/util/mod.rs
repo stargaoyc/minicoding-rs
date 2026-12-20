@@ -3,6 +3,7 @@
 pub mod circuit_breaker;
 pub mod fs_private;
 pub mod slash;
+pub mod terminal;
 
 pub use circuit_breaker::{BreakerState, CircuitBreaker, CircuitBreakerConfig};
 pub use fs_private::write_private;

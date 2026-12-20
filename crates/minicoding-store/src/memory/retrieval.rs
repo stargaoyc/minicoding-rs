@@ -1,28 +1,20 @@
-//! `@memory` 记忆检索聚合（B3）：auto 条目 + `long_term` 分节统一入 BM25 索引。
+//! `@memory` 记忆检索聚合：基于 SQLite FTS5 (`memory_fts` + `bm25()`) 的统一全文检索（RFC-0006 Track 2）。
 //!
-//! 在 [`crate::vector::MemoryIndex`]（纯 BM25，CJK 逐字分词）之上做语料组装：
-//! - `long_term.md` 按 `## [category] topic` / `## topic` 分节解析为文档；
-//! - Auto memory 渲染正文（同为 `## ` 分节格式）直接按分节入索引；
-//! - [`MemoryRetrieval::search`] 返回整节文本（标题 + 正文），供
-//!   `AutoMemoryContributor` 注入 system 段（C-05 边界由 contributor 负责）。
-//!
-//! 消费方：`minicoding-memory::auto_contributor`（B2/B3 接线）。
+//! 取代原手写内存 BM25（`vector.rs` 已删除）：
+//! - 启用 `sqlite` feature 时，直接将 `long_term.md` 与 `AutoMemory` 分节同步至 SQLite FTS5
+//!   （持久化 `state.db` 或内存 SQLite FTS5 实例），复用内核级 `bm25()` 排序与 CJK 逐字索引；
+//! - 无 `sqlite` feature 的极简构建下退化为轻量字面匹配兜底，保持 `--no-default-features` 零告警编译。
 
-use crate::{AutoMemory, MemoryIndex};
-use std::collections::HashMap;
+use crate::AutoMemory;
+use std::collections::BTreeMap;
 
-/// 检索语料中的一篇文档（一节）。
-struct RetrievalDoc {
-    /// 整节文本（标题行 + 正文），命中时原样返回。
-    text: String,
-}
-
-/// BM25 记忆检索器（auto + `long_term` 统一语料）。
+/// 记忆检索器（SQLite FTS5 单一真相源，取代手写 BM25）。
 pub struct MemoryRetrieval {
-    /// 倒排索引（评分用）。
-    index: MemoryIndex,
-    /// id → 文档（结果回取用）。
-    docs: HashMap<String, RetrievalDoc>,
+    /// 稳定有序的 `title -> 整节原文` 映射（同标题时 `auto` 覆盖 `long_term`）。
+    docs: BTreeMap<String, String>,
+    /// SQLite FTS5 检索引擎（持久化 `state.db` 或内存 SQLite 实例）。
+    #[cfg(feature = "sqlite")]
+    sqlite: Option<std::sync::Arc<crate::SqliteStore>>,
 }
 
 impl Default for MemoryRetrieval {
@@ -36,57 +28,70 @@ impl MemoryRetrieval {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            index: MemoryIndex::new(),
-            docs: HashMap::new(),
+            docs: BTreeMap::new(),
+            #[cfg(feature = "sqlite")]
+            sqlite: None,
         }
     }
 
-    /// 从两份 Markdown 正文构建索引。
+    /// 从两份 Markdown 正文构建检索器（启用 `sqlite` 时自动建内存 SQLite FTS5 索引）。
     ///
-    /// 两份语料均按 `## ` 标题分节；首节前的游离文本作为无标题文档入索引
-    /// （与 `vector::split_sections` 口径一致）。同 id 文档后写覆盖先写
-    /// （auto 与 `long_term` 同 topic 时以 auto 为准——更新鲜）。
+    /// 两份语料均按 `## ` 标题分节；首节前的游离文本作为无标题文档入索引。
+    /// 同标题文档以 `auto` 覆盖 `long_term`（更新鲜）。
     #[must_use]
     pub fn from_markdown(long_term_md: &str, auto_md: &str) -> Self {
-        let mut r = Self::new();
-        for (source, content) in [("long_term", long_term_md), ("auto", auto_md)] {
-            for section in split_sections(content) {
-                let title = section.title.unwrap_or_else(|| {
-                    // 无标题节：来源前缀 + 顺序号合成稳定 id。
-                    format!("{source}_intro")
-                });
-                let text = match &section.heading_line {
-                    Some(h) => format!("{h}\n{}", section.body),
-                    None => section.body.clone(),
-                };
-                let doc = RetrievalDoc { text };
-                //  auto 覆盖 long_term 同标题时记 debug（design 语义
-                // "以 auto 为准——更新鲜"）。此前静默覆盖，排障无法感知语料损失。
-                if r.docs.contains_key(&title) {
-                    tracing::debug!(
-                        title = %title,
-                        source,
-                        "检索语料同标题覆盖（auto 优先于 long_term）"
-                    );
-                }
-                r.docs.insert(title, doc);
-            }
+        #[cfg(feature = "sqlite")]
+        {
+            let store = crate::SqliteStore::in_memory()
+                .ok()
+                .map(std::sync::Arc::new);
+            Self::build_with_optional_sqlite(store, long_term_md, auto_md)
         }
-        // HashMap 遍历序不稳定 → 索引构建顺序不稳定。BM25 分数只受文档长度
-        // 影响（IDF/TF 与顺序无关），排序按分数降序 + id 字典序稳定化，
-        // 保证同查询结果确定性。
-        let mut ids: Vec<&String> = r.docs.keys().collect();
-        ids.sort();
-        for id in ids {
-            let doc = &r.docs[id];
-            r.index.add_document(id, &doc.text);
+        #[cfg(not(feature = "sqlite"))]
+        {
+            let docs = collect_sections(long_term_md, auto_md);
+            Self { docs }
         }
-        r
     }
 
-    /// 从存储构建索引（async：AutoMemory 走 mtime 缓存加载）。
-    ///
-    /// 加载失败降级为仅 `long_term` 语料（warn 日志，不阻塞调用方）。
+    /// 使用持久化 [`crate::SqliteStore`]（`state.db`）的 `memory_fts` 同步并构建检索器。
+    #[cfg(feature = "sqlite")]
+    #[must_use]
+    pub fn from_sqlite_and_markdown(
+        store: std::sync::Arc<crate::SqliteStore>,
+        long_term_md: &str,
+        auto_md: &str,
+    ) -> Self {
+        Self::build_with_optional_sqlite(Some(store), long_term_md, auto_md)
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn build_with_optional_sqlite(
+        sqlite: Option<std::sync::Arc<crate::SqliteStore>>,
+        long_term_md: &str,
+        auto_md: &str,
+    ) -> Self {
+        let docs = collect_sections(long_term_md, auto_md);
+        if let Some(ref store) = sqlite {
+            let rows: Vec<(String, String, String, String)> = docs
+                .iter()
+                .map(|(title, text)| {
+                    let category = if title.starts_with('[') {
+                        "auto".to_string()
+                    } else {
+                        "long_term".to_string()
+                    };
+                    (title.clone(), category, title.clone(), text.clone())
+                })
+                .collect();
+            if let Err(e) = store.replace_memory_corpus(&rows) {
+                tracing::warn!(error = %e, "failed to sync memory corpus into SQLite FTS5");
+            }
+        }
+        Self { docs, sqlite }
+    }
+
+    /// 从存储构建检索器（async：`AutoMemory` 走 mtime 缓存加载）。
     pub async fn from_stores(auto: &AutoMemory, long_term_md: &str) -> Self {
         let auto_md = auto.load_rendered().await.unwrap_or_else(|e| {
             tracing::warn!(error = %e, "检索语料加载 auto memory 失败，退化为仅 long_term");
@@ -95,15 +100,43 @@ impl MemoryRetrieval {
         Self::from_markdown(long_term_md, &auto_md)
     }
 
-    /// BM25 检索 top-k，返回整节文本（标题 + 正文）。
-    ///
-    /// 无查询词或空索引返回空 `Vec`。同分数按 id 字典序稳定排序。
+    /// FTS5 检索 top-k，返回整节文本（标题 + 正文）。
     #[must_use]
     pub fn search(&self, query: &str, k: usize) -> Vec<String> {
-        self.index
-            .search(query, k)
+        if self.docs.is_empty() || query.trim().is_empty() || k == 0 {
+            return Vec::new();
+        }
+        #[cfg(feature = "sqlite")]
+        if let Some(ref store) = self.sqlite {
+            match store.search_memory(query, k) {
+                Ok(hits) => {
+                    return hits
+                        .into_iter()
+                        .filter_map(|hit| self.docs.get(&hit.doc_id).cloned().or(Some(hit.content)))
+                        .collect();
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "SQLite FTS5 memory search failed");
+                }
+            }
+        }
+        // 无 sqlite feature 时的轻量字面兜底（不含手写 BM25 算法）
+        let q_lower = query.to_ascii_lowercase();
+        let terms: Vec<&str> = q_lower.split_whitespace().collect();
+        let mut matched: Vec<(usize, &String)> = self
+            .docs
+            .values()
+            .filter_map(|text| {
+                let lower = text.to_ascii_lowercase();
+                let score = terms.iter().filter(|t| lower.contains(**t)).count();
+                (score > 0).then_some((score, text))
+            })
+            .collect();
+        matched.sort_by_key(|a| std::cmp::Reverse(a.0));
+        matched
             .into_iter()
-            .filter_map(|hit| self.docs.get(&hit.id).map(|d| d.text.clone()))
+            .take(k)
+            .map(|(_, t)| t.clone())
             .collect()
     }
 
@@ -120,17 +153,36 @@ impl MemoryRetrieval {
     }
 }
 
+fn collect_sections(long_term_md: &str, auto_md: &str) -> BTreeMap<String, String> {
+    let mut docs = BTreeMap::new();
+    for (source, content) in [("long_term", long_term_md), ("auto", auto_md)] {
+        for section in split_sections(content) {
+            let title = section.title.unwrap_or_else(|| format!("{source}_intro"));
+            let text = match &section.heading_line {
+                Some(h) => format!("{h}\n{}", section.body),
+                None => section.body.clone(),
+            };
+            if docs.contains_key(&title) {
+                tracing::debug!(
+                    title = %title,
+                    source,
+                    "检索语料同标题覆盖（auto 优先于 long_term）"
+                );
+            }
+            docs.insert(title, text);
+        }
+    }
+    docs
+}
+
 /// 分节解析中间结构。
 struct RawSection {
-    /// 节标题（`## ` 后文本）；首节前游离文本为 `None`。
     title: Option<String>,
-    /// 原始标题行（含 `## `，重建整节文本用）。
     heading_line: Option<String>,
-    /// 节正文。
     body: String,
 }
 
-/// 按 `## ` 行切分 Markdown 为节序列（与 `vector::split_sections` 同口径）。
+/// 按 `## ` 行切分 Markdown 为节序列。
 fn split_sections(content: &str) -> Vec<RawSection> {
     let mut sections: Vec<RawSection> = Vec::new();
     let mut current = RawSection {
@@ -162,16 +214,13 @@ fn split_sections(content: &str) -> Vec<RawSection> {
 
 #[cfg(test)]
 mod tests {
-    //! B3 检索行为：中文 `query` 命中与排序、`from_stores` 组装、空语料边界。
-
     use super::*;
     use crate::AutoCategory;
     use camino::Utf8PathBuf;
 
     fn make(dir: &std::path::Path) -> AutoMemory {
         AutoMemory::with_dir(
-            &Utf8PathBuf::from_path_buf(dir.to_owned())
-                .expect("tempdir path is UTF-8 on linux test env"),
+            &Utf8PathBuf::from_path_buf(dir.to_owned()).expect("tempdir path is UTF-8"),
         )
     }
 
@@ -245,19 +294,5 @@ mod tests {
         let hits = r.search("cargo fmt 格式化", 1);
         assert!(!hits.is_empty(), "expected non-empty: hits");
         assert!(hits[0].contains("全局约定"));
-    }
-
-    #[tokio::test]
-    async fn from_stores_degrades_when_auto_index_corrupt() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = Utf8PathBuf::from_path_buf(tmp.path().to_owned()).unwrap();
-        std::fs::write(dir.join("auto.index.json"), b"broken").unwrap();
-        let mem = make(tmp.path());
-        let r = MemoryRetrieval::from_stores(&mem, "## note\nlong term only\n").await;
-        assert_eq!(r.len(), 1, "损坏索引应降级为仅 long_term 语料");
-        assert!(
-            !r.search("long term", 1).is_empty(),
-            "expected non-empty: search"
-        );
     }
 }

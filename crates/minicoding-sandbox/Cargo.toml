@@ -14,6 +14,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 camino = { workspace = true }
+sha2 = { workspace = true }
 
 # 可选 feature：seccomp 系统调用过滤。默认不开——链接系统 libseccomp C 库
 # 需要 -dev 头文件，避免 CI/发行版构建强依赖；开启后子进程额外获得危险 syscall
@@ -31,13 +32,15 @@ libseccomp = { workspace = true, optional = true }
 
 # macOS：Seatbelt（sandbox_init FFI，10.5+ 内置），无外部 crate 依赖（FFI 直连 libsystem）
 
-# Windows：Job Object + 受限令牌 + Win10/11 能力动态探测（windows-sys，MIT/Apache-2.0）
+# Windows：Job Object + 受限令牌 + Win10/11 原生 AppContainer（windows-sys，MIT/Apache-2.0）
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
     "Win32_System_Threading",
     "Win32_System_Diagnostics_ToolHelp",
 ] }

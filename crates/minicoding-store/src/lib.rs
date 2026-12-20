@@ -27,11 +27,11 @@ pub use index::{SessionIndex, SessionIndexEntry};
 pub use jsonl::JsonlStorage;
 pub use lock::SessionLock;
 pub use memory::{
-    AutoCategory, AutoMemory, AutoMemoryContributor, DiskSkillStore, LongTermMemory, MemoryIndex,
-    MemoryRetrieval, MemoryStore, ProjectDocLoader, ProjectDocLoaderImpl, SearchResult,
-    SessionSummarizerImpl, auto, auto_contributor, find_project_doc, find_repo_root,
-    global_agents_path, inject, inject_auto_memory, inject_memory, inject_project_doc,
-    inject_project_doc_sync, long_term, project_doc, retrieval, session_sum, skills, vector,
+    AutoCategory, AutoMemory, AutoMemoryContributor, DiskSkillStore, LongTermMemory,
+    MemoryRetrieval, MemoryStore, ProjectDocLoader, ProjectDocLoaderImpl, SessionSummarizerImpl,
+    auto, auto_contributor, find_project_doc, find_repo_root, global_agents_path, inject,
+    inject_auto_memory, inject_memory, inject_project_doc, inject_project_doc_sync, long_term,
+    project_doc, retrieval, session_sum, skills,
 };
 pub use replay::{ReplayError, ReplayedSession, replay_session_state, session_from_messages};
 pub use snapshot_store::JsonlSnapshotStore;

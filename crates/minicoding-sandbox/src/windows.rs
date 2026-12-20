@@ -11,10 +11,12 @@
 //! - **Win10/11 能力动态探测（零版本硬编码）**：提供 [`probe_capabilities`] 动态探测
 //!   Tier 1（`processmodel.dll!CreateProcessInSandbox` MXC）与 Tier 2（`userenv.dll!CreateAppContainerProfile`）。
 //!
-//! 能力边界：`WorkspaceWrite` 下仍缺少按目录粒度放行的 AppContainer/BFS 隔离与网络阻断，
-//! 故 `is_hardened()` 保守返回 `false`，避免 `doctor --security` 高估防护。
+//! 能力边界：默认 Tier 3 模式下 `WorkspaceWrite` 缺少按目录粒度放行的 `AppContainer`/BFS 隔离与网络阻断，
+//! 开启 `MINICODING_WINDOWS_APPCONTAINER=1` 后激活 Tier 2 `AppContainer` 强隔离并使 `is_hardened()` 返回 `true`。
 
-use minicoding_core::sandbox::{SandboxDriver, SandboxError, SandboxPolicy, SpawnHandle};
+use minicoding_core::sandbox::{
+    SandboxDriver, SandboxError, SandboxPolicy, SandboxedCommandSpec, SandboxedProcess, SpawnHandle,
+};
 use std::io;
 
 /// `CREATE_SUSPENDED`：进程创建后挂起主线程，等待 `ResumeThread`。
@@ -83,15 +85,35 @@ pub struct WindowsJobDriver {
     /// 按 pid 独立持有句柄，避免前台命令覆盖后台进程树导致 `KILL_ON_JOB_CLOSE` 误杀；
     /// 已结束条目（`ActiveProcesses == 0`）在每次 `post_spawn` 时惰性清理。
     active_jobs: std::sync::Mutex<std::collections::HashMap<u32, JobHandle>>,
+    /// 是否启用 Win10/11 Tier 2 原生 `AppContainer` 强隔离（可通过 `MINICODING_WINDOWS_APPCONTAINER=1`
+    /// 或 [`Self::with_appcontainer`] 启用；开启后内核级阻断目录外写与网络，并将 `is_hardened()` 升为 `true`）。
+    appcontainer_enabled: bool,
 }
 
 impl WindowsJobDriver {
-    /// 创建 Windows Job Object 驱动。
+    /// 创建 Windows 沙箱驱动（默认激活 Tier 3 Job Object + 特权剥离 + `ReadOnly` Low MIC；
+    /// 当环境变量 `MINICODING_WINDOWS_APPCONTAINER=1|true` 且宿主机支持时自动启用 Tier 2 `AppContainer`）。
     #[must_use]
     pub fn new() -> Self {
+        let env_opt_in = std::env::var("MINICODING_WINDOWS_APPCONTAINER")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
         Self {
             active_jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            appcontainer_enabled: env_opt_in && probe_capabilities().appcontainer_available,
         }
+    }
+
+    /// 显式开启或关闭 Win10/11 Tier 2 `AppContainer` 模式。
+    #[must_use]
+    pub fn with_appcontainer(mut self, enabled: bool) -> Self {
+        self.appcontainer_enabled = enabled && probe_capabilities().appcontainer_available;
+        self
+    }
+
+    /// 当前驱动是否已激活 Win10/11 `AppContainer` 强隔离模式。
+    #[must_use]
+    pub const fn appcontainer_enabled(&self) -> bool {
+        self.appcontainer_enabled
     }
 }
 
@@ -216,14 +238,34 @@ impl SandboxDriver for WindowsJobDriver {
         Ok(())
     }
 
+    fn spawn_sandboxed(
+        &self,
+        policy: &SandboxPolicy,
+        spec: &SandboxedCommandSpec,
+    ) -> Result<Option<SandboxedProcess>, SandboxError> {
+        if !self.appcontainer_enabled {
+            return Ok(None);
+        }
+        match policy {
+            SandboxPolicy::ReadOnly | SandboxPolicy::WorkspaceWrite { .. } => {
+                crate::windows_appcontainer::spawn_in_appcontainer(policy, spec).map(Some)
+            }
+            SandboxPolicy::ExternalSandbox | SandboxPolicy::DangerFullAccess => Ok(None),
+        }
+    }
+
     fn is_hardened(&self) -> bool {
-        // Windows 驱动仅进程遏制（Job Object）+ 受限令牌，无文件系统隔离——
-        // 如实报告，避免 doctor --security 高估防护（对齐 security.md §8.2）
-        false
+        // 仅当 Win10/11 AppContainer（内核文件 + 零网络 Capability 隔离）已激活时报告 true；
+        // 默认 Tier 3 模式如实报告 false，避免 doctor --security 高估防护。
+        self.appcontainer_enabled
     }
 
     fn id(&self) -> &'static str {
-        "windows-token"
+        if self.appcontainer_enabled {
+            "windows-appcontainer"
+        } else {
+            "windows-token"
+        }
     }
 }
 
@@ -245,7 +287,7 @@ use windows_sys::Win32::System::JobObjects::{
 const JOB_MEMORY_LIMIT_BYTES: usize = 4 * 1024 * 1024 * 1024;
 
 /// Job Object 句柄包装：Drop 时自动 CloseHandle（触发 `KILL_ON_JOB_CLOSE`）。
-struct JobHandle(HANDLE);
+pub(crate) struct JobHandle(HANDLE);
 
 // SAFETY: Windows 内核对象句柄**非线程亲和**——HANDLE 只是不透明标识符，
 // CloseHandle/AssignProcessToJobObject 等均可从任意线程调用（与 socket fd
@@ -277,7 +319,7 @@ impl Drop for JobHandle {
 /// 不设 `BREAKAWAY_OK`：该标志允许 Job 内
 /// 进程以 `CREATE_BREAKAWAY_FROM_JOB` 创建**脱离 Job 的后代**——沙箱场景恰恰
 /// 不应放行脱离。
-fn create_restricted_job(_policy: &SandboxPolicy) -> Result<JobHandle, SandboxError> {
+pub(crate) fn create_restricted_job(_policy: &SandboxPolicy) -> Result<JobHandle, SandboxError> {
     // SAFETY: CreateJobObjectW(NULL, NULL) 创建匿名 Job Object，无内存安全风险。
     let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
@@ -339,7 +381,7 @@ fn create_restricted_job(_policy: &SandboxPolicy) -> Result<JobHandle, SandboxEr
 ///
 /// 仅借用 `&JobHandle`——句柄所有权留在驱动（`active_job`），运行期保留
 /// kill 整个 Job 的能力。
-fn assign_process_to_job(job: &JobHandle, pid: u32) -> Result<(), SandboxError> {
+pub(crate) fn assign_process_to_job(job: &JobHandle, pid: u32) -> Result<(), SandboxError> {
     // 打开子进程句柄
     let process_handle = open_process_handle(pid)?;
 
@@ -358,13 +400,174 @@ fn assign_process_to_job(job: &JobHandle, pid: u32) -> Result<(), SandboxError> 
     Ok(())
 }
 
+/// 剥离令牌中除 `SeChangeNotifyPrivilege` 之外的全部特权（对齐 Win32 `DISABLE_MAX_PRIVILEGE` 语义，
+/// 避免禁用目录遍历特权导致 `cargo`/`rustc`/`git`/`whoami` 在正常 NTFS 路径上异常失败）。
+fn disable_privileges_except_change_notify(token: HANDLE) -> Result<(), SandboxError> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError, LUID};
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeValueW,
+        SE_PRIVILEGE_ENABLED_BY_DEFAULT, TOKEN_PRIVILEGES, TokenPrivileges,
+    };
+
+    // 1. 查找 SeChangeNotifyPrivilege 的 LUID（失败时保守继续，仅不豁免）
+    let mut keep_luid = LUID {
+        LowPart: 0,
+        HighPart: 0,
+    };
+    let name: Vec<u16> = "SeChangeNotifyPrivilege"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: name 为合法 NUL 结尾 UTF-16；keep_luid 为栈上 POD。
+    let has_keep =
+        unsafe { LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &raw mut keep_luid) } != 0;
+
+    // 2. 查询令牌当前全部特权数组
+    let mut needed: u32 = 0;
+    let _ = unsafe {
+        GetTokenInformation(
+            token,
+            TokenPrivileges,
+            std::ptr::null_mut(),
+            0,
+            &raw mut needed,
+        )
+    };
+    if needed == 0 {
+        let code = unsafe { GetLastError() };
+        if code != ERROR_INSUFFICIENT_BUFFER {
+            return Err(SandboxError::Io(io::Error::from_raw_os_error(
+                i32::try_from(code).unwrap_or(1),
+            )));
+        }
+        return Ok(());
+    }
+    let mut buf = vec![0u8; needed as usize];
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenPrivileges,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &raw mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(SandboxError::Io(io::Error::last_os_error()));
+    }
+
+    // 3. 原地清零所有非 SeChangeNotifyPrivilege 的特权属性位（Attributes = 0 即禁用）
+    // SAFETY: GetTokenInformation 成功填充了完整的 TOKEN_PRIVILEGES 结构及尾部 PrivilegeCount 项。
+    #[allow(clippy::cast_ptr_alignment)]
+    let tp = unsafe { &mut *buf.as_mut_ptr().cast::<TOKEN_PRIVILEGES>() };
+    let count = tp.PrivilegeCount as usize;
+    if count == 0 {
+        return Ok(());
+    }
+    let privs = unsafe { std::slice::from_raw_parts_mut(tp.Privileges.as_mut_ptr(), count) };
+    let mut any_disabled = false;
+    for entry in privs {
+        let is_change_notify = has_keep
+            && entry.Luid.LowPart == keep_luid.LowPart
+            && entry.Luid.HighPart == keep_luid.HighPart;
+        if is_change_notify {
+            // 确保保留 SeChangeNotifyPrivilege（若原本有效则不改动）
+            if entry.Attributes == 0 {
+                entry.Attributes = SE_PRIVILEGE_ENABLED_BY_DEFAULT;
+            }
+        } else if entry.Attributes != 0 {
+            entry.Attributes = 0;
+            any_disabled = true;
+        }
+    }
+    if !any_disabled {
+        return Ok(());
+    }
+    let adj_ok = unsafe {
+        AdjustTokenPrivileges(
+            token,
+            0, // DisableAllPrivileges = FALSE，按修订后的 TOKEN_PRIVILEGES 精准禁用
+            buf.as_ptr().cast(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if adj_ok == 0 {
+        return Err(SandboxError::Io(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// 查询指定进程主令牌的 Mandatory Integrity Level RID（如 Low = `0x1000` / Medium = `0x2000`）。
+#[cfg(test)]
+fn query_process_integrity_rid(pid: u32) -> Result<u32, io::Error> {
+    use windows_sys::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+        TOKEN_QUERY, TokenIntegrityLevel,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if proc_handle.is_null() || proc_handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let mut token: HANDLE = std::ptr::null_mut();
+    let opened = unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &raw mut token) };
+    unsafe {
+        CloseHandle(proc_handle);
+    }
+    if opened == 0 || token.is_null() || token == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut needed: u32 = 0;
+    let _ = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            std::ptr::null_mut(),
+            0,
+            &raw mut needed,
+        )
+    };
+    let mut buf = vec![0u8; needed.max(64) as usize];
+    let buf_len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            buf.as_mut_ptr().cast(),
+            buf_len,
+            &raw mut needed,
+        )
+    };
+    unsafe {
+        CloseHandle(token);
+    }
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[allow(clippy::cast_ptr_alignment)]
+    let tml = unsafe { &*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>() };
+    let sid = tml.Label.Sid;
+    let sub_count = unsafe { *GetSidSubAuthorityCount(sid) };
+    if sub_count == 0 {
+        return Err(io::Error::other("empty integrity SID"));
+    }
+    let rid = unsafe { *GetSidSubAuthority(sid, u32::from(sub_count - 1)) };
+    Ok(rid)
+}
+
 /// 对挂起中的子进程主令牌执行内核级硬化（Win10/11 免管理员）：
-/// 1. 剥离全部特权（`AdjustTokenPrivileges(DisableAllPrivileges = TRUE)`）；
+/// 1. 剥离除 `SeChangeNotifyPrivilege` 外的全部特权（等价 `DISABLE_MAX_PRIVILEGE`）；
 /// 2. 在 `SandboxPolicy::ReadOnly` 下将完整性级别不可逆降级为 `SECURITY_MANDATORY_LOW_RID`（`S-1-16-4096`），
 ///    由 Windows Mandatory Integrity Control (MIC) 阻止向所有 Medium/High 完整性目录与注册表写入。
 fn harden_child_token(pid: u32, policy: &SandboxPolicy) -> Result<(), SandboxError> {
     use windows_sys::Win32::Security::{
-        AdjustTokenPrivileges, AllocateAndInitializeSid, FreeSid, GetLengthSid, SID_AND_ATTRIBUTES,
+        AllocateAndInitializeSid, FreeSid, GetLengthSid, SID_AND_ATTRIBUTES,
         SID_IDENTIFIER_AUTHORITY, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
         TOKEN_ADJUST_PRIVILEGES, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
     };
@@ -388,23 +591,12 @@ fn harden_child_token(pid: u32, policy: &SandboxPolicy) -> Result<(), SandboxErr
         return Err(SandboxError::Io(io::Error::last_os_error()));
     }
 
-    // 1. 剥离全部特权（单向禁用，防止任何提权或敏感系统调用）。
-    let disable_res = unsafe {
-        AdjustTokenPrivileges(
-            token,
-            1, // DisableAllPrivileges = TRUE
-            std::ptr::null(),
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    if disable_res == 0 {
-        let err = io::Error::last_os_error();
+    // 1. 剥离除 SeChangeNotifyPrivilege 外的全部特权（防止提权同时不破坏 NTFS 目录遍历）。
+    if let Err(err) = disable_privileges_except_change_notify(token) {
         unsafe {
             CloseHandle(token);
         }
-        return Err(SandboxError::Io(err));
+        return Err(err);
     }
 
     // 2. ReadOnly 策略：降级至 Low Integrity Level（S-1-16-4096），内核 MIC 阻断一切 Medium 目录写操作。
@@ -629,21 +821,27 @@ mod tests {
     #[test]
     fn readonly_policy_lowers_child_token_to_low_integrity() {
         let d = WindowsJobDriver::new();
-        let mut cmd = std::process::Command::new("whoami");
-        cmd.arg("/groups")
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "echo ok"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         let mut handle = d.apply(&SandboxPolicy::ReadOnly, &mut cmd).expect("apply");
-        let child = cmd.spawn().expect("spawn whoami");
+        let child = cmd.spawn().expect("spawn cmd");
         let pid = child.id();
         d.post_spawn(&mut handle, pid).expect("post_spawn");
-        let out = child.wait_with_output().expect("wait whoami");
-        assert!(out.status.success(), "whoami /groups should succeed");
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            text.contains("S-1-16-4096"),
-            "ReadOnly child must run at Low Mandatory Integrity Level (S-1-16-4096), got:\n{text}"
+        // 直接经 Win32 GetTokenInformation(TokenIntegrityLevel) 校验内核令牌完整性 RID（不依赖 whoami/LSA RPC）
+        let rid = query_process_integrity_rid(pid).expect("query child integrity level");
+        assert_eq!(
+            rid, SECURITY_MANDATORY_LOW_RID,
+            "ReadOnly child must run at Low Mandatory Integrity Level (0x1000 / S-1-16-4096), got 0x{rid:x}"
         );
+        let out = child.wait_with_output().expect("wait cmd");
+        assert!(
+            out.status.success(),
+            "ReadOnly child running read-only echo should succeed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("ok"));
     }
 
     #[test]

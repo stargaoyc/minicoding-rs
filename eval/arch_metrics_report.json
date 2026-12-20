@@ -1,22 +1,22 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 341,
-    "total_rust_loc": 107722,
-    "god_files_gt_1000_loc": 14,
+    "rust_file_count": 337,
+    "total_rust_loc": 107602,
+    "god_files_gt_1000_loc": 15,
     "large_files_501_1000_loc": 47,
     "max_file": {
       "path": "crates/minicoding-core/src/runtime/rt.rs",
-      "loc": 1672
+      "loc": 1681
     },
     "ai_diary_comment_lines": 0,
     "top_ai_diary_files": [],
-    "non_test_unwrap_expect_calls": 34,
+    "non_test_unwrap_expect_calls": 33,
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 97,
-    "total": 97,
+    "passed": 98,
+    "total": 98,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -406,6 +406,10 @@
       "crlf_edit_win32_sid_len_checkpoint_hooks_and_acp_cli_parity": {
         "passed": true,
         "detail": "fs.edit/multiedit must preserve CRLF via replace_text_preserving_eol, windows.rs must add GetLengthSid to TokenIntegrityLevel size, checkpoint.rs must disable git hooks/fsmonitor, acp.rs must bind shutdown_guard, and CLI session list must merge legacy JSONL"
+      },
+      "rfc0006_flagship_consolidation_fts5_appcontainer_shadow_diff_and_ci": {
+        "passed": true,
+        "detail": "RFC-0006: must remove vector.rs/ExtensionHost/ToolGroup/legacy TOML recipes, wire SQLite FTS5 memory, Win10/11 AppContainer + SeChangeNotify fix, util::terminal, Shadow Git workspace_diff, Subagent ToolProfile pruning, and CI 8-task eval smoke"
       }
     }
   }

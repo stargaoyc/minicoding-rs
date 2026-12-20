@@ -1,6 +1,6 @@
 [package]
 name = "minicoding-core"
-description = "核心引擎：数据模型 + Trait + Per-Session Actor Runtime + 上下文压缩 + Shell AST 策略 + Hooks + Journal + Extension SDK"
+description = "核心引擎：数据模型 + Trait + Per-Session Actor Runtime + 上下文压缩 + Shell AST 策略 + Hooks + Journal + Prompt Pipeline"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -23,7 +23,6 @@ uuid = { workspace = true }
 ulid = { workspace = true }
 time = { workspace = true }
 home = { workspace = true }
-semver = { workspace = true }
 # 文件监听（配置热更新 ConfigWatcher，见 tech-stack.md §8、features.md ）
 # notify 是跨平台文件系统通知库；core 通过其监听 config.toml 变更广播 Event::ConfigChanged。
 notify = { workspace = true }

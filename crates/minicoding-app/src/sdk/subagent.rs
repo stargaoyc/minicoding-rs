@@ -135,25 +135,35 @@ impl InProcessSubagentRunner {
         self
     }
 
-    /// 子 Agent 工具集清单（测试断言用）。
+    /// 子 Agent 工具集清单（测试断言用，默认按 `GeneralPurpose` 规格）。
     ///
     /// 与 `spawn` 实际注册给子 Runtime 的工具集完全一致——断言此处不含
     /// `task.spawn` 即等价于断言子 Agent 无法再派发（深度防御 F1 的可观测面）。
     #[must_use]
     pub fn child_tool_names(&self) -> Vec<String> {
-        let reg = build_child_registry();
-        let mut names: Vec<String> = reg.schemas().into_iter().map(|s| s.name).collect();
+        self.child_tool_names_for(&SubagentSpec::default_for(
+            minicoding_core::model::SubagentType::GeneralPurpose,
+        ))
+    }
+
+    /// 按指定 [`SubagentSpec`] 实际裁剪后的子 Agent 工具清单（供单测与诊断校验）。
+    #[must_use]
+    pub fn child_tool_names_for(&self, spec: &SubagentSpec) -> Vec<String> {
+        let reg = build_child_registry_for(spec);
+        let mut names: Vec<String> = reg
+            .schemas_for_profile(spec.tool_profile)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
         names.sort();
         names
     }
 
-    /// 子配置：克隆父配置并把 `max_tool_iters` 减半（下限 10）。
-    ///
-    /// 子 Agent 单任务迭代预算应小于主循环；减半 + 下限保证小预算父配置的子
-    /// Agent 至少还有可用迭代轮次。
-    fn child_config(&self) -> RuntimeConfig {
+    /// 子配置：克隆父配置并把 `max_tool_iters` 减半（下限 10），并绑定 `spec.tool_profile`。
+    fn child_config(&self, spec: &SubagentSpec) -> RuntimeConfig {
         let mut cfg = self.base_config.clone();
         cfg.context.max_tool_iters = (cfg.context.max_tool_iters / 2).max(10);
+        cfg.tools.profile = spec.tool_profile;
         cfg
     }
 
@@ -167,26 +177,27 @@ impl InProcessSubagentRunner {
     }
 }
 
-/// 构造子 Agent 工具注册表（深度防御 F1）。
+/// 按 [`SubagentSpec`] 构造并物理裁剪子 Agent 工具注册表（深度防御 F1 + RFC-0006 Track 6）：
 ///
-/// 全新 `ToolRegistry`，只注册 readonly/write/shell/git/web 五组：
-/// - **不注册 `task.*` 管理组与 `TaskSpawn`**——后者本就只能经
-///   `register_dynamic_tool` 注入，全新注册表天然缺失；
-/// - 不注册 `plan.exit`（子 Agent 不应切换父 Plan 状态）；
-/// - 不注册 `memory.write`（子 Agent 记忆写入由父汇总后执行，避免并发写冲突）。
-///
-/// 即使上层校验失误把 `can_spawn_subagent` 置 `true`，子 Agent 也无任何派发
-/// 工具可调——能力从物理上移除而非仅靠约定。
-fn build_child_registry() -> ToolRegistry {
+/// - 始终不注册 `task.*`、`plan.exit` 与 `memory.write`（物理阻断无限嵌套与父状态篡改）；
+/// - `spec.read_only == true`（`Explore` / `Plan`）：物理仅注册只读工具集（`fs.read/list/glob/grep`、`git.diff`、`repo.map`、`spill.read`）；
+/// - `spec.read_only == false`（`GeneralPurpose` / `Custom`）：额外开放写文件、Shell、Git Apply 与 Web 工具；
+/// - 再结合 `child_config.tools.profile = spec.tool_profile` 统一控制向 LLM 暴露的 Schema 档位。
+fn build_child_registry_for(spec: &SubagentSpec) -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     minicoding_tools::register_readonly_tools(&mut tools);
-    minicoding_tools::register_write_tools(&mut tools);
-    minicoding_tools::register_shell_tools(&mut tools);
-    minicoding_tools::register_git_tools(&mut tools);
-    #[cfg(feature = "web")]
-    minicoding_tools::register_web_tools(&mut tools);
-    // 注册会话沙箱只读回读工具（配合 ToolOutputSpillMiddleware 防止子代理大输出撑爆上下文）。
+    minicoding_tools::register_repo_map_tool(&mut tools);
     tools.register(Arc::new(minicoding_core::tool::SpillRead::new()));
+    if spec.read_only {
+        // 只读子代理仅暴露只读 git.diff（不注册 git.apply / fs.write / shell.*）
+        tools.register(Arc::new(minicoding_tools::GitDiff::new()));
+    } else {
+        minicoding_tools::register_write_tools(&mut tools);
+        minicoding_tools::register_shell_tools(&mut tools);
+        minicoding_tools::register_git_tools(&mut tools);
+        #[cfg(feature = "web")]
+        minicoding_tools::register_web_tools(&mut tools);
+    }
     tools
 }
 
@@ -213,7 +224,7 @@ impl SubagentRunner for InProcessSubagentRunner {
             .role_router
             .as_ref()
             .map_or_else(|| self.provider.clone(), |r| r.resolve(target_role));
-        let mut child_config = self.child_config();
+        let mut child_config = self.child_config(&spec);
         if let Some(role_cfg) = child_config.provider.roles.get(&target_role).cloned() {
             child_config.provider.model = role_cfg.model;
         }
@@ -257,19 +268,28 @@ impl SubagentRunner for InProcessSubagentRunner {
                 .provider(provider)
                 .context(child_ctx.clone())
                 .storage(storage.clone())
-                .tools(build_child_registry())
+                .tools(build_child_registry_for(&spec))
                 .config(child_config)
                 .workdir(workdir.clone())
                 .policy(policy)
                 .prompter(prompter)
                 .audit(audit)
-                .permission_mode(self.permission_mode)
+                .permission_mode(if spec.read_only {
+                    PermissionMode::Plan
+                } else {
+                    self.permission_mode
+                })
                 .with_tool_middleware(Arc::new(
                     minicoding_core::tool::ToolOutputSpillMiddleware::default(),
                 ));
             if let Some((driver, sandbox_policy)) = sandbox {
-                // Re-anchor OS sandbox to the subagent's effective workdir (e.g., isolated worktree).
-                let anchored_policy = sandbox_policy.with_workdir(&workdir);
+                // Re-anchor OS sandbox to the subagent's effective workdir (e.g., isolated worktree);
+                // read-only subagents also tighten OS sandbox to ReadOnly.
+                let anchored_policy = if spec.read_only {
+                    minicoding_core::sandbox::SandboxPolicy::ReadOnly
+                } else {
+                    sandbox_policy.with_workdir(&workdir)
+                };
                 builder = builder
                     .sandbox_driver(driver)
                     .sandbox_policy(anchored_policy);
@@ -394,10 +414,26 @@ mod tests {
     #[test]
     fn child_registry_excludes_dispatch_and_plan_tools() {
         // F1 深度防御回归：子工具集物理不含 task.spawn / plan.exit / memory.write。
-        let reg = build_child_registry();
+        let general =
+            SubagentSpec::default_for(minicoding_core::model::SubagentType::GeneralPurpose);
+        let reg = build_child_registry_for(&general);
         assert!(reg.get("fs.read").is_some(), "只读工具应保留");
+        assert!(reg.get("fs.write").is_some(), "GeneralPurpose 应含写工具");
         assert!(reg.get("task.spawn").is_none(), "task.spawn 必须缺席");
         assert!(reg.get("plan.exit").is_none(), "plan.exit 必须缺席");
         assert!(reg.get("memory.write").is_none(), "memory.write 必须缺席");
+
+        // Explore / Plan 子代理物理只读，绝不注册任何写/命令工具
+        let explore = SubagentSpec::default_for(minicoding_core::model::SubagentType::Explore);
+        let ro_reg = build_child_registry_for(&explore);
+        assert!(ro_reg.get("fs.read").is_some());
+        assert!(ro_reg.get("git.diff").is_some());
+        assert!(ro_reg.get("repo.map").is_some());
+        assert!(ro_reg.get("fs.write").is_none(), "Explore 不得含写工具");
+        assert!(ro_reg.get("shell.run").is_none(), "Explore 不得含 shell");
+        assert!(
+            ro_reg.get("git.apply").is_none(),
+            "Explore 不得含 git.apply"
+        );
     }
 }

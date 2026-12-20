@@ -183,13 +183,15 @@ fn build_and_start(
     spawn_runtime_bridge(rt, ui_rx, perm_rx, rt_tx);
 
     let mut app = App::new(ui_tx, sessions, current_session_id);
-    // Persist line-delimited input history across TUI launches.
+    // Persist line-delimited input history across TUI launches via shared terminal utility.
     let history_file = minicoding_core::paths::minicoding_home()
         .map(|home| home.join("tui-history.txt"))
         .ok();
     if let Some(path) = &history_file {
-        let persisted = std::fs::read_to_string(path.as_std_path())
-            .map_or_default(|s| s.lines().map(ToOwned::to_owned).collect::<Vec<_>>());
+        let persisted = minicoding_core::util::terminal::load_input_history(
+            path,
+            minicoding_core::util::terminal::INPUT_HISTORY_LIMIT,
+        );
         app.set_input_history(persisted);
         app.set_history_file(path.clone());
     }
@@ -197,24 +199,36 @@ fn build_and_start(
     Ok((app, rt_rx))
 }
 
-/// 加载最近会话列表（按 `last_message_at` 倒序，最多 50 条；自动支持 JSONL 与 SQLite）。
+/// 加载最近会话列表（按 `last_message_at` 倒序，最多 50 条；主后端为 SQLite 时同步合并只读历史 JSONL）。
 fn load_sessions() -> Vec<SessionListItem> {
     let backend = minicoding_core::config::load_config()
         .map_or(StorageBundle::default_backend(), |c| c.storage.backend);
     let Ok(bundle) = StorageBundle::open_default(backend) else {
         return Vec::new();
     };
-    match bundle.list_sessions_sync() {
-        Ok(mut sessions) => {
-            sessions.sort_by_key(|s| std::cmp::Reverse(s.last_message_at));
-            sessions.truncate(50);
-            sessions
-        }
+    let mut sessions = match bundle.list_sessions_sync() {
+        Ok(s) => s,
         Err(e) => {
             tracing::warn!("加载会话列表失败：{e}");
             Vec::new()
         }
+    };
+    if bundle.backend() == minicoding_core::config::StorageBackend::Sqlite
+        && let Ok(legacy) =
+            StorageBundle::open_default(minicoding_core::config::StorageBackend::Jsonl)
+        && let Ok(legacy_sessions) = legacy.list_sessions_sync()
+    {
+        let existing: std::collections::HashSet<String> =
+            sessions.iter().map(|s| s.id.clone()).collect();
+        for item in legacy_sessions {
+            if !existing.contains(&item.id) {
+                sessions.push(item);
+            }
+        }
     }
+    sessions.sort_by_key(|s| std::cmp::Reverse(s.last_message_at));
+    sessions.truncate(50);
+    sessions
 }
 
 /// TUI 主循环：draw → 非阻塞消费 Runtime 事件 → 轮询终端事件（100ms 窗口）。

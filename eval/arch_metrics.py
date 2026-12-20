@@ -1409,6 +1409,47 @@ def evaluate_invariants() -> dict[str, dict]:
         "fs.edit/multiedit must preserve CRLF via replace_text_preserving_eol, windows.rs must add GetLengthSid to TokenIntegrityLevel size, checkpoint.rs must disable git hooks/fsmonitor, acp.rs must bind shutdown_guard, and CLI session list must merge legacy JSONL",
     )
 
+    # 98. RFC-0006 Flagship Consolidation: Win10/11 AppContainer + SeChangeNotifyPrivilege fix,
+    # SQLite FTS5 memory retrieval (hand-rolled vector.rs removed), empty ExtensionHost removed,
+    # shared util::terminal helpers, Shadow Git diff_session wired to Web /workspace/diff,
+    # Subagent ToolProfile + read_only physical pruning (dead ToolGroup removed),
+    # SKILL.md-only recipes, and outer-harness CI 8-task mock eval smoke
+    win_ac_rs = strip_test_module(read_text("crates/minicoding-sandbox/src/windows_appcontainer.rs"))
+    sqlite_mod_rs = strip_test_module(read_text("crates/minicoding-store/src/sqlite/mod.rs"))
+    retrieval_rs = strip_test_module(read_text("crates/minicoding-store/src/memory/retrieval.rs"))
+    terminal_util_rs = strip_test_module(read_text("crates/minicoding-core/src/util/terminal.rs"))
+    workspace_srv_rs = strip_test_module(read_text("crates/minicoding-app/src/server/workspace.rs"))
+    subagent_model_rs = strip_test_module(read_text("crates/minicoding-core/src/model/subagent.rs"))
+    subagent_sdk_rs = strip_test_module(read_text("crates/minicoding-app/src/sdk/subagent.rs"))
+    recipe_cmd_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/recipe.rs"))
+    ci_yml = read_text(".github/workflows/ci.yml")
+    record(
+        "rfc0006_flagship_consolidation_fts5_appcontainer_shadow_diff_and_ci",
+        not (REPO_ROOT / "crates/minicoding-store/src/memory/vector.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-core/src/extension").exists()
+        and (REPO_ROOT / "crates/minicoding-core/src/prompt/contributors/mod.rs").exists()
+        and "fn disable_privileges_except_change_notify(" in win_sandbox
+        and "pub fn spawn_in_appcontainer(" in win_ac_rs
+        and "fn spawn_sandboxed(" in win_sandbox
+        and "spawn_sandboxed(" in shell_run
+        and "pub fn replace_memory_corpus(" in sqlite_mod_rs
+        and "space_cjk_for_fts(" in sqlite_mod_rs
+        and "from_sqlite_and_markdown(" in retrieval_rs
+        and "pub fn load_input_history(" in terminal_util_rs
+        and "pub fn permission_shortcuts_hint(" in terminal_util_rs
+        and "fn diff_session(" in checkpoint_rs
+        and "pub async fn workspace_diff(" in rt_rs
+        and "runtime.workspace_diff()" in workspace_srv_rs
+        and "pub tool_profile: ToolProfile" in subagent_model_rs
+        and "pub read_only: bool" in subagent_model_rs
+        and "fn build_child_registry_for(" in subagent_sdk_rs
+        and "enum ToolGroup" not in tool_reg_rs
+        and "load_recipes_from_dir" not in recipe_cmd_rs
+        and "eval/mock_server.py" in ci_yml
+        and "eval/runner.py" in ci_yml,
+        "RFC-0006: must remove vector.rs/ExtensionHost/ToolGroup/legacy TOML recipes, wire SQLite FTS5 memory, Win10/11 AppContainer + SeChangeNotify fix, util::terminal, Shadow Git workspace_diff, Subagent ToolProfile pruning, and CI 8-task eval smoke",
+    )
+
     return checks
 
 

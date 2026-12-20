@@ -160,7 +160,11 @@ fn print_security_report() {
             println!(
                 "win10/11 tiers:  appcontainer={} mxc={}",
                 if win_caps.appcontainer_available {
-                    "available"
+                    if hardened {
+                        "active (MINICODING_WINDOWS_APPCONTAINER=1; FS+net isolated)"
+                    } else {
+                        "available (set MINICODING_WINDOWS_APPCONTAINER=1 to enable FS+net isolation)"
+                    }
                 } else {
                     "no"
                 },

@@ -25,6 +25,7 @@ use minicoding_core::model::{ToolContent, TurnOutcome, UserInput};
 use minicoding_core::policy::PermissionMode;
 use minicoding_core::runtime::{Event, Runtime};
 use minicoding_core::util::slash::{self, SlashCommand};
+use minicoding_core::util::terminal;
 use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
@@ -74,6 +75,17 @@ async fn run_interactive_inner(rt: &Runtime) -> i32 {
             return 1;
         }
     };
+
+    // 复用共享有界 0600 历史工具加载持久化输入历史（与 TUI 共享 `terminal` 模块）。
+    let history_path = minicoding_core::paths::minicoding_home()
+        .map(|h| h.join("cli-history.txt"))
+        .ok();
+    let mut persisted_history: Vec<String> = history_path.as_ref().map_or_else(Vec::new, |p| {
+        terminal::load_input_history(p, terminal::INPUT_HISTORY_LIMIT)
+    });
+    for entry in &persisted_history {
+        let _ = rl.add_history_entry(entry);
+    }
 
     // 启动时若处于 Plan 模式（`--plan`），打印提示。
     let snap = rt.plan_controller().snapshot().await;
@@ -140,7 +152,7 @@ async fn run_interactive_inner(rt: &Runtime) -> i32 {
                 Some(SlashCommand::Status) => {
                     handle_status_command(rt, session_tokens, turn_count).await;
                 }
-                Some(SlashCommand::Tokens) => print_tokens(session_tokens, turn_count),
+                Some(SlashCommand::Tokens) => print_tokens(rt, session_tokens, turn_count),
                 Some(SlashCommand::Clear) => {
                     // 软清屏：仅清终端显示，会话上下文保留（清上下文需
                     // ContextManager 截断 API，暂未提供）
@@ -221,6 +233,20 @@ async fn run_interactive_inner(rt: &Runtime) -> i32 {
         }
 
         let _ = rl.add_history_entry(&line);
+        if let Some(ref hist_path) = history_path
+            && persisted_history.last().is_none_or(|prev| prev != &line)
+        {
+            persisted_history.push(line.clone());
+            if persisted_history.len() > terminal::INPUT_HISTORY_LIMIT {
+                let overflow = persisted_history.len() - terminal::INPUT_HISTORY_LIMIT;
+                persisted_history.drain(..overflow);
+            }
+            let _ = terminal::save_input_history(
+                hist_path,
+                &persisted_history,
+                terminal::INPUT_HISTORY_LIMIT,
+            );
+        }
         // @文件引用注入：正文保留原 token 供模型理解指代，文件内容以 <file_ref> 边界附于消息尾部
         let expanded = expand_at_refs(&line, &rt.workdir().await);
         let used = run_one_turn(rt, expanded).await;
@@ -416,30 +442,35 @@ fn summarize_content(content: &ToolContent) -> String {
     }
 }
 
-/// `/status`：会话状态摘要。
+/// `/status`：会话状态摘要（复用 `minicoding_core::util::terminal::format_session_status`）。
 async fn handle_status_command(rt: &Runtime, session_tokens: usize, turn_count: usize) {
     let snap = rt.plan_controller().snapshot().await;
-    let ctx_tokens = rt.context().token_count();
     let model = rt.model();
-    anstream::eprintln!("{DIM}── 会话状态 ──{DIM:#}");
-    anstream::eprintln!("{DIM}session : {}{DIM:#}", rt.session().id);
-    anstream::eprintln!("{DIM}model   : {model}{DIM:#}");
-    anstream::eprintln!("{DIM}mode    : {:?}{DIM:#}", snap.mode);
-    anstream::eprintln!("{DIM}turns   : {turn_count}{DIM:#}");
-    anstream::eprintln!("{DIM}ctx     : ~{ctx_tokens} tokens{DIM:#}");
-    print_tokens(session_tokens, turn_count);
+    let workdir = rt.workspace_snapshot().workdir;
+    let cost = rt.cost_stats();
+    let summary = terminal::format_session_status(
+        &model,
+        workdir.as_str(),
+        snap.mode,
+        &format!("{:?}", rt.turn_phase()),
+        cost.total_cost_usd,
+        cost.cache_hit_ratio_pct(),
+        &rt.session().id,
+    );
+    anstream::eprintln!("{DIM}{summary}{DIM:#}");
+    print_tokens(rt, session_tokens, turn_count);
 }
 
-/// `/tokens`：会话级 token 计量输出。
-fn print_tokens(session_tokens: usize, turn_count: usize) {
-    if turn_count == 0 {
-        anstream::eprintln!("{DIM}tokens: 尚无用量{DIM:#}");
-        return;
-    }
-    anstream::eprintln!(
-        "{DIM}tokens: 会话累计 {session_tokens}（均 {}/turn，共 {turn_count} turn）{DIM:#}",
-        session_tokens / turn_count
+/// `/tokens`：会话级 token 计量输出（复用 `minicoding_core::util::terminal::format_tokens_summary`）。
+fn print_tokens(rt: &Runtime, session_tokens: usize, turn_count: usize) {
+    let ctx = rt.context();
+    let msg = terminal::format_tokens_summary(
+        ctx.message_count(),
+        ctx.token_count(),
+        (turn_count > 0).then_some(session_tokens),
+        (turn_count > 0).then_some(turn_count),
     );
+    anstream::eprintln!("{DIM}{msg}{DIM:#}");
 }
 
 // ==================== @文件引用（遗留：对标 CC @path）====================

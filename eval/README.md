@@ -25,7 +25,7 @@ L1 基础    单文件函数实现与单测编译判定
 ### 使用方法
 
 ```bash
-# 1. 97 项架构与安全不变量门禁（101 项 pytest 用例）
+# 1. 98 项架构与安全不变量门禁（102 项 pytest 用例）
 python eval/arch_metrics.py --output eval/arch_metrics_report.json
 python -m pytest -v eval/test_arch_invariants.py
 
@@ -59,9 +59,9 @@ OPENAI_API_KEY=sk-xxx python eval/ablation.py --real --provider openai --model g
 
 ---
 
-## 2. 架构、安全与卫生不变量（97 项）
+## 2. 架构、安全与卫生不变量（98 项）
 
 `eval/arch_metrics.py` 输出 JSON 指标报告（`eval/arch_metrics_report.json`），统计并校验：
 
 - **代码卫生**：Rust 文件数、总行数、大文件分布（`>500 LOC` / `>1000 LOC`）、非测试 `.unwrap()`/`.expect()` 计数、AI 补丁日记注释行数（强制为 0）与 Emoji 噪声计数。
-- **97 项确定性不变量**：覆盖 7+1 Crate 单向 DAG、纯 Rust Shell AST（含编码管道与 PowerShell `-enc` 拦截）、Host-Side Handoff 与 `.minicoding/` 写保护、项目级声明式 `.minicoding/permissions.toml`、OS 沙箱（含 Windows 10/11 Job Object + 特权剥离 + `ReadOnly` Low Integrity MIC 与 AppContainer/MXC 能力探测）、HTTP `Host` 头 DNS Rebinding 守卫、Per-Session Actor 与 Mid-Turn Steering、Prompt Cache 零击穿、正交 V2 压缩与 Stale Read 优先遮罩、Silent-Success 测试输出折叠与 `spill.read`、Hashline 编辑与可执行修复指引、Shadow Git 跨重启回溯、Agent LSP Client（含退出清理防孤儿锁）+ `repo.map`、SQLite WAL 默认后端（含历史 JSONL 只读兼容导入）与原子 Outbox、Anthropic Thinking+Tools 与统一总输入计费、OpenAI Responses API、角色路由 `RoleRouter` + `ToolProfile`、子 Agent 成本冒泡护栏、HTTP/Web 多模态 Base64 兼容附件、统一 `undo_workspace` / 终端命令帮助 / 参数化 `SKILL.md` 引擎（含符号链接防护）、共享 `serve` 启动配置与 `fs`/`shell` 辅助函数，以及 Windows 兼容的全 8 任务评估套件。
+- **98 项确定性不变量**：覆盖 7+1 Crate 单向 DAG、纯 Rust Shell AST（含编码管道与 PowerShell `-enc` 拦截）、Host-Side Handoff 与 `.minicoding/` 写保护、项目级声明式 `.minicoding/permissions.toml`、OS 沙箱（含 Windows 10/11 Job Object + 保留 `SeChangeNotifyPrivilege` 的特权剥离 + `ReadOnly` Low Integrity MIC + Tier 2 原生 `AppContainer` 隔离）、HTTP `Host` 头 DNS Rebinding 守卫、Per-Session Actor 与 Mid-Turn Steering、Prompt Cache 零击穿、正交 V2 压缩与 Stale Read 优先遮罩、Silent-Success 测试输出折叠与 `spill.read`、Hashline 编辑与可执行修复指引、Shadow Git 跨重启回溯与持久化 `workspace_diff`、Agent LSP Client（含 RAII 退出清理）+ `repo.map`、SQLite WAL 默认后端（含 FTS5 记忆统一检索与历史 JSONL 只读兼容导入）与原子 Outbox、Anthropic Thinking+Tools 与统一总输入计费、OpenAI Responses API、角色路由 `RoleRouter` + Subagent `ToolProfile` 真实裁剪、子 Agent 成本冒泡护栏、HTTP/Web 多模态 Base64 兼容附件、统一 `undo_workspace` / `util::terminal` 终端共享抽象 / 纯参数化 `SKILL.md` 引擎（含符号链接防护）、共享 `serve` 启动配置与 `fs`/`shell` 辅助函数，以及接入 CI 的 Windows 兼容全 8 任务评估套件。

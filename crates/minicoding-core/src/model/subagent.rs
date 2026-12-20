@@ -12,7 +12,7 @@
 //! `Storage`、`PermissionPolicy`、`SandboxDriver`（见 `design.md` §7.2）。
 //! 父 Agent 只接收 `summary`，不接收子 Agent 中间消息（C-05：上下文是数据非指令）。
 
-use crate::tool::ToolGroup;
+use crate::config::ToolProfile;
 
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
@@ -60,15 +60,22 @@ impl SubagentType {
         false
     }
 
-    /// 默认工具组（`design.md` §7.2 表格）。
+    /// 默认工具档位（统一复用 `ToolProfile`，取代原占位 `ToolGroup`，RFC-0006 Track 6）。
     ///
-    /// `Explore`/`Plan` 限定只读工具子集；`GeneralPurpose`/`Custom` 用全工具。
+    /// `Explore`/`Plan` 搭配 `default_read_only() == true` 物理仅注册只读工具集；
+    /// `GeneralPurpose`/`Custom` 开放全量非派发工具。
     #[must_use]
-    pub fn default_tool_group(&self) -> ToolGroup {
+    pub fn default_tool_profile(&self) -> ToolProfile {
         match self {
-            Self::Explore | Self::Plan => ToolGroup::Core,
-            Self::GeneralPurpose | Self::Custom(_) => ToolGroup::Task,
+            Self::Explore | Self::Plan => ToolProfile::Standard,
+            Self::GeneralPurpose | Self::Custom(_) => ToolProfile::Full,
         }
+    }
+
+    /// 是否物理限制为只读工具集（`Explore`/`Plan` 为 `true`，子 Agent 无法调用任何写/命令工具）。
+    #[must_use]
+    pub fn default_read_only(&self) -> bool {
+        matches!(self, Self::Explore | Self::Plan)
     }
 }
 
@@ -156,7 +163,7 @@ pub enum MergeStrategy {
 ///
 /// 由 `task.spawn` 工具入参 + `SubagentType` 默认值合并而成。Runtime 在派发前
 /// 强制校验（见 `design.md` §7.3）：
-/// - `can_spawn_subagent == false` 时从 `allowed_tools` 移除 `task.spawn`；
+/// - `can_spawn_subagent == false` 时物理不注册 `task.spawn`；
 /// - `SubagentType::Plan` 仅在 `PermissionMode::Plan` 下可派发，否则退化为 `Explore`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubagentSpec {
@@ -164,8 +171,12 @@ pub struct SubagentSpec {
     pub ty: SubagentType,
     /// 系统提示词（类型预设可被覆盖）。
     pub system_prompt: String,
-    /// 允许的工具组（`ToolGroup` 枚举，由 Runtime 展开为具体工具集）。
-    pub allowed_tools: ToolGroup,
+    /// 允许的工具暴露档位（统一使用 `ToolProfile`，由子 Runtime 与 `InProcessSubagentRunner` 真实执行裁剪）。
+    #[serde(default)]
+    pub tool_profile: ToolProfile,
+    /// 是否物理限制为只读工具集（`true` 时不注册 `fs.write/edit/multiedit/delete`、`shell.*`、`git.apply`）。
+    #[serde(default)]
+    pub read_only: bool,
     /// 模型 ID；`None` = 继承父会话，`Explore` 强制小模型（由 runner 解析）。
     pub model: Option<String>,
     /// token 预算（runner 据此触发熔断）。
@@ -210,7 +221,8 @@ impl SubagentSpec {
         };
         Self {
             system_prompt: String::new(),
-            allowed_tools: ty.default_tool_group(),
+            tool_profile: ty.default_tool_profile(),
+            read_only: ty.default_read_only(),
             model: None,
             budget_tokens: 8_192,
             max_iters,
@@ -287,6 +299,8 @@ mod tests {
     fn explore_default_skips_memory_and_no_spawn() {
         let spec = SubagentSpec::default_for(SubagentType::Explore);
         assert!(spec.skip_memory);
+        assert!(spec.read_only);
+        assert_eq!(spec.tool_profile, ToolProfile::Standard);
         assert!(!spec.can_spawn_subagent);
         assert_eq!(spec.max_iters, Thoroughness::Medium.default_max_iters());
     }
@@ -295,6 +309,7 @@ mod tests {
     fn plan_default_skips_memory_and_no_spawn() {
         let spec = SubagentSpec::default_for(SubagentType::Plan);
         assert!(spec.skip_memory);
+        assert!(spec.read_only);
         assert!(!spec.can_spawn_subagent);
     }
 
@@ -302,6 +317,8 @@ mod tests {
     fn general_purpose_inherits_memory() {
         let spec = SubagentSpec::default_for(SubagentType::GeneralPurpose);
         assert!(!spec.skip_memory);
+        assert!(!spec.read_only);
+        assert_eq!(spec.tool_profile, ToolProfile::Full);
         assert!(!spec.can_spawn_subagent);
     }
 

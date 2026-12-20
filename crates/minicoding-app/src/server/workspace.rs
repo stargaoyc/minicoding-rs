@@ -210,10 +210,10 @@ pub async fn workspace_read(
     }))
 }
 
-/// `GET /workspace/diff` — 会话内文件改动历史（源自 `FileChangeJournal`）。
+/// `GET /workspace/diff` — 会话内文件改动历史（优先来自 Shadow Git 持久化检查点，空时回退内存 Journal，敏感文件经 C-04 脱敏）。
 ///
 /// # Errors
-/// 会话不存在返回 404；journal 未启用返回 501。
+/// 会话不存在返回 404；读取差异失败返回 500。
 pub async fn workspace_diff(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
@@ -224,13 +224,9 @@ pub async fn workspace_diff(
         .await
         .map_err(|_| SessionManagerError::NotFound(session_id.clone()))?;
     let runtime = session.runtime.clone();
-    let journal = runtime.journal().ok_or_else(|| HttpError {
-        status: StatusCode::NOT_IMPLEMENTED,
-        message: "journal 未启用".to_string(),
-    })?;
-    let entries = journal.diff().await.map_err(|e| HttpError {
+    let entries = runtime.workspace_diff().await.map_err(|e| HttpError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: format!("journal diff failed: {e}"),
+        message: format!("workspace diff failed: {e}"),
     })?;
 
     let mapped = entries
@@ -309,10 +305,18 @@ async fn record_audit(runtime: &minicoding_core::runtime::Runtime, tool: &str, p
     }
 }
 
-/// 把 `FileChange` 转为前端 DTO（tag 序列化，`minicoding_protocol::workspace`）。
+/// 把 `FileChange` 转为前端 DTO（tag 序列化，`minicoding_protocol::workspace`；敏感路径二次脱敏兜底 C-04）。
 fn to_dto(change: &minicoding_core::journal::FileChange) -> WorkspaceFileChange {
     use minicoding_core::journal::FileChange;
-    let text = |b: &[u8]| String::from_utf8_lossy(b).to_string();
+    let sensitive = minicoding_tools::is_sensitive_path(change.path());
+    let text = |b: &[u8]| {
+        let raw = String::from_utf8_lossy(b).to_string();
+        if sensitive {
+            minicoding_core::policy::redact(&raw)
+        } else {
+            raw
+        }
+    };
     match change {
         FileChange::Written {
             path,

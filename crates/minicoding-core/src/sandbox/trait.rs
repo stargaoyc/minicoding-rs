@@ -97,6 +97,39 @@ impl SpawnHandle {
     }
 }
 
+/// 由沙箱驱动直接启动的隔离进程规格（供 Win10/11 `AppContainer` 等需要自定义 `CreateProcessW` 的后端使用）。
+#[derive(Debug, Clone)]
+pub struct SandboxedCommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub workdir: Utf8PathBuf,
+    pub env: std::collections::HashMap<String, String>,
+}
+
+/// 沙箱驱动直接启动的子进程生命周期句柄抽象（跨平台屏蔽 OS 句柄细节）。
+pub trait SandboxedChildHandle: Send + Sync {
+    /// 子进程 PID。
+    fn pid(&self) -> u32;
+    /// 阻塞等待子进程退出并返回退出码（供 `tokio::task::spawn_blocking` 调用）。
+    ///
+    /// # Errors
+    /// OS 等待失败时返回 `SandboxError`。
+    fn wait_exit_code(&self) -> Result<Option<i32>, SandboxError>;
+    /// 强制终止子进程及其所属 Job/进程树。
+    ///
+    /// # Errors
+    /// 终止失败时返回 `SandboxError`。
+    fn kill(&self) -> Result<(), SandboxError>;
+}
+
+/// 沙箱驱动直接启动的隔离进程（携带独立标准输出/错误管道与受管生命周期句柄）。
+pub struct SandboxedProcess {
+    pub pid: u32,
+    pub stdout: Option<std::fs::File>,
+    pub stderr: Option<std::fs::File>,
+    pub handle: Box<dyn SandboxedChildHandle>,
+}
+
 /// 沙箱驱动 trait（同步、`dyn` 兼容）。
 ///
 /// `apply` 在子进程 `exec` 前同步调用，应用内核级限制，并返回关联句柄
@@ -138,6 +171,21 @@ pub trait SandboxDriver: Send + Sync {
     /// post-spawn 设置失败（如 Job Object 创建/分配失败）时返回 `SandboxError`。
     fn post_spawn(&self, _handle: &mut SpawnHandle, _pid: u32) -> Result<(), SandboxError> {
         Ok(())
+    }
+
+    /// 可选：直接以平台原生隔离原语启动子进程（如 Win10/11 `AppContainer` `CreateProcessW` + `STARTUPINFOEXW`）。
+    ///
+    /// 返回 `Ok(None)` 表示交由调用方走常规 `apply` → `Command::spawn` → `post_spawn` 流程；
+    /// Linux/macOS/Noop 驱动均无需覆写。
+    ///
+    /// # Errors
+    /// 原生沙箱启动失败时返回 `SandboxError`（fail-closed）。
+    fn spawn_sandboxed(
+        &self,
+        _policy: &SandboxPolicy,
+        _spec: &SandboxedCommandSpec,
+    ) -> Result<Option<SandboxedProcess>, SandboxError> {
+        Ok(None)
     }
 }
 

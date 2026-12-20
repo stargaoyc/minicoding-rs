@@ -13,5 +13,6 @@ pub use breaker::{
     SandboxDenialTracker, hard_trip_summary, soft_trip_reminder,
 };
 pub use r#trait::{
-    NoopDriver, SandboxDenyKind, SandboxDriver, SandboxError, SandboxPolicy, SpawnHandle,
+    NoopDriver, SandboxDenyKind, SandboxDriver, SandboxError, SandboxPolicy, SandboxedChildHandle,
+    SandboxedCommandSpec, SandboxedProcess, SpawnHandle,
 };
