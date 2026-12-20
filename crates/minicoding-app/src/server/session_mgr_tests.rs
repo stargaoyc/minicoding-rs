@@ -3,8 +3,6 @@ use super::*;
 use crate::server::test_support::{ENV_LOCK, EnvGuard};
 use camino::Utf8PathBuf;
 use minicoding_core::sandbox::SandboxPolicy;
-use minicoding_core::storage::Storage;
-use minicoding_store::{JsonlSnapshotStore, JsonlStorage};
 
 fn test_params() -> ServerRuntimeParams {
     ServerRuntimeParams {
@@ -60,13 +58,16 @@ async fn list_sessions_returns_empty() {
 }
 
 async fn seed_disk_session(dir: &Utf8PathBuf, id: &str, texts: &[&str]) {
-    let storage = JsonlStorage::new(dir.clone());
-    for t in texts {
-        storage
-            .append(&id.to_string(), &Message::user_text(*t))
-            .await
-            .expect("append 应成功");
-    }
+    std::fs::create_dir_all(dir.as_std_path()).expect("mkdir sessions");
+    let lines: Vec<String> = texts
+        .iter()
+        .map(|t| serde_json::to_string(&Message::user_text(*t)).expect("serialize msg"))
+        .collect();
+    std::fs::write(
+        dir.join(format!("{id}.jsonl")),
+        format!("{}\n", lines.join("\n")),
+    )
+    .expect("write legacy jsonl");
 }
 
 #[tokio::test]
@@ -157,9 +158,12 @@ async fn get_or_load_restores_permission_mode_from_snapshot() {
         permission_mode: Some("plan".to_string()),
         sandbox_preset: Some("workspace-write".to_string()),
     };
-    JsonlSnapshotStore::new(sessions_dir.clone())
-        .save_sync(&SessionSnapshot::new(1, state))
-        .expect("预写快照应成功");
+    let snap = SessionSnapshot::new(1, state);
+    std::fs::write(
+        sessions_dir.join(format!("{disk_id}.snapshot.json")),
+        serde_json::to_string(&snap).expect("serialize snapshot"),
+    )
+    .expect("预写快照应成功");
 
     assert_eq!(test_params().permission_mode, PermissionMode::Default);
     let mgr = SessionManager::new(test_params(), Duration::from_secs(5));

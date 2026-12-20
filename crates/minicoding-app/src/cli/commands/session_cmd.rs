@@ -248,22 +248,17 @@ mod tests {
     use super::*;
     use minicoding_core::model::{Message, SessionId};
     use minicoding_core::storage::Storage;
-    use minicoding_store::JsonlStorage;
-    use tempfile::TempDir;
+    use minicoding_store::SqliteStore;
     use time::OffsetDateTime;
     use time::macros::format_description;
 
-    fn setup_storage() -> (TempDir, JsonlStorage) {
-        let dir = TempDir::new().expect("tempdir");
-        let storage = JsonlStorage::new(
-            camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8"),
-        );
-        (dir, storage)
+    fn setup_storage() -> SqliteStore {
+        SqliteStore::in_memory().expect("in-memory sqlite")
     }
 
     #[tokio::test]
     async fn list_returns_appended_sessions() {
-        let (_dir, storage) = setup_storage();
+        let storage = setup_storage();
         let id_a: SessionId = "01AAA00000000000000000000".to_string();
         let id_b: SessionId = "01BBB00000000000000000000".to_string();
         storage
@@ -284,19 +279,16 @@ mod tests {
 
     #[test]
     fn delete_removes_session_file_and_index_entry() {
-        let (_dir, storage) = setup_storage();
+        let storage = setup_storage();
         let id: SessionId = "01DEL00000000000000000000".to_string();
-        // 同步写入：用 fork_session_sync 复制一条消息作为初始文件
+        // 同步写入：用 fork_session_sync 复制一条消息作为初始记录
         let msg = Message::user_text("hello");
         storage
             .fork_session_sync(&id, std::slice::from_ref(&msg))
             .unwrap();
-        // 文件存在
         let metas = storage.list_sessions_sync().unwrap();
         assert!(metas.iter().any(|m| m.id == id));
-        // 删除
         storage.delete_session_sync(&id).unwrap();
-        // 文件已删除
         let metas = storage.list_sessions_sync().unwrap();
         assert!(!metas.iter().any(|m| m.id == id));
     }

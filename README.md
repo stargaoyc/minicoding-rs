@@ -83,8 +83,8 @@ Rust 嵌入 SDK 示例见 [`docs/api.md`](docs/api.md#2-嵌入式-rust-sdkminico
 minicoding-rs/
 ├── Cargo.toml / Cargo.lock      # 7 核心/能力/应用 Crate + 1 独立桌面壳（edition 2024, MSRV 1.99+）
 ├── AGENTS.md                    # 开发期编码、架构与安全不变量约束
-├── docs/                        # 规范文档、config.schema.json、rfcs/ (0001-0008)、archive/
-├── eval/                        # 8 任务端到端评估 + A/B 消融套件 + 102 项自动化架构/安全门禁
+├── docs/                        # 规范文档、config.schema.json、rfcs/ (0001-0010)、archive/
+├── eval/                        # 8 任务端到端评估 + A/B 消融套件 + 104 项自动化架构/安全门禁
 ├── deploy/observability/        # 一键 OTel Collector + Jaeger + Prometheus + Grafana
 └── crates/
     ├── minicoding-core/         # L1 内核：模型/Trait/Actor/V2 压缩/Shell AST/策略/Hooks/tool.search/模型目录
@@ -107,7 +107,7 @@ minicoding-rs/
 | **入门与构建** | [快速上手](docs/getting-started.md) · [构建与发布指南](docs/build-guide.md) · [常见问题排查](docs/troubleshooting.md) |
 | **架构与接口** | [系统架构与模块边界](docs/architecture.md) · [API / SDK / 配置参考](docs/api.md) · [配置 JSON Schema](docs/config.schema.json) · [数据模型与存储](docs/data-model.md) |
 | **安全与治理** | [安全与权限架构](docs/security.md) · [运行时大模型约束](docs/rules.md) · [Hooks 协议](docs/hooks.md) · [可观测性与审计](docs/observability.md) |
-| **演进与评估** | [架构演进 RFC (0001–0008)](docs/rfcs/README.md) · [评估与架构门禁](eval/README.md) · [变更日志](CHANGELOG.md) · [v1.x 历史归档](docs/archive/README.md) |
+| **演进与评估** | [架构演进 RFC (0001–0010)](docs/rfcs/README.md) · [评估与架构门禁](eval/README.md) · [变更日志](CHANGELOG.md) · [v1.x 历史归档](docs/archive/README.md) |
 
 ---
 

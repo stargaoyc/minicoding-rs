@@ -20,6 +20,9 @@ mod plan_handle;
 pub mod repair;
 pub mod repeat_guard;
 mod rt;
+mod rt_checkpoint;
+mod rt_stream;
+mod rt_turn;
 mod sourcing;
 mod workdir;
 

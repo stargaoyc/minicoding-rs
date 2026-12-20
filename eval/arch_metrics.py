@@ -53,6 +53,7 @@ def collect_size_and_hygiene_metrics() -> dict:
     ai_diary_lines = 0
     ai_diary_by_file: dict[str, int] = {}
     non_test_unwrap_expect = 0
+    unwrap_expect_by_file: dict[str, int] = {}
     emoji_hits = 0
 
     for path in rs_files:
@@ -82,10 +83,16 @@ def collect_size_and_hygiene_metrics() -> dict:
             ai_diary_by_file[rel] = file_diary
 
         prod_code = strip_test_module(text)
-        if "/tests/" not in rel and not rel.endswith("_tests.rs"):
-            non_test_unwrap_expect += len(
-                re.findall(r"\.(?:unwrap|expect)\(", prod_code)
-            )
+        if (
+            "/tests/" not in rel
+            and "/src/testing/" not in rel
+            and "/benches/" not in rel
+            and not rel.endswith("_tests.rs")
+        ):
+            file_unwraps = len(re.findall(r"\.(?:unwrap|expect)\(", prod_code))
+            if file_unwraps:
+                non_test_unwrap_expect += file_unwraps
+                unwrap_expect_by_file[rel] = file_unwraps
 
     # Also check eval/*.py for emoji noise
     for py_path in sorted((REPO_ROOT / "eval").glob("*.py")):
@@ -97,6 +104,9 @@ def collect_size_and_hygiene_metrics() -> dict:
     top_diary_files = sorted(
         ai_diary_by_file.items(), key=lambda kv: kv[1], reverse=True
     )[:10]
+    top_unwrap_files = sorted(
+        unwrap_expect_by_file.items(), key=lambda kv: kv[1], reverse=True
+    )[:20]
 
     return {
         "rust_file_count": len(rs_files),
@@ -109,6 +119,9 @@ def collect_size_and_hygiene_metrics() -> dict:
             {"path": p, "lines": c} for p, c in top_diary_files
         ],
         "non_test_unwrap_expect_calls": non_test_unwrap_expect,
+        "top_unwrap_expect_files": [
+            {"path": p, "calls": c} for p, c in top_unwrap_files
+        ],
         "emoji_occurrences": emoji_hits,
     }
 
@@ -275,7 +288,15 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 18. Runtime repairs messages after force_compress and backfills on repeat/tool error
-    rt_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt.rs"))
+    rt_rs = "\n".join(
+        strip_test_module(read_text(p))
+        for p in (
+            "crates/minicoding-core/src/runtime/rt.rs",
+            "crates/minicoding-core/src/runtime/rt_checkpoint.rs",
+            "crates/minicoding-core/src/runtime/rt_stream.rs",
+            "crates/minicoding-core/src/runtime/rt_turn.rs",
+        )
+    )
     record(
         "runtime_repairs_emergency_compress_and_backfills",
         rt_rs.count("repair_request_messages(") >= 2
@@ -404,14 +425,14 @@ def evaluate_invariants() -> dict[str, dict]:
         "InProcessSubagentRunner must re-anchor sandbox_policy and WorktreeSubagentRunner must cherry-pick HEAD..branch",
     )
 
-    # 33. Hook script uses bounded pipe reader & JsonlStorage never unlinks held flock files
-    jsonl_rs = strip_test_module(read_text("crates/minicoding-store/src/jsonl.rs"))
+    # 33. Hook script uses bounded pipe reader & legacy JSONL reader has zero write/lock unlink
+    legacy_jsonl_rs = strip_test_module(read_text("crates/minicoding-store/src/legacy_jsonl.rs"))
     record(
         "hook_script_bounded_pipe_and_no_flock_unlink",
         "fn read_pipe_capped" in hook_script
-        and "remove_file(lock_path" not in jsonl_rs
-        and "remove_file(&lock_path)" not in jsonl_rs,
-        "hooks/script.rs must use bounded streaming pipe capture and jsonl.rs must not unlink held lock files",
+        and "remove_file(" not in legacy_jsonl_rs
+        and not (REPO_ROOT / "crates/minicoding-store/src/jsonl.rs").exists(),
+        "hooks/script.rs must use bounded streaming pipe capture and legacy_jsonl.rs must be strictly read-only with no lock unlink",
     )
 
     # 34. Server runtime_builder reuses SDK single assembly root (tools, hooks, pipeline, subagent)
@@ -499,7 +520,14 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 43. Phase 3: SQLite WAL + FTS5 single-source-of-truth store implements all 4 storage traits
-    sqlite_mod = strip_test_module(read_text("crates/minicoding-store/src/sqlite/mod.rs"))
+    sqlite_mod = "\n".join(
+        strip_test_module(read_text(p))
+        for p in (
+            "crates/minicoding-store/src/sqlite/mod.rs",
+            "crates/minicoding-store/src/sqlite/memory.rs",
+            "crates/minicoding-store/src/sqlite/traits.rs",
+        )
+    )
     record(
         "phase3_sqlite_wal_fts5_unified_store",
         "PRAGMA journal_mode = WAL;" in sqlite_mod
@@ -1415,7 +1443,7 @@ def evaluate_invariants() -> dict[str, dict]:
     # Subagent ToolProfile + read_only physical pruning (dead ToolGroup removed),
     # SKILL.md-only recipes, and outer-harness CI 8-task mock eval smoke
     win_ac_rs = strip_test_module(read_text("crates/minicoding-sandbox/src/windows_appcontainer.rs"))
-    sqlite_mod_rs = strip_test_module(read_text("crates/minicoding-store/src/sqlite/mod.rs"))
+    sqlite_mod_rs = sqlite_mod
     retrieval_rs = strip_test_module(read_text("crates/minicoding-store/src/memory/retrieval.rs"))
     terminal_util_rs = strip_test_module(read_text("crates/minicoding-core/src/util/terminal.rs"))
     workspace_srv_rs = strip_test_module(read_text("crates/minicoding-app/src/server/workspace.rs"))
@@ -1538,25 +1566,21 @@ def evaluate_invariants() -> dict[str, dict]:
     # Context Breakdown Deferred Parity, Windows `dir` Harmless Switch & Fresh README
     config_schema_json = read_text("docs/config.schema.json")
     readme_md = read_text("README.md")
-    event_store_rs = strip_test_module(read_text("crates/minicoding-store/src/event_store.rs"))
-    snapshot_store_rs = strip_test_module(read_text("crates/minicoding-store/src/snapshot_store.rs"))
     record(
         "schema_parity_readonly_legacy_jsonl_true_ephemeral_and_context_parity",
         '"deferred_tools"' in core_cfg
         and '"deferred_tools"' in config_schema_json
         and '"default": "sqlite"' in core_cfg
         and '"default": "sqlite"' in config_schema_json
-        and "pub fn open_readonly(" in jsonl_rs
-        and "pub const fn open_readonly(" in event_store_rs
-        and "pub const fn open_readonly(" in snapshot_store_rs
-        and "JsonlStorage::open_readonly(" in bundle_rs
+        and "pub const fn open_readonly(" in legacy_jsonl_rs
+        and "LegacyJsonlReader::open_readonly(" in bundle_rs
         and "if !ephemeral {" in sdk_builder
         and "fn context_breakdown_for_request(" in ctx_mgr
         and "context_breakdown_for_request(" in rt_rs
         and "fn is_safe_windows_dir_switch(" in shell_ast_analyzer
         and "NDJSON" not in readme_md
         and "参数化 TOML Recipe" not in readme_md
-        and "RFC (0001–0008)" in readme_md,
+        and "RFC (0001–0010)" in readme_md,
         "config_json_schema & docs/config.schema.json must stay in sync (deferred_tools + sqlite default), legacy JSONL readonly open must never mkdir sessions/, ephemeral runs must skip shadow checkpoint writes, /context must honor deferred_tools, Windows dir switches must be harmless, and README must not advertise removed NDJSON/TOML recipes",
     )
 
@@ -1600,6 +1624,37 @@ def evaluate_invariants() -> dict[str, dict]:
         and "useDeleteSession" in web_sidebar_tsx
         and "onKeyDown" in web_perm_tsx,
         "RFC-0009: must implement Auto Mode classifier, HookDecision::Defer, MCP SHA-256 pinning & ScanMcpInjection hook, ProgressContributor + progress.update, supports_vision override, empty feature & deprecated cleanup, and flagship Web/Desktop UX (CommandPalette, Toaster without window.alert, Auto Mode, session search/delete, keyboard permission approval)",
+    )
+
+    # 104. RFC-0010: Internal Structural Debt Reduction (SSE sync subscribe before spawn,
+    # 5-in-1 read-only legacy_jsonl.rs, God-File decomposition of rt.rs & sqlite/mod.rs,
+    # and zero/minimal non-test .unwrap()/.expect() hygiene)
+    sse_rs = strip_test_module(read_text("crates/minicoding-app/src/server/sse.rs"))
+    rt_core_loc = len(read_text("crates/minicoding-core/src/runtime/rt.rs").splitlines())
+    sqlite_core_loc = len(read_text("crates/minicoding-store/src/sqlite/mod.rs").splitlines())
+    sse_live_body = sse_rs.split("pub fn sse_live(", 1)[-1]
+    sse_sub_before_spawn = 0 <= sse_live_body.find("subscribe_sequenced()") < sse_live_body.find("tokio::spawn(")
+    hygiene_snap = collect_size_and_hygiene_metrics()
+    unwrap_cnt = hygiene_snap["non_test_unwrap_expect_calls"]
+    unwrap_top = hygiene_snap["top_unwrap_expect_files"]
+    record(
+        "rfc0010_legacy_jsonl_consolidation_god_file_split_sse_sync_and_unwrap_hygiene",
+        sse_sub_before_spawn
+        and (REPO_ROOT / "crates/minicoding-store/src/legacy_jsonl.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-store/src/jsonl.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-store/src/event_store.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-store/src/snapshot_store.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-store/src/index.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-store/tests/storage_contract_jsonl.rs").exists()
+        and (REPO_ROOT / "crates/minicoding-core/src/runtime/rt_checkpoint.rs").exists()
+        and (REPO_ROOT / "crates/minicoding-core/src/runtime/rt_stream.rs").exists()
+        and (REPO_ROOT / "crates/minicoding-core/src/runtime/rt_turn.rs").exists()
+        and (REPO_ROOT / "crates/minicoding-store/src/sqlite/memory.rs").exists()
+        and (REPO_ROOT / "crates/minicoding-store/src/sqlite/traits.rs").exists()
+        and rt_core_loc <= 800
+        and sqlite_core_loc <= 800
+        and unwrap_cnt <= 10,
+        f"RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs ({rt_core_loc} LOC) and sqlite/mod.rs ({sqlite_core_loc} LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found {unwrap_cnt}: {unwrap_top})",
     )
 
     return checks

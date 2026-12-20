@@ -180,7 +180,8 @@ fn build_and_start(
         .collect();
     let (ui_tx, ui_rx) = mpsc::channel::<UiCommand>(16);
     let (rt_tx, rt_rx) = mpsc::channel::<AppEvent>(256);
-    spawn_runtime_bridge(rt, ui_rx, perm_rx, rt_tx);
+    let _bridge =
+        spawn_runtime_bridge(rt, ui_rx, perm_rx, rt_tx).context("启动 TUI 后台运行时线程失败")?;
 
     let mut app = App::new(ui_tx, sessions, current_session_id);
     // Persist line-delimited input history across TUI launches via shared terminal utility.

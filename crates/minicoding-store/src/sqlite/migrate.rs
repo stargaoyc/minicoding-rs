@@ -1,7 +1,7 @@
 //! JSONL -> SQLite 一次性幂等迁移工具（RFC-001 Phase 3）。
 
 use super::{SqliteStore, sqlite_io_err, ts_to_ns};
-use crate::{JsonlEventStore, JsonlSnapshotStore, JsonlStorage};
+use crate::LegacyJsonlReader;
 use camino::{Utf8Path, Utf8PathBuf};
 use minicoding_core::model::{Role, SessionId};
 use minicoding_core::storage::{AuditRecord, StorageError};
@@ -34,9 +34,7 @@ pub fn migrate_jsonl_to_sqlite(
     let mut report = MigrationReport::default();
     let session_ids = collect_session_ids(sessions_dir)?;
 
-    let jsonl_storage = JsonlStorage::new(sessions_dir.to_owned());
-    let jsonl_events = JsonlEventStore::new(sessions_dir.to_owned());
-    let jsonl_snaps = JsonlSnapshotStore::new(sessions_dir.to_owned());
+    let reader = LegacyJsonlReader::open_readonly(sessions_dir.to_owned());
 
     let mut guard = store
         .conn()
@@ -45,9 +43,9 @@ pub fn migrate_jsonl_to_sqlite(
     let tx = guard.transaction().map_err(sqlite_io_err)?;
 
     for sid in &session_ids {
-        migrate_session_messages(&tx, &jsonl_storage, sid, &mut report)?;
-        migrate_session_events(&tx, &jsonl_events, sid, &mut report)?;
-        migrate_session_snapshot(&tx, &jsonl_snaps, sid, &mut report)?;
+        migrate_session_messages(&tx, &reader, sid, &mut report)?;
+        migrate_session_events(&tx, &reader, sid, &mut report)?;
+        migrate_session_snapshot(&tx, &reader, sid, &mut report)?;
     }
     if let Some(audit) = audit_path {
         migrate_audit_log(&tx, audit, &mut report)?;
@@ -59,7 +57,7 @@ pub fn migrate_jsonl_to_sqlite(
 
 fn migrate_session_messages(
     tx: &Transaction<'_>,
-    jsonl_storage: &JsonlStorage,
+    reader: &LegacyJsonlReader,
     sid: &SessionId,
     report: &mut MigrationReport,
 ) -> Result<(), StorageError> {
@@ -73,7 +71,7 @@ fn migrate_session_messages(
     if existing_msgs != 0 {
         return Ok(());
     }
-    let Ok(messages) = jsonl_storage.load_messages_sync(sid) else {
+    let Ok(messages) = reader.load_messages_sync(sid) else {
         return Ok(());
     };
     if messages.is_empty() {
@@ -120,11 +118,11 @@ fn migrate_session_messages(
 
 fn migrate_session_events(
     tx: &Transaction<'_>,
-    jsonl_events: &JsonlEventStore,
+    reader: &LegacyJsonlReader,
     sid: &SessionId,
     report: &mut MigrationReport,
 ) -> Result<(), StorageError> {
-    let Ok(events) = jsonl_events.load_events_sync(sid) else {
+    let Ok(events) = reader.load_events_sync(sid) else {
         return Ok(());
     };
     for ev in events {
@@ -152,11 +150,11 @@ fn migrate_session_events(
 
 fn migrate_session_snapshot(
     tx: &Transaction<'_>,
-    jsonl_snaps: &JsonlSnapshotStore,
+    reader: &LegacyJsonlReader,
     sid: &SessionId,
     report: &mut MigrationReport,
 ) -> Result<(), StorageError> {
-    let Ok(Some(snap)) = jsonl_snaps.load_sync(sid) else {
+    let Ok(Some(snap)) = reader.load_snapshot_sync(sid) else {
         return Ok(());
     };
     let payload =
@@ -265,25 +263,22 @@ mod tests {
     async fn migrate_jsonl_dir_is_idempotent() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let sessions_dir = Utf8PathBuf::from_path_buf(tmp.path().join("sessions")).expect("utf8");
-        let jsonl = JsonlStorage::new(sessions_dir.clone());
-        let events = JsonlEventStore::new(sessions_dir.clone());
+        std::fs::create_dir_all(sessions_dir.as_std_path()).expect("mkdir");
         let sid = "01MIGRATE".to_string();
 
-        jsonl
-            .append(&sid, &Message::user_text("hello"))
-            .await
-            .unwrap();
-        jsonl
-            .append(&sid, &Message::assistant_text("world"))
-            .await
-            .unwrap();
-        events
-            .append(
-                &sid,
-                EventRecord::new(1, sid.clone(), PersistedEvent::StepEnded { iter: 0 }),
-            )
-            .await
-            .unwrap();
+        let m1 = serde_json::to_string(&Message::user_text("hello")).expect("m1");
+        let m2 = serde_json::to_string(&Message::assistant_text("world")).expect("m2");
+        std::fs::write(
+            sessions_dir.join(format!("{sid}.jsonl")),
+            format!("{m1}\n{m2}\n"),
+        )
+        .expect("write jsonl");
+        let ev = EventRecord::new(1, sid.clone(), PersistedEvent::StepEnded { iter: 0 });
+        std::fs::write(
+            sessions_dir.join(format!("{sid}.events.jsonl")),
+            format!("{}\n", serde_json::to_string(&ev).expect("ev")),
+        )
+        .expect("write events");
 
         let db = SqliteStore::in_memory().expect("sqlite");
         let first = migrate_jsonl_to_sqlite(&sessions_dir, None, &db).expect("first migrate");

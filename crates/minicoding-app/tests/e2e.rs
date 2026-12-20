@@ -32,10 +32,11 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 /// 测试专用 mock 模型名。
 const MOCK_MODEL: &str = "e2e-mock-model";
 
-/// E2E server 句柄：持有子进程与端口，Drop 时回收。
+/// E2E server 句柄：持有子进程、端口与隔离 `MINICODING_HOME`，Drop 时回收。
 struct E2eServer {
     child: tokio::process::Child,
     port: u16,
+    _home_dir: tempfile::TempDir,
 }
 
 /// 启动真实 `minicoding-server` 二进制（`CARGO_BIN_EXE_minicoding-server`）。
@@ -43,6 +44,7 @@ struct E2eServer {
 /// 真实 LLM 模式（env 门控）时透传真实 `api_key`/`model`，否则用 mock 值。
 async fn start_server(api_base: &str, workdir: &str) -> E2eServer {
     let bin = env!("CARGO_BIN_EXE_minicoding-server");
+    let home_dir = tempfile::tempdir().expect("create isolated MINICODING_HOME");
     let (api_key, model) = if real_llm_enabled() {
         (
             std::env::var("OPENAI_API_KEY").expect("真实模式需 OPENAI_API_KEY"),
@@ -52,6 +54,7 @@ async fn start_server(api_base: &str, workdir: &str) -> E2eServer {
         ("sk-test-e2e".to_string(), MOCK_MODEL.to_string())
     };
     let mut child = Command::new(bin)
+        .env("MINICODING_HOME", home_dir.path())
         .args([
             "--bind",
             "127.0.0.1:0",
@@ -90,7 +93,11 @@ async fn start_server(api_base: &str, workdir: &str) -> E2eServer {
     // 继续消费 stdout 防止管道阻塞
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
 
-    E2eServer { child, port }
+    E2eServer {
+        child,
+        port,
+        _home_dir: home_dir,
+    }
 }
 
 impl Drop for E2eServer {
@@ -444,12 +451,25 @@ fn sse_timeout() -> Duration {
 }
 
 /// 发送消息并读取 SSE 事件，直到 `turn_end` 或超时。
+///
+/// 严格先建立 `GET /events`（确认 200 OK 且服务端广播订阅就绪），再发 `POST /messages`，
+/// 并使用跨 chunk 行缓冲避免 TCP 分片截断单条 SSE JSON 事件。
 async fn send_and_collect_events(
     base_url: &str,
     session_id: &str,
     text: &str,
 ) -> Vec<(String, serde_json::Value)> {
     let client = reqwest::Client::new();
+
+    // 1. 先订阅 SSE 事件流（确保 200 OK 返回时实时通道已就绪，不漏首轮工具事件）
+    let sse_resp = client
+        .get(format!("{base_url}/sessions/{session_id}/events"))
+        .send()
+        .await
+        .expect("GET /events");
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK, "SSE 订阅应 200");
+
+    // 2. 再触发本轮对话（202 Accepted）
     let resp = client
         .post(format!("{base_url}/sessions/{session_id}/messages"))
         .json(&json!({"text": text}))
@@ -462,22 +482,17 @@ async fn send_and_collect_events(
         "发送消息应 202"
     );
 
-    // 订阅 SSE 事件流
-    let resp = client
-        .get(format!("{base_url}/sessions/{session_id}/events"))
-        .send()
-        .await
-        .expect("GET /events");
-    assert_eq!(resp.status(), reqwest::StatusCode::OK, "SSE 订阅应 200");
-
     let mut events: Vec<(String, serde_json::Value)> = Vec::new();
-    let mut stream = resp.bytes_stream();
+    let mut stream = sse_resp.bytes_stream();
+    let mut pending = String::new();
     timeout(sse_timeout(), async {
         while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
             let chunk = chunk.expect("sse chunk");
-            let text = String::from_utf8_lossy(&chunk);
-            for line in text.lines() {
-                let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+            pending.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(pos) = pending.find('\n') {
+                let raw_line = pending[..pos].trim_end_matches('\r').to_string();
+                pending.drain(..=pos);
+                let Some(data) = raw_line.strip_prefix("data:").map(str::trim) else {
                     continue;
                 };
                 if data.is_empty() || data == "[DONE]" {

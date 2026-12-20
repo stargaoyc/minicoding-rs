@@ -53,14 +53,14 @@ pub enum UiCommand {
 
 /// 启动基于 Per-Session Actor (`SessionHandle`) 的 TUI 桥接后台线程。
 ///
-/// # Panics
-/// 底层 `std::thread::Builder::spawn` 失败时 panic。
+/// # Errors
+/// 底层 `std::thread::Builder::spawn` 失败时返回 `std::io::Error`。
 pub fn spawn_runtime_bridge(
     rt: Runtime,
     mut ui_rx: mpsc::Receiver<UiCommand>,
     mut perm_rx: mpsc::Receiver<TuiPermissionRequest>,
     rt_tx: mpsc::Sender<AppEvent>,
-) -> std::thread::JoinHandle<()> {
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("tui-runtime".into())
         .spawn(move || {
@@ -138,7 +138,6 @@ pub fn spawn_runtime_bridge(
                 perm_handle.abort();
             });
         })
-        .expect("spawn tui-runtime 线程失败")
 }
 
 /// 处理单个 `UiCommand`，返回 `false` 表示 UI 端已关闭（应终止循环）。

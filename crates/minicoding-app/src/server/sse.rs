@@ -120,16 +120,15 @@ pub fn sse_stream(
     session
         .sse_subscribers
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // **同步提前订阅实时通道**：确保 HTTP 200 返回给客户端时 broadcast receiver 已注册就绪，
+    // 消除 `tokio::spawn` 调度延迟导致首个 `POST /messages` 事件丢失的竞态（重复事件由下方 seq 去重剔除）。
+    let live_rx = session.subscribe_sequenced();
     let session_sub = session.clone();
     let _ = &session;
 
     tokio::spawn(async move {
         // 确保无论何种退出路径（replay 失败/客户端断开/正常结束）都递减计数
         let _decrement = SubscriberGuard(session_sub.clone());
-
-        // 0. **先订阅实时通道再重放**：重放快照与订阅之间到达的事件不会丢失
-        //    （重复的由下方 seq 去重剔除）。
-        let live_rx = session.subscribe_sequenced();
 
         // 1. 重放历史事件
         let replay = session.replay_after(last_seq).await;
@@ -172,10 +171,11 @@ pub fn sse_live(session: Arc<ServerSession>) -> ReceiverStream<Result<String, In
     session
         .sse_subscribers
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // **同步提前订阅实时通道**：在 HTTP 200 返回前完成订阅，杜绝客户端建连后立即发消息丢事件。
+    let live_rx = session.subscribe_sequenced();
 
     tokio::spawn(async move {
         let _decrement = SubscriberGuard(session.clone());
-        let live_rx = session.subscribe_sequenced();
         forward_live_events(session, tx, live_rx, 0).await;
     });
 

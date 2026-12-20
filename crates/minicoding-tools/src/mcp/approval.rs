@@ -171,25 +171,6 @@ impl ChoicesStore for FileChoicesStore {
     }
 }
 
-/// 内存实现（测试用）。
-#[cfg(test)]
-#[derive(Default)]
-pub struct InMemoryChoicesStore {
-    inner: std::sync::Mutex<ChoicesFile>,
-}
-
-#[cfg(test)]
-impl ChoicesStore for InMemoryChoicesStore {
-    fn load(&self) -> Result<ChoicesFile, McpError> {
-        Ok(self.inner.lock().expect("choices store poisoned").clone())
-    }
-
-    fn save(&self, choices: &ChoicesFile) -> Result<(), McpError> {
-        *self.inner.lock().expect("choices store poisoned") = choices.clone();
-        Ok(())
-    }
-}
-
 /// 计算项目根目录的指纹（canonical path 的字符串形式）。
 ///
 /// 用 canonical path 而非字符串原样，保证符号链接 / `..` 归一化后稳定。
@@ -521,6 +502,23 @@ mod tests {
     use minicoding_core::mcp::{McpScope, McpTransport};
     use minicoding_core::policy::PermissionPrompt;
     use std::sync::Arc;
+
+    /// 内存实现（测试用）。
+    #[derive(Default)]
+    struct InMemoryChoicesStore {
+        inner: std::sync::Mutex<ChoicesFile>,
+    }
+
+    impl ChoicesStore for InMemoryChoicesStore {
+        fn load(&self) -> Result<ChoicesFile, McpError> {
+            Ok(self.inner.lock().expect("choices store poisoned").clone())
+        }
+
+        fn save(&self, choices: &ChoicesFile) -> Result<(), McpError> {
+            *self.inner.lock().expect("choices store poisoned") = choices.clone();
+            Ok(())
+        }
+    }
 
     /// prompter stub：按预设序列返回决策。
     struct ScriptedPrompter {

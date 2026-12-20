@@ -228,7 +228,7 @@ fn heuristic_summary(messages: &[Message]) -> String {
             let skipped = total_relevant.saturating_sub(included);
             if skipped > 0 {
                 use std::fmt::Write as _;
-                write!(out, "... [truncated {skipped} messages]").expect("write summary tail");
+                let _ = write!(out, "... [truncated {skipped} messages]");
             }
             return out;
         }

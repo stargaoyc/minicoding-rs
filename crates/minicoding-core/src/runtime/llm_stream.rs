@@ -1,0 +1,292 @@
+//! LLM 流式消费、Verification Gate、悬空工具结果回填与轮中纠偏排空（自 `runtime/rt.rs` 拆分，RFC-0010 Wave 2）。
+
+use super::rt::Runtime;
+use crate::metrics;
+use crate::model::{ContentBlock, Message, Role, RuntimeError, StopReason, ToolResult, UserInput};
+use crate::otel::span_name;
+use crate::provider::ChatRequest;
+use crate::runtime::accumulator::DeltaAccumulator;
+use crate::runtime::Event;
+use futures::StreamExt;
+use std::time::Duration;
+use tracing::Instrument;
+
+impl Runtime {
+    /// 为会话中"有 `tool_calls` 但缺 `tool_result`"的 assistant 消息补合成错误结果。
+    pub(super) async fn backfill_missing_tool_results(&self) {
+        let Ok(msgs) = self.storage.load(&self.session.id).await else {
+            return;
+        };
+        let Some(asst) = msgs
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
+        else {
+            return;
+        };
+        let answered: std::collections::HashSet<&str> = msgs
+            .iter()
+            .filter_map(|m| {
+                m.content.iter().find_map(|b| {
+                    if let ContentBlock::ToolResult { call_id, .. } = b {
+                        Some(call_id.as_str())
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
+        for call in &asst.tool_calls {
+            if answered.contains(call.id.as_str()) {
+                continue;
+            }
+            let msg = Self::tool_result_message(
+                call.id.clone(),
+                ToolResult::err_text("[interrupted] 工具调用未执行（turn 被取消/超时）"),
+            );
+            if let Err(e) = self.persist_message_and_emit(msg).await {
+                tracing::warn!(error = %e, call_id = %call.id, "synthetic tool_result backfill persist failed");
+            }
+        }
+    }
+
+    /// 排空当前缓冲的 `<hook_context>` / `<repeat_warning>` 列表。
+    pub(super) fn drain_pending_hook_contexts(
+        pending: &std::sync::Mutex<Vec<String>>,
+    ) -> Vec<String> {
+        pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect()
+    }
+
+    /// 将 `<hook_context>` / `<repeat_warning>` 追加到 `system` 的瞬态尾段，
+    /// 保持稳定前缀字节不变以保护 Prompt Cache 命中率。
+    pub(super) fn append_hook_contexts_to_system(contexts: &[String], system: &mut String) {
+        use std::fmt::Write as _;
+        if contexts.is_empty() {
+            return;
+        }
+        if !system.contains(crate::prompt::EPHEMERAL_SYSTEM_DELIMITER) {
+            system.push_str(crate::prompt::EPHEMERAL_SYSTEM_DELIMITER);
+        }
+        for c in contexts {
+            let _ = writeln!(system, "<hook_context>\n{c}\n</hook_context>");
+        }
+    }
+
+    /// 排空并持久化轮中纠偏队列中的全部用户输入，返回实际注入条数。
+    pub(super) async fn drain_steering_messages(&self) -> Result<usize, RuntimeError> {
+        let pending: Vec<UserInput> = self
+            .steering_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let mut injected = 0usize;
+        for input in pending {
+            if input.text.trim().is_empty() {
+                continue;
+            }
+            let msg = Message::user_text(input.text);
+            self.persist_message_and_emit(msg).await?;
+            injected += 1;
+        }
+        if injected > 0 {
+            tracing::info!(
+                session = %self.session.id,
+                injected,
+                "mid-turn steering messages injected"
+            );
+        }
+        Ok(injected)
+    }
+
+    /// 完成前自动验证门（Verification Gate，RFC-0003 Stage 6）：
+    /// 先经 Shell AST L0 黑名单拦截危险命令，再经 `shell.run`（复用 OS 沙箱 + `SAFE_ENV_WHITELIST`）
+    /// 执行校验命令；通过返回 `None`，失败返回 `<verification_failed>` 反馈供模型自修。
+    pub(super) async fn run_verification_gate(
+        &self,
+        verify_cmd: &str,
+        timeout_sec: u64,
+        attempt: u32,
+        max_retries: u32,
+    ) -> Option<String> {
+        let input = serde_json::json!({
+            "command": verify_cmd,
+            "timeout_ms": timeout_sec.saturating_mul(1000),
+        });
+        if crate::policy::engine::shell_ast::shell_hits_blacklist(&input) {
+            tracing::warn!(command = %verify_cmd, "verification gate command blocked by L0 Shell AST blacklist");
+            return None;
+        }
+        self.tools.get("shell.run")?;
+        let ws = self.workspace_snapshot();
+        let cancel_token = self.cancel_token();
+        let ctx = crate::tool::ToolContext::new(ws.workdir, self.session.id.clone())
+            .with_limits(Duration::from_secs(timeout_sec), 64 * 1024, 64 * 1024)
+            .with_canceller(cancel_token)
+            .with_sandbox(self.sandbox_driver.clone(), ws.sandbox_policy)
+            .with_sandbox_fail_closed(self.sandbox_fail_closed);
+        let call = crate::model::ToolCall {
+            id: format!("verify-{attempt}-{}", ulid::Ulid::new()),
+            name: "shell.run".to_string(),
+            input,
+        };
+        match self.tools.dispatch(&call, &ctx).await {
+            Ok(res) if !res.is_error => {
+                tracing::info!(attempt, command = %verify_cmd, "verification gate passed");
+                None
+            }
+            Ok(res) => {
+                let output = match res.content {
+                    crate::model::ToolContent::Text(t) => t,
+                    crate::model::ToolContent::Json(v) => v.to_string(),
+                    _ => "(non-text verification output)".to_string(),
+                };
+                tracing::warn!(attempt, max_retries, command = %verify_cmd, "verification gate failed; feeding back to agent");
+                Some(format!(
+                    "<verification_failed attempt=\"{attempt}/{max_retries}\" command=\"{verify_cmd}\">\n\
+                     自动验证未通过，请根据下方输出修复问题后重新完成任务：\n\n{output}\n\
+                     </verification_failed>"
+                ))
+            }
+            Err(e) => {
+                tracing::warn!(attempt, error = %e, command = %verify_cmd, "verification gate execution error");
+                Some(format!(
+                    "<verification_failed attempt=\"{attempt}/{max_retries}\" command=\"{verify_cmd}\">\n\
+                     自动验证执行失败: {e}\n\
+                     </verification_failed>"
+                ))
+            }
+        }
+    }
+
+    /// 持久化并广播终态提示消息（失败仅告警不阻断中断路径；统一走单事务 Outbox 路径）。
+    pub(super) async fn append_terminal_notice(&self, text: &str) {
+        let msg = Message::assistant_text(text.to_string());
+        if let Err(e) = self.persist_message_and_emit(msg).await {
+            tracing::warn!(error = %e, "terminal notice persist failed");
+        }
+    }
+
+    /// 流式调用 LLM 并聚合为 assistant 消息。
+    #[allow(clippy::too_many_lines)]
+    pub(super) async fn stream_llm(
+        &self,
+        req: ChatRequest,
+    ) -> Result<(Message, Option<StopReason>, Option<crate::provider::Usage>), crate::model::LlmError>
+    {
+        let timer = metrics::start_timer();
+        let model_name = req.params.model.clone();
+        let provider_id = self.provider.id();
+        let span = tracing::info_span!(
+            "llm_call",
+            session.id = %self.session.id,
+            llm.provider = %provider_id,
+            llm.model = %model_name,
+            message_count = req.messages.len(),
+            otel.name = span_name::LLM_CHAT_STREAM,
+        );
+
+        tracing::info!(
+            llm.provider = %provider_id,
+            llm.model = %model_name,
+            llm.message_count = req.messages.len(),
+            phase = "request",
+            "llm_call started"
+        );
+
+        async move {
+            let mut stream = self.provider.chat_stream(req).await?;
+            let mut acc = DeltaAccumulator::new();
+            self.events.emit(Event::TurnStreamingStarted);
+
+            let mut text_chars = 0usize;
+            let mut reasoning_chars = 0usize;
+            let mut tool_calls = 0usize;
+            while let Some(delta) = stream.next().await {
+                let delta = match delta {
+                    Ok(d) => d,
+                    Err(e) => {
+                        if !acc.has_tool_calls() && !acc.text().is_empty() {
+                            metrics::record_error("llm");
+                            tracing::warn!(
+                                error = %e,
+                                salvaged_chars = text_chars,
+                                "llm stream error mid-turn; salvaging partial text output (stop_reason=Stopped)"
+                            );
+                            let usage = acc.usage().cloned();
+                            return Ok((acc.finalize(), Some(StopReason::Stopped), usage));
+                        }
+                        return Err(e);
+                    }
+                };
+                match &delta {
+                    crate::provider::Delta::Text(s) => {
+                        text_chars += s.chars().count();
+                        self.events.emit(Event::Token(s.clone()));
+                    }
+                    crate::provider::Delta::Reasoning(s) => {
+                        reasoning_chars += s.chars().count();
+                        self.events.emit(Event::ReasoningDelta(s.clone()));
+                    }
+                    crate::provider::Delta::ToolCall(_) => tool_calls += 1,
+                    _ => {}
+                }
+                acc.push(delta);
+            }
+
+            if let Some(usage) = acc.usage() {
+                {
+                    let mut stats = self
+                        .cost_stats
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    stats.record_usage(&model_name, usage);
+                }
+                metrics::record_llm_tokens(&model_name, "input", usage.input_tokens as u64);
+                metrics::record_llm_tokens(&model_name, "output", usage.output_tokens as u64);
+                if let Some(cached) = usage.cache_read {
+                    metrics::record_llm_tokens(&model_name, "cached", cached as u64);
+                    metrics::record_llm_cache_hit_ratio(
+                        provider_id,
+                        usage.input_tokens as u64,
+                        cached as u64,
+                    );
+                }
+                tracing::info!(
+                    llm.elapsed_ms = u64::try_from(timer.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    llm.input_tokens = usage.input_tokens,
+                    llm.output_tokens = usage.output_tokens,
+                    llm.cache_read_tokens = usage.cache_read.unwrap_or(0),
+                    llm.text_chars = text_chars,
+                    llm.reasoning_chars = reasoning_chars,
+                    llm.tool_calls = tool_calls,
+                    llm.stop_reason = ?acc.stop_reason(),
+                    phase = "response",
+                    "llm_call finished"
+                );
+            } else {
+                tracing::info!(
+                    llm.elapsed_ms = u64::try_from(timer.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    llm.text_chars = text_chars,
+                    llm.reasoning_chars = reasoning_chars,
+                    llm.tool_calls = tool_calls,
+                    phase = "response",
+                    "llm_call finished (no usage)"
+                );
+            }
+            metrics::record_elapsed("llm_call_duration_ms", "model", &model_name, timer);
+            let stop_reason = acc.stop_reason().cloned();
+            let usage = acc.usage().cloned();
+            Ok((acc.finalize(), stop_reason, usage))
+        }
+        .instrument(span)
+        .await
+    }
+}

@@ -12,7 +12,7 @@ use minicoding_core::policy::PermissionMode;
 use minicoding_core::provider::{
     BoxFuture, BoxStream, Capabilities, ChatRequest, Delta, LlmProvider, Tokenizer,
 };
-use minicoding_store::JsonlStorage;
+use minicoding_store::SqliteStore;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
@@ -137,7 +137,7 @@ fn make_runner(provider: Arc<dyn LlmProvider>, dir: &std::path::Path) -> InProce
         provider,
         Arc::new(CountingTokenizer),
         "test system prompt".to_string(),
-        Arc::new(JsonlStorage::new(sessions.join("sessions"))),
+        Arc::new(SqliteStore::in_memory().expect("in-memory sqlite")),
         Arc::new(minicoding_core::policy::NonInteractivePrompter::new()),
         Arc::new(BuiltinPolicy::new()),
         Arc::new(minicoding_core::storage::NoopAudit),
