@@ -33,6 +33,11 @@ pub struct EventCursor {
     capacity: usize,
     /// 下一个待分配的 cursor seq。
     next_seq: u64,
+    /// 已被内存 ring buffer 真正淘汰掉的最大 cursor seq（0 = 尚未发生淘汰）。
+    ///
+    /// 与 `buffer.front()` 区分：`allocate_ephemeral_seq()` 跳过入环的瞬态事件不推进此水位，
+    /// 避免零持久化新会话上客户端以瞬态 seq 重连时被误判为 `Unrecoverable`。
+    evicted_through: u64,
     /// 已持久化的最大 `EventStore` seq（0 = 无持久化）。
     durable_seq: u64,
     /// 通过 `seed` 播种的重启前持久化最大 seq（此区间内 `cursor_seq == persisted_seq`）。
@@ -52,6 +57,7 @@ impl EventCursor {
             buffer: VecDeque::with_capacity(cap),
             capacity: cap,
             next_seq: 1,
+            evicted_through: 0,
             durable_seq: 0,
             seeded_durable: 0,
             cursor_to_durable: BTreeMap::new(),
@@ -59,12 +65,22 @@ impl EventCursor {
         }
     }
 
+    /// 为高频瞬态事件（`Token`/`ReasoningDelta`/`LlmRetrying`）分配单调 seq 但不写入内存重放环，
+    /// 避免长输出冲刷 1024 槽状态历史环并消除每 token 的 `serde_json::Value` 堆分配。
+    pub fn allocate_ephemeral_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
+    }
+
     /// 追加事件，返回分配的 cursor seq。
     pub fn push(&mut self, event: serde_json::Value) -> u64 {
         let seq = self.next_seq;
         self.next_seq += 1;
-        if self.buffer.len() >= self.capacity {
-            self.buffer.pop_front();
+        if self.buffer.len() >= self.capacity
+            && let Some((evicted_seq, _)) = self.buffer.pop_front()
+        {
+            self.evicted_through = self.evicted_through.max(evicted_seq);
         }
         self.buffer.push_back((seq, event));
         seq
@@ -148,11 +164,8 @@ impl EventCursor {
     /// （需发 `RehydrateRequired`）。
     #[must_use]
     pub fn replay_after(&self, after_seq: u64) -> Option<Vec<&serde_json::Value>> {
-        // after_seq = 0 表示从头重放；否则先检查 after_seq 是否已 evict
-        if after_seq > 0
-            && let Some((oldest, _)) = self.buffer.front()
-            && after_seq < *oldest
-        {
+        // after_seq = 0 表示从头重放；否则仅当 after_seq 已被内存环真正淘汰时走淘汰分支
+        if after_seq > 0 && after_seq <= self.evicted_through {
             // 已 evict，检查是否可从 durable 恢复
             if after_seq <= self.durable_seq {
                 // 理论上可从 `EventStore` 重放，但 M8 仅内存实现，返回空
@@ -193,11 +206,9 @@ impl EventCursor {
         if after_seq > 0 && self.buffer.is_empty() && after_seq < self.seeded_durable {
             return ReplayOutcome::NeedsDurable;
         }
-        // 已从内存 ring buffer 淘汰时，校验是否可通过持久化检查点恢复。
-        if after_seq > 0
-            && let Some((oldest, _)) = self.buffer.front()
-            && after_seq < *oldest
-        {
+        // 仅当 after_seq 落在真正被 ring buffer 淘汰的区间内，才转交 durable recovery 或判不可恢复；
+        // 由 `allocate_ephemeral_seq` 跳过的瞬态事件间隙绝不触发误判 `Unrecoverable`。
+        if after_seq > 0 && after_seq <= self.evicted_through {
             if self.translate_cursor_to_durable(after_seq).is_some() {
                 return ReplayOutcome::NeedsDurable;
             }
@@ -336,6 +347,26 @@ mod tests {
         ));
         assert_eq!(cursor.translate_cursor_to_durable(5), Some(1));
         assert_eq!(cursor.cursor_seq_for_durable(2), 12);
+    }
+
+    #[test]
+    fn ephemeral_seq_skip_does_not_trigger_false_unrecoverable() {
+        let mut cursor = EventCursor::new(8);
+        // 零持久化新会话先发 3 个瞬态事件（仅分配 seq，不入环），再推 1 个状态事件（seq=4）
+        assert_eq!(cursor.allocate_ephemeral_seq(), 1);
+        assert_eq!(cursor.allocate_ephemeral_seq(), 2);
+        assert_eq!(cursor.allocate_ephemeral_seq(), 3);
+        let s4 = cursor.push(serde_json::json!({"type": "tool_call_started"}));
+        assert_eq!(s4, 4);
+
+        // 客户端在 seq=2 断线重连：环内未发生任何淘汰，应返回 Buffer([seq=4]) 而非 Unrecoverable
+        match cursor.classify_replay(2) {
+            ReplayOutcome::Buffer(items) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].0, 4);
+            }
+            other => panic!("expected Buffer([4]), got {other:?}"),
+        }
     }
 
     #[test]

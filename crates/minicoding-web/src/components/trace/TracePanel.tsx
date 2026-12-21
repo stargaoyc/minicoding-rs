@@ -41,6 +41,7 @@ const FILTER_LABELS: Record<string, string> = {
   task_updated: "任务",
   token: "流式",
   reasoning_delta: "思考",
+  llm_retrying: "重试退避",
 };
 
 function EntryIcon({ entry }: { entry: TraceEntry }) {
@@ -57,6 +58,8 @@ function EntryIcon({ entry }: { entry: TraceEntry }) {
       return <Wrench className={cn(cls, "text-[var(--color-risk-medium)]")} />;
     case "tool_call_finished":
       return <CheckCircle2 className={cn(cls, "text-[var(--color-risk-low)]")} />;
+    case "llm_retrying":
+      return <ShieldAlert className={cn(cls, "text-[var(--color-risk-medium)]")} />;
     case "step_started":
     case "step_ended":
       return <Layers className={cn(cls, "text-[var(--color-text-muted)]")} />;

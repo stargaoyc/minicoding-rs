@@ -18,7 +18,9 @@ use minicoding_core::provider::{
     BoxFuture, BoxStream, Capabilities, ChatRequest, Delta, LlmProvider, Tokenizer, ToolCallDelta,
     Usage,
 };
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER};
+#[cfg(test)]
+use reqwest::header::RETRY_AFTER;
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tracing::debug;
@@ -499,13 +501,9 @@ fn map_status_error(status: u16, body: String, retry_after_ms: Option<u64>) -> L
     }
 }
 
-/// 从 `Retry-After` header 解析重试毫秒数（仅秒数形式）。
+/// 从限流响应头解析重试毫秒数（支持 `retry-after-ms`、`Retry-After` 秒/浮点/HTTP-Date 与 `x-ratelimit-reset-*`）。
 fn retry_after_ms(headers: &HeaderMap) -> Option<u64> {
-    headers
-        .get(RETRY_AFTER)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(|secs| secs.saturating_mul(1000))
+    crate::common::parse_retry_after_ms(headers)
 }
 
 /// 解析 Anthropic 事件 JSON，按 `type` 字段分派，返回零到多个 [`Delta`]。

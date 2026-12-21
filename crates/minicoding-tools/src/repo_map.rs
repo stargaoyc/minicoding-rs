@@ -307,9 +307,10 @@ fn collect_source_entries(workdir: &Utf8Path) -> Vec<FileEntry> {
     by_path.into_values().collect()
 }
 
-/// 注册 `repo.map` 工具到 `ToolRegistry`。
+/// 注册 `repo.map` 与 `repo.symbol` 增量代码导航工具到 `ToolRegistry`。
 pub fn register_repo_map_tool(registry: &mut ToolRegistry) {
     registry.register(Arc::new(RepoMapTool::new()));
+    registry.register(Arc::new(crate::symbol_index::RepoSymbolTool::new()));
 }
 
 #[cfg(test)]

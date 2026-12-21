@@ -443,12 +443,19 @@ impl Runtime {
                 }
                 outcome = turn_fut => outcome,
             };
-            if matches!(&result, Ok(TurnOutcome::Failed(_)) | Err(_)) {
-                let event = Event::TurnEnd {
-                    stop_reason: StopReason::Stopped,
-                };
-                self.persist_event(&event).await;
-                self.events.emit(event);
+            match &result {
+                Ok(TurnOutcome::Failed(err)) | Err(err) => {
+                    // 回合因 LLM 限流/鉴权/网络/预算失败时向前端落盘并推送清晰可见的终态错误提示，
+                    // 彻底消除 Web/SSE 客户端静默停止、用户无从知晓失败原因的体验黑洞。
+                    self.append_terminal_notice(&format_turn_failure_notice(err))
+                        .await;
+                    let event = Event::TurnEnd {
+                        stop_reason: StopReason::Stopped,
+                    };
+                    self.persist_event(&event).await;
+                    self.events.emit(event);
+                }
+                _ => {}
             }
             match &result {
                 Ok(o) => tracing::info!(
@@ -528,5 +535,31 @@ impl Runtime {
                 tracing::warn!(error = %e, call_id = %call.id, "synthetic tool_result backfill persist failed");
             }
         }
+    }
+}
+
+/// 将运行期失败转换为用户可直接采取行动的中文终态提示。
+fn format_turn_failure_notice(err: &RuntimeError) -> String {
+    match err {
+        RuntimeError::Llm(crate::model::LlmError::RateLimited {
+            retry_after_ms: Some(ms),
+        }) => format!(
+            "[执行中断：模型接口触发限流（HTTP 429），服务端建议等待约 {}s 后重试，或切换备用模型]",
+            ms.div_ceil(1000)
+        ),
+        RuntimeError::Llm(crate::model::LlmError::RateLimited {
+            retry_after_ms: None,
+        }) => "[执行中断：模型接口触发限流（HTTP 429），已自动重试仍受限，请稍候片刻再试或切换备用模型]".to_string(),
+        RuntimeError::Llm(crate::model::LlmError::AuthInvalid(_)) => {
+            "[执行失败：API Key 无效或无权限（HTTP 401/403），请检查凭证配置]".to_string()
+        }
+        RuntimeError::Llm(crate::model::LlmError::Timeout(d)) => format!(
+            "[执行超时：模型接口在 {}s 内未响应，请检查网络或重试]",
+            d.as_secs()
+        ),
+        RuntimeError::BudgetExceeded { used, budget } => format!(
+            "[执行中断：上下文 token（{used}/{budget}）超出窗口上限且压缩触发熔断，建议新建会话或手动执行 /compact]"
+        ),
+        other => format!("[执行失败：{other}]"),
     }
 }

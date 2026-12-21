@@ -348,27 +348,43 @@ impl SqliteStore {
     /// # Errors
     /// 数据库事务失败时返回 `StorageError`。
     pub fn delete_session_sync(&self, session: &SessionId) -> Result<(), StorageError> {
+        let _ = self.delete_session_returning_deleted_sync(session)?;
+        Ok(())
+    }
+
+    /// O(1) 主键原子删除会话并返回数据库内是否存在该记录（消除调用方全表扫描 `list_sessions`）。
+    ///
+    /// # Errors
+    /// SQLite 事务提交失败时返回 `StorageError`。
+    pub fn delete_session_returning_deleted_sync(
+        &self,
+        session: &SessionId,
+    ) -> Result<bool, StorageError> {
         let mut guard = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = guard.transaction().map_err(sqlite_io_err)?;
-        tx.execute(
-            "DELETE FROM messages WHERE session_id = ?1",
-            params![session],
-        )
-        .map_err(sqlite_io_err)?;
-        tx.execute("DELETE FROM events WHERE session_id = ?1", params![session])
+        let deleted_msgs = tx
+            .execute(
+                "DELETE FROM messages WHERE session_id = ?1",
+                params![session],
+            )
             .map_err(sqlite_io_err)?;
-        tx.execute(
-            "DELETE FROM snapshots WHERE session_id = ?1",
-            params![session],
-        )
-        .map_err(sqlite_io_err)?;
-        tx.execute("DELETE FROM sessions WHERE id = ?1", params![session])
+        let deleted_ev = tx
+            .execute("DELETE FROM events WHERE session_id = ?1", params![session])
+            .map_err(sqlite_io_err)?;
+        let deleted_snap = tx
+            .execute(
+                "DELETE FROM snapshots WHERE session_id = ?1",
+                params![session],
+            )
+            .map_err(sqlite_io_err)?;
+        let deleted_sess = tx
+            .execute("DELETE FROM sessions WHERE id = ?1", params![session])
             .map_err(sqlite_io_err)?;
         tx.commit().map_err(sqlite_io_err)?;
-        Ok(())
+        Ok(deleted_sess + deleted_msgs + deleted_ev + deleted_snap > 0)
     }
 
     /// 清理早于 `days` 天无活动的过期会话（支持 `dry_run` 仅预览不删除；单事务原子清理消息/事件/快照/会话）。

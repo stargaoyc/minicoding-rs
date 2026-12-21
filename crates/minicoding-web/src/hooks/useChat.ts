@@ -26,32 +26,32 @@ export type { ActiveTool, WaitingPermission } from "./chatReducer";
 /**
  * 对话 hook：消息快照 + SSE 流式增量（见 AGENTS.md §8.5）。
  *
- * - `useMessages`：TanStack Query 拉取历史消息快照（`GET /sessions/{id}`）
- * - `useSSEStream`：EventSource 订阅事件流，`Token` 增量追加到当前 streaming
- *   消息，`MessageAppended` 替换整条消息并 invalidate 快照缓存；
- *   `PermissionRequested` / `TaskUpdated` 通过回调通知调用方
- * - `useSendMessage`：发送消息（阻塞至 turn 完成），乐观更新立即显示用户消息
+ * - `useMessages`：TanStack Query 拉取历史消息快照（`GET /sessions/{id}`），
+ *   并在同一响应顺带写入 `["turn-running", sessionId]`，消除打开会话时的双倍 `GET /sessions/{id}` 请求。
+ * - `useTurnRunning`：读取初始 `turn_running` 供刷新/断线恢复运行态；不再每 5s 重复拉取整套历史消息 JSON。
+ * - `useSSEStream`：EventSource 订阅事件流，原地合入 `message_appended`，`turn_end` 做最终一致性对账。
  */
 export function useMessages(sessionId: string | null) {
+  const qc = useQueryClient();
   return useQuery({
     queryKey: ["messages", sessionId],
-    queryFn: () => getSession(sessionId!).then((r) => r.messages),
+    queryFn: async () => {
+      const r = await getSession(sessionId!);
+      qc.setQueryData<boolean>(["turn-running", sessionId], r.turn_running);
+      return r.messages;
+    },
     enabled: !!sessionId,
   });
 }
 
 /**
- * 会话 turn 运行状态（`GET /sessions/{id}` 的 `turn_running` 字段），
- * 用于 SSE 断线或页面刷新后恢复 `isStreaming` 指示。
+ * 会话初始 turn 运行状态（由 `useMessages` 同源写入，零额外重复 `GET /sessions/{id}` 全量拉取）。
  */
 export function useTurnRunning(sessionId: string | null) {
   return useQuery({
     queryKey: ["turn-running", sessionId],
     queryFn: () => getSession(sessionId!).then((r) => r.turn_running),
-    enabled: !!sessionId,
-    // 轮询兜底：SSE 断线期间无事件驱动，靠轮询保持状态新鲜
-    refetchInterval: (query) => (query.state.data ? 5_000 : false),
-    refetchIntervalInBackground: false,
+    enabled: false,
   });
 }
 
@@ -144,6 +144,14 @@ interface SSEStreamOptions {
  * 返回当前正在流式生成的文本（`streamingText`）与是否在流式中（`isStreaming`）。
  * `MessageAppended` 事件 invalidate 消息快照，保证最终一致性。
  */
+/** 实时 LLM 重试退避提示（由 `llm_retrying` SSE 事件驱动，每秒倒计时）。 */
+export interface RetryNotice {
+  attempt: number;
+  maxRetries: number;
+  remainingSec: number;
+  reason: string;
+}
+
 export function useSSEStream(
   sessionId: string | null,
   options?: SSEStreamOptions,
@@ -157,11 +165,14 @@ export function useSSEStream(
   const [chatState, setChatState] = useState<ChatStreamState>(initialChatState);
   /** 整个 Agent 回合是否运行中（跨多步工具调用/等待审批保持 true，仅在 turn_end 或切会话时归 false）。 */
   const [isTurnActive, setIsTurnActive] = useState(false);
+  /** 模型限流/瞬时故障自动重试期间的实时倒计时状态。 */
+  const [retryNotice, setRetryNotice] = useState<RetryNotice | null>(null);
   const { streamingText, streamingReasoning, reasoningByMessageId, isStreaming, activeTools, waitingPermission, permissionDeniedMsg, planActive } =
     chatState;
   // 归约用最新状态引用（handleEvent 闭包稳定，不随状态重建订阅）
   const chatStateRef = useRef<ChatStreamState>(initialChatState);
   const waitingRef = useRef<WaitingPermission | null>(null);
+  const retryDeadlineRef = useRef<number | null>(null);
   const workspaceInvalidateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // turn 开始时刻（发消息或首个 SSE 活跃事件），供 elapsed 连续计时不归零
   const turnStartedAt = useRef<number | null>(null);
@@ -231,7 +242,20 @@ export function useSSEStream(
     (event: EventDto) => {
       // 可观测性——记录事件到 trace store（Agent Loop 全流程回放）
       useTraceStore.getState().push(event);
-      if (
+      if (event.type === "llm_retrying") {
+        if (turnStartedAt.current === null) {
+          turnStartedAt.current = Date.now();
+        }
+        setIsTurnActive(true);
+        const delayMs = Math.max(0, event.delay_ms);
+        retryDeadlineRef.current = Date.now() + delayMs;
+        setRetryNotice({
+          attempt: event.attempt,
+          maxRetries: event.max_retries,
+          remainingSec: Math.ceil(delayMs / 1000),
+          reason: event.reason,
+        });
+      } else if (
         event.type === "turn_streaming_started" ||
         event.type === "token" ||
         event.type === "reasoning_delta" ||
@@ -244,9 +268,18 @@ export function useSSEStream(
           turnStartedAt.current = Date.now();
         }
         setIsTurnActive(true);
+        if (retryDeadlineRef.current !== null) {
+          retryDeadlineRef.current = null;
+          setRetryNotice(null);
+        }
       } else if (event.type === "turn_end") {
         turnStartedAt.current = null;
         setIsTurnActive(false);
+        retryDeadlineRef.current = null;
+        setRetryNotice(null);
+      } else if (event.type === "message_appended" && retryDeadlineRef.current !== null) {
+        retryDeadlineRef.current = null;
+        setRetryNotice(null);
       }
       // 权限模式切换（SSE 事件）同步到 UI store——侧栏模式切换器据此刻画高亮
       if (event.type === "permission_mode_changed") {
@@ -281,8 +314,9 @@ export function useSSEStream(
           : effects;
       runEffects(filteredEffects);
       if (event.type === "turn_end") {
+        // 同步清空 turn-running 缓存，消除 turn_end 到 GET /sessions/{id} 返回间的陈旧状态窗口
+        qc.setQueryData<boolean>(["turn-running", sessionId], false);
         void qc.invalidateQueries({ queryKey: ["messages", sessionId] });
-        void qc.invalidateQueries({ queryKey: ["turn-running", sessionId] });
         void qc.invalidateQueries({ queryKey: ["sessions"] });
       }
       if (event.type === "permission_requested") {
@@ -327,6 +361,8 @@ export function useSSEStream(
     setChatState(initialChatState);
     waitingRef.current = null;
     turnStartedAt.current = null;
+    retryDeadlineRef.current = null;
+    setRetryNotice(null);
     setIsTurnActive(false);
     if (!sessionId) return;
     useTraceStore.getState().clear();
@@ -450,11 +486,31 @@ export function useSSEStream(
     }
   }, [turnRunning]);
 
+  // 实时重试倒计时（500ms tick，精确刷新剩余秒数，避免用户误以为界面卡死）
+  const retryActive = retryNotice !== null;
+  useEffect(() => {
+    if (!retryActive) return;
+    const timer = setInterval(() => {
+      const deadline = retryDeadlineRef.current;
+      if (deadline === null) {
+        setRetryNotice(null);
+        return;
+      }
+      const nextSec = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      setRetryNotice((prev) =>
+        prev && prev.remainingSec !== nextSec ? { ...prev, remainingSec: nextSec } : prev,
+      );
+    }, 500);
+    return () => clearInterval(timer);
+  }, [retryActive]);
+
   /** 发送消息（202 Accepted）后立即置位全回合运行态，消除 POST 返回到首个 SSE 事件间的停止按钮空白窗口。 */
   const markTurnStarted = useCallback(() => {
     if (turnStartedAt.current === null) {
       turnStartedAt.current = Date.now();
     }
+    retryDeadlineRef.current = null;
+    setRetryNotice(null);
     setIsTurnActive(true);
     setChatState((prev) => {
       const next = { ...prev, permissionDeniedMsg: null };
@@ -466,6 +522,8 @@ export function useSSEStream(
   /** 发送消息失败时复位乐观运行态。 */
   const markTurnStopped = useCallback(() => {
     turnStartedAt.current = null;
+    retryDeadlineRef.current = null;
+    setRetryNotice(null);
     setIsTurnActive(false);
   }, []);
 
@@ -475,6 +533,7 @@ export function useSSEStream(
     reasoningByMessageId,
     isStreaming,
     isTurnActive,
+    retryNotice,
     activeTools,
     elapsedSec,
     waitingPermission,

@@ -36,32 +36,32 @@ pub trait PromptContributor: Send + Sync {
     fn build(&self, ctx: &PromptContext) -> BoxFuture<'_, Result<PromptSection, PromptError>>;
 }
 
-/// Section 排序枚举（稳定→易变，与 9 段表格一一对应）。
+/// Section 排序枚举（高重要性稳定规则置顶 → 易变动态尾段，最大化规则遵循度与 Prompt Cache 命中率）。
 ///
 /// `PromptPipeline::build` 按 `PromptSectionOrder` 的枚举值顺序排序（`as u8` 升序）。
-/// 新增段只能追加到末尾（不能插入到中间），保证已有 contributor 的相对顺序不变。
+/// `ProjectRules`（`AGENTS.md`）按 2026 上下文工程实践置顶至紧随 `System` 之后的第 3 位，
+/// 并归入会话级稳定缓存前缀（1–6 段 `cacheable = true`），避免高价值项目规范埋没在上下文中后部。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PromptSectionOrder {
     /// 1. 身份（`~/.minicoding/IDENTITY.md` 覆盖默认身份）。
     Identity = 1,
     /// 2. 系统规则（内置 `rules.md` §5 软规则）。
     System = 2,
-    /// 3. 任务指南（多步任务规划、工具使用规范）。
-    TaskGuidelines = 3,
-    /// 4. 通信规范（输出格式、语言偏好）。
-    Communication = 4,
-    /// 5. 环境信息（工作区/平台/git 信息，会话内稳定）。
-    Environment = 5,
-    /// 6. 用户规则（来自 `long_term.md`，跨会话变化）。
-    UserRules = 6,
-    /// 7. 项目规则（来自 AGENTS.md）。
-    ProjectRules = 7,
+    /// 3. 项目规则（来自 `AGENTS.md` 分层加载，按重要性置顶并归入稳定缓存前缀）。
+    ProjectRules = 3,
+    /// 4. 任务指南（多步任务规划、工具使用规范）。
+    TaskGuidelines = 4,
+    /// 5. 通信规范（输出格式、语言偏好）。
+    Communication = 5,
+    /// 6. 环境信息（工作区/平台/git 信息，会话内稳定）。
+    Environment = 6,
+    /// 7. 用户规则（来自 `long_term.md`，跨会话变化）。
+    UserRules = 7,
     /// 8. 工具摘要（含 MCP 工具）。
     ToolSummary = 8,
-    /// 9. 扩展注入（通过 `PromptBuild` Hook，§20；扩展通过 `Registrar` 注册的
-    ///    contributor 也注入到此段）。
+    /// 9. 扩展注入（动态记忆、路径作用域规则 `.minicoding/rules/*.md` 与跨会话进度）。
     Extension = 9,
-    /// 10. 技能清单（声明式 SKILL.md 渐进披露， 新增）。
+    /// 10. 技能清单（声明式 SKILL.md 渐进披露）。
     Skills = 10,
 }
 
@@ -166,14 +166,16 @@ mod tests {
     #[test]
     fn order_as_u8_is_monotonic() {
         assert!((PromptSectionOrder::Identity as u8) < PromptSectionOrder::System as u8);
-        assert!((PromptSectionOrder::System as u8) < PromptSectionOrder::TaskGuidelines as u8);
+        assert!((PromptSectionOrder::System as u8) < PromptSectionOrder::ProjectRules as u8);
+        assert!(
+            (PromptSectionOrder::ProjectRules as u8) < PromptSectionOrder::TaskGuidelines as u8
+        );
         assert!(
             (PromptSectionOrder::TaskGuidelines as u8) < PromptSectionOrder::Communication as u8
         );
         assert!((PromptSectionOrder::Communication as u8) < PromptSectionOrder::Environment as u8);
         assert!((PromptSectionOrder::Environment as u8) < PromptSectionOrder::UserRules as u8);
-        assert!((PromptSectionOrder::UserRules as u8) < PromptSectionOrder::ProjectRules as u8);
-        assert!((PromptSectionOrder::ProjectRules as u8) < PromptSectionOrder::ToolSummary as u8);
+        assert!((PromptSectionOrder::UserRules as u8) < PromptSectionOrder::ToolSummary as u8);
         assert!((PromptSectionOrder::ToolSummary as u8) < PromptSectionOrder::Extension as u8);
     }
 

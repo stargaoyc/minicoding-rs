@@ -365,6 +365,18 @@ impl App {
                 self.is_turning = true;
                 self.status_msg = "生成中…".to_string();
             }
+            RuntimeEvent::LlmRetrying {
+                attempt,
+                max_retries,
+                delay_ms,
+                reason,
+            } => {
+                self.is_turning = true;
+                self.status_msg = format!(
+                    "限流/重试中：{}s 后第 {attempt}/{max_retries} 次重试（{reason}）",
+                    delay_ms.div_ceil(1000)
+                );
+            }
             RuntimeEvent::Token(text) => {
                 self.streaming.push_str(&text);
             }

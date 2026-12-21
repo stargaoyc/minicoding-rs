@@ -80,7 +80,11 @@ function extractSandboxDenied(m: Message) {
  * 将平铺的持久化消息（assistant tool_calls + tool results）与实时 activeTools
  * 按 `call_id` 精确配对并合并连续步骤组，消除满屏大卡片与双份渲染跳动。
  */
-function groupDisplayItems(messages: Message[], activeTools: ActiveTool[]): DisplayItem[] {
+function groupDisplayItems(
+  messages: Message[],
+  activeTools: ActiveTool[],
+  isTurnActive: boolean,
+): DisplayItem[] {
   const toolResultByCallId = new Map<
     string,
     {
@@ -175,12 +179,21 @@ function groupDisplayItems(messages: Message[], activeTools: ActiveTool[]): Disp
               sandboxDenied: live.result?.metadata?.sandbox_denied ?? null,
             };
           }
-          return {
-            callId: tc.id,
-            tool: tc.name,
-            input: tc.input,
-            status: "running",
-          };
+          return isTurnActive
+            ? {
+                callId: tc.id,
+                tool: tc.name,
+                input: tc.input,
+                status: "running",
+              }
+            : {
+                callId: tc.id,
+                tool: tc.name,
+                input: tc.input,
+                status: "err",
+                resultText: "未收到工具返回（可能已中断）",
+                isError: true,
+              };
         });
         pushToolSteps(msg.id, steps);
         continue;
@@ -247,8 +260,8 @@ export function MessageList({
   }, []);
 
   const displayItems = useMemo(
-    () => groupDisplayItems(messages ?? [], activeTools),
-    [messages, activeTools],
+    () => groupDisplayItems(messages ?? [], activeTools, isStreaming),
+    [messages, activeTools, isStreaming],
   );
 
   useEffect(() => {

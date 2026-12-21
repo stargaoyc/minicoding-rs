@@ -373,6 +373,17 @@ async fn run_one_turn(rt: &Runtime, line: String) -> usize {
                 Ok(Event::PermissionModeChanged { from, to }) => {
                     anstream::eprintln!("{YELLOW}[权限模式切换] {from:?} → {to:?}{YELLOW:#}");
                 }
+                Ok(Event::LlmRetrying {
+                    attempt,
+                    max_retries,
+                    delay_ms,
+                    reason,
+                }) => {
+                    let secs = delay_ms.div_ceil(1000).max(1);
+                    anstream::eprintln!(
+                        "\n{YELLOW}[限流/重试] {secs}s 后进行第 {attempt}/{max_retries} 次自动重试（{reason}）{YELLOW:#}"
+                    );
+                }
                 Ok(Event::TurnEnd { .. }) | Err(RecvError::Closed) => break,
                 Ok(_) | Err(RecvError::Lagged(_)) => {}
             }

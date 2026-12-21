@@ -203,6 +203,10 @@ export const useTraceStore = create<TraceState>((set, get) => ({
     } else if (type === "session_created") {
       summary = `创建会话 (${event.id.slice(-6)})`;
       detail = event.id;
+    } else if (type === "llm_retrying") {
+      const secs = Math.max(1, Math.ceil(event.delay_ms / 1000));
+      summary = `限流重试：${secs}s 后第 ${event.attempt}/${event.max_retries} 次`;
+      detail = event.reason;
     } else {
       summary = type;
       detail = clipDetail(JSON.stringify(event));

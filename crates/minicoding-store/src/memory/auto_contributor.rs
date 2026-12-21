@@ -43,6 +43,9 @@ pub struct AutoMemoryContributor {
     sqlite_store: Option<Arc<crate::SqliteStore>>,
     /// 注入字符上限。
     max_chars: usize,
+    /// 统一记忆模式：启用后由本 contributor 统一实时加载 `long_term` + `auto_memories`
+    /// 并共享单一字符预算与 SQLite FTS5 检索（替代启动期静态快照 `user_rules`，消除双份注入与滞后）。
+    unified_long_term: bool,
 }
 
 impl std::fmt::Debug for AutoMemoryContributor {
@@ -50,6 +53,7 @@ impl std::fmt::Debug for AutoMemoryContributor {
         f.debug_struct("AutoMemoryContributor")
             .field("max_chars", &self.max_chars)
             .field("has_long_term", &self.long_term.is_some())
+            .field("unified_long_term", &self.unified_long_term)
             .finish_non_exhaustive()
     }
 }
@@ -63,6 +67,7 @@ impl AutoMemoryContributor {
             long_term: None,
             sqlite_store: None,
             max_chars,
+            unified_long_term: false,
         }
     }
 
@@ -70,6 +75,13 @@ impl AutoMemoryContributor {
     #[must_use]
     pub fn with_long_term_store(mut self, store: Arc<dyn MemoryStore>) -> Self {
         self.long_term = Some(store);
+        self
+    }
+
+    /// 启用统一记忆注入模式：动态合并实时 `long_term.md` 与 `auto_memories` 共享同一字符预算。
+    #[must_use]
+    pub const fn with_unified_long_term(mut self, enabled: bool) -> Self {
+        self.unified_long_term = enabled;
         self
     }
 
@@ -103,101 +115,147 @@ impl PromptContributor for AutoMemoryContributor {
         let long_term = self.long_term.clone();
         let sqlite_store = self.sqlite_store.clone();
         let max_chars = self.max_chars;
+        let unified_long_term = self.unified_long_term;
         Box::pin(async move {
-            // 加载失败不阻塞 system 构建（best effort，与 loader 口径一致）。
-            let auto_md = memory.load_rendered().await.unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "加载 auto memory 失败，本轮跳过注入");
-                String::new()
-            });
-
-            // 内容选择策略（见模块文档契约）：
-            // 1) @memory 前缀 → FTS5 BM25 检索 top-5；
-            // 2) 全量渲染超限 → 检索截断（有查询词）或头部截断（无）；
-            // 3) 其余 → 仅当 auto_md 非空时全量渲染（不加载 long_term，也不注入空外壳）。
-            let mut retrieved_hint = false;
-            let explicit_retrieval = query
-                .as_deref()
-                .is_some_and(|q| q.trim_start().starts_with(MEMORY_TRIGGER_PREFIX));
-            let over_limit = auto_md.chars().count() > max_chars;
-            let need_retrieval = explicit_retrieval || (over_limit && query.is_some());
-
-            let content = if need_retrieval {
-                // 仅在实际触发检索时按需加载 long_term 语料，常规回合零额外 IO。
-                let long_term_md = match &long_term {
-                    Some(store) => store.load().await.unwrap_or_else(|e| {
-                        tracing::warn!(error = %e, "加载长期记忆失败，本轮跳过注入");
-                        String::new()
-                    }),
-                    None => String::new(),
-                };
-                if auto_md.trim().is_empty() && long_term_md.trim().is_empty() {
-                    return Ok(PromptSection::empty(
-                        "auto_memory",
-                        PromptSectionOrder::Extension,
-                    ));
-                }
-                let raw_query = query.as_deref().unwrap_or_default();
-                let q = if explicit_retrieval {
-                    raw_query
-                        .trim()
-                        .trim_start_matches(MEMORY_TRIGGER_PREFIX)
-                        .trim()
-                        .to_string()
-                } else {
-                    raw_query.to_string()
-                };
-                let auto_for_search = auto_md.clone();
-                // 放到 blocking 线程池执行 SQLite FTS5 同步与 bm25 检索，避免阻塞 Tokio worker。
-                let hits = tokio::task::spawn_blocking(move || {
-                    let corpus = match sqlite_store {
-                        Some(store) => super::retrieval::MemoryRetrieval::from_sqlite_and_markdown(
-                            store,
-                            &long_term_md,
-                            &auto_for_search,
-                        ),
-                        None => super::retrieval::MemoryRetrieval::from_markdown(
-                            &long_term_md,
-                            &auto_for_search,
-                        ),
-                    };
-                    corpus.search(&q, RETRIEVAL_TOP_K)
-                })
-                .await
-                .unwrap_or_default();
-                if hits.is_empty() {
-                    truncate_chars(&auto_md, max_chars)
-                } else {
-                    retrieved_hint = true;
-                    truncate_chars(&hits.join("\n\n"), max_chars)
-                }
-            } else {
-                truncate_chars(&auto_md, max_chars)
-            };
-
-            if content.trim().is_empty() {
-                return Ok(PromptSection::empty(
-                    "auto_memory",
-                    PromptSectionOrder::Extension,
-                ));
-            }
-
-            let mut body = String::from(AUTO_MEMORY_DECLARATION);
-            if retrieved_hint {
-                body.push_str("\n[mode: SQLite FTS5 BM25 retrieval top-");
-                body.push_str(&RETRIEVAL_TOP_K.to_string());
-                body.push(']');
-            }
-            body.push('\n');
-            body.push_str(&content);
-
-            Ok(PromptSection::with_boundary(
-                "auto_memory",
-                body,
-                PromptSectionOrder::Extension,
-                false,
-                super::inject::AUTO_MEMORY_BOUNDARY,
-            ))
+            build_auto_memory_section(
+                query,
+                memory,
+                long_term,
+                sqlite_store,
+                max_chars,
+                unified_long_term,
+            )
+            .await
         })
+    }
+}
+
+async fn load_long_term_best_effort(long_term: Option<&Arc<dyn MemoryStore>>) -> String {
+    match long_term {
+        Some(store) => store.load().await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "加载长期记忆失败，本轮跳过注入");
+            String::new()
+        }),
+        None => String::new(),
+    }
+}
+
+async fn build_auto_memory_section(
+    query: Option<String>,
+    memory: Arc<AutoMemory>,
+    long_term: Option<Arc<dyn MemoryStore>>,
+    sqlite_store: Option<Arc<crate::SqliteStore>>,
+    max_chars: usize,
+    unified_long_term: bool,
+) -> Result<PromptSection, PromptError> {
+    let auto_md = memory.load_rendered().await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "加载 auto memory 失败，本轮跳过注入");
+        String::new()
+    });
+    let explicit_retrieval = query
+        .as_deref()
+        .is_some_and(|q| q.trim_start().starts_with(MEMORY_TRIGGER_PREFIX));
+
+    // 统一记忆模式：实时加载 long_term（使轮中 `memory.write(long_term)` 立即生效），
+    // 与 auto_memories 合并在单一字符预算下管理。
+    let preloaded_long_term = if unified_long_term {
+        load_long_term_best_effort(long_term.as_ref()).await
+    } else {
+        String::new()
+    };
+    let combined_inline = if unified_long_term {
+        merge_memory_sections(&preloaded_long_term, &auto_md)
+    } else {
+        auto_md.clone()
+    };
+
+    let mut retrieved_hint = false;
+    let over_limit = combined_inline.chars().count() > max_chars;
+    let need_retrieval = explicit_retrieval || (over_limit && query.is_some());
+
+    let content = if need_retrieval {
+        let long_term_md = if unified_long_term {
+            preloaded_long_term
+        } else {
+            load_long_term_best_effort(long_term.as_ref()).await
+        };
+        if auto_md.trim().is_empty() && long_term_md.trim().is_empty() {
+            return Ok(PromptSection::empty(
+                "auto_memory",
+                PromptSectionOrder::Extension,
+            ));
+        }
+        let raw_query = query.as_deref().unwrap_or_default();
+        let q = if explicit_retrieval {
+            raw_query
+                .trim()
+                .trim_start_matches(MEMORY_TRIGGER_PREFIX)
+                .trim()
+                .to_string()
+        } else {
+            raw_query.to_string()
+        };
+        let auto_for_search = auto_md.clone();
+        let hits = tokio::task::spawn_blocking(move || {
+            let corpus = match sqlite_store {
+                Some(store) => super::retrieval::MemoryRetrieval::from_sqlite_and_markdown(
+                    store,
+                    &long_term_md,
+                    &auto_for_search,
+                ),
+                None => super::retrieval::MemoryRetrieval::from_markdown(
+                    &long_term_md,
+                    &auto_for_search,
+                ),
+            };
+            corpus.search(&q, RETRIEVAL_TOP_K)
+        })
+        .await
+        .unwrap_or_default();
+        if hits.is_empty() {
+            truncate_chars(&combined_inline, max_chars)
+        } else {
+            retrieved_hint = true;
+            truncate_chars(&hits.join("\n\n"), max_chars)
+        }
+    } else {
+        truncate_chars(&combined_inline, max_chars)
+    };
+
+    if content.trim().is_empty() {
+        return Ok(PromptSection::empty(
+            "auto_memory",
+            PromptSectionOrder::Extension,
+        ));
+    }
+
+    let mut body = String::from(AUTO_MEMORY_DECLARATION);
+    if retrieved_hint {
+        body.push_str("\n[mode: SQLite FTS5 BM25 retrieval top-");
+        body.push_str(&RETRIEVAL_TOP_K.to_string());
+        body.push(']');
+    }
+    body.push('\n');
+    body.push_str(&content);
+
+    Ok(PromptSection::with_boundary(
+        "auto_memory",
+        body,
+        PromptSectionOrder::Extension,
+        false,
+        super::inject::AUTO_MEMORY_BOUNDARY,
+    ))
+}
+
+/// 合并实时长期记忆与自动记忆为单一结构化段落（避免两套记忆重复占窗）。
+fn merge_memory_sections(long_term_md: &str, auto_md: &str) -> String {
+    let lt = long_term_md.trim();
+    let au = auto_md.trim();
+    match (lt.is_empty(), au.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format!("## Long-Term Memory\n{lt}"),
+        (true, false) => au.to_string(),
+        (false, false) => format!("## Long-Term Memory\n{lt}\n\n## Auto Memory\n{au}"),
     }
 }
 

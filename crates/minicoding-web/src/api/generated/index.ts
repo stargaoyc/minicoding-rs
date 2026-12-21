@@ -2,7 +2,6 @@
 // （真正的自动 barrel——新增/删除生成文件后由 gen-types 流程重生成。）
 
 export type { Attachment } from "./Attachment";
-export type { Command } from "./Command";
 export type { CompressedRange } from "./CompressedRange";
 export type { ContentBlock } from "./ContentBlock";
 export type { ContextHint } from "./ContextHint";
@@ -34,7 +33,6 @@ export type { SandboxDenyKind } from "./SandboxDenyKind";
 export type { SendMessageBody } from "./SendMessageBody";
 export type { ServerConfigResponse } from "./ServerConfigResponse";
 export type { Session } from "./Session";
-export type { SessionConfig } from "./SessionConfig";
 export type { SessionMeta } from "./SessionMeta";
 export type { SideEffect } from "./SideEffect";
 export type { StopReason } from "./StopReason";

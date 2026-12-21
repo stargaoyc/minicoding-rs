@@ -209,20 +209,24 @@ fn inner_build_runtime(
         );
     }
 
+    // 2b. 提前创建会话级 EventBus，供 RetryProvider（广播实时 429 重试倒计时）、TaskStore 与 Runtime 共享。
+    let event_bus = minicoding_core::runtime::EventBus::new();
+
     // 3. 构造 provider（按 `config.provider.default` 分派）
     //    三家 provider 统一包装 `RetryProvider` 装饰器（C-13：bounded retries，
     //    `max_retries` 上限防止死循环）。Arc 共享：主推理 + L2 摘要压缩复用同一实例。
     let main_provider: Arc<dyn LlmProvider> =
         build_main_provider(provider_kind, &config.provider).context("provider 构造失败")?;
-    // 用 RetryProvider 包装（C-13：bounded retries，指数退避 + 429 Retry-After）
+    // 用 RetryProvider 包装（C-13：bounded retries，指数退避 + 429 Retry-After + 实时重试倒计时广播）
     let retry_config = RetryConfig {
         max_retries: config.provider.max_retries,
         initial_backoff_ms: 500,
         max_backoff_ms: 30_000,
         request_timeout: std::time::Duration::from_secs(config.provider.timeout_sec),
     };
-    let main_provider: Arc<dyn LlmProvider> =
-        Arc::new(RetryProvider::new(main_provider, retry_config.clone()));
+    let main_provider: Arc<dyn LlmProvider> = Arc::new(
+        RetryProvider::new(main_provider, retry_config.clone()).with_event_bus(event_bus.clone()),
+    );
 
     // 主 provider 的 `Arc<dyn LlmProvider>` 视图：供 RoleRouter、SessionSummarizer 与 Subagent 复用。
     let main_provider_view: Arc<dyn LlmProvider> = main_provider.clone();
@@ -300,18 +304,17 @@ fn inner_build_runtime(
             .unwrap_or_else(|| Utf8PathBuf::from(workdir)),
     };
 
-    // 4b. 加载项目文档（AGENTS.md 分层加载）
-    //     从 repo_root 到 cwd 逐级加载，注入 system 段包裹 <project_doc> 边界（C-05）。
-    //     加载失败不阻塞启动（best effort，记 warn 日志）。
-    //
-    //     `extensions` feature 启用时走 PromptPipeline 路径，project_doc 由
-    //     `ProjectRulesContributor` 注入（包裹 `<project_doc>` 边界），无需在此
-    //     预注入到 system_prompt。`extensions` 未启用时走旧路径（静态注入）。
+    // 4b. 构造基础 system prompt：仅在显式自定义 `system`（禁用 PromptPipeline）时静态注入 AGENTS.md，
+    //     默认启用 PromptPipeline 时由 `ProjectRulesContributor` 统一加载，避免启动期双次扫盘。
     let base_system = system.map_or_else(
         || "You are minicoding, a terminal AI coding assistant.".to_string(),
         std::string::ToString::to_string,
     );
-    let system_prompt = load_and_inject_project_doc(&workdir_path, &base_system);
+    let system_prompt = if system.is_some() {
+        load_and_inject_project_doc(&workdir_path, &base_system)
+    } else {
+        base_system
+    };
 
     // 4b. 构造统一存储包（SQLite WAL 默认；`ephemeral == true` 时走内存 SQLite，不污染 ~/.minicoding/state.db）。
     let storage_bundle = if ephemeral {
@@ -459,10 +462,7 @@ fn inner_build_runtime(
     let event_store = storage_bundle.event_store();
     let snapshot_store = storage_bundle.snapshot_store();
 
-    // 6. 构造 tool registry
-    //    EventBus 提前创建，clone 给 task store 用于广播 `TaskUpdated`，
-    //    原件传入 RuntimeBuilder（EventBus 内部是 broadcast::Sender，clone 共享通道）。
-    let event_bus = minicoding_core::runtime::EventBus::new();
+    // 6. 构造 tool registry（复用上方已创建的 EventBus）
     let tools = assemble_sdk_tool_registry(
         &event_bus,
         long_term_store.clone(),

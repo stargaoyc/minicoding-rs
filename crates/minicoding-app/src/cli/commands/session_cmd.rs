@@ -1,6 +1,6 @@
 //! `minicoding session list`/`delete` 子命令。
 //!
-//! 直接复用 `JsonlStorage` 的同步方法（`list_sessions_sync`/`delete_session_sync`），
+//! `session` 子命令：列出 / 删除 / 清理 / 导出本地持久化会话（SQLite 主库 + 历史只读 JSONL 兼容）。
 //! 不构建 `Runtime`，无需 API key——子命令只做存储 IO 与终端渲染。
 //!
 //! ## 输出格式

@@ -24,6 +24,7 @@ const KNOWN_EVENT_KINDS = z.enum([
   "config_changed",
   "step_started",
   "step_ended",
+  "llm_retrying",
 ]);
 
 export const eventDtoSchema = z

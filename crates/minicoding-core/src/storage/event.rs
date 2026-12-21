@@ -298,6 +298,7 @@ pub fn try_persist(event: &crate::runtime::Event) -> Option<PersistedEvent> {
         // SessionCreated 由 Runtime 显式构造完整 PersistedEvent（携带 workdir 等）
         crate::runtime::Event::Token(_)
         | crate::runtime::Event::ReasoningDelta(_)
+        | crate::runtime::Event::LlmRetrying { .. }
         | crate::runtime::Event::TurnStreamingStarted
         | crate::runtime::Event::ToolCallStarted { .. }
         | crate::runtime::Event::ToolCallFinished { .. }

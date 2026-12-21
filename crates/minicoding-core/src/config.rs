@@ -210,6 +210,14 @@ pub struct ContextConfig {
     /// 单会话最大美元费用预算上限（`None` = 无硬上限；超限时 fail-closed 终止新推理步，RFC-0004 Track 2）。
     #[serde(default)]
     pub max_budget_usd: Option<f64>,
+    /// 轻量级消息数软压缩阈值（默认 `80`，`0` = 关闭）：当历史消息数达到该阈值且距上次微压缩新增 ≥24 条时，
+    /// 仅执行零 LLM 开销的 L1 旧工具观察折叠（保护最近尾部与 Prompt Cache 滞回间隔），防止长多步工具链在未达总 token 阈值前打爆上游 TPM/RPM 限流。
+    #[serde(default = "default_soft_compact_messages")]
+    pub soft_compact_messages: usize,
+}
+
+const fn default_soft_compact_messages() -> usize {
+    80
 }
 
 impl Default for ContextConfig {
@@ -232,6 +240,7 @@ impl Default for ContextConfig {
             summarize_max_tokens: 1024,
             summarize_timeout_secs: 30,
             max_budget_usd: None,
+            soft_compact_messages: default_soft_compact_messages(),
         }
     }
 }
@@ -718,7 +727,8 @@ pub fn config_json_schema() -> serde_json::Value {
                     "summarize_ratio": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
                     "summarize_max_tokens": { "type": "integer", "minimum": 1, "default": 1024 },
                     "summarize_timeout_secs": { "type": "integer", "minimum": 1, "default": 30 },
-                    "max_budget_usd": { "type": ["number", "null"], "minimum": 0.0, "default": null }
+                    "max_budget_usd": { "type": ["number", "null"], "minimum": 0.0, "default": null },
+                    "soft_compact_messages": { "type": "integer", "minimum": 0, "default": 80 }
                 }
             },
             "tools": {

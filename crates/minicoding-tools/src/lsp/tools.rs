@@ -117,11 +117,32 @@ impl Tool for LspDefinitionTool {
         Box::pin(async move {
             let (raw_path, line, character) = parse_position_input(&input)?;
             let path = resolve_path(&workdir, &raw_path)?;
-            match manager.definition(&workdir, &path, line, character).await {
-                Some(res) => Ok(ToolResult::ok_json(res)),
-                None => Ok(ToolResult::ok_text(format!(
-                    "LSP definition unavailable for {raw_path}:{line}:{character}"
-                ))),
+            if let Some(res) = manager.definition(&workdir, &path, line, character).await {
+                Ok(ToolResult::ok_json(res))
+            } else {
+                // 外部 LSP 不可用时无缝回退至纯 Rust 增量符号索引，形成离线/零配置符号跳转闭环
+                let wd = workdir.clone();
+                let p = path.clone();
+                let fallback = tokio::task::spawn_blocking(move || {
+                    let ident = crate::symbol_index::identifier_at_position(&p, line, character)?;
+                    let defs = crate::symbol_index::find_definitions(&wd, &ident, 10);
+                    (!defs.is_empty()).then(|| {
+                        json!({
+                            "source": "builtin_symbol_index_fallback",
+                            "symbol": ident,
+                            "definitions": defs,
+                        })
+                    })
+                })
+                .await
+                .ok()
+                .flatten();
+                match fallback {
+                    Some(res) => Ok(ToolResult::ok_json(res)),
+                    None => Ok(ToolResult::ok_text(format!(
+                        "LSP definition unavailable for {raw_path}:{line}:{character} (also checked builtin symbol index; try `repo.symbol` with `action: \"search\"`)"
+                    ))),
+                }
             }
         })
     }
@@ -168,11 +189,31 @@ impl Tool for LspReferencesTool {
         Box::pin(async move {
             let (raw_path, line, character) = parse_position_input(&input)?;
             let path = resolve_path(&workdir, &raw_path)?;
-            match manager.references(&workdir, &path, line, character).await {
-                Some(res) => Ok(ToolResult::ok_json(res)),
-                None => Ok(ToolResult::ok_text(format!(
-                    "LSP references unavailable for {raw_path}:{line}:{character}"
-                ))),
+            if let Some(res) = manager.references(&workdir, &path, line, character).await {
+                Ok(ToolResult::ok_json(res))
+            } else {
+                let wd = workdir.clone();
+                let p = path.clone();
+                let fallback = tokio::task::spawn_blocking(move || {
+                    let ident = crate::symbol_index::identifier_at_position(&p, line, character)?;
+                    let refs = crate::symbol_index::find_references(&wd, &ident, 30);
+                    (!refs.is_empty()).then(|| {
+                        json!({
+                            "source": "builtin_symbol_index_fallback",
+                            "symbol": ident,
+                            "references": refs,
+                        })
+                    })
+                })
+                .await
+                .ok()
+                .flatten();
+                match fallback {
+                    Some(res) => Ok(ToolResult::ok_json(res)),
+                    None => Ok(ToolResult::ok_text(format!(
+                        "LSP references unavailable for {raw_path}:{line}:{character} (also checked builtin symbol index)"
+                    ))),
+                }
             }
         })
     }
@@ -228,11 +269,35 @@ impl Tool for LspSymbolsTool {
                 .and_then(Value::as_str)
                 .ok_or_else(|| ToolError::InvalidInput("missing required field `path`".into()))?;
             let path = resolve_path(&workdir, raw_path)?;
-            match manager.document_symbols(&workdir, &path).await {
-                Some(res) => Ok(ToolResult::ok_json(res)),
-                None => Ok(ToolResult::ok_text(format!(
-                    "LSP symbols unavailable for {raw_path}"
-                ))),
+            if let Some(res) = manager.document_symbols(&workdir, &path).await {
+                Ok(ToolResult::ok_json(res))
+            } else {
+                let p = path.clone();
+                let rel = raw_path.replace('\\', "/");
+                let fallback = tokio::task::spawn_blocking(move || {
+                    let meta = std::fs::metadata(p.as_std_path()).ok()?;
+                    if meta.len() > 512 * 1024 {
+                        return None;
+                    }
+                    let content = std::fs::read_to_string(p.as_std_path()).ok()?;
+                    let syms = crate::symbol_index::extract_file_symbols(&rel, &content);
+                    (!syms.is_empty()).then(|| {
+                        json!({
+                            "source": "builtin_symbol_index_fallback",
+                            "path": rel,
+                            "symbols": syms,
+                        })
+                    })
+                })
+                .await
+                .ok()
+                .flatten();
+                match fallback {
+                    Some(res) => Ok(ToolResult::ok_json(res)),
+                    None => Ok(ToolResult::ok_text(format!(
+                        "LSP symbols unavailable for {raw_path}"
+                    ))),
+                }
             }
         })
     }

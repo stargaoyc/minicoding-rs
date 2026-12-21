@@ -115,6 +115,14 @@ pub async fn summarize_old_messages_with_focus(
         result.fallback_used = true;
     }
 
+    // 递增压缩代次（[summarized #N @ ts]），便于观测多轮增量压缩链路
+    let next_generation = selected
+        .iter()
+        .filter_map(|m| parse_summary_generation(&m.text()))
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+
     let insert_pos = to_summarize[0];
     let now = OffsetDateTime::now_utc();
     let ts = now.format(&Rfc3339).unwrap_or_default();
@@ -142,7 +150,7 @@ pub async fn summarize_old_messages_with_focus(
         id: ulid::Ulid::new().to_string(),
         role: Role::Assistant,
         content: vec![ContentBlock::Text {
-            text: format!("[summarized @ {ts}]\n{summary}"),
+            text: format!("[summarized #{next_generation} @ {ts}]\n{summary}"),
         }],
         tool_calls: Vec::new(),
         tool_call_id: None,
@@ -162,6 +170,16 @@ pub async fn summarize_old_messages_with_focus(
 
     result.summarized_count += to_summarize.len();
     Ok(())
+}
+
+/// 从既有摘要头 `[summarized #N @ ...]` 或旧格式 `[summarized @ ...]` 解析压缩代次。
+fn parse_summary_generation(text: &str) -> Option<u32> {
+    let first_line = text.lines().next()?.trim();
+    if let Some(rest) = first_line.strip_prefix("[summarized #") {
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        return digits.parse::<u32>().ok();
+    }
+    first_line.starts_with("[summarized @").then_some(1)
 }
 
 #[cfg(test)]

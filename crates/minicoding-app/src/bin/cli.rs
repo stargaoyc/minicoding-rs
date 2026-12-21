@@ -469,6 +469,17 @@ async fn run_single_turn(rt: &minicoding_core::runtime::Runtime, prompt: String)
                     let _ = write!(lock, "{text}");
                     let _ = lock.flush();
                 }
+                Ok(Event::LlmRetrying {
+                    attempt,
+                    max_retries,
+                    delay_ms,
+                    reason,
+                }) => {
+                    let secs = delay_ms.div_ceil(1000).max(1);
+                    eprintln!(
+                        "\n[限流/重试] {secs}s 后进行第 {attempt}/{max_retries} 次自动重试（{reason}）"
+                    );
+                }
                 Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     // 非 Token 事件或落后跳过
                 }

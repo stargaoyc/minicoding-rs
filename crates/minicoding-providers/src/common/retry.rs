@@ -78,6 +78,7 @@ impl Default for RetryConfig {
 pub struct RetryProvider {
     inner: Arc<dyn LlmProvider>,
     config: RetryConfig,
+    event_bus: Option<minicoding_core::runtime::EventBus>,
 }
 
 impl std::fmt::Debug for RetryProvider {
@@ -85,6 +86,7 @@ impl std::fmt::Debug for RetryProvider {
         f.debug_struct("RetryProvider")
             .field("inner_id", &self.inner.id())
             .field("config", &self.config)
+            .field("has_event_bus", &self.event_bus.is_some())
             .finish()
     }
 }
@@ -93,7 +95,18 @@ impl RetryProvider {
     /// 构造装饰器。
     #[must_use]
     pub fn new(inner: Arc<dyn LlmProvider>, config: RetryConfig) -> Self {
-        Self { inner, config }
+        Self {
+            inner,
+            config,
+            event_bus: None,
+        }
+    }
+
+    /// 注入会话事件总线：每次重试退避前广播 `Event::LlmRetrying`，供 CLI/TUI/Web 实时展示重试倒计时。
+    #[must_use]
+    pub fn with_event_bus(mut self, event_bus: minicoding_core::runtime::EventBus) -> Self {
+        self.event_bus = Some(event_bus);
+        self
     }
 
     /// 用默认配置包裹 inner。
@@ -104,14 +117,16 @@ impl RetryProvider {
 
     /// 计算第 `attempt` 次重试的退避时长（0-based attempt）。
     ///
-    /// 指数退避：`initial * 2^attempt`，上限 `max_backoff_ms`；叠加 ±20% 抖动
-    /// 多实例同时被 429 后若按同一节拍重试会形成
-    /// thundering herd。抖动源起为原子计数器 + splitmix64（见模块顶部）。
-    fn backoff(&self, attempt: u32) -> Duration {
-        let raw = self
-            .config
-            .initial_backoff_ms
-            .saturating_mul(2u64.saturating_pow(attempt));
+    /// 指数退避：`base * 2^attempt`，上限 `max_backoff_ms`；叠加 ±20% 抖动避免
+    /// thundering herd。对无 `Retry-After` 头的 HTTP 429 限流放大 4× 基准窗口
+    /// （默认 500ms → 2s / 4s / 8s / 16s），避免 3.5s 内过快耗尽全部重试。
+    fn backoff(&self, err: &LlmError, attempt: u32) -> Duration {
+        let base = if matches!(err, LlmError::RateLimited { .. }) {
+            self.config.initial_backoff_ms.saturating_mul(4)
+        } else {
+            self.config.initial_backoff_ms
+        };
+        let raw = base.saturating_mul(2u64.saturating_pow(attempt));
         let capped = raw.min(self.config.max_backoff_ms);
         let percent = jitter_percent();
         Duration::from_millis(capped.saturating_mul(percent) / 100)
@@ -196,9 +211,17 @@ impl LlmProvider for RetryProvider {
                         // （如 86400s=1 天），截断到 `max_backoff_ms` 防请求挂起
                         // 过久（C-07 资源不耗尽）。
                         let delay = e.retry_after_ms().map_or_else(
-                            || self.backoff(attempt),
+                            || self.backoff(&e, attempt),
                             |ms| Duration::from_millis(ms.min(self.config.max_backoff_ms)),
                         );
+                        if let Some(bus) = &self.event_bus {
+                            bus.emit(minicoding_core::runtime::Event::LlmRetrying {
+                                attempt: attempt.saturating_add(1),
+                                max_retries: self.config.max_retries,
+                                delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                                reason: e.to_string(),
+                            });
+                        }
                         debug!(
                             target: "minicoding::provider::retry",
                             attempt, ?delay, "退避后重试"

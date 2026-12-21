@@ -92,7 +92,8 @@
         "summarize_ratio": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
         "summarize_max_tokens": { "type": "integer", "minimum": 1, "default": 1024 },
         "summarize_timeout_secs": { "type": "integer", "minimum": 1, "default": 30 },
-        "max_budget_usd": { "type": ["number", "null"], "minimum": 0.0, "default": null }
+        "max_budget_usd": { "type": ["number", "null"], "minimum": 0.0, "default": null },
+        "soft_compact_messages": { "type": "integer", "minimum": 0, "default": 80 }
       }
     },
     "tools": {

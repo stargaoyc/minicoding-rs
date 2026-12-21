@@ -60,7 +60,7 @@ impl From<ToolError> for RuntimeError {
 pub enum LlmError {
     #[error("network: {0}")]
     Network(String),
-    #[error("rate limited; retry after {retry_after_ms:?}ms")]
+    #[error("{}", format_rate_limit(*retry_after_ms))]
     RateLimited { retry_after_ms: Option<u64> },
     #[error("server {status}: {body}")]
     Server { status: u16, body: String },
@@ -85,6 +85,13 @@ pub enum LlmError {
     Timeout(Duration),
     #[error("provider not configured")]
     NotConfigured,
+}
+
+fn format_rate_limit(retry_after_ms: Option<u64>) -> String {
+    match retry_after_ms {
+        Some(ms) => format!("rate limited; retry after {ms}ms"),
+        None => "rate limited".to_string(),
+    }
 }
 
 impl LlmError {

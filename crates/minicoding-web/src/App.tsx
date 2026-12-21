@@ -11,6 +11,7 @@ import {
   Activity,
   History,
   Minimize2,
+  RefreshCw,
   Search,
   Plus,
 } from "lucide-react";
@@ -183,6 +184,7 @@ function AppInner() {
     reasoningByMessageId,
     isStreaming,
     isTurnActive,
+    retryNotice,
     activeTools,
     elapsedSec,
     waitingPermission,
@@ -476,6 +478,17 @@ function AppInner() {
                 {sendMessage.error instanceof Error
                   ? sendMessage.error.message
                   : String(sendMessage.error)}
+              </div>
+            )}
+            {retryNotice && (
+              <div className="flex items-center gap-2 border-t border-[var(--color-risk-medium)]/35 bg-[var(--color-risk-medium)]/10 px-4 py-2 text-xs text-[var(--color-risk-medium)]">
+                <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                <span className="min-w-0 flex-1 truncate">
+                  {retryNotice.remainingSec > 0
+                    ? `模型接口触发限流或瞬时故障，将在 ${retryNotice.remainingSec}s 后进行第 ${retryNotice.attempt}/${retryNotice.maxRetries} 次自动重试`
+                    : `正在发起第 ${retryNotice.attempt}/${retryNotice.maxRetries} 次自动重试…`}
+                  {retryNotice.reason ? `（${retryNotice.reason}）` : ""}
+                </span>
               </div>
             )}
             {waitingPermission && (

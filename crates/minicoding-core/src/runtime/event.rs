@@ -71,13 +71,23 @@ pub enum Event {
     },
     /// step 结束：该次迭代的工具结果已全部回灌（含中断时合成的结果）。
     StepEnded { iter: u32 },
+    /// LLM 请求建立失败后的实时重试退避倒计时（瞬态，供前端展示“限流/故障，Ns 后第 k/N 次重试…”）。
+    LlmRetrying {
+        attempt: u32,
+        max_retries: u32,
+        delay_ms: u64,
+        reason: String,
+    },
 }
 
 impl Event {
-    /// 判断是否为高频瞬态流式增量（仅实时渲染，不参与持久化事件流）。
+    /// 判断是否为高频/瞬态实时事件（不进入持久化事件流与 SSE 1024 历史环，仅实时广播）。
     #[must_use]
     pub const fn is_ephemeral(&self) -> bool {
-        matches!(self, Self::Token(_) | Self::ReasoningDelta(_))
+        matches!(
+            self,
+            Self::Token(_) | Self::ReasoningDelta(_) | Self::LlmRetrying { .. }
+        )
     }
 }
 

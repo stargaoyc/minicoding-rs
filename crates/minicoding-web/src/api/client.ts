@@ -18,7 +18,6 @@ import { isEventDto } from "./event-guard";
 import type {
   EventDto,
   Message,
-  SessionConfig,
   SessionMeta,
   Decision,
   PermissionMode,
@@ -502,7 +501,6 @@ export async function getSessionCost(sessionId: string): Promise<SessionCostResp
 
 // Re-export types for convenience
 export type {
-  SessionConfig,
   SessionMeta,
   Message,
   EventDto,

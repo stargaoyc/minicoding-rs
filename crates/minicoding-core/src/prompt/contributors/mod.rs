@@ -14,6 +14,7 @@ pub mod extension_contrib;
 pub mod identity;
 pub mod progress;
 pub mod project_rules;
+pub mod scoped_rules;
 pub mod skill_summary;
 pub mod system;
 pub mod task_guidelines;
@@ -26,6 +27,7 @@ pub use extension_contrib::ExtensionContributor;
 pub use identity::IdentityContributor;
 pub use progress::ProgressContributor;
 pub use project_rules::ProjectRulesContributor;
+pub use scoped_rules::ScopedRulesContributor;
 pub use skill_summary::SkillContributor;
 pub use system::SystemContributor;
 pub use task_guidelines::TaskGuidelinesContributor;
@@ -43,11 +45,11 @@ pub fn builtin_contributors(identity_content: &str) -> Vec<Arc<dyn PromptContrib
     vec![
         Arc::new(IdentityContributor::new(identity_content)),
         Arc::new(SystemContributor),
+        Arc::new(ProjectRulesContributor),
         Arc::new(TaskGuidelinesContributor),
         Arc::new(CommunicationContributor),
         Arc::new(EnvironmentContributor),
         Arc::new(UserRulesContributor),
-        Arc::new(ProjectRulesContributor),
         Arc::new(ToolSummaryContributor),
         Arc::new(ExtensionContributor),
         Arc::new(SkillContributor),
@@ -76,11 +78,11 @@ mod tests {
             vec![
                 "identity",
                 "system",
+                "project_rules",
                 "task_guidelines",
                 "communication",
                 "environment",
                 "user_rules",
-                "project_rules",
                 "tool_summary",
                 "extension_builtin",
                 "skill_summary",
@@ -92,7 +94,7 @@ mod tests {
     fn builtin_contributors_orders_are_monotonic() {
         let list = builtin_contributors("");
         let orders: Vec<PromptSectionOrder> = list.iter().map(|c| c.order()).collect();
-        // 顺序应为 Identity(1) → System(2) → ... → Extension(9) → Skills(10)，单调递增
+        // 顺序应为 Identity(1) → System(2) → ProjectRules(3) → ... → Extension(9) → Skills(10)，单调递增
         for i in 1..orders.len() {
             let prev = orders[i - 1] as u8;
             let curr = orders[i] as u8;
@@ -101,14 +103,14 @@ mod tests {
                 "orders not monotonic at index {i}: {prev} -> {curr}"
             );
         }
-        // 验证覆盖全部 10 段
+        // 验证覆盖全部 10 段（ProjectRules 置顶至第 3 段）
         assert_eq!(orders[0], PromptSectionOrder::Identity);
         assert_eq!(orders[1], PromptSectionOrder::System);
-        assert_eq!(orders[2], PromptSectionOrder::TaskGuidelines);
-        assert_eq!(orders[3], PromptSectionOrder::Communication);
-        assert_eq!(orders[4], PromptSectionOrder::Environment);
-        assert_eq!(orders[5], PromptSectionOrder::UserRules);
-        assert_eq!(orders[6], PromptSectionOrder::ProjectRules);
+        assert_eq!(orders[2], PromptSectionOrder::ProjectRules);
+        assert_eq!(orders[3], PromptSectionOrder::TaskGuidelines);
+        assert_eq!(orders[4], PromptSectionOrder::Communication);
+        assert_eq!(orders[5], PromptSectionOrder::Environment);
+        assert_eq!(orders[6], PromptSectionOrder::UserRules);
         assert_eq!(orders[7], PromptSectionOrder::ToolSummary);
         assert_eq!(orders[8], PromptSectionOrder::Extension);
         assert_eq!(orders[9], PromptSectionOrder::Skills);
@@ -131,12 +133,12 @@ mod tests {
     }
 
     #[test]
-    fn builtin_contributors_stable_first_five_are_cacheable() {
-        // 稳定段（1-5）应可缓存（cacheable = true），易变段（6-9）不应可缓存
+    fn builtin_contributors_stable_first_six_are_cacheable() {
+        // 稳定段（1-6，含置顶的 ProjectRules）应可缓存（cacheable = true），易变段（7-10）不可缓存
         let list = builtin_contributors("");
         for (i, c) in list.iter().enumerate() {
             let cacheable = c.cacheable();
-            if i < 5 {
+            if i < 6 {
                 assert!(
                     cacheable,
                     "stable section {} ({}) should be cacheable",

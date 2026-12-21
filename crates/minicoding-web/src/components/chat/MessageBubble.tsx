@@ -1,5 +1,5 @@
 import { memo, useState } from "react";
-import { Check, ChevronDown, ChevronUp, Copy, ShieldAlert, Sparkles, User, Wrench } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, ChevronUp, Copy, ShieldAlert, Sparkles, User, Wrench, XCircle } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import type { Message, ToolCall } from "../../api/generated";
 import { cn, formatTime } from "../../lib/utils";
@@ -236,6 +236,45 @@ function MessageBubbleInner({
         ) : null}
       </div>
     );
+  }
+
+  // 识别运行时终态状态提示（限流/失败/超时/取消/预算护栏/熔断），以语义化告警条直观呈现
+  if (message.role === "assistant" && !isStreaming && toolCalls.length === 0 && images.length === 0) {
+    const trimmed = text.trim();
+    const isErrorNotice =
+      trimmed.startsWith("[执行失败：") ||
+      trimmed.startsWith("[执行中断：") ||
+      trimmed.startsWith("[执行超时：") ||
+      trimmed.startsWith("[沙箱拒绝硬熔断");
+    const isWarnNotice =
+      trimmed === "[已取消]" ||
+      trimmed === "[turn 超时终止]" ||
+      trimmed.startsWith("[预算护栏触发") ||
+      trimmed.startsWith("[达到最大工具调用轮次上限]") ||
+      trimmed.startsWith("[检测到重复工具调用");
+    if (isErrorNotice || isWarnNotice) {
+      const cleanText = trimmed.replace(/^\[/, "").replace(/\]$/, "");
+      return (
+        <div
+          className={cn(
+            "flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed",
+            isErrorNotice
+              ? "border-[var(--color-risk-high)]/35 bg-[var(--color-risk-high)]/8 text-[var(--color-risk-high)]"
+              : "border-[var(--color-risk-medium)]/35 bg-[var(--color-risk-medium)]/8 text-[var(--color-risk-medium)]",
+          )}
+        >
+          {isErrorNotice ? (
+            <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
+          ) : (
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          )}
+          <div className="min-w-0 flex-1">
+            <span className="font-medium break-words">{cleanText}</span>
+            <span className="ml-2 text-[10px] opacity-75">{formatTime(message.created_at)}</span>
+          </div>
+        </div>
+      );
+    }
   }
 
   // AI / 系统消息：无多余外框，专注代码与工程正文阅读（零入场位移跳动）

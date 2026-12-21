@@ -13,7 +13,7 @@ use minicoding_core::provider::{
     BoxFuture, BoxStream, Capabilities, ChatRequest, Delta, LlmProvider, Tokenizer, ToolCallDelta,
     Usage,
 };
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -520,11 +520,7 @@ fn map_status_error(status: u16, body: String, retry_after_ms: Option<u64>) -> L
 }
 
 fn retry_after_ms(headers: &HeaderMap) -> Option<u64> {
-    headers
-        .get(RETRY_AFTER)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(|secs| secs.saturating_mul(1000))
+    crate::common::parse_retry_after_ms(headers)
 }
 
 #[cfg(test)]

@@ -120,15 +120,22 @@ impl ServerSession {
         &self.runtime.session().id
     }
 
-    /// 分配 seq 并把事件推入 cursor ring buffer，返回分配的 seq。
+    /// 分配 seq 并广播事件；仅将非瞬态状态事件写入 1024 槽 `EventCursor` 历史环。
     ///
-    /// 持久化事件同时登记 `(cursor_seq, durable_seq)` 检查点，使高频瞬态 `Token`
-    /// 淘汰内存环后仍可精确定位 `EventStore` 恢复起点并保持游标空间一致。
+    /// 高频瞬态事件（`Token`/`ReasoningDelta`/`LlmRetrying`）仅分配单调递增 seq 并直通
+    /// `sequenced_tx` 实时广播，免去每 token 的 `serde_json::Value` 堆分配，且绝不冲刷状态重放环。
     pub async fn push_event(&self, event: &Event) -> u64 {
         let kind = EventKind::from(event);
+        if event.is_ephemeral() {
+            let seq = {
+                let mut cursor = self.cursor.lock().await;
+                cursor.allocate_ephemeral_seq()
+            };
+            let _ = self.sequenced_tx.send((seq, kind));
+            return seq;
+        }
         let json = serde_json::to_value(&kind).unwrap_or(serde_json::Value::Null);
-        let is_persisted =
-            !event.is_ephemeral() && minicoding_core::storage::try_persist(event).is_some();
+        let is_persisted = minicoding_core::storage::try_persist(event).is_some();
         let runtime_durable = if is_persisted {
             self.runtime.durable_seq().await
         } else {
@@ -451,43 +458,11 @@ impl SessionManager {
         session
     }
 
-    /// 为已确认注册的会话启动后台任务（`TaskUpdated` 镜像与单一写者 sequencer）。
+    /// 为已确认注册的会话启动单一后台 sequencer 任务（同时镜像 `TaskUpdated` 并推送 cursor/SSE）。
     ///
-    /// 后台任务仅持有 `Weak<ServerSession>` 并监听 `shutdown` 令牌，避免强引用循环
-    /// 导致已删除或空闲驱逐的会话永不释放。
+    /// 合并原双订阅循环为单一任务：流式 `Token` 高频到达时减少 50% 的事件克隆与 Tokio 唤醒开销；
+    /// 仅持有 `Weak<ServerSession>` 并监听 `shutdown` 令牌，避免强引用循环。
     fn spawn_session_tasks(session: &Arc<ServerSession>) {
-        let weak_sub = Arc::downgrade(session);
-        let shutdown_sub = session.shutdown.clone();
-        let mut rx_sub = session.runtime.events().subscribe();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    () = shutdown_sub.cancelled() => break,
-                    recv = rx_sub.recv() => {
-                        let event = match recv {
-                            Ok(event) => event,
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        };
-                        let Some(subscriber) = weak_sub.upgrade() else {
-                            break;
-                        };
-                        if let Event::TaskUpdated { task } = event {
-                            let mut state = subscriber
-                                .task_state
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if let Some(existing) = state.iter_mut().find(|t| t.id == task.id) {
-                                *existing = task;
-                            } else {
-                                state.push(task);
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
         let weak_seq = Arc::downgrade(session);
         let shutdown_seq = session.shutdown.clone();
         let mut rx_seq = session.runtime.events().subscribe();
@@ -501,6 +476,17 @@ impl SessionManager {
                                 let Some(sequencer) = weak_seq.upgrade() else {
                                     break;
                                 };
+                                if let Event::TaskUpdated { ref task } = event {
+                                    let mut state = sequencer
+                                        .task_state
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if let Some(existing) = state.iter_mut().find(|t| t.id == task.id) {
+                                        *existing = task.clone();
+                                    } else {
+                                        state.push(task.clone());
+                                    }
+                                }
                                 sequencer.push_event(&event).await;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
@@ -532,9 +518,9 @@ impl SessionManager {
 
     /// 列出所有会话（内存活跃 + 磁盘历史合并）。
     ///
-    /// **计数/摘要以磁盘 `index.json` 为准**：`Runtime.session().messages` 是
+    /// **计数/摘要以 SQLite 主库为准**：`Runtime.session().messages` 是
     /// 上下文快照，不随 `run_turn` 更新（消息写 storage + 广播 `MessageAppended`），
-    /// 而 `JsonlStorage::append` 会同步 upsert index（含 summary/计数）。
+    /// 而 `SqliteStore` 写入时会同步更新 `sessions` 表中的摘要与消息计数。
     /// 磁盘历史会话（重启前的）也在此列出，点击时经 `get_or_load` 懒恢复。
     ///
     /// # Panics
@@ -920,6 +906,36 @@ impl SessionManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(session_id);
         removed
+    }
+
+    /// 彻底删除会话（内存活跃句柄 + SQLite 主库 O(1) 主键删除），防止 Web 侧栏删除后轮询“复活”。
+    ///
+    /// 历史只读 JSONL 文件不作破坏性删除；若会话存在于内存或 SQLite 中，均确保删除后 `GET /sessions` 不再返回。
+    pub async fn delete_persistent(&self, session_id: &str) -> bool {
+        let removed_mem = self.delete(session_id);
+        let sid = session_id.to_string();
+        let removed_disk = if let Some(sqlite) =
+            self.disk.as_ref().and_then(|d| d.bundle.sqlite_store())
+        {
+            match tokio::task::spawn_blocking(move || {
+                sqlite.delete_session_returning_deleted_sync(&sid)
+            })
+            .await
+            {
+                Ok(Ok(existed)) => existed,
+                Ok(Err(e)) => {
+                    tracing::warn!(session = %session_id, error = %e, "delete session from sqlite failed");
+                    false
+                }
+                Err(e) => {
+                    tracing::warn!(session = %session_id, error = %e, "delete session task join failed");
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        removed_mem || removed_disk
     }
 
     /// 解析权限请求（HTTP `POST /permissions/{pid}` 调用）。

@@ -2,11 +2,6 @@
 //!
 //! 前端通过 SSE 订阅事件流，记录最后接收的 `seq`，断线重连时用 `seq` 恢复。
 //! `EventDto` 是 `core::Event` 的序列化友好表示，所有变体共享 `seq` 字段。
-//!
-//! NDJSON 协议扩展：除 `core::Event` 映射的变体外，新增
-//! `SessionsListed`/`SessionRetrieved`/`CommandError` 三个 NDJSON 专用变体——
-//! 这些变体不对应 `core::Event`，由 NDJSON 适配器在响应非流式命令时直接构造，
-//! 不经过 `From<&Event>` 转换。
 
 use minicoding_core::model::{Message, StopReason, Task, ToolCallId, ToolResult};
 use minicoding_core::policy::{Decision, PermissionMode, Risk};
@@ -91,6 +86,14 @@ pub enum EventKind {
     },
     /// 一个执行步结束：`iter` 对应 `StepStarted`。
     StepEnded { iter: u32 },
+    /// LLM 请求失败后的实时退避重试倒计时（瞬态事件，用于 Web/TUI 展示剩余等待秒数）。
+    LlmRetrying {
+        attempt: u32,
+        max_retries: u32,
+        #[cfg_attr(feature = "ts", ts(type = "number"))]
+        delay_ms: u64,
+        reason: String,
+    },
 }
 
 impl From<&Event> for EventKind {
@@ -148,6 +151,17 @@ impl From<&Event> for EventKind {
                 tool_call_ids: tool_call_ids.clone(),
             },
             Event::StepEnded { iter } => Self::StepEnded { iter: *iter },
+            Event::LlmRetrying {
+                attempt,
+                max_retries,
+                delay_ms,
+                reason,
+            } => Self::LlmRetrying {
+                attempt: *attempt,
+                max_retries: *max_retries,
+                delay_ms: *delay_ms,
+                reason: reason.clone(),
+            },
         }
     }
 }

@@ -135,6 +135,8 @@ pub struct PromptContext {
     pub project_rules: ProjectDoc,
     /// 最近一条用户输入文本（由 `ContextManagerImpl` 自动填充，供 `AutoMemoryContributor` 等按需检索，无需外部槽位耦合）。
     pub user_query: Option<String>,
+    /// 当前会话近期触及的工作区相对文件路径（由 `ContextManagerImpl` 从工具调用与用户输入自动提取，供 `ScopedRulesContributor` 路径作用域匹配）。
+    pub active_files: Vec<String>,
 }
 
 impl PromptContext {
@@ -152,6 +154,7 @@ impl PromptContext {
             user_rules: MemoryBlock::default(),
             project_rules: ProjectDoc::default(),
             user_query: None,
+            active_files: Vec::new(),
         }
     }
 
@@ -209,6 +212,13 @@ impl PromptContext {
     pub fn with_user_query(mut self, query: impl Into<String>) -> Self {
         let q = query.into();
         self.user_query = (!q.trim().is_empty()).then_some(q);
+        self
+    }
+
+    /// 链式注入当前会话触及的工作区文件路径（供路径作用域规则按需匹配）。
+    #[must_use]
+    pub fn with_active_files(mut self, files: Vec<String>) -> Self {
+        self.active_files = files;
         self
     }
 }

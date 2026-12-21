@@ -97,6 +97,22 @@ export function describeToolAction(tool: string, input?: JsonValue): ActionMeta 
       return { verb: "联网搜索", target: clip(str("query")), icon: Globe };
     case "repo.map":
       return { verb: "生成代码地图", target: clip(str("path") || "."), icon: FolderOpen };
+    case "repo.symbol": {
+      const action = str("action");
+      const verb =
+        action === "definition"
+          ? "跳转定义"
+          : action === "references"
+            ? "查找引用"
+            : action === "outline"
+              ? "文件大纲"
+              : "检索符号";
+      return {
+        verb,
+        target: clip(str("symbol") || str("query") || str("path")),
+        icon: action === "definition" || action === "outline" ? FileCode2 : Search,
+      };
+    }
     case "tool.search":
       return { verb: "加载扩展工具", target: clip(str("query")), icon: Search };
     case "progress.update":

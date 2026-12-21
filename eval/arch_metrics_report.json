@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 340,
-    "total_rust_loc": 107017,
+    "rust_file_count": 338,
+    "total_rust_loc": 107961,
     "god_files_gt_1000_loc": 13,
     "large_files_501_1000_loc": 48,
     "max_file": {
@@ -25,8 +25,8 @@
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 104,
-    "total": 104,
+    "passed": 106,
+    "total": 106,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -443,7 +443,15 @@
       },
       "rfc0010_legacy_jsonl_consolidation_god_file_split_sse_sync_and_unwrap_hygiene": {
         "passed": true,
-        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (642 LOC) and sqlite/mod.rs (663 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 9: [{'path': 'crates/minicoding-core/src/policy/engine/redact.rs', 'calls': 5}, {'path': 'crates/minicoding-tools/src/web/search.rs', 'calls': 4}])"
+        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (642 LOC) and sqlite/mod.rs (679 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 9: [{'path': 'crates/minicoding-core/src/policy/engine/redact.rs', 'calls': 5}, {'path': 'crates/minicoding-tools/src/web/search.rs', 'calls': 4}])"
+      },
+      "production_hardening_retry_countdown_symbol_index_micro_compact_and_unified_memory": {
+        "passed": true,
+        "detail": "Must wire live LlmRetrying countdown (backend+Web), parse_retry_after_ms, EventCursor::allocate_ephemeral_seq, soft_compact_messages L1 micro-compaction, O(1) delete_persistent, remove dead command.rs & unmounted split files, provide repo.symbol + LSP fallback, and unify live long_term+auto memory injection"
+      },
+      "incremental_compaction_priority_project_rules_scoped_rules_and_cursor_eviction": {
+        "passed": true,
+        "detail": "Must implement incremental delta compaction (split_previous_checkpoint + generation counter), promote cacheable ProjectRules to slot 3, wire ScopedRulesContributor (.minicoding/rules/*.md paths/globs + active_files), track EventCursor::evicted_through, print LlmRetrying in CLI, and prune symbol_index references via cached idents"
       }
     }
   }

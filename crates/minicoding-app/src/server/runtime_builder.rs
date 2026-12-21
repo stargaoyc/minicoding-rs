@@ -164,6 +164,9 @@ pub fn build_runtime_with_storage(
         }
     }
 
+    // 2b. 提前创建会话 EventBus，供 RetryProvider（广播 429 实时重试倒计时）、TaskStore 与 Runtime 共享。
+    let event_bus = minicoding_core::runtime::EventBus::new();
+
     // 3. 构造 provider（委托 SDK 单一装配原语，支持 [[provider.fallbacks]] 故障转移 + RetryProvider）
     let main_provider: Arc<dyn LlmProvider> =
         crate::sdk::provider_setup::build_main_provider(&provider_kind, &config.provider)
@@ -174,8 +177,9 @@ pub fn build_runtime_with_storage(
         max_backoff_ms: 30_000,
         request_timeout: std::time::Duration::from_secs(config.provider.timeout_sec),
     };
-    let main_provider: Arc<dyn LlmProvider> =
-        Arc::new(RetryProvider::new(main_provider, retry_config.clone()));
+    let main_provider: Arc<dyn LlmProvider> = Arc::new(
+        RetryProvider::new(main_provider, retry_config.clone()).with_event_bus(event_bus.clone()),
+    );
     let role_router = crate::sdk::provider_setup::build_role_router(
         &provider_kind,
         &config.provider,
@@ -236,7 +240,6 @@ pub fn build_runtime_with_storage(
         audit.clone(),
     );
 
-    let event_bus = minicoding_core::runtime::EventBus::new();
     let long_term_store: Arc<dyn MemoryStore> = Arc::new(LongTermMemory::default());
     let auto_memory: Arc<AutoMemory> = Arc::new(AutoMemory::default_with_bundle(&storage_bundle));
     let skill_store: Arc<dyn SkillStore> = match DiskSkillStore::new(&workdir) {
@@ -244,27 +247,10 @@ pub fn build_runtime_with_storage(
         Err(_) => Arc::new(minicoding_core::skill::NoopSkillStore),
     };
 
-    // 4b. system prompt（显式 system 覆盖走静态注入；否则启用统一 PromptPipeline 含 AutoMemory/Skills）
+    // 4b. system prompt（显式 system 覆盖走静态注入；否则启用统一 PromptPipeline 含 ProjectDoc/AutoMemory/Skills，避免重复扫盘读取 AGENTS.md）
     let has_custom_system = system.is_some();
-    let system_prompt =
+    let base_system =
         system.unwrap_or_else(|| "You are minicoding, a terminal AI coding assistant.".to_string());
-    let system_prompt = {
-        let repo_root = find_repo_root(&workdir).unwrap_or_else(|| workdir.clone());
-        let loader = ProjectDocLoaderImpl::new(repo_root, workdir.clone());
-        match loader.load_sync() {
-            Ok(doc) => match inject_project_doc_sync(&system_prompt, &doc) {
-                Ok(injected) => injected,
-                Err(e) => {
-                    tracing::warn!("server 注入项目文档失败: {e}");
-                    system_prompt
-                }
-            },
-            Err(e) => {
-                tracing::warn!("server 加载项目文档失败: {e}");
-                system_prompt
-            }
-        }
-    };
     let prompt_pipeline = if has_custom_system {
         None
     } else {
@@ -275,6 +261,25 @@ pub fn build_runtime_with_storage(
             &skill_store,
             &storage_bundle,
         )
+    };
+    let system_prompt = if prompt_pipeline.is_some() {
+        base_system
+    } else {
+        let repo_root = find_repo_root(&workdir).unwrap_or_else(|| workdir.clone());
+        let loader = ProjectDocLoaderImpl::new(repo_root, workdir.clone());
+        match loader.load_sync() {
+            Ok(doc) => match inject_project_doc_sync(&base_system, &doc) {
+                Ok(injected) => injected,
+                Err(e) => {
+                    tracing::warn!("server 注入项目文档失败: {e}");
+                    base_system
+                }
+            },
+            Err(e) => {
+                tracing::warn!("server 加载项目文档失败: {e}");
+                base_system
+            }
+        }
     };
 
     // 5. 构造 context manager（ContextManagerImpl + TiktokenTokenizer + 4 级压缩 + 审计 + Hook + PromptPipeline）

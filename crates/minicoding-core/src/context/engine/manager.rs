@@ -39,6 +39,64 @@ const UNDERESTIMATE_TRIGGER: usize = 3;
 ///  低估判定的整数百分比阈值（实际 ≥ 估算 × 120% 视为低估）。
 const UNDERESTIMATE_RATIO_PCT: usize = 120;
 
+/// 从近期工具调用与用户消息中提取最多 64 个去重的工作区相对文件路径（供路径作用域规则按需激活）。
+fn collect_active_files_from_messages(messages: &[Message]) -> Vec<String> {
+    use std::collections::HashSet;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for msg in messages.iter().rev() {
+        if out.len() >= 64 {
+            break;
+        }
+        for tc in &msg.tool_calls {
+            if let Some(p) = tc.input.get("path").and_then(serde_json::Value::as_str) {
+                push_active_path(p, &mut seen, &mut out);
+            }
+            if let Some(arr) = tc
+                .input
+                .get("focus_files")
+                .and_then(serde_json::Value::as_array)
+            {
+                for item in arr.iter().filter_map(serde_json::Value::as_str) {
+                    push_active_path(item, &mut seen, &mut out);
+                }
+            }
+        }
+        if msg.role == minicoding_core::model::Role::User {
+            for token in msg.text().split_whitespace() {
+                if token.contains('/') && token.contains('.') && token.len() <= 160 {
+                    push_active_path(token, &mut seen, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn push_active_path(
+    raw: &str,
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    if out.len() >= 64 {
+        return;
+    }
+    let norm = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '`' | '"' | '\'' | ',' | ';' | '(' | ')'))
+        .replace('\\', "/");
+    let cleaned = norm.trim_start_matches("./");
+    if !cleaned.is_empty()
+        && !cleaned.starts_with('/')
+        && !cleaned.contains("://")
+        && !cleaned.contains("..")
+        && (cleaned.contains('/') || cleaned.contains('.'))
+        && seen.insert(cleaned.to_string())
+    {
+        out.push(cleaned.to_string());
+    }
+}
+
 /// 根据压缩结果计算压缩级别（0-3，用于 metrics 维度）。
 ///
 /// 级别语义：`0`=无操作；`1`=L1 前缀观测遮罩；`2`=L2 连续前缀结构化交接；`3`=L3 按 token 硬截断。
@@ -87,6 +145,8 @@ pub struct ContextManagerImpl {
     tools_token_cache: std::sync::Mutex<Option<(u64, usize)>>,
     /// 稳定 system prompt token 计数指纹缓存。
     system_token_cache: std::sync::Mutex<Option<(u64, usize)>>,
+    /// 上一次执行 L1 软消息数微压缩时的消息计数（滞回间隔 ≥24 条，保护 Prompt Cache）。
+    last_micro_compact_msg_count: AtomicUsize,
     hook_registry: Option<Arc<dyn HookRegistry>>,
 }
 
@@ -125,6 +185,7 @@ impl ContextManagerImpl {
             fixed_overhead: AtomicUsize::new(0),
             tools_token_cache: std::sync::Mutex::new(None),
             system_token_cache: std::sync::Mutex::new(None),
+            last_micro_compact_msg_count: AtomicUsize::new(0),
             hook_registry: None,
         }
     }
@@ -355,17 +416,20 @@ impl ContextManagerImpl {
             (Some(pipeline), Some(mut ctx)) => {
                 ctx.enabled_tools = enabled_tools.to_vec();
                 ctx.deferred_tools = deferred_tools.to_vec();
-                // 自动从会话历史提取最新一条用户消息作为 `user_query`，统一服务 CLI/TUI/Server/SDK 的 `@memory` 检索。
-                let latest_user_query = {
+                // 自动从会话历史提取最新用户输入（供 `@memory` 检索）与近期触及的工作区文件路径（供路径作用域规则 `.minicoding/rules/*.md` 按需匹配）。
+                let (latest_user_query, active_files) = {
                     let guard = self.messages.read().await;
-                    guard
+                    let query = guard
                         .iter()
                         .rev()
                         .find(|m| m.role == minicoding_core::model::Role::User)
                         .map(minicoding_core::model::Message::text)
-                        .filter(|t| !t.trim().is_empty())
+                        .filter(|t| !t.trim().is_empty());
+                    let files = collect_active_files_from_messages(&guard);
+                    (query, files)
                 };
                 ctx.user_query = latest_user_query;
+                ctx.active_files = active_files;
                 let built = pipeline.build(&ctx).await?;
                 Ok(built.text)
             }
@@ -789,6 +853,7 @@ impl ContextManager for ContextManagerImpl {
             tools.deferred_tool_names(config.tools.profile, config.tools.deferred_tools);
         let model = config.provider.model.clone();
         let compress_enabled = config.context.compress;
+        let soft_compact_messages = config.context.soft_compact_messages;
         let predictive_enabled = config.context.predictive_compact_enabled;
         let predictive_baseline = config.context.predictive_baseline_growth_tokens;
         let post_compact_cfg = PostCompactConfig {
@@ -872,8 +937,54 @@ impl ContextManager for ContextManagerImpl {
                     }
                 } // 熔断器锁释放
                 self.compress().await?;
+                self.last_micro_compact_msg_count
+                    .store(self.count.load(Ordering::SeqCst), Ordering::SeqCst);
                 true
             } else {
+                // 轻量级 L1 软消息数微压缩：防止多步短工具链（如 100+ 消息）在未达 token 硬阈值前
+                // 持续全量重发旧工具输出触发上游 TPM/RPM 429 限流；带 24 条消息滞回间隔，保护 Prompt Cache。
+                let msg_count = self.count.load(Ordering::SeqCst);
+                let mut last_micro = self.last_micro_compact_msg_count.load(Ordering::SeqCst);
+                if msg_count < last_micro {
+                    self.last_micro_compact_msg_count
+                        .store(msg_count, Ordering::SeqCst);
+                    last_micro = msg_count;
+                }
+                if compress_enabled
+                    && soft_compact_messages > 0
+                    && msg_count >= soft_compact_messages
+                    && msg_count.saturating_sub(last_micro) >= 24
+                {
+                    let mut guard = self.messages.write().await;
+                    let tokens_before = self.tokenizer.count_messages(&guard);
+                    let target = tokens_before.saturating_mul(65) / 100;
+                    let mut micro_res = CompressResult::default();
+                    let mask_cfg = super::compress::MaskConfig {
+                        protect_tail_messages: 8,
+                        min_mask_chars: 200,
+                        ..super::compress::MaskConfig::default()
+                    };
+                    super::compress::mask_old_observations(
+                        &mut guard,
+                        &mask_cfg,
+                        self.tokenizer.as_ref(),
+                        target,
+                        &mut micro_res,
+                    );
+                    if micro_res.masked_count > 0 || micro_res.clipped_count > 0 {
+                        let tokens_after = self.tokenizer.count_messages(&guard);
+                        self.token_cache.store(tokens_after, Ordering::SeqCst);
+                        tracing::info!(
+                            msg_count,
+                            masked = micro_res.masked_count,
+                            tokens_before,
+                            tokens_after,
+                            "soft message-count L1 micro-compaction folded old tool observations"
+                        );
+                    }
+                    self.last_micro_compact_msg_count
+                        .store(msg_count, Ordering::SeqCst);
+                }
                 false
             };
 
@@ -987,6 +1098,8 @@ impl ContextManager for ContextManagerImpl {
             *guard = snap.messages;
             self.count.store(new_count, Ordering::SeqCst);
             self.token_cache.store(new_tokens, Ordering::SeqCst);
+            self.last_micro_compact_msg_count
+                .store(new_count, Ordering::SeqCst);
             // 重置消息序号锚点——`/clear` 走
             // restore（空快照）后 append_seq 若继续递增，压缩追溯区间（按
             // append_seq 推算）产生天文序号，审计日志的 CompressedRange 与

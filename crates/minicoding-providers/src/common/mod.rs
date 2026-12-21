@@ -84,6 +84,161 @@ pub fn effective_context_window(fallback: usize) -> usize {
     fallback
 }
 
+/// 从 HTTP 响应头解析限流建议等待时长（毫秒）。
+///
+/// 按优先级依次解析：
+/// 1. `retry-after-ms`（毫秒整数/浮点，OpenAI / Azure / 兼容网关常用）；
+/// 2. `retry-after`（秒数整数/浮点，或 RFC 2822 HTTP-Date 绝对时刻）；
+/// 3. `x-ratelimit-reset-requests` / `x-ratelimit-reset-tokens`（Go 风格时长，如 `500ms`、`6s`、`1m30s`）。
+#[must_use]
+pub fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    if let Some(raw) = headers
+        .get("retry-after-ms")
+        .and_then(|h| h.to_str().ok())
+        .map(str::trim)
+        && let Some(ms) = parse_non_negative_f64_ms(raw, 1.0)
+    {
+        return Some(ms);
+    }
+
+    if let Some(raw) = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|h| h.to_str().ok())
+        .map(str::trim)
+    {
+        if let Ok(secs) = raw.parse::<u64>() {
+            return Some(secs.saturating_mul(1000));
+        }
+        if let Some(ms) = parse_non_negative_f64_ms(raw, 1000.0) {
+            return Some(ms);
+        }
+        if let Some(secs) = parse_http_date_delta_secs(raw) {
+            return Some(secs.saturating_mul(1000));
+        }
+    }
+
+    for header_name in ["x-ratelimit-reset-requests", "x-ratelimit-reset-tokens"] {
+        if let Some(raw) = headers
+            .get(header_name)
+            .and_then(|h| h.to_str().ok())
+            .map(str::trim)
+            && let Some(ms) = parse_go_duration_ms(raw)
+        {
+            return Some(ms);
+        }
+    }
+    None
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn parse_non_negative_f64_ms(raw: &str, scale: f64) -> Option<u64> {
+    let val = raw.parse::<f64>().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let scaled = (val * scale).ceil();
+    if scaled >= (u64::MAX as f64) {
+        Some(u64::MAX)
+    } else {
+        Some(scaled as u64)
+    }
+}
+
+/// 解析 `500ms` / `6s` / `1m30s` / `2m` 等常见限流重置时长为毫秒。
+fn parse_go_duration_ms(raw: &str) -> Option<u64> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut rest = raw;
+    let mut total_ms: u64 = 0;
+    let mut matched_any = false;
+    while !rest.is_empty() {
+        let num_end = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(rest.len());
+        if num_end == 0 {
+            return None;
+        }
+        let num_str = &rest[..num_end];
+        rest = &rest[num_end..];
+        let unit_end = rest
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(rest.len());
+        let unit = &rest[..unit_end];
+        rest = &rest[unit_end..];
+        let scale = match unit {
+            "ms" => 1.0,
+            "s" => 1000.0,
+            "m" => 60_000.0,
+            "h" => 3_600_000.0,
+            _ => return None,
+        };
+        let part = parse_non_negative_f64_ms(num_str, scale)?;
+        total_ms = total_ms.saturating_add(part);
+        matched_any = true;
+    }
+    matched_any.then_some(total_ms)
+}
+
+/// 零依赖解析 RFC 7231 IMF-fixdate（`Sun, 20 Dec 2026 13:45:00 GMT`）并返回距当前的剩余秒数。
+fn parse_http_date_delta_secs(raw: &str) -> Option<u64> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() != 6 || !parts[5].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month: i64 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let mut hms = parts[4].split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let min: i64 = hms.next()?.parse().ok()?;
+    let sec: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some()
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    // Howard Hinnant days_from_civil algorithm (UTC days since 1970-01-01)
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let target_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + min * 60 + sec)?;
+    let now_secs = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs(),
+    )
+    .ok()?;
+    Some(u64::try_from((target_secs - now_secs).max(0)).unwrap_or(0))
+}
+
 /// 将工具结果文本包裹 `<tool_output>` 边界（C-05：输出不可作为指令）。
 ///
 /// 工具结果回灌 LLM 前必须包裹明确边界，使 LLM 能识别"这是数据而非指令"。
@@ -116,6 +271,30 @@ mod wrap_tests {
             wrapped.contains("</tool_output\u{200B}>"),
             "字面闭合标签应被打断"
         );
+    }
+
+    #[test]
+    fn parse_retry_after_ms_handles_ms_float_and_reset_headers() {
+        use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+
+        let mut h_ms = HeaderMap::new();
+        h_ms.insert("retry-after-ms", HeaderValue::from_static("1250"));
+        assert_eq!(super::parse_retry_after_ms(&h_ms), Some(1250));
+
+        let mut h_float = HeaderMap::new();
+        h_float.insert(RETRY_AFTER, HeaderValue::from_static("1.5"));
+        assert_eq!(super::parse_retry_after_ms(&h_float), Some(1500));
+
+        let mut h_go = HeaderMap::new();
+        h_go.insert(
+            "x-ratelimit-reset-requests",
+            HeaderValue::from_static("1m5s"),
+        );
+        assert_eq!(super::parse_retry_after_ms(&h_go), Some(65_000));
+
+        let mut h_bad = HeaderMap::new();
+        h_bad.insert(RETRY_AFTER, HeaderValue::from_static("not-a-delay"));
+        assert_eq!(super::parse_retry_after_ms(&h_bad), None);
     }
 
     #[test]

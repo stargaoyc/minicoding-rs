@@ -1657,6 +1657,73 @@ def evaluate_invariants() -> dict[str, dict]:
         f"RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs ({rt_core_loc} LOC) and sqlite/mod.rs ({sqlite_core_loc} LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found {unwrap_cnt}: {unwrap_top})",
     )
 
+    # 105. Production Audit & Hardening: Live LlmRetrying countdown, 429 Retry-After multi-format + 4x backoff,
+    # soft message-count L1 micro-compaction, EventCursor ephemeral zero-flush fast path,
+    # O(1) persistent SQLite session delete, dead protocol/command.rs removal,
+    # pure-Rust incremental symbol index (repo.symbol + LSP fallback), & unified live long-term memory injection
+    event_core_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/event.rs"))
+    cursor_rs = strip_test_module(read_text("crates/minicoding-protocol/src/cursor.rs"))
+    providers_common_rs = strip_test_module(read_text("crates/minicoding-providers/src/common/mod.rs"))
+    symbol_index_rs = strip_test_module(read_text("crates/minicoding-tools/src/symbol_index.rs"))
+    lsp_tools_rs = strip_test_module(read_text("crates/minicoding-tools/src/lsp/tools.rs"))
+    auto_contrib_rs = strip_test_module(read_text("crates/minicoding-store/src/memory/auto_contributor.rs"))
+    record(
+        "production_hardening_retry_countdown_symbol_index_micro_compact_and_unified_memory",
+        "LlmRetrying" in event_core_rs
+        and "pub fn with_event_bus(" in retry_rs
+        and "parse_retry_after_ms(" in providers_common_rs
+        and "retryNotice" in web_app_tsx
+        and "llm_retrying" in use_chat_ts
+        and "pub fn allocate_ephemeral_seq(" in cursor_rs
+        and "allocate_ephemeral_seq()" in session_mgr_rs
+        and "pub soft_compact_messages: usize" in core_cfg
+        and '"soft_compact_messages"' in config_schema_json
+        and "last_micro_compact_msg_count" in ctx_mgr
+        and "pub fn delete_session_returning_deleted_sync(" in sqlite_mod_rs
+        and "delete_persistent(" in http_rs
+        and not (REPO_ROOT / "crates/minicoding-protocol/src/command.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-core/src/runtime/checkpoint_ops.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-core/src/runtime/llm_stream.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-store/src/sqlite/sessions.rs").exists()
+        and "pub struct RepoSymbolTool" in symbol_index_rs
+        and "builtin_symbol_index_fallback" in lsp_tools_rs
+        and "pub const fn with_unified_long_term(" in auto_contrib_rs
+        and "with_unified_long_term(true)" in provider_setup_rs
+        and "load_long_term_content_sync" not in provider_setup_rs,
+        "Must wire live LlmRetrying countdown (backend+Web), parse_retry_after_ms, EventCursor::allocate_ephemeral_seq, soft_compact_messages L1 micro-compaction, O(1) delete_persistent, remove dead command.rs & unmounted split files, provide repo.symbol + LSP fallback, and unify live long_term+auto memory injection",
+    )
+
+    # 106. Context Engineering Excellence: Incremental delta structured compaction (anti-Context-Collapse),
+    # priority-top cacheable ProjectRules (slot 3), Path-Scoped Rules (.minicoding/rules/*.md with paths/globs),
+    # EventCursor evicted_through accurate boundary, CLI LlmRetrying notice, & symbol_index idents pruning
+    prompt_trait_rs = strip_test_module(read_text("crates/minicoding-core/src/prompt/trait_def.rs"))
+    proj_rules_contrib = strip_test_module(
+        read_text("crates/minicoding-core/src/prompt/contributors/project_rules.rs")
+    )
+    scoped_rules_rs = strip_test_module(
+        read_text("crates/minicoding-core/src/prompt/contributors/scoped_rules.rs")
+    )
+    prompt_ctx_rs = strip_test_module(read_text("crates/minicoding-core/src/prompt/context.rs"))
+    record(
+        "incremental_compaction_priority_project_rules_scoped_rules_and_cursor_eviction",
+        "fn split_previous_checkpoint" in fallback_rs
+        and "heuristic_summary_incremental(" in fallback_rs
+        and "<previous_checkpoint>" in fallback_rs
+        and "parse_summary_generation(" in summarize_rs
+        and "ProjectRules = 3" in prompt_trait_rs
+        and "fn cacheable(&self) -> bool {\n        true" in proj_rules_contrib
+        and "pub struct ScopedRulesContributor" in scoped_rules_rs
+        and "pub fn glob_matches(" in scoped_rules_rs
+        and "pub active_files: Vec<String>" in prompt_ctx_rs
+        and "collect_active_files_from_messages(" in ctx_mgr
+        and "ScopedRulesContributor" in provider_setup_rs
+        and "evicted_through: u64" in cursor_rs
+        and "Event::LlmRetrying" in cli_repl
+        and "Event::LlmRetrying" in cli_main
+        and "idents: HashSet<String>" in symbol_index_rs,
+        "Must implement incremental delta compaction (split_previous_checkpoint + generation counter), promote cacheable ProjectRules to slot 3, wire ScopedRulesContributor (.minicoding/rules/*.md paths/globs + active_files), track EventCursor::evicted_through, print LlmRetrying in CLI, and prune symbol_index references via cached idents",
+    )
+
     return checks
 
 

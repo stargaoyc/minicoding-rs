@@ -994,20 +994,13 @@ async fn steer_session(
     ))
 }
 
-/// `DELETE /sessions/{id}` — 删除会话。
-///
-/// 仅从活跃会话表移除并关闭其事件通道；磁盘上的会话文件（消息日志/事件流）
-/// 保留（数据不可逆删除须独立审计设计，见 roadmap）。此前
-/// `SessionManager::delete` 为死代码，无任何 HTTP 入口。
-/// 删除前先取消 in-flight turn（evict 路径有
-/// `try_lock` 跳过，DELETE 无此检查——正在运行的 turn 被删除后 token 发往已销毁
-/// 的通道导致岔路错误）。
+/// `DELETE /sessions/{id}` — 删除会话（取消在跑 turn + 清理内存句柄 + 从 SQLite 主库删除）。
 async fn delete_session(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
     let _ = state.mgr.cancel(&session_id).await;
-    let removed = state.mgr.delete(&session_id);
+    let removed = state.mgr.delete_persistent(&session_id).await;
     Ok(Json(serde_json::json!({ "deleted": removed })))
 }
 async fn cancel_turn(

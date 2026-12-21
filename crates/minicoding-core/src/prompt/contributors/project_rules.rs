@@ -1,7 +1,7 @@
-//! `ProjectRulesContributor`（顺序 7，`cacheable = false`）。
+//! `ProjectRulesContributor`（顺序 3，`cacheable = true`）。
 //!
-//! 项目规则段：来自 AGENTS.md 分层加载结果。内容包裹 `<project_doc>` 边界，
-//! 声明性质为项目约束（非 AI 自主可改）。
+//! 项目规则段：来自 `AGENTS.md` 分层加载结果。按重要性置顶至紧随 `System` 之后的稳定缓存前缀，
+//! 内容包裹 `<project_doc>` 边界，显著提升模型对项目规范的遵循率并保护 Prompt Cache 命中率。
 
 use minicoding_core::model::PromptError;
 use minicoding_core::prompt::{
@@ -22,7 +22,7 @@ impl PromptContributor for ProjectRulesContributor {
     }
 
     fn cacheable(&self) -> bool {
-        false
+        true
     }
 
     fn build(&self, ctx: &PromptContext) -> BoxFuture<'_, Result<PromptSection, PromptError>> {
@@ -38,7 +38,7 @@ impl PromptContributor for ProjectRulesContributor {
                 "project_rules",
                 content,
                 PromptSectionOrder::ProjectRules,
-                false,
+                true,
                 "project_doc",
             ))
         })
@@ -73,6 +73,6 @@ mod tests {
         assert!(!s.is_empty(), "expected non-empty: s");
         assert_eq!(s.boundary, Some("project_doc"));
         assert!(s.content.contains("MSRV"));
-        assert!(!s.cacheable);
+        assert!(s.cacheable);
     }
 }

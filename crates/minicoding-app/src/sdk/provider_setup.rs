@@ -37,6 +37,12 @@ pub fn build_rewake_scheduler() -> Arc<dyn minicoding_core::hooks::AsyncRewakeSc
 }
 
 /// 构造标准 `PromptPipeline` 与 `PromptContext` 模板（恒常启用，供 CLI/SDK/Server 复用）。
+///
+/// 采用清晰的 2 层记忆与规则架构：
+/// - Layer 1（项目规则）：`AGENTS.md` 分层文档（`ProjectRulesContributor`）；
+/// - Layer 2（统一实时记忆与跨会话进度）：`AutoMemoryContributor` 启用 `with_unified_long_term(true)`
+///   统一实时加载 `long_term.md` + SQLite `auto_memories` + FTS5 检索并共享单一字符预算（消除启动期
+///   静态快照 `user_rules` 导致的双份读盘与轮中陈旧问题），搭配 `ProgressContributor` 注入 `.minicoding/progress.md`。
 #[must_use]
 pub fn build_prompt_pipeline(
     workdir: &Utf8PathBuf,
@@ -48,18 +54,10 @@ pub fn build_prompt_pipeline(
     Arc<minicoding_core::prompt::PromptPipeline>,
     minicoding_core::prompt::PromptContext,
 )> {
-    let user_rules = load_long_term_content_sync();
     let project_rules = load_project_doc_sync(workdir);
     let identity = load_identity_content_sync();
     let ctx_template =
         minicoding_core::prompt::PromptContext::new(SessionId::new(), workdir.clone())
-            .with_user_rules(minicoding_core::prompt::MemoryBlock {
-                content: user_rules,
-                source_path: Some(
-                    minicoding_core::paths::memory_dir()
-                        .map_or_default(|d| d.join("long_term.md").to_string()),
-                ),
-            })
             .with_project_rules(minicoding_core::prompt::ProjectDoc {
                 content: project_rules.content,
                 layers: project_rules.layers,
@@ -70,11 +68,15 @@ pub fn build_prompt_pipeline(
         auto_memory,
         minicoding_store::auto_contributor::DEFAULT_MAX_CHARS,
     )
-    .with_long_term_store(long_term_store);
+    .with_long_term_store(long_term_store)
+    .with_unified_long_term(true);
     if let Some(sqlite) = storage_bundle.sqlite_store() {
         auto_contrib = auto_contrib.with_sqlite_store(sqlite);
     }
     contributors.push(Arc::new(auto_contrib));
+    contributors.push(Arc::new(
+        minicoding_core::prompt::contributors::ScopedRulesContributor,
+    ));
     contributors.push(Arc::new(
         minicoding_core::prompt::contributors::ProgressContributor,
     ));
@@ -99,21 +101,6 @@ pub(crate) fn load_and_inject_project_doc(workdir: &Utf8PathBuf, base_system: &s
         Err(e) => {
             tracing::warn!("加载项目文档失败: {e}");
             base_system.to_string()
-        }
-    }
-}
-
-fn load_long_term_content_sync() -> String {
-    let Ok(dir) = minicoding_core::paths::memory_dir() else {
-        return String::new();
-    };
-    let path = dir.join("long_term.md");
-    match std::fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            tracing::warn!(path = %path, error = %e, "加载 long_term.md 失败");
-            String::new()
         }
     }
 }
