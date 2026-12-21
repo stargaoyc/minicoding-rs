@@ -731,159 +731,6 @@ impl SessionManager {
         Ok(session)
     }
 
-    /// 从磁盘加载 `Session`（snapshot + 事件流重放优先，消息日志回退）。
-    ///
-    /// 与 CLI `--resume` 的 `load_session_via_event_sourcing` 同构
-    /// （见 `docs/design.md` §25.4）；事件重放失败（schema 不兼容等）时回退
-    /// 消息日志路径，保证旧会话始终可恢复。
-    ///
-    /// 同时返回快照持久化的会话安全上下文：仅事件流/snapshot 路径有值，
-    /// 消息日志回退路径为 `None`（旧格式无该信息）。
-    ///
-    /// # Errors
-    /// 会话不存在（无事件流且无消息）时返回 `NotFound`；读取失败时返回
-    /// `BuildFailed`。
-    async fn load_session_from_disk(
-        &self,
-        disk: &DiskSessionStore,
-        session_id: &str,
-    ) -> Result<(Session, Option<RestoredSecurityContext>), SessionManagerError> {
-        match self
-            .load_session_from_bundle(&disk.bundle, session_id)
-            .await
-        {
-            Ok(loaded) => Ok(loaded),
-            Err(SessionManagerError::NotFound(_)) => {
-                let Some(legacy) = &disk.legacy_jsonl else {
-                    return Err(SessionManagerError::NotFound(session_id.to_string()));
-                };
-                let (session, security) = self.load_session_from_bundle(legacy, session_id).await?;
-                // 只读历史 JSONL 会话按需导入主存储（SQLite）：同步迁移消息、快照与事件流，确保权限上下文与 seq 连续性。
-                let primary_storage = disk.bundle.storage();
-                if primary_storage
-                    .load(&session.id)
-                    .await
-                    .is_ok_and(|existing| existing.is_empty())
-                {
-                    for msg in &session.messages {
-                        if let Err(e) = primary_storage.append(&session.id, msg).await {
-                            tracing::warn!(
-                                session = %session.id,
-                                error = %e,
-                                "on-demand import of legacy JSONL message into primary storage failed"
-                            );
-                            break;
-                        }
-                    }
-                }
-                let primary_snaps = disk.bundle.snapshot_store();
-                if primary_snaps
-                    .load(&session.id)
-                    .await
-                    .is_ok_and(|existing| existing.is_none())
-                    && let Ok(Some(snap)) = legacy.snapshot_store().load(&session.id).await
-                    && let Err(e) = primary_snaps.save(snap).await
-                {
-                    tracing::warn!(
-                        session = %session.id,
-                        error = %e,
-                        "on-demand import of legacy JSONL snapshot into primary storage failed"
-                    );
-                }
-                let primary_events = disk.bundle.event_store();
-                if primary_events
-                    .load(&session.id)
-                    .await
-                    .is_ok_and(|existing| existing.is_empty())
-                    && let Ok(legacy_events) = legacy.event_store().load(&session.id).await
-                {
-                    for rec in legacy_events {
-                        if let Err(e) = primary_events.append(&session.id, rec).await {
-                            tracing::warn!(
-                                session = %session.id,
-                                error = %e,
-                                "on-demand import of legacy JSONL event into primary storage failed"
-                            );
-                            break;
-                        }
-                    }
-                }
-                Ok((session, security))
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    async fn load_session_from_bundle(
-        &self,
-        bundle: &StorageBundle,
-        session_id: &str,
-    ) -> Result<(Session, Option<RestoredSecurityContext>), SessionManagerError> {
-        // 1. Event Sourcing 路径：经 async SnapshotStore/EventStore 加载，避免阻塞 Tokio worker
-        let sid = session_id.to_string();
-        let snapshot = bundle
-            .snapshot_store()
-            .load(&sid)
-            .await
-            .map_err(|e| SessionManagerError::BuildFailed(format!("snapshot 加载失败: {e}")))?;
-        let security = snapshot.as_ref().map(|s| RestoredSecurityContext {
-            permission_mode: s.state.permission_mode.as_deref().and_then(|raw| {
-                let parsed = parse_permission_mode(raw);
-                if parsed.is_none() {
-                    tracing::warn!(
-                        session = %session_id,
-                        raw,
-                        "unknown permission_mode in snapshot; ignoring"
-                    );
-                }
-                parsed
-            }),
-            sandbox_preset: s.state.sandbox_preset.clone(),
-        });
-        let events = bundle
-            .event_store()
-            .load(&sid)
-            .await
-            .map_err(|e| SessionManagerError::BuildFailed(format!("事件流加载失败: {e}")))?;
-        if !events.is_empty() || snapshot.is_some() {
-            match replay_session_state(snapshot.as_ref(), events) {
-                Ok(replayed) => return Ok((replayed.session, security)),
-                Err(e) => {
-                    tracing::warn!(
-                        session = %session_id,
-                        error = %e,
-                        "事件重放失败，回退消息日志路径"
-                    );
-                }
-            }
-        }
-        // 2. 回退：消息日志路径（旧会话无事件流）
-        let messages = match bundle.storage().load(&session_id.to_string()).await {
-            Ok(msgs) => msgs,
-            Err(minicoding_core::storage::StorageError::NotFound(_)) => {
-                return Err(SessionManagerError::NotFound(session_id.to_string()));
-            }
-            Err(e) => return Err(SessionManagerError::BuildFailed(e.to_string())),
-        };
-        if messages.is_empty() {
-            return Err(SessionManagerError::NotFound(session_id.to_string()));
-        }
-        let created_at = messages
-            .first()
-            .map_or_else(OffsetDateTime::now_utc, |m| m.created_at);
-        // 消息日志无 workdir 信息，用 server 默认工作目录（与 CLI 回退路径一致）
-        Ok((
-            Session {
-                id: session_id.to_string(),
-                created_at,
-                workdir: self.default_params.workdir.clone(),
-                config_hash: 0,
-                messages,
-            },
-            None,
-        ))
-    }
-
     /// 删除会话：置位 `closed`、触发取消信号（回收后台任务），并从活跃表移除。
     pub fn delete(&self, session_id: &str) -> bool {
         let mut guard = self
@@ -1092,6 +939,9 @@ impl SessionManager {
         Ok(messages)
     }
 }
+
+#[path = "session_restore.rs"]
+mod session_restore;
 
 #[cfg(test)]
 #[path = "session_mgr_tests.rs"]

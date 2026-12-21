@@ -58,7 +58,7 @@ allow = ["shell.run:cargo test", "shell.run:cargo clippy"]
 白名单经纯 Rust Shell AST 校验，不会放行任何拼接或重定向变体。
 
 ### HTTP Server 返回 `401 Unauthorized` 或 `403 forbidden_host`
-- **401**：`minicoding-server` 默认生成随机 Bearer Token（启动日志打印 `SERVER_TOKEN=...`），请求需带 `Authorization: Bearer <token>`（SSE `/events` 支持 `?token=`）；纯本机隔离调试可加 `--no-auth`。
+- **401**：`minicoding serve` 默认生成随机 Bearer Token（启动日志打印 `SERVER_TOKEN=...`），请求需带 `Authorization: Bearer <token>`（SSE `/events` 支持 `?token=`）；纯本机隔离调试可加 `--no-auth`。
 - **403 (`forbidden_host`)**：触发了本机 `Host` 头 DNS Rebinding 守卫。仅本机环回主机（`localhost` / `127.0.0.1` / `::1`）默认放行；经反向代理或自定义域名访问时显式传入 `--cors-origin https://your-host`。
 
 ### Windows 下 `doctor --security` 报告 `is_hardened() = false`

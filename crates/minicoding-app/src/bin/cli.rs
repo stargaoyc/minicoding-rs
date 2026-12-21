@@ -34,7 +34,7 @@ use minicoding_app::cli::commands::McpCommand;
 use minicoding_app::cli::commands::ServeCommand;
 use minicoding_app::cli::commands::{
     BackupCommand, CredCommand, DoctorCommand, ExecCommand, InitCommand, MigrateStorageCommand,
-    RecipeCommand, ReviewCommand, SessionCommand,
+    ModelsCommand, RecipeCommand, ReviewCommand, SessionCommand,
 };
 use minicoding_app::cli::{commands, otel_init, session};
 use minicoding_core::model::{TurnOutcome, UserInput};
@@ -86,6 +86,9 @@ enum Command {
     /// 记忆管理（list/read/clear）。
     #[command(name = "memory")]
     Memory(minicoding_app::cli::commands::MemoryCommand),
+    /// 模型能力与定价目录管理（list / sync，支持从 models.dev 同步至 ~/.minicoding/models.json）。
+    #[command(name = "models")]
+    Models(ModelsCommand),
 }
 
 /// minicoding — 终端 AI Coding 助手
@@ -327,6 +330,10 @@ fn main() -> Result<()> {
         }
         Some(Command::Memory(mem_cmd)) => {
             commands::run_memory_command(mem_cmd).context("memory 子命令失败")?;
+            return Ok(());
+        }
+        Some(Command::Models(models_cmd)) => {
+            commands::run_models_command(models_cmd).context("models 子命令失败")?;
             return Ok(());
         }
         #[cfg(feature = "serve")]

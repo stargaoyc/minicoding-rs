@@ -7,8 +7,8 @@ members = ["cargo:."]
 cargo-dist-version = "0.32.0"
 # CI 平台
 ci = "github"
-# 安装器类型（shell/powershell 脚本）
-installers = ["shell", "powershell"]
+# 安装器类型（shell / powershell / homebrew；Windows Scoop/Winget 与 cargo-binstall 见 Cargo.toml 与 docs/build-guide.md）
+installers = ["shell", "powershell", "homebrew"]
 # 目标三元组（三平台 5 target）
 targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 # 发布任务：仅 GitHub Release（不发布到 Homebrew/Scoop）

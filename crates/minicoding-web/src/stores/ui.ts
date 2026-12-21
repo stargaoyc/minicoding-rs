@@ -5,14 +5,19 @@ import type { PermissionMode } from "../api/generated";
 /** 主题类型（暗色/亮色切换）。 */
 type Theme = "dark" | "light";
 
-/** 权限模式选项（5 个模式：含 RFC-0009 安全分类器兜底的 Auto Mode，与 NewSessionDialog 对齐）。 */
+/** 3 档主权限模式（规划 / 智能自动 / 严格审批），收拢重复的 accept_edits 降低心智负担。 */
 export const PERMISSION_MODE_OPTIONS: { key: PermissionMode; label: string; hint: string }[] = [
-  { key: "default", label: "默认", hint: "所有编辑与命令均需确认" },
-  { key: "accept_edits", label: "编辑自动", hint: "工作区内编辑自动放行，命令确认" },
-  { key: "auto", label: "智能自动", hint: "安全分类器自动放行编辑与本地构建/测试，高危回退确认" },
-  { key: "plan", label: "规划", hint: "严格只读，先规划再执行" },
-  { key: "bypass_permissions", label: "全自动", hint: "仅限隔离容器内使用" },
+  { key: "plan", label: "规划", hint: "严格只读，先分析并形成方案再执行" },
+  { key: "auto", label: "智能自动", hint: "自动放行工作区编辑与本地构建/测试，高危操作回退确认（推荐）" },
+  { key: "default", label: "严格审批", hint: "所有编辑与命令均需人工确认" },
 ];
+
+/** 容器专用高危模式（与三主档分离，需 C-22 二次确认）。 */
+export const FULL_ACCESS_MODE_OPTION: { key: PermissionMode; label: string; hint: string } = {
+  key: "bypass_permissions",
+  label: "容器全自动",
+  hint: "沙箱外全自动免弹窗——仅限受信隔离容器内使用",
+};
 
 /** UI 全局状态（客户端状态，不进 TanStack Query，见 AGENTS.md §8.5）。 */
 interface UIState {

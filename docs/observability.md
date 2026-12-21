@@ -29,7 +29,7 @@ session
 - **核心指标**：LLM Token 计数（`input` / `output` / `cached`）、Prompt Cache 命中率、LLM 调用延迟、工具调用次数与耗时、权限决策分布、压缩与熔断器状态（`sandbox` / `compress`）、活跃会话数、后台 Shell 计数与分类错误计数。
 - **跨 Provider 统一输入口径**：`Usage.input_tokens` 统一表示本轮总输入（含 `cache_read` 与 `cache_write`），保证 OpenAI、OpenAI Responses 与 Anthropic 间的上下文校准、缓存命中率与费用口径一致。
 - **子 Agent 成本冒泡**：`task.spawn` 将子 Agent 的 `SessionCostStats` 自动合并回父会话，实时反映在 `/cost`、`GET /sessions/{id}/cost` 与 `max_budget_usd` 护栏中。
-- **HTTP 与 Web 暴露**：`minicoding-server` 在 `GET /metrics` 暴露 Prometheus 文本指标；Web 端侧滑「运行日志」面板按时间线回放 SSE 事件（关联 `call_id -> tool` 名称并展示 `llm_retrying` 退避记录）。
+- **HTTP 与 Web 暴露**：`minicoding serve` 在 `GET /metrics` 暴露 Prometheus 文本指标；Web 端侧滑「运行日志」面板按时间线回放 SSE 事件（关联 `call_id -> tool` 名称并展示 `llm_retrying` 退避记录）。
 
 ---
 
@@ -50,5 +50,5 @@ cd deploy/observability && docker compose up -d
 
 # 通过标准 OTel 环境变量接入（无需改 config.toml）
 OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 minicoding --session
-OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 minicoding-server --bind 127.0.0.1:8080
+OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 minicoding serve --bind 127.0.0.1:8080
 ```

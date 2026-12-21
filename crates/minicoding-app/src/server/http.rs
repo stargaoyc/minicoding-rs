@@ -34,66 +34,24 @@ use axum::response::{IntoResponse, Json};
 use axum::routing::{get, post};
 use camino::Utf8PathBuf;
 use minicoding_core::model::TurnOutcome;
-use minicoding_core::policy::{Decision, PermissionMode};
+use minicoding_core::policy::PermissionMode;
 use minicoding_core::sandbox::SandboxPolicy;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::convert::Infallible;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_stream::StreamExt;
-use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
-/// Server 配置（`serve` 子命令传入）。
-#[derive(Debug, Clone)]
-pub struct ServerConfig {
-    /// 监听地址（如 `127.0.0.1:8080`）。
-    pub bind: SocketAddr,
-    /// 默认 LLM provider 类型（`openai`/`anthropic`/`ollama`）。
-    pub provider_kind: String,
-    /// 默认 provider 自定义显示名（`None` 回退到 `provider_kind`，与 CLI `--provider-name` 对齐）。
-    pub provider_name: Option<String>,
-    /// 默认 API base URL。
-    pub api_base: String,
-    /// 默认 API key（Ollama 可为空）。
-    pub api_key: String,
-    /// 默认模型名称。
-    pub model: String,
-    /// 默认工作目录。
-    pub workdir: Utf8PathBuf,
-    /// 默认系统 prompt。
-    pub system: Option<String>,
-    /// 权限交互超时（秒，默认 300）。
-    pub permission_timeout_sec: u64,
-    /// 静态资源目录（M9 `--web`，见 `design.md` §26.7）。
-    ///
-    /// 设为 `Some(dir)` 时，HTTP server 用 `ServeDir` 托管该目录下的静态文件
-    /// （前端 SPA），`GET /` 返回 `index.html`，未匹配的路径 fallback 到
-    /// `index.html`（SPA history 路由）。设为 `None` 时仅暴露 API/SSE 路由。
-    pub web_dir: Option<Utf8PathBuf>,
-    /// CORS 允许的来源列表（M9 `--cors-origin`，见 `design.md` §26.6）。
-    ///
-    /// 空列表 = 默认仅允许**本机来源**（`localhost`/`127.0.0.1`/`[::1]` 任意端口，S2 防浏览器
-    /// drive-by）；非空列表 = 仅允许列出的精确来源。`*` 通配不支持。
-    pub cors_origins: Vec<String>,
-    /// API 鉴权 token（C-01 配套）。`Some(t)` = 除 `/health` 外全端点强制
-    /// `Authorization: Bearer <t>` 或 `?token=<t>`（`EventSource` 专用）；
-    /// `None` = 关闭鉴权（调用方须向用户输出红字警告并记审计语义风险）。
-    pub auth_token: Option<String>,
-    /// 默认安全预设（`auto`/`read-only`/`external-sandbox`/`full-access`）。
-    pub preset: String,
-    /// LLM 请求超时（秒，默认 120）。
-    pub timeout_sec: u64,
-    /// LLM 请求最大重试（默认 3，C-13 bounded retries）。
-    pub max_retries: u32,
-    /// 小 LLM 模型名（摘要/压缩降本，`None` 不启用，见 `design.md` §3.8）。
-    pub small_model: Option<String>,
-    /// 单 turn 超时（秒，默认 600）。
-    pub turn_timeout_sec: u64,
-    /// 上下文压缩开关（默认开启，C-18 软约束）。
-    pub compress: bool,
-}
+#[path = "http_types.rs"]
+mod http_types;
+#[cfg(test)]
+use http_types::is_local_origin;
+pub use http_types::{AppState, HttpError, ServerConfig, ServerConfigResponse};
+use http_types::{
+    CreateSessionBody, CreateSessionResponse, GetSessionResponse, ListSessionsResponse,
+    ResolvePermissionBody, SetPermissionModeBody, UndoBody, build_cors_layer, parse_sse_block,
+};
 
 /// 构造默认 `ServerRuntimeParams`（从 `ServerConfig` 派生）。
 fn default_params(cfg: &ServerConfig) -> ServerRuntimeParams {
@@ -127,110 +85,6 @@ fn default_params(cfg: &ServerConfig) -> ServerRuntimeParams {
     params
 }
 
-/// 共享状态（注入到 axum `State`）。
-#[derive(Clone)]
-pub struct AppState {
-    pub mgr: Arc<SessionManager>,
-    /// server 默认配置快照（`GET /config` 返回，供前端设置面板加载真实默认值）。
-    pub cfg: ServerConfig,
-}
-
-/// `GET /config` 响应（server 当前默认配置，不含 API key，C-04）。
-#[derive(Debug, Serialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
-pub struct ServerConfigResponse {
-    provider_kind: String,
-    provider_name: Option<String>,
-    api_base: String,
-    model: String,
-    #[cfg_attr(feature = "ts", ts(type = "number"))]
-    timeout_sec: u64,
-    max_retries: u32,
-    small_model: Option<String>,
-    #[cfg_attr(feature = "ts", ts(type = "number"))]
-    turn_timeout_sec: u64,
-    compress: bool,
-    #[cfg_attr(feature = "ts", ts(type = "number"))]
-    permission_timeout_sec: u64,
-    preset: String,
-    /// 配置修订号（防陈旧写：前端保存前锁定基准，config.toml 实时值）。
-    #[cfg_attr(feature = "ts", ts(type = "number"))]
-    config_revision: u64,
-}
-
-/// `CreateSession` 请求 body。
-#[derive(Debug, Deserialize, Default)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
-struct CreateSessionBody {
-    #[serde(default)]
-    provider: Option<String>,
-    /// 自定义 provider 显示名（覆盖 server 默认，`None` 用 `default_params.provider_name`）。
-    #[serde(default)]
-    provider_name: Option<String>,
-    #[serde(default)]
-    api_base: Option<String>,
-    /// C-04：接受但**忽略**（wire 兼容旧客户端）——凭证由 server 持有，
-    /// 不经前端传入。传入时打 warn。
-    #[serde(default)]
-    api_key: Option<String>,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    workdir: Option<String>,
-    #[serde(default)]
-    system: Option<String>,
-    #[serde(default)]
-    permission_mode: Option<PermissionMode>,
-    /// 安全预设（`auto`/`read-only`/`external-sandbox`/`full-access`，见 `Preset`）。
-    /// `full-access` = 沙箱外全自动运行（仅受信容器内，C-22 red 警告）。
-    #[serde(default)]
-    preset: Option<String>,
-    /// 高危预设（`full-access`/`external-sandbox`）的二次确认字段（C-22）：
-    /// UI 弹出红色警告确认后置 true 回传；缺失或 false 时请求被拒。
-    #[serde(default)]
-    confirm_danger: Option<bool>,
-    /// Plan 模式（C-25：先规划后执行，写 `plan.md` + 子任务拆分，仅只读工具可用）。
-    /// `true` 时会话初始 `PermissionMode` 为 `Plan`（客户端显式 `body.permission_mode`
-    /// 优先于本开关）。
-    #[serde(default)]
-    plan_mode: bool,
-    /// LLM 请求超时（秒，覆盖 server 默认）。
-    #[serde(default)]
-    #[cfg_attr(feature = "ts", ts(type = "number"))]
-    timeout_sec: Option<u64>,
-    /// LLM 请求最大重试（覆盖 server 默认）。
-    #[serde(default)]
-    max_retries: Option<u32>,
-    /// 小 LLM 模型名（摘要/压缩降本，`None` 继承 server 默认，见 `design.md` §3.8）。
-    #[serde(default)]
-    small_model: Option<String>,
-    /// 单 turn 超时（秒，覆盖 server 默认）。
-    #[serde(default)]
-    turn_timeout_sec: Option<u64>,
-    /// 上下文压缩开关（覆盖 server 默认，C-18 软约束）。
-    #[serde(default)]
-    compress: Option<bool>,
-}
-
-/// `CreateSession` 响应。
-#[derive(Debug, Serialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
-struct CreateSessionResponse {
-    session_id: String,
-}
-
 /// `SendUserMessage` 请求 body（支持多模态附件与 `context_hint`，RFC-0005 Track D）。
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -244,134 +98,6 @@ struct SendMessageBody {
     attachments: Vec<minicoding_core::model::Attachment>,
     #[serde(default)]
     context_hint: minicoding_core::model::ContextHint,
-}
-
-/// `ResolvePermission` 请求 body。
-#[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
-struct ResolvePermissionBody {
-    decision: Decision,
-}
-
-/// `GetSession` 响应。
-#[derive(Debug, Serialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
-struct GetSessionResponse {
-    session_id: String,
-    messages: Vec<minicoding_core::model::Message>,
-    /// 任务列表快照（`task_state`，见 `SessionManager`）。
-    tasks: Vec<minicoding_core::model::Task>,
-    /// 当前是否有 turn 在运行（SSE 断线/页面刷新后前端据此恢复
-    /// `isStreaming`；同时是新消息打断卡死 turn 的判定依据）。
-    turn_running: bool,
-}
-
-/// `ListSessions` 响应。
-#[derive(Debug, Serialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
-struct ListSessionsResponse {
-    sessions: Vec<minicoding_core::model::SessionMeta>,
-}
-
-/// HTTP 错误响应（实现 `IntoResponse`，handler 用 `Result<T, HttpError>` 返回）。
-#[derive(Debug)]
-pub struct HttpError {
-    pub status: StatusCode,
-    pub message: String,
-}
-
-impl IntoResponse for HttpError {
-    fn into_response(self) -> axum::response::Response {
-        (
-            self.status,
-            Json(serde_json::json!({"error": self.message})),
-        )
-            .into_response()
-    }
-}
-
-impl From<SessionManagerError> for HttpError {
-    fn from(e: SessionManagerError) -> Self {
-        let status = match &e {
-            SessionManagerError::NotFound(_) | SessionManagerError::PermissionNotFound(_) => {
-                StatusCode::NOT_FOUND
-            }
-            SessionManagerError::AlreadyExists(_) | SessionManagerError::TurnInProgress(_) => {
-                StatusCode::CONFLICT
-            }
-            SessionManagerError::BuildFailed(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        };
-        Self {
-            status,
-            message: e.to_string(),
-        }
-    }
-}
-
-/// 本机来源判定（解析 URI host 精确匹配，防 `http://localhost.evil.com` 伪装）。
-fn is_local_origin(origin: &axum::http::HeaderValue, _parts: &axum::http::request::Parts) -> bool {
-    origin
-        .to_str()
-        .ok()
-        .and_then(|s| axum::http::Uri::try_from(s).ok())
-        .and_then(|uri| uri.host().map(str::to_string))
-        .is_some_and(|host| matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]"))
-}
-
-/// 构造 CORS 层（收紧：方法仅 GET/POST/DELETE，请求头仅
-/// Authorization/Content-Type，补 Vary: Origin）。
-fn build_cors_layer(cors_origins: &[String]) -> CorsLayer {
-    use axum::http::Method;
-    use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN};
-    let methods = [Method::GET, Method::POST, Method::DELETE];
-    let headers = [AUTHORIZATION, CONTENT_TYPE];
-    if cors_origins.is_empty() {
-        CorsLayer::new()
-            .allow_origin(AllowOrigin::predicate(is_local_origin))
-            .allow_methods(methods)
-            .allow_headers(headers)
-            .vary([ORIGIN])
-    } else {
-        let origins: Vec<_> = cors_origins
-            .iter()
-            .filter_map(|s| {
-                if let Ok(h) = s.parse::<axum::http::HeaderValue>() {
-                    Some(h)
-                } else {
-                    tracing::warn!(
-                        origin = %s,
-                        "CORS 来源解析失败（非法 HeaderValue），已丢弃"
-                    );
-                    None
-                }
-            })
-            .collect();
-        if origins.is_empty() {
-            tracing::warn!("所有自定义 CORS 来源均解析失败，回退本机来源策略");
-            return CorsLayer::new()
-                .allow_origin(AllowOrigin::predicate(is_local_origin))
-                .allow_methods(methods)
-                .allow_headers(headers)
-                .vary([ORIGIN]);
-        }
-        CorsLayer::new()
-            .allow_origin(AllowOrigin::list(origins))
-            .allow_methods(methods)
-            .allow_headers(headers)
-            .vary([ORIGIN])
-    }
 }
 
 /// 构造 axum Router。
@@ -1011,25 +737,6 @@ async fn cancel_turn(
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
-/// `Undo` 请求 body。
-#[derive(Debug, Deserialize)]
-struct UndoBody {
-    /// 回滚最近 `steps` 批（turn 粒度）文件改动；缺省 1；0 视为 1
-    /// （与 `Journal::undo` / CLI `/undo` 语义一致）。
-    #[serde(default)]
-    steps: usize,
-}
-
-/// `SetPermissionMode` 请求 body。
-#[derive(Debug, Deserialize)]
-struct SetPermissionModeBody {
-    /// 目标权限模式（`default`/`accept_edits`/`plan`/`auto`/`bypass_permissions`）。
-    mode: PermissionMode,
-    /// 升级到 `bypass_permissions` 时必带（C-22 二次确认）。
-    #[serde(default)]
-    confirm_danger: Option<bool>,
-}
-
 /// `POST /sessions/{id}/undo` — 回滚最近 n 批文件改动。
 ///
 /// 入口与 CLI `/undo` 一致：`Runtime` 注入的 `Journal::undo`
@@ -1200,35 +907,6 @@ async fn pending_permissions(
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
-
-/// 解析预格式化的 SSE 块为 `axum::response::sse::Event`。
-fn parse_sse_block(block: &str) -> SseEvent {
-    let mut id = None;
-    let mut event_name = None;
-    let mut data = String::new();
-
-    for line in block.lines() {
-        if let Some(rest) = line.strip_prefix("id: ") {
-            id = Some(rest.to_string());
-        } else if let Some(rest) = line.strip_prefix("event: ") {
-            event_name = Some(rest.to_string());
-        } else if let Some(rest) = line.strip_prefix("data: ") {
-            if !data.is_empty() {
-                data.push('\n');
-            }
-            data.push_str(rest);
-        }
-    }
-
-    let mut sse_event = SseEvent::default().data(data);
-    if let Some(name) = event_name {
-        sse_event = sse_event.event(name);
-    }
-    if let Some(seq) = id {
-        sse_event = sse_event.id(seq);
-    }
-    sse_event
-}
 
 /// 生成 API 鉴权 token。委托 `core::util`（与 CLI/desktop 共用同一策略）。
 #[must_use]

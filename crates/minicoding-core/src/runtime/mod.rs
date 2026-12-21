@@ -16,6 +16,7 @@ mod event;
 pub mod harness;
 pub(crate) mod hot_config;
 mod permission;
+mod permission_exec;
 mod plan_handle;
 pub mod repair;
 pub mod repeat_guard;

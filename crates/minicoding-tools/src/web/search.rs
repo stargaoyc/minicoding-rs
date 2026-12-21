@@ -192,19 +192,21 @@ struct SearchResult {
 }
 
 static DDG_TITLE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r#"<a[^>]*class="result__a"[^>]*>(.*?)</a>"#).expect("DDG title regex")
+    regex::Regex::new(r#"<a[^>]*class="result__a"[^>]*>(.*?)</a>"#)
+        .unwrap_or_else(|_| unreachable!())
 });
 
-static DDG_HREF_RE: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| regex::Regex::new(r#"href="([^"]+)""#).expect("DDG href regex"));
+static DDG_HREF_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"href="([^"]+)""#).unwrap_or_else(|_| unreachable!())
+});
 
 static DDG_SNIPPET_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r#"<a[^>]*class="result__snippet"[^>]*>(.*?)</a>"#)
-        .expect("DDG snippet regex")
+        .unwrap_or_else(|_| unreachable!())
 });
 
 static HTML_TAG_RE: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| regex::Regex::new(r"<[^>]+>").expect("HTML tag regex"));
+    std::sync::LazyLock::new(|| regex::Regex::new(r"<[^>]+>").unwrap_or_else(|_| unreachable!()));
 
 /// Parse search results from a `DuckDuckGo` HTML page.
 fn parse_ddg_results(html: &str, max: usize) -> Vec<SearchResult> {

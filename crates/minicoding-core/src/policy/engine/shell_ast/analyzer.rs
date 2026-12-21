@@ -5,82 +5,25 @@ use super::super::patch_rules::{in_harness_config_dir, in_vcs_metadata, targets_
 use super::ast::{
     AndOrList, CommandNode, ListItem, Pipeline, Program, Redirect, RedirectOp, SimpleCommand, Word,
 };
-use super::lexer::{Token, tokenize};
 use super::parser::parse_program;
 use minicoding_core::policy::PreApprovedPrompt;
 use serde_json::Value;
+
+#[path = "analyzer_tables.rs"]
+mod tables;
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use tables::tokenize_command;
+use tables::{
+    INTERPRETER_BINARIES, READONLY_PATH_VERBS, READONLY_VERBS, SHELL_BINARIES, WRAPPER_VALUE_FLAGS,
+    WRAPPERS, WRITE_VERBS, code_snippet_is_dangerous, is_recursive_flag, is_root_or_system_target,
+    is_shell_c_flag,
+};
 
 /// Maximum recursive `sh -c` / `eval` / `find -exec` unpacking depth (fail-closed on overflow).
 const MAX_EVAL_DEPTH: usize = 8;
 
 /// Maximum command length accepted by the Shell AST parser (fail-closed against parser `DoS`).
 const MAX_COMMAND_LEN: usize = 64 * 1024;
-
-const READONLY_VERBS: &[&str] = &[
-    "ls", "cat", "head", "tail", "grep", "pwd", "echo", "date", "which", "wc", "uname", "whoami",
-    "printf", "true", "false", "dir", "type", "help",
-];
-
-const WRITE_VERBS: &[&str] = &[
-    "rm",
-    "mv",
-    "truncate",
-    "dd",
-    "unlink",
-    "sed",
-    "tee",
-    "del",
-    "erase",
-    "rd",
-    "rmdir",
-    "move",
-    "copy",
-    "xcopy",
-    "robocopy",
-    "remove-item",
-    "ri",
-    "set-content",
-    "sc",
-    "out-file",
-    "clear-content",
-    "cli",
-    "add-content",
-    "ac",
-    "new-item",
-    "ni",
-    "move-item",
-    "mi",
-    "copy-item",
-    "cpi",
-];
-
-const WRAPPERS: &[&str] = &[
-    "sudo", "doas", "env", "xargs", "nice", "nohup", "command", "busybox", "timeout", "nproc",
-    "ionice",
-];
-
-const WRAPPER_VALUE_FLAGS: &[&str] = &[
-    "-u", "-g", "-n", "-s", "-k", "-c", "-p", "-C", "-I", "-J", "-L", "-P", "-d", "-E", "-a",
-];
-
-const SHELL_BINARIES: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash"];
-
-const INTERPRETER_BINARIES: &[&str] = &[
-    "perl",
-    "python",
-    "python3",
-    "ruby",
-    "node",
-    "php",
-    "lua",
-    "pwsh",
-    "powershell",
-];
-
-const ROOT_TARGETS: &[&str] = &[
-    "/", "/*", "/usr", "/etc", "/var", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/sys", "/proc",
-    "/dev", "//", "$home", "${home}", "~", "$pwd", "${pwd}", "..", "/..", ".",
-];
 
 /// Extract command text from tool input (`command` or `cmd`).
 #[must_use]
@@ -91,8 +34,6 @@ pub(crate) fn extract_command_text(input: &Value) -> Option<String> {
         .and_then(|v| v.as_str())
         .map(str::to_string)
 }
-
-const READONLY_PATH_VERBS: &[&str] = &["ls", "cat", "head", "tail", "grep", "wc", "dir", "type"];
 
 /// 识别 Windows `dir` 的只读短开关（如 `/a`, `/b`, `/s`, `/w`, `/o:n`, `/a:-d`），避免误判为 Unix 绝对路径。
 ///
@@ -857,34 +798,6 @@ fn command_invokes_fetcher(node: &CommandNode) -> bool {
     }
 }
 
-fn is_shell_c_flag(token: &str) -> bool {
-    token == "-c"
-        || (token.starts_with('-')
-            && !token.starts_with("--")
-            && token.len() > 1
-            && token[1..].contains('c')
-            && token[1..]
-                .chars()
-                .all(|c| matches!(c, 'c' | 'l' | 'i' | 'e' | 'u' | 'x' | 's')))
-}
-
-fn code_snippet_is_dangerous(code: &str) -> bool {
-    code.contains("rm -rf")
-        || code.contains("rm -fr")
-        || code.contains("shutil.rmtree")
-        || code.contains("os.remove")
-        || code.contains("mkfs")
-        || code.contains("of=/dev/")
-        || code.contains("system(")
-        || code.contains("subprocess.call")
-        || code.contains("subprocess.run")
-        || code.contains("os.system")
-        || code.contains("agents.md")
-        || code.contains("claude.md")
-        || code.contains(".git/")
-        || code.contains(".minicoding/")
-}
-
 fn inline_interpreter_args_dangerous(verb_base: &str, args: &[String]) -> bool {
     const INLINE_FLAGS: &[&str] = &["-e", "-c", "-pe", "-ne", "-command", "--command"];
     let is_powershell = matches!(verb_base, "pwsh" | "powershell" | "powershell.exe");
@@ -1001,38 +914,6 @@ fn find_args_hit_blacklist(arg_words: &[Word], eval_depth: usize) -> bool {
     false
 }
 
-fn is_recursive_flag(t: &str) -> bool {
-    t == "-r"
-        || t == "-R"
-        || t == "--recursive"
-        || (t.starts_with('-')
-            && !t.starts_with("--")
-            && t.len() > 1
-            && t[1..].chars().any(|c| c == 'r' || c == 'R')
-            && t[1..]
-                .chars()
-                .all(|c| matches!(c, 'r' | 'R' | 'f' | 'F' | 'd' | 'v' | 'i' | 'n')))
-}
-
-fn is_root_or_system_target(t: &str) -> bool {
-    ROOT_TARGETS.contains(&t)
-        || t.starts_with("/usr/")
-        || t.starts_with("/etc/")
-        || t.starts_with("/var/")
-        || t.starts_with("/bin/")
-        || t.starts_with("/sbin/")
-        || t.starts_with("/lib")
-        || t.starts_with("/boot/")
-        || t.starts_with("/sys/")
-        || t.starts_with("/proc/")
-        || t.starts_with("/dev/")
-        || t.starts_with("$home/")
-        || t.starts_with("${home}/")
-        || t.starts_with("~/")
-        || t.starts_with("$pwd/")
-        || t.starts_with("${pwd}/")
-}
-
 fn dangerous_tokens_match(verb_base: &str, cmd_tokens: &[String]) -> bool {
     match verb_base {
         v if v.starts_with("mkfs") => true,
@@ -1076,42 +957,4 @@ fn malformed_command_fallback_blacklist(cmd: &str) -> bool {
         || lower.contains("claude.md")
         || lower.contains(".git/")
         || lower.contains(".minicoding/")
-}
-
-/// Compatibility word tokenizer backed by the AST lexer (falls back gracefully on malformed quotes).
-#[cfg_attr(not(test), allow(dead_code))]
-#[must_use]
-pub(crate) fn tokenize_command(cmd: &str) -> Vec<String> {
-    if let Ok(tokens) = tokenize(cmd) {
-        return tokens
-            .into_iter()
-            .filter_map(|t| match t {
-                Token::Word(w) => Some(w.unquoted),
-                Token::Redirect(_, op) => Some(match op {
-                    super::ast::RedirectOp::Out => ">".to_string(),
-                    super::ast::RedirectOp::Append => ">>".to_string(),
-                    super::ast::RedirectOp::Clobber => ">|".to_string(),
-                    super::ast::RedirectOp::OutErr | super::ast::RedirectOp::DupOut => {
-                        ">&".to_string()
-                    }
-                    super::ast::RedirectOp::AppendOutErr => "&>>".to_string(),
-                    super::ast::RedirectOp::In => "<".to_string(),
-                    super::ast::RedirectOp::InOut => "<>".to_string(),
-                    super::ast::RedirectOp::HereDoc => "<<".to_string(),
-                    super::ast::RedirectOp::HereStr => "<<<".to_string(),
-                }),
-                Token::Pipe => Some("|".to_string()),
-                Token::PipeAmp => Some("|&".to_string()),
-                Token::Semi => Some(";".to_string()),
-                Token::DoubleSemi => Some(";;".to_string()),
-                Token::Amp => Some("&".to_string()),
-                Token::AndIf => Some("&&".to_string()),
-                Token::OrIf => Some("||".to_string()),
-                Token::LParen => Some("(".to_string()),
-                Token::RParen => Some(")".to_string()),
-                Token::Newline => None,
-            })
-            .collect();
-    }
-    cmd.split_whitespace().map(str::to_string).collect()
 }

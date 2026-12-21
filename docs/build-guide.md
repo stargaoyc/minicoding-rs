@@ -15,7 +15,7 @@
 Workspace 包含 7 个核心/能力/应用 crate 与 1 个独立桌面壳 crate（`minicoding-desktop` 默认在全量工作区命令中排除，由独立桌面步骤构建）：
 
 ```bash
-# 构建全部核心二进制（minicoding / minicoding-tui / minicoding-server）
+# 构建全部核心二进制（minicoding / minicoding-tui；HTTP/SSE/ACP/MCP 统一由 `minicoding serve` 提供）
 cargo build --release -p minicoding-app
 
 # 最小化纯 CLI 构建（无 TUI / HTTP Server / OS 沙箱）
@@ -40,7 +40,7 @@ cargo deny check licenses
 | `mcp` | 是 | MCP Client（含 SHA-256 校验）与 `serve --as-mcp-server` |
 | `web` | 是 | `web.fetch` / `web.search`（含 SSRF 校验） |
 | `lsp-client` | 是 | Agent 侧 LSP Client 与写后诊断中间件 |
-| `serve` | 是 | `minicoding-server` 与 `minicoding serve` HTTP/SSE/ACP 服务 |
+| `serve` | 是 | `minicoding serve` HTTP/SSE/ACP 服务 |
 | `tui` | 是 | `minicoding-tui` 全屏终端 UI |
 | `cred-keyring` | 是 | OS 系统钥匙串凭证存储 |
 | `sqlite` | 是 | 兼容别名（SQLite WAL 与 FTS5 已为必选核心依赖，始终启用） |
@@ -68,7 +68,7 @@ pnpm --dir crates/minicoding-web run test
 pnpm --dir crates/minicoding-web run build
 ```
 
-构建产物位于 `crates/minicoding-web/dist/`，可直接由 `minicoding-server --web ./crates/minicoding-web/dist` 托管。
+构建产物位于 `crates/minicoding-web/dist/`，可直接由 `minicoding serve --web ./crates/minicoding-web/dist` 托管。
 
 ---
 
@@ -81,11 +81,11 @@ sudo apt-get update && sudo apt-get install -y \
   libwebkit2gtk-4.1-dev libgtk-3-dev libglib2.0-dev libsoup-3-0-dev libjavascriptcoregtk-4.1-dev
 ```
 
-先构建 Web 静态资源与 `minicoding-server` sidecar，再构建桌面端：
+先构建 Web 静态资源与统一 `minicoding` sidecar 二进制，再构建桌面端：
 
 ```bash
 pnpm --dir crates/minicoding-web run build
-cargo build --release -p minicoding-app --bin minicoding-server --features serve
+cargo build --release -p minicoding-app --bin minicoding --features serve
 cargo clippy -p minicoding-desktop --all-targets -- -D warnings
 cargo test -p minicoding-desktop --lib
 cargo check -p minicoding-desktop --features desktop
@@ -96,7 +96,7 @@ cargo check -p minicoding-desktop --features desktop
 ## 5. 架构不变量与 Eval 门禁
 
 ```bash
-# 刷新代码卫生与 106 项架构/安全不变量快照，并运行 110 项 pytest 门禁
+# 刷新代码卫生与 107 项架构/安全不变量快照，并运行 111 项 pytest 门禁
 python eval/arch_metrics.py --output eval/arch_metrics_report.json
 python -m pytest -v eval/test_arch_invariants.py
 ruff check eval/

@@ -7,12 +7,18 @@ One core runtime drives the CLI, full-screen TUI, headless CI runner, HTTP/SSE s
 ## Quick Start
 
 ```bash
-# Build minicoding, minicoding-tui, and minicoding-server (Rust 1.99+, edition 2024)
+# Install prebuilt binaries via cargo-binstall (or GitHub Releases shell/PowerShell/Homebrew installers)
+cargo binstall minicoding-app
+
+# Or build from source (minicoding + minicoding-tui; Rust 1.99+, edition 2024)
 cargo build --release -p minicoding-app
 
 # Configure provider credentials (env var or OS keyring)
 export OPENAI_API_KEY="sk-..."
 # or: minicoding cred store
+
+# Optional: sync latest model context windows & pricing from models.dev
+minicoding models sync
 
 # Interactive CLI (runs first-launch setup wizard if no config exists)
 minicoding
@@ -47,12 +53,12 @@ minicoding session list          # last 20 sessions (--all / prune / export)
 # Build and serve the Web UI on localhost
 pnpm --dir crates/minicoding-web install --frozen-lockfile
 pnpm --dir crates/minicoding-web run build
-minicoding-server --bind 127.0.0.1:8080 --web ./crates/minicoding-web/dist
+minicoding serve --bind 127.0.0.1:8080 --web ./crates/minicoding-web/dist
 
 # Expose built-in tools as an MCP server over stdio
 minicoding serve --as-mcp-server
 
-# Run as an Agent Client Protocol (ACP) stdio adapter (e.g. Zed)
+# Run as a standard ACP v1 stdio adapter (Zed / JetBrains)
 minicoding serve --acp
 ```
 
@@ -72,13 +78,13 @@ Embeddable Rust SDK usage is documented in [`docs/api.md`](docs/api.md#3-嵌入�
 - **Supply Chain & Local Server**: Optional SHA-256 binary pinning for stdio MCP servers, built-in `ScanMcpInjection` PostToolUse hook, default Bearer token auth, and `Host` header DNS-rebinding checks.
 
 ### Context, Rules & Editing
-- **Prompt Caching & Rules**: `AGENTS.md` sits in the cacheable system prefix (slot 3) alongside stable instructions; path-scoped rules in `<workdir>/.minicoding/rules/*.md` (`paths:` / `globs:`) activate only when matching files are touched.
+- **Prompt Caching & Rules**: `AGENTS.md` sits in the cacheable system prefix (slot 3) alongside stable instructions; path-scoped rules in `<workdir>/.minicoding/rules/*.md` and `.agents/rules/*.md` (`paths:` / `globs:` / `priority:`) activate only when matching files are touched.
 - **Incremental Compaction**: High/low watermark compaction with stale `fs.read` masking, soft message-count L1 micro-compaction (`soft_compact_messages`), incremental delta checkpoints (merging `<previous_checkpoint>` with new turns to avoid context collapse), and atomic tool-group truncation.
-- **Code Navigation & Editing**: Hashline line-addressed edits (`fs.read(with_hashes=true)` + `fs.edit`/`fs.multiedit` with error-recovery slices), `repo.map` (PageRank skeleton), `repo.symbol` (incremental offline symbol search, definition, references, and outline), Agent LSP client with post-edit diagnostics and automatic fallback to the built-in symbol index.
+- **Code Navigation & Editing**: Hashline line-addressed edits (`fs.read(with_hashes=true)` + `fs.edit`/`fs.multiedit` with error-recovery slices), `repo.map` (PageRank skeleton), `repo.symbol` (parallel incremental offline symbol search, definition, references, and outline), Agent LSP client with post-edit diagnostics and automatic fallback to the built-in symbol index.
 - **Deferred Tool Loading**: `tool.search` keeps initial tool schemas small and expands `web.*`, `lsp.*`, `mcp__*`, and background shell tools on demand. Large tool outputs spill to `0600` per-session logs readable via `spill.read`; verbose passing test runs fold into compact summaries.
 
 ### Runtime, Providers & Storage
-- **Providers & Reliability**: OpenAI Chat Completions, OpenAI Responses API (`/v1/responses`), Anthropic (persisted `Thinking` blocks + signatures across tool calls), and Ollama. Supports `[[provider.fallbacks]]`, `[provider.roles]` routing, multi-format `Retry-After` parsing with 429 backoff, real-time retry countdowns across CLI/TUI/Web, and `/cost` + `max_budget_usd` caps (including subagent cost rollup).
+- **Providers & Reliability**: OpenAI Chat Completions, OpenAI Responses API (`/v1/responses`), Anthropic (persisted `Thinking` blocks + signatures across tool calls), and Ollama. Supports `minicoding models list|sync` (Models.dev catalog sync), `[[provider.fallbacks]]`, `[provider.roles]` routing, multi-format `Retry-After` parsing with 429 backoff, real-time retry countdowns across CLI/TUI/Web, and `/cost` + `max_budget_usd` caps (including subagent cost rollup).
 - **Per-Session Actor & Checkpoints**: Independent session actor with instant cancellation (`Esc` / `POST /cancel`), mid-turn `/steer`, and isolated Shadow Git checkpoints powering `/undo`, `/rewind`, and workspace diffs without touching the user's `.git`.
 - **Single-Source SQLite Storage**: Mandatory SQLite WAL (`state.db`) for sessions, atomic message/event outbox, FTS5 search, and unified live `long_term.md` + `auto_memories` injection. Legacy JSONL sessions remain readable for migration and `minicoding session export`.
 
@@ -103,7 +109,7 @@ minicoding-rs/
 ├── Cargo.toml                   # 7 core/capability/app crates + 1 desktop crate (edition 2024, MSRV 1.99)
 ├── AGENTS.md                    # Development conventions and architectural constraints
 ├── docs/                        # Reference docs, config.schema.json, rfcs/ (0001-0010), archive/
-├── eval/                        # 8-task benchmark, ablation runner, and 106 invariant checks
+├── eval/                        # 8-task benchmark, ablation runner, and 107 invariant checks
 ├── deploy/observability/        # Docker Compose stack (OTel Collector, Jaeger, Prometheus, Grafana)
 └── crates/
     ├── minicoding-core/         # L1: models, traits, runtime, actor, compaction, Shell AST, policy, hooks

@@ -17,6 +17,7 @@
 //! 详见 `docs/modules.md` §10、`docs/design.md` §4。
 
 mod anthropic;
+pub mod catalog_sync;
 mod common;
 mod ollama;
 mod openai;
@@ -24,6 +25,10 @@ mod openai_responses;
 mod tokenizer;
 
 pub use anthropic::{AnthropicProvider, ApproxTokenizer, PROVIDER_ID as ANTHROPIC_PROVIDER_ID};
+pub use catalog_sync::{
+    CatalogSyncReport, DEFAULT_MODELS_CATALOG_URL, fetch_remote_catalog,
+    merge_and_save_local_models, parse_models_dev_payload,
+};
 pub use common::{
     CredentialResolver, FallbackConfig, FallbackProvider, ModelRole, NdjsonStream, RetryConfig,
     RetryProvider, RoleRouter, TransformConfig, apply_request_transforms, coalesce_adjacent_roles,

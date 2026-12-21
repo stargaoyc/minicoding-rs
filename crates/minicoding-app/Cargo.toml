@@ -17,14 +17,18 @@ name = "minicoding"
 path = "src/bin/cli.rs"
 
 [[bin]]
-name = "minicoding-server"
-path = "src/bin/server.rs"
-required-features = ["serve"]
-
-[[bin]]
 name = "minicoding-tui"
 path = "src/bin/tui.rs"
 required-features = ["tui"]
+
+# 支持 `cargo binstall minicoding-app` 10 秒拉取 GitHub Release 预编译二进制
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/minicoding-app-{ target }{ archive-suffix }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
 
 [dependencies]
 minicoding-core = { workspace = true }

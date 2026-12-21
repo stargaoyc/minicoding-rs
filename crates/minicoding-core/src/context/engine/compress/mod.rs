@@ -18,8 +18,6 @@ use tracing::Instrument;
 use super::budget::TokenBudget;
 
 pub mod circuit_breaker;
-#[cfg(test)]
-pub mod clip;
 pub mod fallback;
 pub mod hard_truncate;
 pub mod mask;

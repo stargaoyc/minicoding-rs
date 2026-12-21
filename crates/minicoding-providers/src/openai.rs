@@ -128,7 +128,10 @@ impl OpenAiProvider {
 
         let mut messages = Vec::with_capacity(req.messages.len() + 1);
         if !req.system.is_empty() {
-            messages.push(json!({"role": "system", "content": req.system}));
+            let clean_sys = req
+                .system
+                .replace(minicoding_core::prompt::EPHEMERAL_SYSTEM_DELIMITER, "\n\n");
+            messages.push(json!({"role": "system", "content": clean_sys}));
         }
         for m in &req.messages {
             messages.push(message_to_openai_with_vision(m, supports_vision));

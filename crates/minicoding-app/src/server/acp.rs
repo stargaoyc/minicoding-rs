@@ -95,44 +95,89 @@ struct AgentCapabilities {
     load_conversation: bool,
 }
 
-/// `newConversation` 请求参数。
+/// `newConversation` / 标准 ACP v1 `session/new` 请求参数。
 #[derive(Debug, serde::Deserialize, Default)]
 struct NewConversationParams {
     #[serde(default)]
     provider: Option<String>,
     #[serde(default)]
     model: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "cwd")]
     workdir: Option<String>,
     #[serde(default)]
     system: Option<String>,
     #[serde(default)]
     permission_mode: Option<minicoding_core::policy::PermissionMode>,
-    /// C-22 二次确认：`permission_mode=BypassPermissions` 必须携带
-    /// `confirm_danger: true`（与 HTTP/NDJSON 同门控）。
+    /// C-22 二次确认：`permission_mode=BypassPermissions` 必须携带 `confirm_danger: true`。
     #[serde(default)]
     confirm_danger: Option<bool>,
 }
 
-/// `prompt` 请求参数。
+/// `prompt` / 标准 ACP v1 `session/prompt` 请求参数。
 #[derive(Debug, serde::Deserialize)]
 struct PromptParams {
+    #[serde(alias = "sessionId", alias = "session_id")]
     conversation_id: String,
-    text: String,
+    #[serde(default)]
+    text: Option<String>,
+    /// 标准 ACP v1 `prompt` 字段（支持字符串或 `[{ "type": "text", "text": "..." }]` 内容块数组）。
+    #[serde(default)]
+    prompt: Option<serde_json::Value>,
 }
 
-/// `resolvePermission` 请求参数（minicoding 扩展）。
+impl PromptParams {
+    fn extract_text(&self) -> Result<String, AcpError> {
+        if let Some(t) = &self.text {
+            return Ok(t.clone());
+        }
+        if let Some(p) = &self.prompt {
+            if let Some(s) = p.as_str() {
+                return Ok(s.to_string());
+            }
+            if let Some(arr) = p.as_array() {
+                let mut parts = Vec::new();
+                for block in arr {
+                    if let Some(t) = block.get("text").and_then(serde_json::Value::as_str) {
+                        parts.push(t);
+                    }
+                }
+                if !parts.is_empty() {
+                    return Ok(parts.join("\n"));
+                }
+            }
+        }
+        Err(AcpError::Protocol(
+            "prompt requires `text` or ACP v1 `prompt` content blocks".to_string(),
+        ))
+    }
+}
+
+/// `resolvePermission` / `session/resolve_permission` 请求参数。
 #[derive(Debug, serde::Deserialize)]
 struct ResolvePermissionParams {
+    #[serde(alias = "sessionId", alias = "session_id")]
     conversation_id: String,
+    #[serde(alias = "permissionId")]
     permission_id: String,
     decision: Decision,
 }
 
-/// `cancel` 通知参数。
+/// `cancel` / 标准 ACP v1 `session/cancel` 通知参数。
 #[derive(Debug, serde::Deserialize)]
 struct CancelParams {
+    #[serde(alias = "sessionId", alias = "session_id")]
     conversation_id: String,
+}
+
+/// 标准 ACP v1 `session/set_mode` 请求参数。
+#[derive(Debug, serde::Deserialize)]
+struct SetModeParams {
+    #[serde(alias = "sessionId", alias = "session_id")]
+    conversation_id: String,
+    #[serde(alias = "modeId", alias = "permission_mode")]
+    mode: minicoding_core::policy::PermissionMode,
+    #[serde(default)]
+    confirm_danger: Option<bool>,
 }
 
 /// 启动 ACP server：从 stdin 读 JSON-RPC 消息，向 stdout 写响应/通知。
@@ -410,18 +455,23 @@ async fn dispatch_request(
 ) -> Result<(), AcpError> {
     match method {
         "initialize" => handle_initialize(stdout, id).await,
-        "newConversation" => handle_new_conversation(mgr, stdout, id, params).await,
-        "loadConversation" => handle_load_conversation(mgr, stdout, id, params).await,
-        "prompt" => {
-            //  并发 prompt 串行化（锁在 turn 全程持有，防双份事件转发）
+        "newConversation" | "session/new" => handle_new_conversation(mgr, stdout, id, params).await,
+        "loadConversation" | "session/load" => {
+            handle_load_conversation(mgr, stdout, id, params).await
+        }
+        "prompt" | "session/prompt" => {
+            // 并发 prompt 串行化（锁在 turn 全程持有，防双份事件转发）
             let _gate = turn_gate.lock().await;
             handle_prompt(mgr, stdout, msg_rx, id, params).await
         }
+        "session/set_mode" => handle_set_mode(mgr, stdout, id, params).await,
         "shutdown" => {
             write_ok_response(stdout, id, serde_json::json!({})).await?;
             Err(AcpError::Shutdown)
         }
-        "resolvePermission" => handle_resolve_permission(mgr, stdout, id, params).await,
+        "resolvePermission" | "session/resolve_permission" => {
+            handle_resolve_permission(mgr, stdout, id, params).await
+        }
         other => {
             write_error_response(
                 stdout,
@@ -441,7 +491,7 @@ async fn dispatch_notification(
     params: serde_json::Value,
 ) {
     match method {
-        "cancel" => {
+        "cancel" | "session/cancel" => {
             let p: CancelParams = serde_json::from_value(params).unwrap_or(CancelParams {
                 conversation_id: String::new(),
             });
@@ -464,7 +514,8 @@ async fn dispatch_notification(
     }
 }
 
-/// `initialize` 处理：返回 agent 信息与能力。
+/// `initialize` 处理：同时返回标准 ACP v1 握手字段（`protocolVersion`/`agentInfo`/`agentCapabilities`）
+/// 与既有兼容字段（`name`/`version`/`capabilities`）。
 async fn handle_initialize(stdout: &SharedStdout, id: Id) -> Result<(), AcpError> {
     let info = AgentInfo {
         name: "minicoding".to_string(),
@@ -475,7 +526,28 @@ async fn handle_initialize(stdout: &SharedStdout, id: Id) -> Result<(), AcpError
             load_conversation: true,
         },
     };
-    write_ok_response(stdout, id, serde_json::to_value(&info)?).await
+    write_ok_response(
+        stdout,
+        id,
+        serde_json::json!({
+            "protocolVersion": 1,
+            "agentInfo": {
+                "name": info.name,
+                "version": info.version,
+            },
+            "agentCapabilities": {
+                "loadSession": true,
+                "promptCapabilities": {
+                    "image": true,
+                    "embeddedContext": true,
+                },
+            },
+            "name": info.name,
+            "version": info.version,
+            "capabilities": info.capabilities,
+        }),
+    )
+    .await
 }
 
 /// `newConversation` 处理：构造 `ServerRuntimeParams` 并创建会话。
@@ -539,7 +611,10 @@ async fn handle_new_conversation(
             write_ok_response(
                 stdout,
                 id,
-                serde_json::json!({"conversation_id": session_id}),
+                serde_json::json!({
+                    "sessionId": session_id,
+                    "conversation_id": session_id,
+                }),
             )
             .await
         }
@@ -547,7 +622,7 @@ async fn handle_new_conversation(
     }
 }
 
-/// `loadConversation` 处理：校验 session 存在，返回元信息。
+/// `loadConversation` / `session/load` 处理：校验 session 存在，返回元信息。
 async fn handle_load_conversation(
     mgr: Arc<SessionManager>,
     stdout: &SharedStdout,
@@ -556,6 +631,7 @@ async fn handle_load_conversation(
 ) -> Result<(), AcpError> {
     #[derive(Debug, serde::Deserialize)]
     struct LoadParams {
+        #[serde(alias = "sessionId", alias = "session_id")]
         conversation_id: String,
     }
     let p: LoadParams = serde_json::from_value(params)?;
@@ -564,7 +640,10 @@ async fn handle_load_conversation(
             write_ok_response(
                 stdout,
                 id,
-                serde_json::json!({"conversation_id": p.conversation_id}),
+                serde_json::json!({
+                    "sessionId": p.conversation_id,
+                    "conversation_id": p.conversation_id,
+                }),
             )
             .await
         }
@@ -582,6 +661,46 @@ async fn handle_load_conversation(
     }
 }
 
+/// 标准 ACP v1 `session/set_mode` 处理：运行时切换会话权限模式（保留 C-22 确认门控）。
+async fn handle_set_mode(
+    mgr: Arc<SessionManager>,
+    stdout: &SharedStdout,
+    id: Id,
+    params: serde_json::Value,
+) -> Result<(), AcpError> {
+    let p: SetModeParams = serde_json::from_value(params)?;
+    if p.mode == minicoding_core::policy::PermissionMode::BypassPermissions
+        && p.confirm_danger != Some(true)
+    {
+        return Err(AcpError::Protocol(
+            "bypass_permissions requires confirm_danger: true (C-22)".to_string(),
+        ));
+    }
+    let Ok(session) = mgr.get_or_load(&p.conversation_id).await else {
+        return write_error_response(
+            stdout,
+            id,
+            RpcError::new(
+                -32602,
+                format!("conversation {} not found", p.conversation_id),
+            ),
+        )
+        .await;
+    };
+    if let Err(e) = session.actor.set_permission_mode(p.mode).await {
+        return write_error_response(stdout, id, RpcError::internal(e.to_string())).await;
+    }
+    write_ok_response(
+        stdout,
+        id,
+        serde_json::json!({
+            "sessionId": p.conversation_id,
+            "modeId": p.mode,
+        }),
+    )
+    .await
+}
+
 /// `prompt` 处理：后台 task 执行 turn，主循环转发事件为 `session/update` 通知，
 /// turn 完成后返回最终响应。
 async fn handle_prompt(
@@ -592,6 +711,7 @@ async fn handle_prompt(
     params: serde_json::Value,
 ) -> Result<(), AcpError> {
     let p: PromptParams = serde_json::from_value(params)?;
+    let prompt_text = p.extract_text()?;
     let Ok(session) = mgr.get_or_load(&p.conversation_id).await else {
         write_error_response(
             stdout,
@@ -611,9 +731,8 @@ async fn handle_prompt(
     // 后台 task 执行 send_message_boxed
     let mgr_clone = mgr.clone();
     let sid_clone = p.conversation_id.clone();
-    let text_clone = p.text.clone();
     let mut turn_task = tokio::spawn(async move {
-        SessionManager::send_message_boxed(mgr_clone, sid_clone, text_clone).await
+        SessionManager::send_message_boxed(mgr_clone, sid_clone, prompt_text).await
     });
 
     // 转发事件到 stdout 为 `session/update` 通知
@@ -634,9 +753,19 @@ async fn handle_prompt(
                 }
                 // 写最终响应
                 match turn_result {
-                    Ok(Ok(TurnOutcome::Finished(_) | TurnOutcome::Interrupted(_))) => {
+                    Ok(Ok(TurnOutcome::Finished(_))) => {
                         write_ok_response(stdout, id, serde_json::json!({
+                            "sessionId": conv_id,
                             "conversation_id": conv_id,
+                            "stopReason": "end_turn",
+                            "status": "completed",
+                        })).await?;
+                    }
+                    Ok(Ok(TurnOutcome::Interrupted(_))) => {
+                        write_ok_response(stdout, id, serde_json::json!({
+                            "sessionId": conv_id,
+                            "conversation_id": conv_id,
+                            "stopReason": "cancelled",
                             "status": "completed",
                         })).await?;
                     }
@@ -706,7 +835,7 @@ async fn handle_turn_message(
 ) -> Result<(), AcpError> {
     let method = m.get("method").and_then(|v| v.as_str()).unwrap_or("");
     match method {
-        "resolvePermission" => {
+        "resolvePermission" | "session/resolve_permission" => {
             // turn 期间应答权限（否则 turn 等待决策而死锁）
             if m.get("id").is_some() {
                 let rid = parse_id(m.get("id"))?;
@@ -717,7 +846,7 @@ async fn handle_turn_message(
                 }
             }
         }
-        "cancel" => {
+        "cancel" | "session/cancel" => {
             let p: CancelParams =
                 serde_json::from_value(m.get("params").cloned().unwrap_or(serde_json::Value::Null))
                     .unwrap_or(CancelParams {
@@ -789,6 +918,7 @@ async fn forward_event_as_update(
         jsonrpc: Version,
         method: "session/update".to_string(),
         params: Some(serde_json::json!({
+            "sessionId": conversation_id,
             "conversation_id": conversation_id,
             "update": dto,
         })),
@@ -797,202 +927,5 @@ async fn forward_event_as_update(
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::pedantic)]
-    use super::*;
-    use camino::Utf8PathBuf;
-    use minicoding_core::policy::PermissionMode;
-    use minicoding_core::sandbox::SandboxPolicy;
-    use std::time::Duration;
-
-    fn test_params() -> ServerRuntimeParams {
-        ServerRuntimeParams {
-            provider_kind: "openai".to_string(),
-            provider_name: None,
-            api_base: "http://localhost:8080/v1".to_string(),
-            api_key: "sk-test".to_string(),
-            model: "gpt-4o".to_string(),
-            workdir: Utf8PathBuf::from("."),
-            system: None,
-            permission_mode: PermissionMode::Default,
-            sandbox_policy: SandboxPolicy::WorkspaceWrite {
-                workdir: Utf8PathBuf::from("."),
-                writable: Vec::new(),
-            },
-            timeout_sec: 120,
-            max_retries: 3,
-            small_model: None,
-            turn_timeout_sec: 600,
-            compress: true,
-        }
-    }
-
-    /// 测试 helper：新建空 channel 传给 `dispatch_message`（无 turn 阻塞的测试用）。
-    fn empty_msg_rx() -> tokio::sync::mpsc::Receiver<serde_json::Value> {
-        let (tx, rx) = tokio::sync::mpsc::channel(16);
-        std::mem::drop(tx);
-        rx
-    }
-
-    /// 用 `tokio::io::duplex` 捕获 stdout 写入的字节。
-    /// 返回 (writer 端, 读端)：写入端包装为 `SharedStdout`，读端可调用
-    /// `drain_reader` 拿到累计字节。`tokio::io::duplex` 的两端 A/B 互通：
-    /// 写入 A 的字节从 B 可读，反之亦然。这里把 A 的写端用作 stdout，B 用作读端。
-    async fn capture_stdout() -> (SharedStdout, tokio::io::DuplexStream) {
-        let (client, server) = tokio::io::duplex(8 * 1024);
-        // 把 client 端 split：只用 write 部分（tx）做 stdout；
-        // rx 立即 drop（client 的 read 部分用不到——读端在 server 那侧）
-        let (_rx, tx) = tokio::io::split(client);
-        let writer: Box<dyn AsyncWrite + Send + Unpin> = Box::new(tx);
-        (Arc::new(Mutex::new(writer)), server)
-    }
-
-    /// 从 duplex 的读端读取所有字节（用于断言）。
-    /// 调用前应先 drop 对应的 `SharedStdout`，让写端关闭、读端收到 EOF。
-    async fn drain_reader(rx: &mut tokio::io::DuplexStream) -> Vec<u8> {
-        let mut buf = Vec::new();
-        // 100ms timeout 防止意外未关闭写端时永久挂起
-        let _ = tokio::time::timeout(Duration::from_millis(200), rx.read_to_end(&mut buf)).await;
-        buf
-    }
-
-    #[tokio::test]
-    async fn read_message_parses_content_length_frame() {
-        let body = br#"{"jsonrpc":"2.0","method":"initialize","id":1}"#;
-        let frame = format!("Content-Length: {}\r\n\r\n", body.len());
-        let mut input = Vec::new();
-        input.extend_from_slice(frame.as_bytes());
-        input.extend_from_slice(body);
-
-        let mut reader = BufReader::new(std::io::Cursor::new(input));
-        let payload = read_message(&mut reader).await.unwrap();
-        assert_eq!(payload, body);
-    }
-
-    #[tokio::test]
-    async fn read_message_errors_without_content_length() {
-        let frame = b"Content-Type: application/json\r\n\r\n{}";
-        let mut reader = BufReader::new(std::io::Cursor::new(frame.to_vec()));
-        let result = read_message(&mut reader).await;
-        assert!(matches!(result, Err(AcpError::Frame(_))));
-    }
-
-    #[tokio::test]
-    async fn write_message_emits_content_length_header() {
-        let (stdout, mut rx) = capture_stdout().await;
-        let body = br#"{"hello":"world"}"#;
-        write_message(&stdout, body).await.unwrap();
-        // 显式 drop stdout，让 duplex 写端关闭，drain_reader 才能读完
-        drop(stdout);
-        let captured = drain_reader(&mut rx).await;
-        let raw = String::from_utf8_lossy(&captured);
-        assert!(raw.starts_with("Content-Length: 17\r\n\r\n"));
-        assert!(captured.ends_with(body));
-    }
-
-    #[tokio::test]
-    async fn handle_initialize_returns_agent_info() {
-        let (stdout, mut rx) = capture_stdout().await;
-        handle_initialize(&stdout, Id::Number(1)).await.unwrap();
-        drop(stdout);
-
-        let captured = drain_reader(&mut rx).await;
-        let raw = String::from_utf8_lossy(&captured);
-        assert!(raw.contains("minicoding"));
-        assert!(raw.contains("streaming"));
-        // 应为 JSON-RPC response（含 result 字段）
-        assert!(raw.contains("\"result\""));
-    }
-
-    #[tokio::test]
-    async fn dispatch_unknown_method_returns_method_not_found() {
-        let _lock = crate::server::test_support::ENV_LOCK.lock().await;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let _guard = crate::server::test_support::EnvGuard::set(dir.path().to_str().expect("utf8"));
-        let mgr = Arc::new(SessionManager::new(test_params(), Duration::from_secs(5)));
-        let (stdout, mut rx) = capture_stdout().await;
-        let msg = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 42,
-            "method": "totally/unknown",
-            "params": {},
-        });
-        dispatch_message(
-            mgr,
-            &stdout,
-            &mut empty_msg_rx(),
-            std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            &msg,
-        )
-        .await
-        .unwrap();
-        drop(stdout);
-        let captured = drain_reader(&mut rx).await;
-        let raw = String::from_utf8_lossy(&captured);
-        assert!(raw.contains("-32601"));
-    }
-
-    #[tokio::test]
-    async fn dispatch_cancel_notification_for_nonexistent_session_is_no_op() {
-        let _lock = crate::server::test_support::ENV_LOCK.lock().await;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let _guard = crate::server::test_support::EnvGuard::set(dir.path().to_str().expect("utf8"));
-        let mgr = Arc::new(SessionManager::new(test_params(), Duration::from_secs(5)));
-        let (stdout, mut rx) = capture_stdout().await;
-        let msg = serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": "cancel",
-            "params": {"conversation_id": "nonexistent"},
-        });
-        let result = dispatch_message(
-            mgr,
-            &stdout,
-            &mut empty_msg_rx(),
-            std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            &msg,
-        )
-        .await;
-        assert!(result.is_ok());
-        drop(stdout);
-        let captured = drain_reader(&mut rx).await;
-        // notification 无响应——stdout 应为空
-        assert!(captured.is_empty(), "expected empty: captured");
-    }
-
-    #[tokio::test]
-    async fn shutdown_returns_shutdown_error() {
-        let _lock = crate::server::test_support::ENV_LOCK.lock().await;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let _guard = crate::server::test_support::EnvGuard::set(dir.path().to_str().expect("utf8"));
-        let mgr = Arc::new(SessionManager::new(test_params(), Duration::from_secs(5)));
-        let (stdout, _rx) = capture_stdout().await;
-        let msg = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "shutdown",
-        });
-        let result = dispatch_message(
-            mgr,
-            &stdout,
-            &mut empty_msg_rx(),
-            std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            &msg,
-        )
-        .await;
-        assert!(matches!(result, Err(AcpError::Shutdown)));
-    }
-
-    #[tokio::test]
-    async fn parse_id_handles_numbers_and_strings() {
-        assert_eq!(
-            parse_id(Some(&serde_json::json!(42))).unwrap(),
-            Id::Number(42)
-        );
-        assert_eq!(
-            parse_id(Some(&serde_json::json!("abc"))).unwrap(),
-            Id::String("abc".to_string())
-        );
-        assert!(parse_id(None).is_err());
-        assert!(parse_id(Some(&serde_json::json!(true))).is_err());
-    }
-}
+#[path = "acp_tests.rs"]
+mod tests;

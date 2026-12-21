@@ -39,11 +39,11 @@ struct E2eServer {
     _home_dir: tempfile::TempDir,
 }
 
-/// 启动真实 `minicoding-server` 二进制（`CARGO_BIN_EXE_minicoding-server`）。
+/// 启动真实 `minicoding serve` 进程（`CARGO_BIN_EXE_minicoding`）。
 ///
 /// 真实 LLM 模式（env 门控）时透传真实 `api_key`/`model`，否则用 mock 值。
 async fn start_server(api_base: &str, workdir: &str) -> E2eServer {
-    let bin = env!("CARGO_BIN_EXE_minicoding-server");
+    let bin = env!("CARGO_BIN_EXE_minicoding");
     let home_dir = tempfile::tempdir().expect("create isolated MINICODING_HOME");
     let (api_key, model) = if real_llm_enabled() {
         (
@@ -56,6 +56,7 @@ async fn start_server(api_base: &str, workdir: &str) -> E2eServer {
     let mut child = Command::new(bin)
         .env("MINICODING_HOME", home_dir.path())
         .args([
+            "serve",
             "--bind",
             "127.0.0.1:0",
             "--no-auth",
@@ -75,7 +76,7 @@ async fn start_server(api_base: &str, workdir: &str) -> E2eServer {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn minicoding-server");
+        .expect("spawn minicoding serve");
 
     let stdout = child.stdout.take().expect("server stdout");
     let mut lines = BufReader::new(stdout).lines();

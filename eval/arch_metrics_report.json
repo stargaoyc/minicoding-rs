@@ -1,32 +1,25 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 338,
-    "total_rust_loc": 107995,
-    "god_files_gt_1000_loc": 13,
-    "large_files_501_1000_loc": 48,
+    "rust_file_count": 349,
+    "total_rust_loc": 107316,
+    "god_files_gt_1000_loc": 1,
+    "prod_god_files_gt_1000_loc": 0,
+    "prod_god_files_list": [],
+    "large_files_501_1000_loc": 61,
     "max_file": {
-      "path": "crates/minicoding-tools/src/mcp/client/rmcp.rs",
-      "loc": 1285
+      "path": "crates/minicoding-core/tests/agent_loop.rs",
+      "loc": 1246
     },
     "ai_diary_comment_lines": 0,
     "top_ai_diary_files": [],
-    "non_test_unwrap_expect_calls": 9,
-    "top_unwrap_expect_files": [
-      {
-        "path": "crates/minicoding-core/src/policy/engine/redact.rs",
-        "calls": 5
-      },
-      {
-        "path": "crates/minicoding-tools/src/web/search.rs",
-        "calls": 4
-      }
-    ],
+    "non_test_unwrap_expect_calls": 0,
+    "top_unwrap_expect_files": [],
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 106,
-    "total": 106,
+    "passed": 107,
+    "total": 107,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -399,7 +392,7 @@
       },
       "lsp_windows_uri_worktree_hooks_sidecar_retention_and_desktop_guard": {
         "passed": true,
-        "detail": "LSP must strip Windows \\\\?\\ prefix and reply to server requests, worktree must disable git hooks, bin/server must reuse shared /v1 config & C-22 guards, sidecar must retain standalone child, desktop must block opening executables, and Web must gate pending poll"
+        "detail": "LSP must strip Windows \\\\?\\ prefix and reply to server requests, worktree must disable git hooks, unified serve.rs must enforce /v1 config & C-22 guards, sidecar must retain standalone child, desktop must block opening executables, and Web must gate pending poll"
       },
       "arch_consolidation_legacy_removed_and_unified_abstractions": {
         "passed": true,
@@ -407,7 +400,7 @@
       },
       "eval_pipefail_mock_all_8_skill_symlink_and_shared_serve_cfg": {
         "passed": true,
-        "detail": "All eval check.sh must enable pipefail, mock_server.py must cover all 8 tasks cross-platform, DiskSkillStore must reject symlinks via read_skill_file_safe, and serve.rs/bin/server.rs must share resolve_serve_provider_config"
+        "detail": "All eval check.sh must enable pipefail, mock_server.py must cover all 8 tasks cross-platform, DiskSkillStore must reject symlinks via read_skill_file_safe, and unified serve.rs must own resolve_serve_provider_config without duplicate bin/server.rs"
       },
       "win10_11_token_hardening_lsp_cleanup_jsonl_fallback_and_eval_safety": {
         "passed": true,
@@ -443,7 +436,7 @@
       },
       "rfc0010_legacy_jsonl_consolidation_god_file_split_sse_sync_and_unwrap_hygiene": {
         "passed": true,
-        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (642 LOC) and sqlite/mod.rs (679 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 9: [{'path': 'crates/minicoding-core/src/policy/engine/redact.rs', 'calls': 5}, {'path': 'crates/minicoding-tools/src/web/search.rs', 'calls': 4}])"
+        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (642 LOC) and sqlite/mod.rs (679 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 0: [])"
       },
       "production_hardening_retry_countdown_symbol_index_micro_compact_and_unified_memory": {
         "passed": true,
@@ -452,6 +445,10 @@
       "incremental_compaction_priority_project_rules_scoped_rules_and_cursor_eviction": {
         "passed": true,
         "detail": "Must implement incremental delta compaction (split_previous_checkpoint + generation counter), promote cacheable ProjectRules to slot 3, wire ScopedRulesContributor (.minicoding/rules/*.md paths/globs + active_files), track EventCursor::evicted_through, print LlmRetrying in CLI, and prune symbol_index references via cached idents"
+      },
+      "flagship_consolidation_acp_v1_models_sync_zero_unwrap_and_god_file_reduction": {
+        "passed": true,
+        "detail": "Must achieve 0 non-test unwrap/expect (found 0), 0 production files >1000 LOC (found 0: []), remove duplicate bin/server.rs & dead weight/clip/user_rules/shell redact_secrets, delegate SessionSummarizerImpl to core, support ACP v1, add `minicoding models sync`, configure binstall+homebrew, support `.agents/rules` + parallel symbol_index, and ship 3-tier Web permission modes"
       }
     }
   }

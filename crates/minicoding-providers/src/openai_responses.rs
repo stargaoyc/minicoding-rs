@@ -112,7 +112,10 @@ impl OpenAiResponsesProvider {
         });
 
         if !req.system.is_empty() {
-            body["instructions"] = json!(req.system);
+            let clean_sys = req
+                .system
+                .replace(minicoding_core::prompt::EPHEMERAL_SYSTEM_DELIMITER, "\n\n");
+            body["instructions"] = json!(clean_sys);
         }
         if let Some(key) = &req.params.cache_key {
             body["prompt_cache_key"] = json!(key);

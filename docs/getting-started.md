@@ -13,10 +13,12 @@
   - 构建 Tauri 桌面壳 `minicoding-desktop --features desktop` 时需要系统 WebView 依赖（见 [`build-guide.md`](build-guide.md)）。
 
 ```bash
+# 方式 1：通过 cargo-binstall 直接拉取 GitHub Release 预编译二进制
+cargo binstall minicoding-app
+
+# 方式 2：从源码构建（minicoding / minicoding-tui）
 git clone <repo-url> minicoding-rs
 cd minicoding-rs
-
-# 构建完整应用宿主（minicoding / minicoding-tui / minicoding-server）
 cargo build --release -p minicoding-app
 ```
 
@@ -99,7 +101,7 @@ minicoding review --base main
 
 ### 3.3 路径作用域规则与声明式技能
 
-- **路径作用域规则（`.minicoding/rules/*.md`）**：按文件通配符动态注入专题约束，减少无关规则占用上下文：
+- **路径作用域规则（`.minicoding/rules/*.md` 与 `.agents/rules/*.md`）**：按文件通配符动态注入专题约束，支持 `priority: critical | high | normal | low` 显式置顶排序：
 
 ```markdown
 ---
@@ -118,22 +120,26 @@ description: Web 前端状态与类型约定
 # 构建并托管 Web 前端（默认打印随机 SERVER_TOKEN；本地调试可加 --no-auth）
 pnpm --dir crates/minicoding-web install --frozen-lockfile
 pnpm --dir crates/minicoding-web run build
-minicoding-server --bind 127.0.0.1:8080 --web ./crates/minicoding-web/dist
+minicoding serve --bind 127.0.0.1:8080 --web ./crates/minicoding-web/dist
 
 # 作为 MCP Server 通过 stdio 暴露内置只读工具
 minicoding serve --as-mcp-server
 
-# 作为 ACP stdio 适配器接入编辑器（如 Zed）
+# 作为标准 ACP v1 stdio 适配器接入编辑器（Zed / JetBrains）
 minicoding serve --acp
 ```
 
-Web 端支持 `Ctrl/⌘ K` 全局命令面板、Auto Mode（智能自动审批）、键盘审批（`Y` / `A` / `N` / `Esc`）、运行中随时停止（红色停止按钮或 `Esc`）与 429 限流实时倒计时提示。
+Web 端提供 3 档主权限模式（规划 / 智能自动 / 严格审批）与独立的「容器全自动」开关，支持 `Ctrl/⌘ K` 全局命令面板、键盘审批（`Y` / `A` / `N` / `Esc`）、运行中随时停止（红色停止按钮或 `Esc`）与 429 限流实时倒计时提示。
 
 ---
 
 ## 4. 常用维护与诊断命令
 
 ```bash
+# 查看或从 Models.dev 同步最新模型上下文窗口与价格至 ~/.minicoding/models.json
+minicoding models list
+minicoding models sync
+
 # 检查 OS 沙箱硬化状态（Linux Landlock/bwrap/seccomp、macOS Seatbelt、Windows Job/AppContainer/LPAC）
 minicoding doctor --security
 

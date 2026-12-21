@@ -82,14 +82,13 @@ fn build_provider_args_from_config() -> Vec<String> {
 /// - 启动超时（10s 内未输出端口）；
 /// - 端口解析失败。
 pub async fn spawn_sidecar_standalone() -> Result<SessionInfo> {
-    let bin =
-        std::env::var("MINICODING_SERVER_BIN").unwrap_or_else(|_| "minicoding-server".to_string());
+    let bin = std::env::var("MINICODING_SERVER_BIN").unwrap_or_else(|_| "minicoding".to_string());
 
     let web_dir = crate::resolve_web_dir();
     // Pass auth token via MINICODING_AUTH_TOKEN env var instead of argv (C-04).
     let token = minicoding_core::util::generate_auth_token();
     let mut cmd = Command::new(&bin);
-    cmd.args(["--bind", "127.0.0.1:0"]);
+    cmd.args(["serve", "--bind", "127.0.0.1:0"]);
     cmd.env("MINICODING_AUTH_TOKEN", &token);
     // 注入 provider 非敏感配置（从 config.toml 读取）
     cmd.args(build_provider_args_from_config());
@@ -304,7 +303,7 @@ pub async fn spawn_sidecar(app: &tauri::AppHandle) -> Result<SessionInfo> {
     let web_dir = crate::resolve_web_dir();
     // Pass auth token via MINICODING_AUTH_TOKEN env var instead of argv (C-04).
     let token = minicoding_core::util::generate_auth_token();
-    let mut args: Vec<String> = vec!["--bind".into(), "127.0.0.1:0".into()];
+    let mut args: Vec<String> = vec!["serve".into(), "--bind".into(), "127.0.0.1:0".into()];
     // WebView origin 加白（见 [`TAURI_WEBVIEW_ORIGINS`] 文档）
     for origin in TAURI_WEBVIEW_ORIGINS {
         args.push("--cors-origin".into());

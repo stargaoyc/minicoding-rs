@@ -5,40 +5,28 @@ import { Button } from "../ui/button";
 import { isTauri, selectWorkspaceDir } from "../../api/tauri";
 import { cn } from "../../lib/utils";
 
-/** 会话安全模式（新建会话时选定，映射到 `permission_mode`/`preset`/`plan_mode`）。 */
-export type SessionModeKey = "default" | "accept_edits" | "auto" | "plan" | "full_access";
+/** 会话安全模式（3 主档 Plan/Auto/Ask + 容器专用 Full Access 开关）。 */
+export type SessionModeKey = "plan" | "auto" | "default" | "full_access";
 
-const MODE_OPTIONS: {
-  key: SessionModeKey;
+const PRIMARY_MODE_OPTIONS: {
+  key: Exclude<SessionModeKey, "full_access">;
   label: string;
   desc: string;
-  danger?: boolean;
 }[] = [
-  {
-    key: "default",
-    label: "默认",
-    desc: "文件编辑与命令执行均需确认（最安全）",
-  },
-  {
-    key: "accept_edits",
-    label: "编辑自动",
-    desc: "工作区内文件编辑自动执行，命令仍确认",
-  },
   {
     key: "auto",
     label: "智能自动（推荐）",
-    desc: "安全分类器自动放行编辑与本地构建/测试，高危/删改操作回退人工审批",
+    desc: "自动放行工作区编辑与本地构建/测试，高危与删改操作回退人工审批",
   },
   {
     key: "plan",
-    label: "先规划",
-    desc: "严格只读，先写 plan.md 拆分任务，批准后执行",
+    label: "规划（只读）",
+    desc: "严格只读分析与方案设计，批准计划后再进入执行",
   },
   {
-    key: "full_access",
-    label: "全自动·沙箱外",
-    desc: "不弹窗且绕过沙箱——仅限受信隔离容器内使用",
-    danger: true,
+    key: "default",
+    label: "严格审批",
+    desc: "所有文件编辑与命令执行均需人工确认",
   },
 ];
 
@@ -69,7 +57,7 @@ export function NewSessionDialog({
   const [workdir, setWorkdir] = useState("");
   const [picking, setPicking] = useState(false);
   const [pickError, setPickError] = useState<string | null>(null);
-  const [mode, setMode] = useState<SessionModeKey>("accept_edits");
+  const [mode, setMode] = useState<SessionModeKey>("auto");
   const [ackDanger, setAckDanger] = useState(false);
 
   if (!open) return null;
@@ -158,32 +146,24 @@ export function NewSessionDialog({
 
         <div className="flex flex-col gap-2">
           <label className="text-xs text-[var(--color-text-muted)]">权限模式</label>
-          <div className="grid grid-cols-2 gap-1.5">
-            {MODE_OPTIONS.map((opt) => (
+          <div className="grid grid-cols-1 gap-1.5">
+            {PRIMARY_MODE_OPTIONS.map((opt) => (
               <button
                 key={opt.key}
                 type="button"
-                onClick={() => setMode(opt.key)}
+                onClick={() => {
+                  setMode(opt.key);
+                  setAckDanger(false);
+                }}
                 className={cn(
-                  "flex flex-col gap-0.5 rounded-md border px-2 py-1.5 text-left transition-all",
+                  "flex flex-col gap-0.5 rounded-md border px-2.5 py-2 text-left transition-all",
                   mode === opt.key
-                    ? opt.danger
-                      ? "border-[var(--color-risk-high)]/60 bg-[var(--color-risk-high)]/10"
-                      : "border-[var(--color-accent)]/60 bg-[var(--color-accent)]/10"
+                    ? "border-[var(--color-accent)]/60 bg-[var(--color-accent)]/10"
                     : "border-[var(--color-border)] bg-[var(--color-surface)] hover:bg-[var(--color-surface-2)]",
                 )}
               >
-                <span
-                  className={cn(
-                    "flex items-center gap-1 text-[11px] font-medium",
-                    opt.danger ? "text-[var(--color-risk-high)]" : "text-[var(--color-text)]",
-                  )}
-                >
-                  {opt.danger ? (
-                    <ShieldAlert className="h-3 w-3" />
-                  ) : (
-                    <ShieldCheck className="h-3 w-3" />
-                  )}
+                <span className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--color-text)]">
+                  <ShieldCheck className="h-3.5 w-3.5 text-[var(--color-accent)]" />
                   {opt.label}
                 </span>
                 <span className="text-[10px] leading-tight text-[var(--color-text-muted)]">
@@ -192,14 +172,33 @@ export function NewSessionDialog({
               </button>
             ))}
           </div>
+
+          <label className="mt-1 flex cursor-pointer items-center justify-between rounded-md border border-[var(--color-border)] bg-[var(--color-surface-2)]/60 px-2.5 py-1.5 text-[11px] text-[var(--color-text-muted)]">
+            <span className="flex items-center gap-1.5">
+              <ShieldAlert className="h-3.5 w-3.5 text-[var(--color-risk-high)]" />
+              容器专用：全自动（绕过沙箱）
+            </span>
+            <input
+              type="checkbox"
+              checked={dangerMode}
+              onChange={(e) => {
+                if (e.target.checked) {
+                  setMode("full_access");
+                } else {
+                  setMode("auto");
+                  setAckDanger(false);
+                }
+              }}
+              className="h-3.5 w-3.5 accent-[var(--color-risk-high)]"
+            />
+          </label>
           {dangerMode && (
             <div className="flex flex-col gap-1.5 rounded-md border border-[var(--color-risk-high)]/40 bg-[var(--color-risk-high)]/5 px-2.5 py-2">
               <p className="text-[11px] font-medium text-[var(--color-risk-high)]">
                 ⚠ 沙箱外全自动运行：AI 可直接修改文件、执行命令、访问网络，不弹任何确认。
               </p>
               <p className="text-[10px] text-[var(--color-text-muted)]">
-                请仅在受信任的隔离容器（如专用
-                VM/Docker）内启用（C-22）。桌面应用请使用"编辑自动"模式。
+                请仅在受信任的隔离容器（如专用 VM/Docker）内启用（C-22）。常规开发请使用“智能自动”。
               </p>
               <label className="flex items-center gap-1.5 text-[11px] text-[var(--color-text)]">
                 <input

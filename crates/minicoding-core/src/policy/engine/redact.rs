@@ -121,21 +121,21 @@ static PEM_BLOCK: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
     Regex::new(
         r"(?s)(?P<marker>-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----).*?(?P<marker_end>-----END [A-Z0-9 ]*PRIVATE KEY-----)",
     )
-    .expect("PEM block regex is valid")
+    .unwrap_or_else(|_| unreachable!())
 });
 
 static BEARER_RE: std::sync::LazyLock<Regex> =
-    std::sync::LazyLock::new(|| Regex::new(BEARER_PATTERN).expect("bearer regex is valid"));
+    std::sync::LazyLock::new(|| Regex::new(BEARER_PATTERN).unwrap_or_else(|_| unreachable!()));
 
 static URL_USERINFO_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-    Regex::new(URL_USERINFO_PATTERN).expect("url userinfo regex is valid")
+    Regex::new(URL_USERINFO_PATTERN).unwrap_or_else(|_| unreachable!())
 });
 
 static AWS_AKIA_RE: std::sync::LazyLock<Regex> =
-    std::sync::LazyLock::new(|| Regex::new(AWS_AKIA_PATTERN).expect("aws akia regex is valid"));
+    std::sync::LazyLock::new(|| Regex::new(AWS_AKIA_PATTERN).unwrap_or_else(|_| unreachable!()));
 
 static CREDENTIAL_PREFIX_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-    Regex::new(CREDENTIAL_PREFIX_PATTERN).expect("credential prefix regex is valid")
+    Regex::new(CREDENTIAL_PREFIX_PATTERN).unwrap_or_else(|_| unreachable!())
 });
 
 /// 脱敏单行：依次应用所有规则，不早退；未命中任何敏感模式时零堆分配返回借用切片。

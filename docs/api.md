@@ -98,7 +98,7 @@ async fn main() -> anyhow::Result<()> {
 
 ---
 
-## 4. HTTP / SSE Server API（`minicoding-server` / `minicoding serve`）
+## 4. HTTP / SSE Server API（`minicoding serve`）
 
 所有 API 路由默认受 Bearer Token（`Authorization: Bearer <token>`）与 `Host` 头 DNS Rebinding 守卫保护；仅 `/health` 免鉴权，仅 SSE 端点 `/sessions/{id}/events` 允许 `?token=` 查询参数。
 
@@ -144,5 +144,5 @@ async fn main() -> anyhow::Result<()> {
 
 | 入口 | 启动方式 | 用途 |
 | :--- | :--- | :--- |
-| **ACP** | `minicoding serve --acp` | 面向编辑器（如 Zed）的 Agent Client Protocol JSON-RPC over stdio 适配 |
+| **ACP v1** | `minicoding serve --acp` | 面向编辑器（Zed / JetBrains）的标准 ACP v1 JSON-RPC over stdio 适配（支持 `session/new|load|prompt|cancel|set_mode` 及旧字段兼容） |
 | **MCP Server** | `minicoding serve --as-mcp-server`（`mcp` feature） | 将内置工具通过 stdio 暴露给其他 MCP Client（默认仅只读工具，写工具需显式 `--expose-write-tools` 并经权限与审计） |

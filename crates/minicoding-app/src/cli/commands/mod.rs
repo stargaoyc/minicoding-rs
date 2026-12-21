@@ -21,6 +21,7 @@ pub mod init;
 pub mod mcp;
 pub mod memory_cmd;
 pub mod migrate;
+pub mod models;
 pub mod recipe;
 pub mod review;
 #[cfg(feature = "serve")]
@@ -36,6 +37,7 @@ pub use init::{InitCommand, run_init_command};
 pub use mcp::McpCommand;
 pub use memory_cmd::{MemoryCommand, run_memory_command};
 pub use migrate::{MigrateStorageCommand, run_migrate_storage_command};
+pub use models::{ModelsCommand, run_models_command};
 pub use recipe::{RecipeCommand, run_recipe_command};
 pub use review::{ReviewCommand, run_review_command};
 #[cfg(feature = "serve")]

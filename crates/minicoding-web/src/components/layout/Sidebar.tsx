@@ -17,7 +17,11 @@ import { Badge } from "../ui/badge";
 import { ScrollArea } from "../ui/scroll-area";
 import { useSessions, useCreateSession, useDeleteSession } from "../../hooks/useSessions";
 import { useSetPermissionMode } from "../../hooks/useTurnControl";
-import { useUIStore, PERMISSION_MODE_OPTIONS } from "../../stores/ui";
+import {
+  useUIStore,
+  PERMISSION_MODE_OPTIONS,
+  FULL_ACCESS_MODE_OPTION,
+} from "../../stores/ui";
 import { notifyToast } from "../../stores/toast";
 import { isTauri } from "../../api/tauri";
 import { loadSavedWebSettings } from "../../stores/webSettings";
@@ -32,8 +36,6 @@ function modeToPermissionMode(mode: SessionModeKey): PermissionMode {
   switch (mode) {
     case "default":
       return "default";
-    case "accept_edits":
-      return "accept_edits";
     case "auto":
       return "auto";
     case "plan":
@@ -107,9 +109,7 @@ export function Sidebar() {
         };
       }
     }
-    if (mode === "accept_edits") {
-      body = { ...body, permission_mode: "accept_edits" };
-    } else if (mode === "auto") {
+    if (mode === "auto") {
       body = { ...body, permission_mode: "auto" };
     } else if (mode === "plan") {
       body = { ...body, plan_mode: true };
@@ -377,7 +377,8 @@ function PermissionModeSwitcher({ sessionId }: { sessionId: string | null }) {
     try {
       await setMode(sessionId, mode, mode === "bypass_permissions" ? true : undefined);
       setPermissionMode(mode);
-      const label = PERMISSION_MODE_OPTIONS.find((o) => o.key === mode)?.label ?? mode;
+      const allOpts = [...PERMISSION_MODE_OPTIONS, FULL_ACCESS_MODE_OPTION];
+      const label = allOpts.find((o) => o.key === mode)?.label ?? mode;
       notifyToast(`权限模式已切换为「${label}」`, "success", 2_000);
     } catch (e) {
       notifyToast(
@@ -389,12 +390,32 @@ function PermissionModeSwitcher({ sessionId }: { sessionId: string | null }) {
     }
   };
 
+  const isFullAccess = permissionMode === "bypass_permissions";
+
   return (
     <div className="border-t border-[var(--color-border)] px-3 py-2">
-      <div className="mb-1.5 text-[10px] font-medium text-[var(--color-text-muted)]">权限模式</div>
-      <div className="flex flex-wrap gap-1">
+      <div className="mb-1.5 flex items-center justify-between text-[10px] font-medium text-[var(--color-text-muted)]">
+        <span>权限模式</span>
+        <button
+          type="button"
+          disabled={switching}
+          onClick={() => void handleClick(isFullAccess ? "auto" : "bypass_permissions")}
+          className={cn(
+            "rounded px-1.5 py-0.5 text-[10px] transition-colors",
+            isFullAccess
+              ? "bg-[var(--color-risk-high)]/15 text-[var(--color-risk-high)] ring-1 ring-[var(--color-risk-high)]/40"
+              : "text-[var(--color-text-muted)]/75 hover:bg-[var(--color-risk-high)]/10 hover:text-[var(--color-risk-high)]",
+          )}
+          title={FULL_ACCESS_MODE_OPTION.hint}
+        >
+          {isFullAccess ? "容器全自动 · 开" : "容器全自动"}
+        </button>
+      </div>
+      <div className="grid grid-cols-3 gap-1">
         {PERMISSION_MODE_OPTIONS.map((opt) => {
-          const active = opt.key === permissionMode;
+          // 历史会话遗留 accept_edits 在 UI 上归并展示至智能自动档位
+          const active =
+            opt.key === permissionMode || (opt.key === "auto" && permissionMode === "accept_edits");
           return (
             <button
               key={opt.key}
@@ -402,7 +423,7 @@ function PermissionModeSwitcher({ sessionId }: { sessionId: string | null }) {
               disabled={switching}
               onClick={() => void handleClick(opt.key)}
               className={cn(
-                "rounded-md px-2 py-1 text-[10px] font-medium transition-colors",
+                "rounded-md px-1.5 py-1 text-center text-[10px] font-medium transition-colors",
                 active
                   ? "bg-[var(--color-accent)]/12 text-[var(--color-accent)] ring-1 ring-[var(--color-accent)]/30"
                   : "text-[var(--color-text-muted)] hover:bg-[var(--color-surface-2)] hover:text-[var(--color-text)]",

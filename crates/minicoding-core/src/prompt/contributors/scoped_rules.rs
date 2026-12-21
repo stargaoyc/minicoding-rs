@@ -13,16 +13,31 @@ use crate::model::PromptError;
 use crate::prompt::{PromptContext, PromptContributor, PromptSection, PromptSectionOrder};
 use crate::provider::BoxFuture;
 use camino::Utf8Path;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
+use std::time::UNIX_EPOCH;
 
-/// 路径作用域规则相对工作区的目录。
+/// 路径作用域规则相对工作区的目录（按优先级依次扫描，兼容 2026 `.agents/rules` 开放约定）。
 pub const RULES_REL_DIR: &str = ".minicoding/rules";
+const RULE_REL_DIRS: &[&str] = &[RULES_REL_DIR, ".agents/rules"];
 
 const MAX_RULE_FILES: usize = 32;
 const MAX_SINGLE_RULE_BYTES: usize = 16 * 1024;
 const MAX_TOTAL_INJECTED_BYTES: usize = 24 * 1024;
 const MAX_DIR_DEPTH: usize = 4;
+const MAX_CACHED_RULE_DIRS: usize = 8;
+
+#[derive(Debug, Clone)]
+struct CachedRuleEntry {
+    mtime_ns: u128,
+    len: u64,
+    parsed: ParsedRuleFile,
+}
+
+static RULES_CACHE: LazyLock<Mutex<HashMap<PathBuf, BTreeMap<String, CachedRuleEntry>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// 路径作用域规则 contributor。
 #[derive(Debug, Default, Clone, Copy)]
@@ -42,11 +57,11 @@ impl PromptContributor for ScopedRulesContributor {
     }
 
     fn build(&self, ctx: &PromptContext) -> BoxFuture<'_, Result<PromptSection, PromptError>> {
-        let rules_dir = ctx.workdir.join(RULES_REL_DIR);
+        let workdir = ctx.workdir.clone();
         let active_files = ctx.active_files.clone();
         Box::pin(async move {
             let rendered = tokio::task::spawn_blocking(move || {
-                load_matching_scoped_rules(&rules_dir, &active_files)
+                load_matching_scoped_rules(&workdir, &active_files)
             })
             .await
             .unwrap_or(None);
@@ -70,28 +85,37 @@ impl PromptContributor for ScopedRulesContributor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedRuleFile {
     rel_name: String,
+    priority: u8,
     description: Option<String>,
     globs: Vec<String>,
     body: String,
 }
 
-/// 扫描 `<workdir>/.minicoding/rules/` 并筛选与 `active_files` 匹配的规则文本。
-fn load_matching_scoped_rules(rules_dir: &Utf8Path, active_files: &[String]) -> Option<String> {
-    let dir_path = rules_dir.as_std_path();
-    let meta = std::fs::symlink_metadata(dir_path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return None;
+/// 扫描 `<workdir>/.minicoding/rules/` 与 `<workdir>/.agents/rules/`，按 `active_files` 过滤并按优先级置顶排序。
+fn load_matching_scoped_rules(workdir: &Utf8Path, active_files: &[String]) -> Option<String> {
+    let mut parsed_rules: Vec<ParsedRuleFile> = Vec::new();
+    for rel_dir in RULE_REL_DIRS {
+        let rules_dir = workdir.join(rel_dir);
+        let dir_path = rules_dir.as_std_path();
+        let Ok(meta) = std::fs::symlink_metadata(dir_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if let Some(parent) = dir_path.parent()
+            && let Ok(pmeta) = std::fs::symlink_metadata(parent)
+            && pmeta.file_type().is_symlink()
+        {
+            continue;
+        }
+        let mut files: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
+        collect_rule_md_files(dir_path, dir_path, 0, &mut files);
+        if !files.is_empty() {
+            parsed_rules.extend(load_parsed_rules_cached(dir_path, &files));
+        }
     }
-    if let Some(parent) = dir_path.parent()
-        && let Ok(pmeta) = std::fs::symlink_metadata(parent)
-        && pmeta.file_type().is_symlink()
-    {
-        return None;
-    }
-
-    let mut files: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
-    collect_rule_md_files(dir_path, dir_path, 0, &mut files);
-    if files.is_empty() {
+    if parsed_rules.is_empty() {
         return None;
     }
 
@@ -102,17 +126,7 @@ fn load_matching_scoped_rules(rules_dir: &Utf8Path, active_files: &[String]) -> 
         .collect();
 
     let mut matched_rules: Vec<ParsedRuleFile> = Vec::new();
-    for (rel_name, abs_path) in files {
-        let Ok(raw_bytes) = std::fs::read(&abs_path) else {
-            continue;
-        };
-        let sliced = if raw_bytes.len() > MAX_SINGLE_RULE_BYTES {
-            &raw_bytes[..MAX_SINGLE_RULE_BYTES]
-        } else {
-            &raw_bytes
-        };
-        let raw_text = String::from_utf8_lossy(sliced);
-        let parsed = parse_rule_markdown(&rel_name, &raw_text);
+    for parsed in parsed_rules {
         if parsed.body.trim().is_empty() {
             continue;
         }
@@ -130,6 +144,12 @@ fn load_matching_scoped_rules(rules_dir: &Utf8Path, active_files: &[String]) -> 
     if matched_rules.is_empty() {
         return None;
     }
+    // 显式优先级（critical/high=0 < normal=1 < low=2）置顶排序，同级按路径字典序确定性排列。
+    matched_rules.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.rel_name.cmp(&b.rel_name))
+    });
 
     let mut out = String::new();
     for rule in matched_rules {
@@ -157,6 +177,70 @@ fn load_matching_scoped_rules(rules_dir: &Utf8Path, active_files: &[String]) -> 
     }
     let trimmed = out.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// 按 `(path, mtime_ns, len)` 增量缓存解析后的规则文件，避免多步工具循环每步重复读盘与解析 YAML。
+fn load_parsed_rules_cached(
+    dir_path: &std::path::Path,
+    files: &BTreeMap<String, PathBuf>,
+) -> Vec<ParsedRuleFile> {
+    let key = dir_path
+        .canonicalize()
+        .unwrap_or_else(|_| dir_path.to_path_buf());
+    let mut cache = RULES_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !cache.contains_key(&key)
+        && cache.len() >= MAX_CACHED_RULE_DIRS
+        && let Some(evict) = cache.keys().next().cloned()
+    {
+        cache.remove(&evict);
+    }
+    let dir_cache = cache.entry(key).or_default();
+    dir_cache.retain(|rel, _| files.contains_key(rel));
+
+    let mut result = Vec::with_capacity(files.len());
+    for (rel_name, abs_path) in files {
+        let Ok(meta) = std::fs::symlink_metadata(abs_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        let len = meta.len();
+        if let Some(hit) = dir_cache.get(rel_name)
+            && hit.mtime_ns == mtime_ns
+            && hit.len == len
+        {
+            result.push(hit.parsed.clone());
+            continue;
+        }
+        let Ok(raw_bytes) = std::fs::read(abs_path) else {
+            continue;
+        };
+        let sliced = if raw_bytes.len() > MAX_SINGLE_RULE_BYTES {
+            &raw_bytes[..MAX_SINGLE_RULE_BYTES]
+        } else {
+            &raw_bytes
+        };
+        let raw_text = String::from_utf8_lossy(sliced);
+        let parsed = parse_rule_markdown(rel_name, &raw_text);
+        dir_cache.insert(
+            rel_name.clone(),
+            CachedRuleEntry {
+                mtime_ns,
+                len,
+                parsed: parsed.clone(),
+            },
+        );
+        result.push(parsed);
+    }
+    result
 }
 
 fn collect_rule_md_files(
@@ -215,6 +299,7 @@ fn parse_rule_markdown(rel_name: &str, raw: &str) -> ParsedRuleFile {
     let Some(rest) = trimmed.strip_prefix("---\n") else {
         return ParsedRuleFile {
             rel_name: rel_name.to_string(),
+            priority: 1,
             description: None,
             globs: Vec::new(),
             body: trimmed.to_string(),
@@ -223,6 +308,7 @@ fn parse_rule_markdown(rel_name: &str, raw: &str) -> ParsedRuleFile {
     let Some(end_idx) = rest.find("\n---") else {
         return ParsedRuleFile {
             rel_name: rel_name.to_string(),
+            priority: 1,
             description: None,
             globs: Vec::new(),
             body: trimmed.to_string(),
@@ -235,6 +321,7 @@ fn parse_rule_markdown(rel_name: &str, raw: &str) -> ParsedRuleFile {
         .unwrap_or(after_marker)
         .to_string();
 
+    let mut priority: u8 = 1;
     let mut description: Option<String> = None;
     let mut globs: Vec<String> = Vec::new();
     let mut in_glob_list = false;
@@ -278,6 +365,13 @@ fn parse_rule_markdown(rel_name: &str, raw: &str) -> ParsedRuleFile {
                     }
                 }
             }
+            "priority" => {
+                priority = match unquote_yaml(val).to_ascii_lowercase().as_str() {
+                    "critical" | "high" | "0" => 0,
+                    "low" | "2" => 2,
+                    _ => 1,
+                };
+            }
             "description" => {
                 let cleaned = unquote_yaml(val);
                 if !cleaned.is_empty() {
@@ -290,6 +384,7 @@ fn parse_rule_markdown(rel_name: &str, raw: &str) -> ParsedRuleFile {
 
     ParsedRuleFile {
         rel_name: rel_name.to_string(),
+        priority,
         description,
         globs,
         body,

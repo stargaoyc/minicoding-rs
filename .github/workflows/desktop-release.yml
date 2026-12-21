@@ -108,14 +108,14 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm run build
 
-      - name: Build minicoding-server binary
-        run: cargo build --release -p minicoding-app --bin minicoding-server --features serve,otel,sqlite --target ${{ matrix.target }}
+      - name: Build minicoding binary (unified CLI + serve sidecar)
+        run: cargo build --release -p minicoding-app --bin minicoding --features serve,otel,sqlite --target ${{ matrix.target }}
 
       - name: Place sidecar binary (Unix)
         if: runner.os != 'Windows'
         run: |
           mkdir -p crates/minicoding-desktop/binaries
-          cp target/${{ matrix.target }}/release/minicoding-server \
+          cp target/${{ matrix.target }}/release/minicoding \
              crates/minicoding-desktop/binaries/minicoding-server-sidecar-${{ matrix.target }}
           chmod +x crates/minicoding-desktop/binaries/minicoding-server-sidecar-${{ matrix.target }}
 
@@ -124,7 +124,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path crates/minicoding-desktop/binaries
-          Copy-Item "target/${{ matrix.target }}/release/minicoding-server.exe" `
+          Copy-Item "target/${{ matrix.target }}/release/minicoding.exe" `
                     "crates/minicoding-desktop/binaries/minicoding-server-sidecar-${{ matrix.target }}.exe"
 
       - name: Tauri build

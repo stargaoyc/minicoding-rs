@@ -48,7 +48,7 @@
 | `minicoding-store` | L2 | 必选 `SqliteStore`（WAL + FTS5 + `AtomicSessionOutbox` + `auto_memories` + Session Tree `parent_id`）、独立 Shadow Git 检查点、统一记忆贡献者、纯参数化 `SKILL.md` 存储、`FileAuditSink`、只读历史 `legacy_jsonl.rs` 导入与导出 | 禁止依赖其他 L2 Crate |
 | `minicoding-tools` | L2 | `fs.*`（Hashline 编辑与错误修复切片）、`shell.*`（零轮询后台任务）、`web.*`（SSRF 校验）、`git.*`、`repo.map`（PageRank）、`repo.symbol`（增量离线符号索引）、Agent LSP Client（自动回退至内置符号索引）、`task.*`、`plan.*`、`worktree`、MCP Client/Server（SHA-256 锁定 + `rmcp`） | 禁止依赖 `minicoding-app` |
 | `minicoding-app` | L3 | 唯一装配根（`sdk::builder` / `sdk::provider_setup` / `server::runtime_builder`）、CLI、TUI、HTTP/SSE Server、ACP、MCP Server、Rust SDK (`Client`) | 禁止双轨装配漂移 |
-| `minicoding-desktop` | L3+ | Tauri 2.x 桌面壳，以 sidecar 方式拉起 `minicoding-server` 并复用系统钥匙串 | 默认不随 `--all-features` 编译 |
+| `minicoding-desktop` | L3+ | Tauri 2.x 桌面壳，以 sidecar 方式拉起 `minicoding serve` 并复用系统钥匙串 | 默认不随 `--all-features` 编译 |
 | `minicoding-web/` | 前端 | React 19 + TypeScript 7 + Vite 8 + Tailwind v4 SPA，提供分组工具步骤卡片、实时重试倒计时、命令面板（`Ctrl/⌘ K`）、红绿 Diff 审批与持久化 Thinking 折叠 | 禁止包含编排或权限短路逻辑 |
 
 ---
@@ -72,12 +72,12 @@
 ### 3.1 System Prompt 顺序与缓存前缀
 `PromptPipeline` 恒常启用，按固定顺序拼装：
 1. **稳定可缓存前缀（第 1–6 段，`cacheable = true`）**：`Identity` → `System` → **`ProjectRules`（`AGENTS.md` 分层文档，按重要性置顶至第 3 位）** → `TaskGuidelines` → `Communication` → `Environment`。
-2. **动态尾段（第 7–10 段，`cacheable = false`）**：`UserRules`、`ToolSummary`（含未展开延迟工具单行索引）、`Extension`（**Path-Scoped Rules**、**统一实时记忆 `long_term.md` + `auto_memories`**、跨会话 `.minicoding/progress.md`、Hook 注入）、`Skills`。
+2. **动态尾段（第 8–10 段，`cacheable = false`）**：`ToolSummary`（含未展开延迟工具单行索引）、`Extension`（**Path-Scoped Rules**、**统一实时记忆 `long_term.md` + `auto_memories`**、跨会话 `.minicoding/progress.md`、Hook 注入）、`Skills`。
 3. 稳定前缀与瞬态尾段以 `EPHEMERAL_SYSTEM_DELIMITER` 分隔，Anthropic 适配器仅对稳定前缀与工具定义末位打缓存断点；OpenAI Chat/Responses 透传 `prompt_cache_key`。
 
 ### 3.2 路径作用域规则（Path-Scoped Rules）
-`ScopedRulesContributor` 递归读取 `<workdir>/.minicoding/rules/*.md`（拒绝符号链接，单文件 ≤ 16 KiB，最多 32 文件，总注入 ≤ 24 KiB，经脱敏处理）：
-- 支持 YAML Frontmatter 的 `paths:` 与 `globs:`（含 `**`、`*`、`?`、`{a,b}`）；
+`ScopedRulesContributor` 递归读取 `<workdir>/.minicoding/rules/*.md` 与 `<workdir>/.agents/rules/*.md`（拒绝符号链接，单文件 ≤ 16 KiB，最多 32 文件，总注入 ≤ 24 KiB，经脱敏处理）：
+- 支持 YAML Frontmatter 的 `paths:`、`globs:`（含 `**`、`*`、`?`、`{a,b}`）与 `priority:`（`critical`/`high`/`normal`/`low` 置顶排序）；
 - 无 `paths`/`globs` 的规则始终生效；声明路径条件的规则仅当 `PromptContext::active_files`（由 `ContextManagerImpl` 自动从近期工具调用与用户输入提取）命中任一 glob 时注入。
 
 ### 3.3 正交 V2 压缩与防 Context Collapse

@@ -104,48 +104,67 @@ struct CachedRepoIndex {
 static INDEX_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedRepoIndex>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// 增量刷新并返回工作区全部符号列表（仅重新解析新增或 `mtime/len` 发生变化的源码文件）。
+/// 增量刷新并返回工作区全部符号列表（基于 `ignore::WalkBuilder::build_parallel` 多核并行扫盘，仅重新解析新增或 `mtime/len` 发生变化的源码文件）。
 #[must_use]
 pub fn refresh_workspace_symbols(workdir: &Utf8Path) -> Vec<SymbolEntry> {
     let root = workdir.as_std_path();
     let canonical_key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
 
-    let mut current_files: BTreeMap<String, (PathBuf, u128, u64)> = BTreeMap::new();
+    let collected: Mutex<BTreeMap<String, (PathBuf, u128, u64)>> = Mutex::new(BTreeMap::new());
+    let file_count = std::sync::atomic::AtomicUsize::new(0);
     let walker = WalkBuilder::new(root)
         .hidden(true)
         .git_ignore(true)
         .max_depth(Some(10))
-        .build();
+        .build_parallel();
 
-    for entry in walker.flatten() {
-        if current_files.len() >= MAX_INDEXED_FILES {
-            break;
-        }
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        let path = entry.path();
-        if !is_supported_source_ext(path) {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.len() > MAX_INDEX_FILE_BYTES {
-            continue;
-        }
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        current_files.insert(rel, (path.to_path_buf(), mtime_ns, meta.len()));
-    }
+    walker.run(|| {
+        let collected = &collected;
+        let file_count = &file_count;
+        Box::new(move |entry_res| {
+            if file_count.load(std::sync::atomic::Ordering::Relaxed) >= MAX_INDEXED_FILES {
+                return ignore::WalkState::Quit;
+            }
+            let Ok(entry) = entry_res else {
+                return ignore::WalkState::Continue;
+            };
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                return ignore::WalkState::Continue;
+            }
+            let path = entry.path();
+            if !is_supported_source_ext(path) {
+                return ignore::WalkState::Continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                return ignore::WalkState::Continue;
+            };
+            if meta.len() > MAX_INDEX_FILE_BYTES {
+                return ignore::WalkState::Continue;
+            }
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let mut guard = collected
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= MAX_INDEXED_FILES {
+                return ignore::WalkState::Quit;
+            }
+            guard.insert(rel, (path.to_path_buf(), mtime_ns, meta.len()));
+            file_count.store(guard.len(), std::sync::atomic::Ordering::Relaxed);
+            ignore::WalkState::Continue
+        })
+    });
+    let current_files = collected
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     let mut cache = INDEX_CACHE
         .lock()

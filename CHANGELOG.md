@@ -6,19 +6,25 @@ Versions follow [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Models.dev Dynamic Catalog Sync (`minicoding models list|sync`)**: added `catalog_sync.rs` and `minicoding models` CLI subcommand to inspect and sync up-to-date model context windows, vision capabilities, and pricing from `https://models.dev/api.json` into `~/.minicoding/models.json`.
+- **Standard ACP v1 Compatibility**: added standard 2026 Agent Client Protocol v1 methods (`session/new`, `session/load`, `session/prompt`, `session/cancel`, `session/set_mode`) and handshake fields (`protocolVersion: 1`, `agentInfo`, `agentCapabilities`) alongside legacy field aliases for Zed and JetBrains IDEs.
+- **Prebuilt Installation Support**: added `[package.metadata.binstall]` for `cargo binstall minicoding-app` and enabled `homebrew` installer generation in `dist-workspace.toml`.
 - **Incremental Delta Compaction**: separated prior `[summarized #N]` checkpoints (`<previous_checkpoint>`) from newly accumulated turns (`<new_delta_transcript>`) in L2 compaction and heuristic fallback to prevent context collapse across repeated compactions.
-- **Priority-Top `ProjectRules` & Path-Scoped Rules**: promoted `AGENTS.md` (`ProjectRules`) to slot 3 inside the cacheable system prefix; added `ScopedRulesContributor` to load `<workdir>/.minicoding/rules/*.md` on demand based on YAML frontmatter `paths:` / `globs:` matched against active session files.
-- **Pure-Rust Incremental Symbol Index (`repo.symbol`)**: added mtime/size-cached symbol extraction (`search`/`definition`/`references`/`outline`) with cached identifier-set reference pruning and automatic offline fallback for `lsp.definition`, `lsp.references`, and `lsp.symbols`.
+- **Priority-Top `ProjectRules` & Path-Scoped Rules**: promoted `AGENTS.md` (`ProjectRules`) to slot 3 inside the cacheable system prefix; added `ScopedRulesContributor` to load `<workdir>/.minicoding/rules/*.md` and `.agents/rules/*.md` on demand based on YAML frontmatter `paths:` / `globs:` and `priority:` matched against active session files.
+- **Pure-Rust Parallel Incremental Symbol Index (`repo.symbol`)**: added `WalkBuilder::build_parallel()` mtime/size-cached symbol extraction (`search`/`definition`/`references`/`outline`) with cached identifier-set reference pruning and automatic offline fallback for `lsp.definition`, `lsp.references`, and `lsp.symbols`.
 - **Live 429 Retry Countdown**: added ephemeral `Event::LlmRetrying`, unified multi-format `parse_retry_after_ms` (`retry-after-ms`, float/integer/HTTP-Date `Retry-After`, `x-ratelimit-reset-*`), 4x backoff on headerless 429s, and live retry banners/notices across CLI, TUI, and Web.
 - **Soft Message-Count L1 Micro-Compaction**: added `[context] soft_compact_messages = 80` (with 24-message hysteresis) to fold stale/old tool observations before hitting token hard watermarks.
 
 ### Changed
+- **Single Unified Server Binary**: merged the duplicate `minicoding-server` binary into `minicoding serve` across CLI, E2E tests, Tauri sidecar (`sidecar.rs`), and `desktop-release.yml`.
+- **3-Tier Web Permission Modes**: streamlined Web UI permission modes to `Plan` / `Auto` (default) / `Ask` plus an isolated Container Full Access switch (preserving backward compatibility for legacy `accept_edits` sessions).
+- **Zero Production `unwrap()`/`expect()` & Zero Production God Files (>1000 LOC)**: eliminated the remaining 9 static regex `.expect()` calls in `redact.rs` and `web/search.rs`, delegated `SessionSummarizerImpl` to core `summarize_with_fallback_focus`, and decomposed all remaining >1000 LOC production files (`http.rs`, `session_mgr.rs`, `manager.rs`, `tui/app.rs`, `shell_ast/analyzer.rs`, `rmcp.rs`, `shell/run.rs`, `hooks/engine/{builtin,registry}.rs`, `hooks/trait_def.rs`, `journal_impl.rs`, `runtime/permission.rs`).
 - **Unified Live Memory Injection**: merged live `long_term.md` loading into `AutoMemoryContributor` (`with_unified_long_term(true)`) under a single character budget, removing stale startup snapshots.
 - **Web UX Overhaul**: replaced legacy theme with a neutral Slate/Zinc design system, grouped tool calls/results into `ToolActivityGroup`, switched auto-scroll to jitter-free rAF, kept mid-turn Stop (`Esc`) permanently active across multi-step tool loops, and fixed `TracePanel` tool names.
 - **SSE Cursor & Session Storage**: bypassed the 1024-slot replay ring for ephemeral events via `EventCursor::allocate_ephemeral_seq()`, tracked `evicted_through` for accurate replay classification, merged per-session event subscribers into a single sequencer task, and wired `DELETE /sessions/{id}` to O(1) SQLite deletion (`delete_persistent`).
 
 ### Removed
-- Removed dead NDJSON-era `crates/minicoding-protocol/src/command.rs` (`Command`, `SessionConfig`) and corresponding generated TS bindings, plus three unmounted split files.
+- Removed duplicate `crates/minicoding-app/src/bin/server.rs`, dead legacy compaction files (`weight.rs`, `clip.rs`), empty `UserRulesContributor` (`user_rules.rs`), duplicate shell redaction helpers in `shell/run.rs`, dead NDJSON-era `crates/minicoding-protocol/src/command.rs`, and three unmounted split files.
 
 ### Fixed
 - Persisted clear terminal failure notices on `TurnOutcome::Failed` / `Err` so Web/SSE clients no longer stop silently on rate limits or provider errors.

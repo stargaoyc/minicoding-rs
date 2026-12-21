@@ -124,10 +124,23 @@ impl PromptPipeline {
                 .then_with(|| a.contributor_name.cmp(&b.contributor_name))
         });
 
-        // 3. 拼接：带 boundary 的段包裹标签，段间空行分隔。
-        let est_cap: usize = sections.iter().map(|s| s.content.len() + 32).sum();
+        // 3. 拼接：稳定可缓存段（1-6）与易变动态段（7-10）之间自动插入 `EPHEMERAL_SYSTEM_DELIMITER`，
+        //    使 Anthropic 仅对稳定前缀打 `cache_control: ephemeral`，防止 Path-Scoped Rules /
+        //    `@memory` / `progress.md` / `tool.search` 等每轮动态变化击穿系统与历史 KV Cache。
+        let est_cap: usize = sections.iter().map(|s| s.content.len() + 32).sum::<usize>() + 64;
         let mut buf = String::with_capacity(est_cap);
+        let mut seen_cacheable = false;
+        let mut delim_emitted = false;
         for s in &sections {
+            if s.cacheable {
+                seen_cacheable = true;
+            } else if seen_cacheable && !delim_emitted {
+                while buf.ends_with('\n') {
+                    buf.pop();
+                }
+                buf.push_str(EPHEMERAL_SYSTEM_DELIMITER);
+                delim_emitted = true;
+            }
             if let Some(b) = s.boundary {
                 use std::fmt::Write as _;
                 let _ = write!(buf, "<{b}>\n{}\n</{b}>\n\n", s.content);
@@ -304,5 +317,33 @@ mod tests {
         assert_eq!(sp.sections[0].contributor_name, "aaa");
         assert_eq!(sp.sections[1].contributor_name, "zzz");
         assert_eq!(sp.text, "A\n\nZ\n\n");
+    }
+
+    #[tokio::test]
+    async fn emits_ephemeral_delimiter_between_cacheable_and_volatile_sections() {
+        let mut p = PromptPipeline::new();
+        p.register(Arc::new(StaticContributor {
+            name: "project_rules",
+            order: PromptSectionOrder::ProjectRules,
+            content: "stable AGENTS.md",
+            boundary: Some("project_doc"),
+            cacheable: true,
+        }));
+        p.register(Arc::new(StaticContributor {
+            name: "scoped_rules",
+            order: PromptSectionOrder::Extension,
+            content: "dynamic rust rule",
+            boundary: Some("scoped_rules"),
+            cacheable: false,
+        }));
+        let sp = p.build(&ctx()).await.expect("build");
+        let (stable, volatile) = sp
+            .text
+            .split_once(EPHEMERAL_SYSTEM_DELIMITER)
+            .expect("must emit EPHEMERAL_SYSTEM_DELIMITER between cacheable and volatile");
+        assert!(stable.contains("<project_doc>\nstable AGENTS.md\n</project_doc>"));
+        assert!(volatile.contains("<scoped_rules>\ndynamic rust rule\n</scoped_rules>"));
+        // Only emitted once even with multiple volatile sections
+        assert_eq!(sp.text.matches(EPHEMERAL_SYSTEM_DELIMITER).count(), 1);
     }
 }

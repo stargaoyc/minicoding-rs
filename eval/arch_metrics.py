@@ -47,6 +47,7 @@ def collect_size_and_hygiene_metrics() -> dict:
     rs_files = sorted(CRATES_DIR.rglob("*.rs"))
     total_loc = 0
     god_files_1000: list[dict] = []
+    prod_god_files_1000: list[dict] = []
     large_files_500: list[dict] = []
     max_file = {"path": "", "loc": 0}
 
@@ -64,8 +65,16 @@ def collect_size_and_hygiene_metrics() -> dict:
         total_loc += loc
         if loc > max_file["loc"]:
             max_file = {"path": rel, "loc": loc}
+        is_test_only_file = (
+            "/tests/" in rel
+            or "/src/testing/" in rel
+            or "/benches/" in rel
+            or rel.endswith("_tests.rs")
+        )
         if loc > 1000:
             god_files_1000.append({"path": rel, "loc": loc})
+            if not is_test_only_file:
+                prod_god_files_1000.append({"path": rel, "loc": loc})
         elif loc > 500:
             large_files_500.append({"path": rel, "loc": loc})
 
@@ -112,6 +121,8 @@ def collect_size_and_hygiene_metrics() -> dict:
         "rust_file_count": len(rs_files),
         "total_rust_loc": total_loc,
         "god_files_gt_1000_loc": len(god_files_1000),
+        "prod_god_files_gt_1000_loc": len(prod_god_files_1000),
+        "prod_god_files_list": prod_god_files_1000,
         "large_files_501_1000_loc": len(large_files_500),
         "max_file": max_file,
         "ai_diary_comment_lines": ai_diary_lines,
@@ -400,7 +411,11 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 30. PostToolUse / PostToolUseFailure hooks consume extras, inject_contexts, and async_rewake
-    perm_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/permission.rs"))
+    perm_rs = (
+        strip_test_module(read_text("crates/minicoding-core/src/runtime/permission.rs"))
+        + "\n"
+        + strip_test_module(read_text("crates/minicoding-core/src/runtime/permission_exec.rs"))
+    )
     record(
         "post_tool_hooks_full_lifecycle",
         "fn consume_post_hook_result(" in perm_rs and "for_event_with_tool(HookEvent::PostToolUse" in perm_rs,
@@ -1287,10 +1302,9 @@ def evaluate_invariants() -> dict[str, dict]:
 
     # 93. LSP Windows URI & Server-Request Safety, Worktree Hook Hardening, Sidecar Retention & Desktop File Guard:
     # lsp/manager.rs strips Windows \\?\ verbatim prefix & handles server-to-client requests without hijacking client IDs,
-    # worktree.rs disables git hooks/fsmonitor, bin/server.rs reuses shared serve config/guards (/v1 + full-access confirmation),
+    # worktree.rs disables git hooks/fsmonitor, unified `minicoding serve` enforces /v1 & full-access confirmation,
     # sidecar.rs retains standalone child & bounds port heuristic, desktop open_workspace_file blocks executables/URLs,
     # and Web useChat gates 5s pending polling to active turns/dialogs
-    bin_server_rs = strip_test_module(read_text("crates/minicoding-app/src/bin/server.rs"))
     desktop_sidecar_rs = strip_test_module(read_text("crates/minicoding-desktop/src/sidecar.rs"))
     desktop_main_rs = strip_test_module(read_text("crates/minicoding-desktop/src/main.rs"))
     use_chat_ts = read_text("crates/minicoding-web/src/hooks/useChat.ts")
@@ -1301,12 +1315,12 @@ def evaluate_invariants() -> dict[str, dict]:
         and 'method == "workspace/configuration"' in lsp_mgr_rs
         and "core.hooksPath=/dev/null" in worktree_rs
         and '"https://api.openai.com/v1"' in serve_rs
-        and "resolve_serve_provider_config(" in bin_server_rs
-        and "validate_http_startup_guards(" in bin_server_rs
+        and "pub fn resolve_serve_provider_config(" in serve_rs
+        and "pub fn validate_http_startup_guards(" in serve_rs
         and "STANDALONE_SIDECAR" in desktop_sidecar_rs
         and "BLOCKED_EXEC_EXTS" in desktop_main_rs
         and "shouldPollPending" in use_chat_ts,
-        "LSP must strip Windows \\\\?\\ prefix and reply to server requests, worktree must disable git hooks, bin/server must reuse shared /v1 config & C-22 guards, sidecar must retain standalone child, desktop must block opening executables, and Web must gate pending poll",
+        "LSP must strip Windows \\\\?\\ prefix and reply to server requests, worktree must disable git hooks, unified serve.rs must enforce /v1 config & C-22 guards, sidecar must retain standalone child, desktop must block opening executables, and Web must gate pending poll",
     )
 
     # 94. Consolidation Closure: legacy LSP-as-Agent/NDJSON/warm_up removed,
@@ -1377,8 +1391,8 @@ def evaluate_invariants() -> dict[str, dict]:
         and "fn read_skill_file_safe(" in skills_store_rs
         and "symlink_metadata(" in skills_store_rs
         and "pub fn resolve_serve_provider_config(" in serve_rs
-        and "resolve_serve_provider_config(" in bin_server_rs,
-        "All eval check.sh must enable pipefail, mock_server.py must cover all 8 tasks cross-platform, DiskSkillStore must reject symlinks via read_skill_file_safe, and serve.rs/bin/server.rs must share resolve_serve_provider_config",
+        and not (REPO_ROOT / "crates/minicoding-app/src/bin/server.rs").exists(),
+        "All eval check.sh must enable pipefail, mock_server.py must cover all 8 tasks cross-platform, DiskSkillStore must reject symlinks via read_skill_file_safe, and unified serve.rs must own resolve_serve_provider_config without duplicate bin/server.rs",
     )
 
     # 96. Windows 10/11 Token Hardening, LSP RAII Cleanup, Legacy JSONL Fallback, MessageMeta Usage & Eval Safety:
@@ -1722,6 +1736,42 @@ def evaluate_invariants() -> dict[str, dict]:
         and "Event::LlmRetrying" in cli_main
         and "idents: HashSet<String>" in symbol_index_rs,
         "Must implement incremental delta compaction (split_previous_checkpoint + generation counter), promote cacheable ProjectRules to slot 3, wire ScopedRulesContributor (.minicoding/rules/*.md paths/globs + active_files), track EventCursor::evicted_through, print LlmRetrying in CLI, and prune symbol_index references via cached idents",
+    )
+
+    # 107. Flagship Consolidation & Hygiene Closure:
+    # zero non-test unwrap/expect, unified `minicoding serve` (no duplicate bin/server.rs),
+    # `minicoding models list|sync` (models.dev), ACP v1 standard methods (`session/new|load|prompt|cancel|set_mode`),
+    # dead weight.rs/clip.rs/user_rules.rs removed, SessionSummarizerImpl delegating to core fallback,
+    # shell/run.rs single redaction source, 3-tier Web permission modes + Full Access switch,
+    # ScopedRules `.agents/rules` + priority, parallel symbol_index, cargo-binstall & god-file reduction
+    acp_rs = strip_test_module(read_text("crates/minicoding-app/src/server/acp.rs"))
+    models_cmd_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/models.rs"))
+    catalog_sync_rs = strip_test_module(read_text("crates/minicoding-providers/src/catalog_sync.rs"))
+    session_sum_rs = strip_test_module(read_text("crates/minicoding-store/src/memory/session_sum.rs"))
+    dist_ws_toml = read_text("dist-workspace.toml")
+    prod_god_count = hygiene_snap["prod_god_files_gt_1000_loc"]
+    prod_god_list = hygiene_snap["prod_god_files_list"]
+    record(
+        "flagship_consolidation_acp_v1_models_sync_zero_unwrap_and_god_file_reduction",
+        unwrap_cnt == 0
+        and prod_god_count == 0
+        and not (REPO_ROOT / "crates/minicoding-app/src/bin/server.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-core/src/context/engine/weight.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-core/src/context/engine/compress/clip.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-core/src/prompt/contributors/user_rules.rs").exists()
+        and "fn redact_secrets(" not in shell_run
+        and "summarize_with_fallback_focus(" in session_sum_rs
+        and '"session/new"' in acp_rs
+        and '"session/prompt"' in acp_rs
+        and '"session/set_mode"' in acp_rs
+        and "pub struct ModelsCommand" in models_cmd_rs
+        and "parse_models_dev_payload(" in catalog_sync_rs
+        and "[package.metadata.binstall]" in app_cargo_txt
+        and '"homebrew"' in dist_ws_toml
+        and '".agents/rules"' in scoped_rules_rs
+        and "build_parallel()" in symbol_index_rs
+        and "FULL_ACCESS_MODE_OPTION" in web_ui_ts,
+        f"Must achieve 0 non-test unwrap/expect (found {unwrap_cnt}), 0 production files >1000 LOC (found {prod_god_count}: {prod_god_list}), remove duplicate bin/server.rs & dead weight/clip/user_rules/shell redact_secrets, delegate SessionSummarizerImpl to core, support ACP v1, add `minicoding models sync`, configure binstall+homebrew, support `.agents/rules` + parallel symbol_index, and ship 3-tier Web permission modes",
     )
 
     return checks
