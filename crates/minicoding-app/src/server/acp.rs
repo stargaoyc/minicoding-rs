@@ -906,6 +906,9 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_unknown_method_returns_method_not_found() {
+        let _lock = crate::server::test_support::ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _guard = crate::server::test_support::EnvGuard::set(dir.path().to_str().expect("utf8"));
         let mgr = Arc::new(SessionManager::new(test_params(), Duration::from_secs(5)));
         let (stdout, mut rx) = capture_stdout().await;
         let msg = serde_json::json!({
@@ -931,6 +934,9 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_cancel_notification_for_nonexistent_session_is_no_op() {
+        let _lock = crate::server::test_support::ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _guard = crate::server::test_support::EnvGuard::set(dir.path().to_str().expect("utf8"));
         let mgr = Arc::new(SessionManager::new(test_params(), Duration::from_secs(5)));
         let (stdout, mut rx) = capture_stdout().await;
         let msg = serde_json::json!({
@@ -955,6 +961,9 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_returns_shutdown_error() {
+        let _lock = crate::server::test_support::ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _guard = crate::server::test_support::EnvGuard::set(dir.path().to_str().expect("utf8"));
         let mgr = Arc::new(SessionManager::new(test_params(), Duration::from_secs(5)));
         let (stdout, _rx) = capture_stdout().await;
         let msg = serde_json::json!({

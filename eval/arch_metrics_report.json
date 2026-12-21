@@ -2,7 +2,7 @@
   "schema_version": 1,
   "hygiene": {
     "rust_file_count": 338,
-    "total_rust_loc": 107961,
+    "total_rust_loc": 107995,
     "god_files_gt_1000_loc": 13,
     "large_files_501_1000_loc": 48,
     "max_file": {

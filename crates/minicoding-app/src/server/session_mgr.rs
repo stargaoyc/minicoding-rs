@@ -858,11 +858,13 @@ impl SessionManager {
             }
         }
         // 2. 回退：消息日志路径（旧会话无事件流）
-        let messages = bundle
-            .storage()
-            .load(&session_id.to_string())
-            .await
-            .map_err(|e| SessionManagerError::BuildFailed(e.to_string()))?;
+        let messages = match bundle.storage().load(&session_id.to_string()).await {
+            Ok(msgs) => msgs,
+            Err(minicoding_core::storage::StorageError::NotFound(_)) => {
+                return Err(SessionManagerError::NotFound(session_id.to_string()));
+            }
+            Err(e) => return Err(SessionManagerError::BuildFailed(e.to_string())),
+        };
         if messages.is_empty() {
             return Err(SessionManagerError::NotFound(session_id.to_string()));
         }

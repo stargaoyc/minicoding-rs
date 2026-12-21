@@ -28,15 +28,38 @@ fn test_params() -> ServerRuntimeParams {
 
 #[tokio::test]
 async fn resolve_nonexistent_permission_errors() {
+    let _g = ENV_LOCK.lock().await;
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let dir_str = dir
+        .path()
+        .to_str()
+        .expect("tempdir 路径应为 UTF-8")
+        .to_string();
+    let _guard = EnvGuard::set(&dir_str);
+    // 即使存在历史 sessions 目录，缺失会话也必须返回 NotFound 而非 BuildFailed
+    std::fs::create_dir_all(dir.path().join("sessions")).expect("mkdir sessions");
+
     let mgr = SessionManager::new(test_params(), Duration::from_secs(5));
     let result = mgr
         .resolve_permission("nonexistent", "perm-1", Decision::Allow)
         .await;
-    assert!(matches!(result, Err(SessionManagerError::NotFound(_))));
+    assert!(
+        matches!(result, Err(SessionManagerError::NotFound(_))),
+        "expected NotFound, got {result:?}"
+    );
 }
 
 #[tokio::test]
 async fn get_nonexistent_session_returns_none() {
+    let _g = ENV_LOCK.lock().await;
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let dir_str = dir
+        .path()
+        .to_str()
+        .expect("tempdir 路径应为 UTF-8")
+        .to_string();
+    let _guard = EnvGuard::set(&dir_str);
+
     let mgr = SessionManager::new(test_params(), Duration::from_secs(5));
     let result = mgr.get("nonexistent");
     assert!(result.is_none());

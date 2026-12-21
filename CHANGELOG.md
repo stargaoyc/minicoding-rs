@@ -3,52 +3,52 @@
 All notable changes to `minicoding-rs` are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
-## [2.3.0] - 2026-12-16
+## [Unreleased]
 
 ### Added
-- **Anthropic Extended Thinking + Tools**: persisted `ContentBlock::Thinking { thinking, signature }` and `signature_delta` handling so interleaved thinking + tool calls round-trip cleanly; non-Anthropic channels automatically strip thinking blocks via `ProviderTransform`.
-- **Native OpenAI Responses API**: added `OpenAiResponsesProvider` (`/v1/responses`) with reasoning summaries, `prompt_cache_key`, `truncation: "auto"`, and `supports_remote_compaction = true`.
-- **Role-Based Routing & Tool Anti-Bloat**: wired `[provider.roles]` (`summarizer` / `fast_search` / `planner` / `reviewer`) into `RoleRouter` across compaction, subagents, and review sensor; added `[tools] profile = "minimal" | "standard" | "full"` with aligned `/context` token accounting.
-- **Context Freshness & Silent-Success Compaction**: L1 masking now detects and prioritizes stale `fs.read` observations superseded by later edits; `ToolOutputSpillMiddleware` compacts verbose passing test output (≥30 `test ... ok` / `PASSED` lines) while preserving full logs for `spill.read` and keeping failures verbatim.
-- **Declarative Project Permissions**: added `<workdir>/.minicoding/permissions.toml` (`allow` / `deny`, evaluated after L0 blacklists, with Shell AST prefix safety) and auto-generation in `minicoding init`.
-- **HTTP/Web Multimodal & UI Polish**: end-to-end multimodal image attachments (clipboard paste + file upload, ≤4 MiB), persisted `Thinking` block collapsible rendering in `MessageBubble`, and minimal engineering `GridBackground`.
-- **Actionable Hashline Errors**: `fs.edit` and `fs.multiedit` return an up-to-date Hashline slice around the target lines on checksum/hash mismatch so models can self-correct without an extra `fs.read` round-trip.
-- **Reproducible A/B Ablation Harness**: added `eval/ablation.py` (`baseline` vs. `v2-full`) and expanded architecture/security invariants to 90 checks (94 pytest cases).
-
-### Security
-- **Zero-Trust Hardening**: blocked encoded pipelines into shells/interpreters (`base64`/`xxd`/`gzip` etc. `| sh`) and PowerShell `-enc`/`-encodedcommand` in the pure-Rust Shell AST analyzer.
-- **Host-Side Handoff Protection**: protected `.minicoding/*`, `.cargo/config*`, `.vscode/{tasks,settings}.json`, `.github/workflows/*`, `.husky/*`, `.direnv/*`, `.gitmodules`, `.envrc`, `.pre-commit-config.*`, `.npmrc`, `.yarnrc.yml`, `.pypirc`, and `pip.conf` with restricted single-use `Ask` (no `AllowAlways`, unaffected by `AcceptEdits`/`BypassPermissions`).
-- **HTTP DNS-Rebinding Guard**: added `Host` header validation middleware rejecting untrusted hostnames with `403 Forbidden`.
-- **Windows Job Object Memory Cap**: enforced 4 GiB `JOB_OBJECT_LIMIT_JOB_MEMORY` alongside 64-process cap and added WSL2/Docker detection in `minicoding doctor --security`.
-
-### Fixed
-- **Anthropic Usage Accounting**: normalized Anthropic `usage.input_tokens` to unified total input (`raw + cache_read + cache_write`), fixing context calibration, cache hit ratio, and `estimate_usage_cost_usd`.
-- **Subagent Cost Rollup**: propagated child `SessionCostStats` into parent `SessionCostStats` so `/cost` and `max_budget_usd` cannot be bypassed via `task.spawn`.
-- **Stream Reliability**: added fallible SSE error mapping (`response.failed` / `overloaded_error`), first-chunk retryable stream error recovery in `RetryProvider`, and `RetryProvider::supports_remote_compaction()` forwarding.
-- **Cross-Platform Tooling**: enforced explicit UTF-8 encoding across `eval/*.py`, fixed `gen-types-post.mjs` comment syntax, and removed duplicate TS exports in `minicoding-web`.
-
-## [2.2.0] - 2026-12-15
-
-### Added
-- **Dynamic Model Catalog, `/cost` & Budget Guardrail**: built-in model window/pricing catalog (`~/.minicoding/models.json` override), live `SessionCostStats`, and fail-closed `max_budget_usd` enforcement.
-- **Outer Harness & Onboarding**: added independent read-only Code Review Sensor (`minicoding review` / `exec --review`), AST-guarded `.minicoding/worktree-setup` hook (opt-in via `tools.allow_worktree_setup_hook`), `minicoding init` smart setup wizard, colored diff previews on permission prompts, and HTTP/Web session control API (`/compact`, `/context`, `/rewind`, `/redo-rewind`, `/cost`, `/steer`).
-- **Failover & Atomic Outbox**: wired `[[provider.fallbacks]]` into `FallbackProvider`, three-axis compaction (`PreTurn`/`MidTurn`/`ModelSwitch`), and SQLite single-transaction `AtomicSessionOutbox` into `Runtime`.
-- **Benchmark Suite**: expanded `eval/tasks/` to 8 L1–L4 engineering tasks with SQLite/cache metrics extraction.
-
-## [2.1.0] - 2026-12-15
-
-### Added
-- **Orthogonal V2 Compaction Engine**: high/low watermark hysteresis, L1 observation masking, L2 chronological prefix summary (`<transcript_data>` injection guard), L3 atomic tool-group truncation, `/compact [focus]`, and `/context`.
-- **Hashline Editing**: `fs.read(with_hashes=true)` with 12-hex file checksum + 4-hex line anchors and bottom-up atomic `fs.edit` / `fs.multiedit`.
-- **Mid-Turn Steering & Shadow Git Checkpoints**: `/steer` + bounded FollowUp queue in `SessionActor`; isolated Shadow Git checkpoints (`/rewind` / `/redo-rewind`) that never touch user `.git`.
-- **Code Intelligence & Verification**: Agent-side LSP Client (`lsp.diagnostics`/`definition`/`references` + post-edit diagnostic injection), pure-Rust `repo.map` (symbol extraction + PageRank), Verification Gate (`--verify`), `ProviderTransform`, and TOML Recipes (`minicoding recipe`).
-
-## [2.0.0] - 2026-12-14
+- **Incremental Delta Compaction**: separated prior `[summarized #N]` checkpoints (`<previous_checkpoint>`) from newly accumulated turns (`<new_delta_transcript>`) in L2 compaction and heuristic fallback to prevent context collapse across repeated compactions.
+- **Priority-Top `ProjectRules` & Path-Scoped Rules**: promoted `AGENTS.md` (`ProjectRules`) to slot 3 inside the cacheable system prefix; added `ScopedRulesContributor` to load `<workdir>/.minicoding/rules/*.md` on demand based on YAML frontmatter `paths:` / `globs:` matched against active session files.
+- **Pure-Rust Incremental Symbol Index (`repo.symbol`)**: added mtime/size-cached symbol extraction (`search`/`definition`/`references`/`outline`) with cached identifier-set reference pruning and automatic offline fallback for `lsp.definition`, `lsp.references`, and `lsp.symbols`.
+- **Live 429 Retry Countdown**: added ephemeral `Event::LlmRetrying`, unified multi-format `parse_retry_after_ms` (`retry-after-ms`, float/integer/HTTP-Date `Retry-After`, `x-ratelimit-reset-*`), 4x backoff on headerless 429s, and live retry banners/notices across CLI, TUI, and Web.
+- **Soft Message-Count L1 Micro-Compaction**: added `[context] soft_compact_messages = 80` (with 24-message hysteresis) to fold stale/old tool observations before hitting token hard watermarks.
 
 ### Changed
-- **7+1 Crate Physical Consolidation**: consolidated 18 fine-grained crates into a strict 7+1 unidirectional DAG (`core`, `protocol`, `sandbox`, `providers`, `store`, `tools`, `app` + independent `desktop` & `web`) with `minicoding-app` as the single composition root.
-- **Per-Session Actor & Pure-Rust Shell AST**: replaced lock-heavy session orchestration with `SessionActor`/`SessionHandle` + atomic `WorkspaceSnapshot`, and replaced string-split shell rules with a zero-dependency recursive-descent POSIX/Bash AST security analyzer.
-- **SQLite WAL + FTS5 & Spill Middleware**: added `SqliteStore`, `minicoding migrate-storage`, `ToolOutputSpillMiddleware` + `spill.read`, deferred MCP discovery, Linux Bubblewrap (`--unshare-net`), `docs/config.schema.json`, and automated architecture invariant gates (`eval/test_arch_invariants.py`).
+- **Unified Live Memory Injection**: merged live `long_term.md` loading into `AutoMemoryContributor` (`with_unified_long_term(true)`) under a single character budget, removing stale startup snapshots.
+- **Web UX Overhaul**: replaced legacy theme with a neutral Slate/Zinc design system, grouped tool calls/results into `ToolActivityGroup`, switched auto-scroll to jitter-free rAF, kept mid-turn Stop (`Esc`) permanently active across multi-step tool loops, and fixed `TracePanel` tool names.
+- **SSE Cursor & Session Storage**: bypassed the 1024-slot replay ring for ephemeral events via `EventCursor::allocate_ephemeral_seq()`, tracked `evicted_through` for accurate replay classification, merged per-session event subscribers into a single sequencer task, and wired `DELETE /sessions/{id}` to O(1) SQLite deletion (`delete_persistent`).
+
+### Removed
+- Removed dead NDJSON-era `crates/minicoding-protocol/src/command.rs` (`Command`, `SessionConfig`) and corresponding generated TS bindings, plus three unmounted split files.
+
+### Fixed
+- Persisted clear terminal failure notices on `TurnOutcome::Failed` / `Err` so Web/SSE clients no longer stop silently on rate limits or provider errors.
+- Honored `supports_vision_override` in `OpenAiProvider::capabilities()`.
+- Mapped `StorageError::NotFound` during legacy JSONL session fallback in `SessionManager::load_session_from_bundle` to `SessionManagerError::NotFound` (404) instead of `BuildFailed` (500), and isolated `SessionManager` tests (`resolve_nonexistent_permission_errors`, `get_nonexistent_session_returns_none`, and ACP unit tests) behind `ENV_LOCK` + tempdir `EnvGuard`.
+
+## [3.1.0] - 2026-12-20
+
+### Changed
+- Implemented RFC-0010: synchronized SSE subscription before spawning replay tasks, consolidated legacy JSONL support into read-only `legacy_jsonl.rs`, split `runtime/rt.rs` and `sqlite/mod.rs` under 800 LOC, and eliminated dynamic production `.unwrap()`/`.expect()` calls.
+
+## [3.0.0] - 2026-12-20
+
+### Added
+- Implemented RFC-0009: `PermissionMode::Auto` safety classifier, `HookDecision::Defer`, MCP stdio binary SHA-256 pinning and default `ScanMcpInjection` `PostToolUse` hook, cross-session `.minicoding/progress.md` (`ProgressContributor` + `progress.update`), `[provider] supports_vision` override, and Web `CommandPalette` / `Toaster` / keyboard approval (`Y`/`A`/`N`/`Esc`).
+
+## [2.6.0] - 2026-12-20
+
+### Added
+- Implemented RFC-0008: Deferred Tool Loading (`tool.search`), `session list --limit/--all`, `session prune`, `exec --ephemeral`, always-on `PromptPipeline`, mandatory SQLite WAL core backend, recursive Shadow Git excludes (`**/node_modules`), and zero-poll background shell output waiting.
+
+## [2.5.0] - 2026-12-20
+
+### Added
+- Implemented RFC-0007: Windows 10/11 AppContainer/LPAC hardening (`HANDLE_LIST`, safe toolchain read-only ACEs), std `File::try_lock` replacing `fs2`, `toml 1.0`, first-launch interactive `init`, single-source SQLite `auto_memories`, read-only JSONL import + `session export`, Shadow Git primary `/undo`, and 3-mode `eval/ablation.py` guard.
+
+## [2.4.0] - 2026-12-20
+
+### Added
+- Implemented RFC-0006: Windows 10/11 native AppContainer + Low Integrity MIC sandbox, SQLite FTS5 memory retrieval, shared `util::terminal`, Shadow Git `workspace_diff`, subagent `ToolProfile` pruning, and parameterized `SKILL.md` recipes.
 
 ## [2.3.0] - 2026-12-16
 
