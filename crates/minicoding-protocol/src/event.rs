@@ -420,13 +420,13 @@ mod tests {
             9,
             &Event::PermissionModeChanged {
                 from: PermissionMode::Default,
-                to: PermissionMode::AcceptEdits,
+                to: PermissionMode::Auto,
             },
         );
         match dto.kind {
             EventKind::PermissionModeChanged { from, to } => {
                 assert_eq!(from, PermissionMode::Default);
-                assert_eq!(to, PermissionMode::AcceptEdits);
+                assert_eq!(to, PermissionMode::Auto);
             }
             _ => panic!("expected PermissionModeChanged"),
         }

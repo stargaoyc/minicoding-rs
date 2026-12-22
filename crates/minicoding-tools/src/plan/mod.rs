@@ -127,6 +127,6 @@ mod tests {
     async fn stub_controller_set_mode_is_noop() {
         let ctrl = make_controller();
         // set_mode 是 no-op，不应 panic
-        ctrl.set_mode(PermissionMode::AcceptEdits).await;
+        ctrl.set_mode(PermissionMode::Auto).await;
     }
 }

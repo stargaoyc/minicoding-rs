@@ -134,19 +134,6 @@ async fn dispatch_hooks(
                 if let Some(msg) = output.exit_message {
                     result.exit_messages.push(msg);
                 }
-                if result.async_rewake.is_none()
-                    && let Some(spec) = output.async_rewake
-                {
-                    if event.supports_async_rewake() {
-                        result.async_rewake = Some(spec);
-                    } else {
-                        tracing::warn!(
-                            hook = %hook_name,
-                            ?event,
-                            "async_rewake on unsupported event, ignored"
-                        );
-                    }
-                }
             }
             Err(action) => match action {
                 HookErrorAction::Continue(e) => {

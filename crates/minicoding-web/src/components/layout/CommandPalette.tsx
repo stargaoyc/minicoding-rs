@@ -204,10 +204,9 @@ export function CommandPalette({
       },
     ];
 
-    // 权限模式快速切换（不含需红色二次确认的 bypass_permissions，避免误触）
+    // 权限模式快速切换（3 主档：规划 / 智能自动 / 严格审批）
     if (activeSessionId) {
       for (const opt of PERMISSION_MODE_OPTIONS) {
-        if (opt.key === "bypass_permissions") continue;
         const targetMode: PermissionMode = opt.key;
         list.push({
           id: `mode-${opt.key}`,

@@ -164,23 +164,11 @@ impl EventCursor {
     /// （需发 `RehydrateRequired`）。
     #[must_use]
     pub fn replay_after(&self, after_seq: u64) -> Option<Vec<&serde_json::Value>> {
-        // after_seq = 0 表示从头重放；否则仅当 after_seq 已被内存环真正淘汰时走淘汰分支
-        if after_seq > 0 && after_seq <= self.evicted_through {
-            // 已 evict，检查是否可从 durable 恢复
-            if after_seq <= self.durable_seq {
-                // 理论上可从 `EventStore` 重放，但 M8 仅内存实现，返回空
-                return Some(vec![]);
-            }
-            return None;
+        match self.classify_replay(after_seq) {
+            ReplayOutcome::Buffer(v) => Some(v.into_iter().map(|(_, ev)| ev).collect()),
+            ReplayOutcome::NeedsDurable => Some(vec![]),
+            ReplayOutcome::Unrecoverable => None,
         }
-        let start = after_seq + 1;
-        let mut result = Vec::new();
-        for (seq, event) in &self.buffer {
-            if *seq >= start {
-                result.push(event);
-            }
-        }
-        Some(result)
     }
 
     /// 从 `after_seq` 之后重放事件（含 seq 编号，供 SSE `id:` 字段用）。

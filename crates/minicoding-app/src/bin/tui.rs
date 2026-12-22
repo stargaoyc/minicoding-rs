@@ -214,7 +214,7 @@ fn load_sessions() -> Vec<SessionListItem> {
             Vec::new()
         }
     };
-    if bundle.backend() == minicoding_core::config::StorageBackend::Sqlite
+    if bundle.is_sqlite()
         && let Ok(legacy) = StorageBundle::open_legacy_jsonl_readonly()
         && let Ok(legacy_sessions) = legacy.list_sessions_sync()
     {

@@ -10,7 +10,9 @@
 use crate::provider::Usage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::path::PathBuf;
+use std::sync::{LazyLock, RwLock};
+use std::time::UNIX_EPOCH;
 
 /// 单个模型的能力与定价规格（美元 / 1M tokens）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -104,31 +106,101 @@ impl SessionCostStats {
     }
 }
 
-static LOCAL_OVERRIDES: OnceLock<HashMap<String, ModelSpec>> = OnceLock::new();
+#[derive(Debug, Clone)]
+struct LocalOverridesCache {
+    path: PathBuf,
+    mtime_ns: u128,
+    len: u64,
+    overrides: HashMap<String, ModelSpec>,
+}
 
-fn load_local_overrides() -> &'static HashMap<String, ModelSpec> {
-    LOCAL_OVERRIDES.get_or_init(|| {
-        let Ok(home) = crate::paths::minicoding_home() else {
-            return HashMap::new();
-        };
-        let path = home.join("models.json");
-        let Ok(raw) = std::fs::read_to_string(path.as_std_path()) else {
-            return HashMap::new();
-        };
-        match serde_json::from_str::<HashMap<String, ModelSpec>>(&raw) {
-            Ok(map) => map,
-            Err(e) => {
-                tracing::warn!(path = %path, error = %e, "failed to parse local models.json overrides");
-                HashMap::new()
-            }
+static LOCAL_OVERRIDES: LazyLock<RwLock<Option<LocalOverridesCache>>> =
+    LazyLock::new(|| RwLock::new(None));
+
+fn stat_models_json() -> Option<(PathBuf, u128, u64)> {
+    let home = crate::paths::minicoding_home().ok()?;
+    let path = home.join("models.json").into_std_path_buf();
+    let meta = std::fs::metadata(&path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((path, mtime_ns, meta.len()))
+}
+
+fn read_local_overrides_from_disk(path: &std::path::Path) -> HashMap<String, ModelSpec> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    match serde_json::from_str::<HashMap<String, ModelSpec>>(&raw) {
+        Ok(map) => map
+            .into_iter()
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v))
+            .collect(),
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "failed to parse local models.json overrides");
+            HashMap::new()
         }
-    })
+    }
+}
+
+/// 刷新进程内 `~/.minicoding/models.json` 模型目录缓存（供 `models sync` 热更新）。
+pub fn reload_local_overrides() {
+    let next = stat_models_json().map(|(path, mtime_ns, len)| {
+        let overrides = read_local_overrides_from_disk(&path);
+        LocalOverridesCache {
+            path,
+            mtime_ns,
+            len,
+            overrides,
+        }
+    });
+    *LOCAL_OVERRIDES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+}
+
+fn with_local_overrides<R>(f: impl FnOnce(&HashMap<String, ModelSpec>) -> R) -> R {
+    let Some((path, mtime_ns, len)) = stat_models_json() else {
+        return f(&HashMap::new());
+    };
+    {
+        let guard = LOCAL_OVERRIDES
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = guard.as_ref()
+            && hit.path == path
+            && hit.mtime_ns == mtime_ns
+            && hit.len == len
+        {
+            return f(&hit.overrides);
+        }
+    }
+    let overrides = read_local_overrides_from_disk(&path);
+    let result = f(&overrides);
+    *LOCAL_OVERRIDES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(LocalOverridesCache {
+        path,
+        mtime_ns,
+        len,
+        overrides,
+    });
+    result
+}
+
+/// 零堆分配 ASCII 忽略大小写前缀匹配（避免 3,000+ 条 `models.dev` 目录查表时产生数千次 String 分配）。
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let pb = prefix.as_bytes();
+    hb.len() >= pb.len() && hb[..pb.len()].eq_ignore_ascii_case(pb)
 }
 
 /// 按模型名查询规格：优先本地 `~/.minicoding/models.json`，其次内置主流模型目录。
 #[must_use]
 pub fn lookup_model(model: &str) -> Option<ModelSpec> {
-    lookup_model_with_overrides(model, load_local_overrides())
+    with_local_overrides(|overrides| lookup_model_with_overrides(model, overrides))
 }
 
 /// 带显式覆盖表的纯函数查询（便于确定性单元测试）。
@@ -140,16 +212,15 @@ pub fn lookup_model_with_overrides<S: std::hash::BuildHasher>(
     let lower = model.trim().to_ascii_lowercase();
     let base = lower.rsplit('/').next().unwrap_or(&lower);
 
-    // 1. 精确命中覆盖表
+    // 1. 精确命中覆盖表（O(1) 哈希查找；对未归一化外部 map 补充大小写不敏感精确匹配）
     if let Some(spec) = overrides.get(&lower).or_else(|| overrides.get(base)) {
         return Some(spec.clone());
     }
-    // 2. 前缀命中覆盖表（按最长前缀优先）
+    // 2. 前缀命中覆盖表（零堆分配按最长前缀优先）
     if let Some((_, spec)) = overrides
         .iter()
         .filter(|(k, _)| {
-            let kl = k.to_ascii_lowercase();
-            lower.starts_with(&kl) || base.starts_with(&kl)
+            starts_with_ignore_ascii_case(&lower, k) || starts_with_ignore_ascii_case(base, k)
         })
         .max_by_key(|(k, _)| k.len())
     {

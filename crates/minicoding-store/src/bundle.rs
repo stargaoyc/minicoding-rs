@@ -11,7 +11,7 @@ use minicoding_core::storage::{
     AtomicSessionOutbox, AuditSink, EventRecord, EventStore, SessionListItem, SessionSnapshot,
     SnapshotStore, Storage, StorageError,
 };
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 
 enum BackendKind {
     LegacyJsonlReadonly {
@@ -48,20 +48,11 @@ impl StorageBundle {
 
     /// 打开默认路径下的必选 SQLite WAL 存储包（`~/.minicoding/state.db`）。
     ///
-    /// 若旧配置显式指定 `storage.backend = "jsonl"`，进程内单次提示弃用并收口至 SQLite WAL
-    /// （历史 JSONL 会话通过 [`Self::open_legacy_jsonl_readonly`] 只读导入，导出走 `export_session_jsonl`）。
+    /// 历史 JSONL 会话通过 [`Self::open_legacy_jsonl_readonly`] 只读导入，导出走 `export_session_jsonl`。
     ///
     /// # Errors
     /// 路径解析失败或数据库打开失败时返回 `StorageError`。
-    pub fn open_default(backend: StorageBackend) -> Result<Self, StorageError> {
-        if matches!(backend, StorageBackend::Jsonl) {
-            static WARNED_JSONL_DEPRECATED: Once = Once::new();
-            WARNED_JSONL_DEPRECATED.call_once(|| {
-                tracing::warn!(
-                    "storage.backend = \"jsonl\" is deprecated for primary writes (read-only migration/export only); routing to SQLite WAL state.db"
-                );
-            });
-        }
+    pub fn open_default(_backend: StorageBackend) -> Result<Self, StorageError> {
         let db_path = minicoding_core::paths::state_db_path()?;
         Self::open_sqlite(&db_path)
     }
@@ -117,12 +108,18 @@ impl StorageBundle {
         })
     }
 
-    /// 返回当前存储包的实际后端类型（`Sqlite` 或历史只读 `Jsonl`）。
+    /// 是否为主 SQLite WAL 存储包（`false` 表示历史只读 JSONL 读取句柄）。
     #[must_use]
-    pub fn backend(&self) -> StorageBackend {
+    pub fn is_sqlite(&self) -> bool {
+        matches!(self.inner.as_ref(), BackendKind::Sqlite(_))
+    }
+
+    /// 返回当前存储包的可读后端标签（用于日志与诊断）。
+    #[must_use]
+    pub fn backend_label(&self) -> &'static str {
         match self.inner.as_ref() {
-            BackendKind::LegacyJsonlReadonly { .. } => StorageBackend::Jsonl,
-            BackendKind::Sqlite(_) => StorageBackend::Sqlite,
+            BackendKind::LegacyJsonlReadonly { .. } => "legacy_jsonl_readonly",
+            BackendKind::Sqlite(_) => "sqlite",
         }
     }
 

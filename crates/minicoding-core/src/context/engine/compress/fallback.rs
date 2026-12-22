@@ -96,7 +96,7 @@ pub async fn summarize_with_fallback_focus(
     focus: Option<&str>,
 ) -> Result<String, RuntimeError> {
     let (prev_checkpoint, delta_msgs) = split_previous_checkpoint(messages);
-    let delta_source: &[&Message] = if delta_msgs.is_empty() {
+    let delta_source: &[&Message] = if delta_msgs.is_empty() && prev_checkpoint.is_none() {
         messages
     } else {
         &delta_msgs

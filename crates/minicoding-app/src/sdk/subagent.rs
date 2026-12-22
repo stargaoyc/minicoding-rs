@@ -39,6 +39,11 @@ pub const MAX_CONCURRENT_SUBAGENTS: usize = 4;
 /// 子 Agent 结果摘要的最大字符数（超出截断并标注）。
 const SUMMARY_MAX_CHARS: usize = 2000;
 
+/// 轻量协作共享状态文件体积硬上限（64 KiB，防 C-07 无界膨胀）。
+const MAX_SHARED_STATE_BYTES: usize = 64 * 1024;
+/// 共享状态文件最多保留历史条目数。
+const MAX_SHARED_STATE_ENTRIES: usize = 32;
+
 /// 截断标注（追加到被截断的摘要末尾）。
 const SUMMARY_TRUNCATED_MARKER: &str = "\n[... truncated]";
 
@@ -159,11 +164,16 @@ impl InProcessSubagentRunner {
         names
     }
 
-    /// 子配置：克隆父配置并把 `max_tool_iters` 减半（下限 10），并绑定 `spec.tool_profile`。
+    /// 子配置：克隆父配置并把 `max_tool_iters` 减半（下限 10），绑定 `spec.tool_profile` 与单调不越界成本预算。
     fn child_config(&self, spec: &SubagentSpec) -> RuntimeConfig {
         let mut cfg = self.base_config.clone();
         cfg.context.max_tool_iters = (cfg.context.max_tool_iters / 2).max(10);
         cfg.tools.profile = spec.tool_profile;
+        cfg.context.max_budget_usd = match (cfg.context.max_budget_usd, spec.max_cost_usd) {
+            (Some(parent), Some(req)) if req.is_finite() && req > 0.0 => Some(parent.min(req)),
+            (None, Some(req)) if req.is_finite() && req > 0.0 => Some(req),
+            (parent, _) => parent,
+        };
         cfg
     }
 
@@ -202,6 +212,7 @@ fn build_child_registry_for(spec: &SubagentSpec) -> ToolRegistry {
 }
 
 impl SubagentRunner for InProcessSubagentRunner {
+    #[allow(clippy::too_many_lines)]
     fn spawn(
         &self,
         spec: SubagentSpec,
@@ -239,8 +250,17 @@ impl SubagentRunner for InProcessSubagentRunner {
         let policy = self.policy.clone();
         let audit = self.audit.clone();
         let sandbox = self.sandbox.clone();
-        let system_prompt = self.resolve_system_prompt(&spec);
+        let mut system_prompt = self.resolve_system_prompt(&spec);
         let workdir = spec.workdir.clone().unwrap_or_else(|| self.workdir.clone());
+        let shared_state_key = spec.shared_state_key.clone();
+        let subagent_ty_label = spec.ty.as_str().to_string();
+        if let Some(ref key) = shared_state_key
+            && let Some(snapshot) = read_shared_state_snapshot(&workdir, key)
+        {
+            system_prompt.push_str("\n\n<subagent_shared_state>\n");
+            system_prompt.push_str(&snapshot);
+            system_prompt.push_str("\n</subagent_shared_state>");
+        }
         let semaphore = self.semaphore.clone();
 
         Box::pin(async move {
@@ -282,14 +302,14 @@ impl SubagentRunner for InProcessSubagentRunner {
                 .with_tool_middleware(Arc::new(
                     minicoding_core::tool::ToolOutputSpillMiddleware::default(),
                 ));
-            if let Some((driver, sandbox_policy)) = sandbox {
-                // Re-anchor OS sandbox to the subagent's effective workdir (e.g., isolated worktree);
-                // read-only subagents also tighten OS sandbox to ReadOnly.
-                let anchored_policy = if spec.read_only {
-                    minicoding_core::sandbox::SandboxPolicy::ReadOnly
-                } else {
-                    sandbox_policy.with_workdir(&workdir)
-                };
+            if let Some((driver, parent_policy)) = sandbox {
+                // 单调不可提权收窄 + 重锚定至子代理有效 workdir（防 worktree 错配与沙箱提权）
+                let anchored_policy = minicoding_core::model::subagent::clamp_sandbox_policy(
+                    &parent_policy,
+                    spec.sandbox_policy.as_ref(),
+                    &workdir,
+                    spec.read_only,
+                )?;
                 builder = builder
                     .sandbox_driver(driver)
                     .sandbox_policy(anchored_policy);
@@ -307,10 +327,20 @@ impl SubagentRunner for InProcessSubagentRunner {
             // usage & cost 累计：同步提取子 Runtime 的实时成本与缓存统计，冒泡汇总至父会话与预算护栏。
             let token_used = child_ctx.token_count();
             let child_cost = rt.cost_stats();
+            let summary = truncate_summary(&text);
+            if let Some(ref key) = shared_state_key {
+                let _ = append_shared_state_entry(
+                    &workdir,
+                    key,
+                    &subagent_ty_label,
+                    &summary,
+                    completed,
+                );
+            }
             let res = if completed {
-                SubagentResult::completed(truncate_summary(&text), token_used)
+                SubagentResult::completed(summary, token_used)
             } else {
-                SubagentResult::incomplete(truncate_summary(&text), token_used)
+                SubagentResult::incomplete(summary, token_used)
             };
             Ok(res.with_cost_stats(child_cost))
         })
@@ -349,6 +379,109 @@ async fn run_child_turn_with_timeout(
             Ok((format!("子代理执行超时（{timeout:?}），已中止"), false))
         }
     }
+}
+
+/// 校验并解析受控轻量共享状态文件路径（`<workdir>/.minicoding/team/<key>.json`）：
+/// 仅允许 ASCII 字母/数字/`-`/`_`，并拒绝任何符号链接（C-03）。
+fn resolve_shared_state_path(workdir: &camino::Utf8Path, key: &str) -> Option<std::path::PathBuf> {
+    let trimmed = key.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let minicoding_dir = workdir.as_std_path().join(".minicoding");
+    if let Ok(m) = std::fs::symlink_metadata(&minicoding_dir)
+        && m.file_type().is_symlink()
+    {
+        return None;
+    }
+    let team_dir = minicoding_dir.join("team");
+    if let Ok(m) = std::fs::symlink_metadata(&team_dir)
+        && m.file_type().is_symlink()
+    {
+        return None;
+    }
+    let file_path = team_dir.join(format!("{trimmed}.json"));
+    if let Ok(m) = std::fs::symlink_metadata(&file_path)
+        && m.file_type().is_symlink()
+    {
+        return None;
+    }
+    Some(file_path)
+}
+
+/// 读取轻量协作共享状态快照（经 64 KiB 截断与 C-04 脱敏后供子代理只读参考）。
+fn read_shared_state_snapshot(workdir: &camino::Utf8Path, key: &str) -> Option<String> {
+    let path = resolve_shared_state_path(workdir, key)?;
+    let bytes = std::fs::read(&path).ok()?;
+    let sliced = if bytes.len() > MAX_SHARED_STATE_BYTES {
+        &bytes[..MAX_SHARED_STATE_BYTES]
+    } else {
+        &bytes
+    };
+    let text = String::from_utf8_lossy(sliced);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(minicoding_core::policy::redact(trimmed))
+}
+
+/// 原子追加子代理阶段结论至受控共享状态文件（64 KiB 硬上限 + 0600 原子落盘 + C-04 脱敏）。
+fn append_shared_state_entry(
+    workdir: &camino::Utf8Path,
+    key: &str,
+    subagent_ty: &str,
+    summary: &str,
+    completed: bool,
+) -> std::io::Result<()> {
+    let Some(path) = resolve_shared_state_path(workdir, key) else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut entries: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| {
+            v.get("entries")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+        })
+        .unwrap_or_default();
+
+    entries.push(serde_json::json!({
+        "subagent": subagent_ty,
+        "completed": completed,
+        "summary": minicoding_core::policy::redact(summary),
+    }));
+    if entries.len() > MAX_SHARED_STATE_ENTRIES {
+        let drop_n = entries.len() - MAX_SHARED_STATE_ENTRIES;
+        entries.drain(..drop_n);
+    }
+
+    let mut payload = serde_json::to_vec_pretty(&serde_json::json!({
+        "key": key,
+        "entries": entries,
+    }))
+    .unwrap_or_default();
+    while payload.len() > MAX_SHARED_STATE_BYTES && entries.len() > 1 {
+        entries.remove(0);
+        payload = serde_json::to_vec_pretty(&serde_json::json!({
+            "key": key,
+            "entries": entries,
+        }))
+        .unwrap_or_default();
+    }
+    if payload.len() <= MAX_SHARED_STATE_BYTES {
+        minicoding_core::util::fs_private::write_private(&path, &payload)?;
+    }
+    Ok(())
 }
 
 /// 截断摘要至 `SUMMARY_MAX_CHARS` 字符（char 边界安全）。
@@ -435,5 +568,57 @@ mod tests {
             ro_reg.get("git.apply").is_none(),
             "Explore 不得含 git.apply"
         );
+    }
+
+    #[test]
+    fn clamp_sandbox_policy_blocks_escalation_and_allows_narrowing() {
+        use minicoding_core::model::subagent::clamp_sandbox_policy;
+        use minicoding_core::sandbox::SandboxPolicy;
+
+        let wd = camino::Utf8PathBuf::from("/tmp/work");
+        let parent_ws = SandboxPolicy::WorkspaceWrite {
+            workdir: wd.clone(),
+            writable: Vec::new(),
+        };
+
+        // 允许收窄至 ReadOnly
+        let narrowed = clamp_sandbox_policy(&parent_ws, Some(&SandboxPolicy::ReadOnly), &wd, false)
+            .expect("narrowing allowed");
+        assert!(matches!(narrowed, SandboxPolicy::ReadOnly));
+
+        // 拒绝提权至 DangerFullAccess
+        let escalated = clamp_sandbox_policy(
+            &parent_ws,
+            Some(&SandboxPolicy::DangerFullAccess),
+            &wd,
+            false,
+        );
+        assert!(escalated.is_err(), "子代理绝不可提权至 DangerFullAccess");
+
+        // 父级为 ReadOnly 时拒绝提权至 WorkspaceWrite
+        let ro_escalated =
+            clamp_sandbox_policy(&SandboxPolicy::ReadOnly, Some(&parent_ws), &wd, false);
+        assert!(ro_escalated.is_err(), "ReadOnly 父会话下子代理不可提权");
+    }
+
+    #[test]
+    fn shared_state_roundtrip_redacts_secrets_and_rejects_traversal() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wd = camino::Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8");
+
+        assert!(resolve_shared_state_path(&wd, "../escape").is_none());
+        assert!(resolve_shared_state_path(&wd, "a/b").is_none());
+
+        append_shared_state_entry(
+            &wd,
+            "sprint-1",
+            "explore",
+            "found API_KEY=sk-secret-1234567890abcdef in parser.rs",
+            true,
+        )
+        .expect("append");
+        let snap = read_shared_state_snapshot(&wd, "sprint-1").expect("snapshot");
+        assert!(snap.contains("parser.rs"), "{snap}");
+        assert!(!snap.contains("sk-secret-1234567890abcdef"), "{snap}");
     }
 }

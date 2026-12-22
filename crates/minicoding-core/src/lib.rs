@@ -44,9 +44,8 @@ pub mod prelude {
         CompactionSummary, ContextBreakdown, ContextManager, ContextSnapshot,
     };
     pub use crate::hooks::{
-        AsyncRewakeSpec, DispatchConfig, DispatchResult, Hook, HookDecision, HookError, HookEvent,
-        HookInput, HookMatcher, HookOutput, HookRegistry, NoopHookRegistry, OnHookError,
-        VerdictSerde,
+        DispatchConfig, DispatchResult, Hook, HookDecision, HookError, HookEvent, HookInput,
+        HookMatcher, HookOutput, HookRegistry, NoopHookRegistry, OnHookError, VerdictSerde,
     };
     pub use crate::journal::{
         ChangeEntry, CheckpointId, CheckpointRecord, CheckpointStore, DiffEntry, FileChange,
@@ -69,8 +68,8 @@ pub mod prelude {
         PreApprovedPrompt, PromptOption, Risk, Verdict,
     };
     pub use crate::prompt::{
-        GitInfo, MemoryBlock, Platform, ProjectDoc, PromptContext, PromptContributor,
-        PromptPipeline, PromptSection, PromptSectionOrder, SystemPrompt, builtin_contributors,
+        GitInfo, Platform, ProjectDoc, PromptContext, PromptContributor, PromptPipeline,
+        PromptSection, PromptSectionOrder, SystemPrompt, builtin_contributors,
     };
     pub use crate::provider::{
         BoxFuture, Capabilities, ChatRequest, Delta, GenerationParams, LlmProvider, Tokenizer,

@@ -59,36 +59,6 @@ impl std::fmt::Display for Platform {
     }
 }
 
-/// 记忆块（`user_rules`/`project_rules` 的载体，统一结构）。
-///
-/// `content` 为原始 Markdown 文本，`source_path` 记录来源（用于 `OTel` span）。
-/// `mtime` 记录文件 mtime（用于 mtime 缓存优化，避免重复 IO）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct MemoryBlock {
-    /// 原始内容（Markdown）。
-    pub content: String,
-    /// 来源路径（如 `~/.minicoding/long_term.md`）。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_path: Option<String>,
-}
-
-impl MemoryBlock {
-    /// 是否为空内容。
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.content.trim().is_empty()
-    }
-
-    /// 从字符串构造（无 `source_path`）。
-    #[must_use]
-    pub fn from_content(content: impl Into<String>) -> Self {
-        Self {
-            content: content.into(),
-            source_path: None,
-        }
-    }
-}
-
 /// 项目文档（AGENTS.md 分层加载结果，§8.6）。
 ///
 /// `content` 为分层合并后的 Markdown（`repo_root` → cwd 逐级 concat）。
@@ -129,8 +99,6 @@ pub struct PromptContext {
     pub deferred_tools: Vec<String>,
     /// 已启用的技能清单（声明式 SKILL.md 渐进披露，`SkillContributor` 用）。
     pub skills: Vec<crate::skill::SkillInfo>,
-    /// 用户规则（来自 `long_term.md`，`UserRules` contributor 用）。
-    pub user_rules: MemoryBlock,
     /// 项目规则（来自 AGENTS.md 分层加载，`ProjectRules` contributor 用）。
     pub project_rules: ProjectDoc,
     /// 最近一条用户输入文本（由 `ContextManagerImpl` 自动填充，供 `AutoMemoryContributor` 等按需检索，无需外部槽位耦合）。
@@ -151,7 +119,6 @@ impl PromptContext {
             enabled_tools: Vec::new(),
             deferred_tools: Vec::new(),
             skills: Vec::new(),
-            user_rules: MemoryBlock::default(),
             project_rules: ProjectDoc::default(),
             user_query: None,
             active_files: Vec::new(),
@@ -190,13 +157,6 @@ impl PromptContext {
     #[must_use]
     pub fn with_skills(mut self, skills: Vec<crate::skill::SkillInfo>) -> Self {
         self.skills = skills;
-        self
-    }
-
-    /// 链式注入用户规则。
-    #[must_use]
-    pub fn with_user_rules(mut self, rules: MemoryBlock) -> Self {
-        self.user_rules = rules;
         self
     }
 
@@ -239,14 +199,6 @@ mod tests {
     }
 
     #[test]
-    fn memory_block_empty_detection() {
-        assert!(MemoryBlock::default().is_empty());
-        assert!(MemoryBlock::from_content("").is_empty());
-        assert!(MemoryBlock::from_content("   \n\n  ").is_empty());
-        assert!(!MemoryBlock::from_content("rule: do X").is_empty());
-    }
-
-    #[test]
     fn project_doc_empty_detection() {
         assert!(ProjectDoc::default().is_empty());
         let doc = ProjectDoc {
@@ -264,14 +216,17 @@ mod tests {
                 head: Some("abc1234".into()),
                 dirty: false,
             })
-            .with_user_rules(MemoryBlock::from_content("rule: be terse"));
+            .with_project_rules(ProjectDoc {
+                content: "rule: be terse".into(),
+                layers: vec!["AGENTS.md".into()],
+            });
         assert_eq!(
             ctx.git_info.as_ref().and_then(|g| g.branch.clone()),
             Some("main".into())
         );
         assert!(
-            !ctx.user_rules.is_empty(),
-            "expected non-empty: ctx.user_rules"
+            !ctx.project_rules.is_empty(),
+            "expected non-empty: ctx.project_rules"
         );
     }
 }

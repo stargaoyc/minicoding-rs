@@ -11,6 +11,35 @@ pub const DEFAULT_MODELS_CATALOG_URL: &str = "https://models.dev/api.json";
 
 /// 最大响应体积上限（16 MiB，防恶意超大响应 OOM，C-07）。
 const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
+/// 远端目录拉取总墙钟超时（30s，防慢速流无限挂起，C-07）。
+const CATALOG_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 校验目录同步 URL：仅放行 `http`/`https`，拦截云元数据地址（防 SSRF）。
+fn validate_catalog_url(raw: &str) -> Result<reqwest::Url, LlmError> {
+    let parsed = reqwest::Url::parse(raw)
+        .map_err(|e| LlmError::Config(format!("invalid catalog URL `{raw}`: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(LlmError::Config(format!(
+            "unsupported catalog URL scheme `{}` (only http/https allowed)",
+            parsed.scheme()
+        )));
+    }
+    let host = parsed
+        .host_str()
+        .unwrap_or_default()
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "169.254.169.254"
+        || host == "::ffff:169.254.169.254"
+        || host == "metadata.google.internal"
+    {
+        return Err(LlmError::Config(format!(
+            "refusing to fetch catalog from restricted host `{host}`"
+        )));
+    }
+    Ok(parsed)
+}
 
 /// 同步结果统计。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,46 +158,52 @@ pub async fn fetch_remote_catalog(
 ) -> Result<BTreeMap<String, ModelSpec>, LlmError> {
     use futures::StreamExt;
 
+    let validated = validate_catalog_url(url)?;
     let client = crate::common::shared_http_client()?;
-    let resp = client
-        .get(url)
-        .header(
-            reqwest::header::USER_AGENT,
-            concat!("minicoding/", env!("CARGO_PKG_VERSION")),
-        )
-        .send()
-        .await
-        .map_err(|e| LlmError::Network(format!("fetch catalog failed: {e}")))?;
+    let fetch_fut = async {
+        let resp = client
+            .get(validated)
+            .header(
+                reqwest::header::USER_AGENT,
+                concat!("minicoding/", env!("CARGO_PKG_VERSION")),
+            )
+            .send()
+            .await
+            .map_err(|e| LlmError::Network(format!("fetch catalog failed: {e}")))?;
 
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(LlmError::Server {
-            status: status.as_u16(),
-            body: format!("catalog endpoint returned HTTP {status}"),
-        });
-    }
-
-    let mut stream = resp.bytes_stream();
-    let mut buf = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| LlmError::Network(e.to_string()))?;
-        if buf.len().saturating_add(bytes.len()) > MAX_CATALOG_BYTES {
-            return Err(LlmError::Parse(format!(
-                "catalog payload exceeds {} MiB limit",
-                MAX_CATALOG_BYTES / (1024 * 1024)
-            )));
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(LlmError::Server {
+                status: status.as_u16(),
+                body: format!("catalog endpoint returned HTTP {status}"),
+            });
         }
-        buf.extend_from_slice(&bytes);
-    }
 
-    let raw = String::from_utf8(buf).map_err(|e| LlmError::Parse(e.to_string()))?;
-    let parsed = parse_models_dev_payload(&raw, provider_filter);
-    if parsed.is_empty() {
-        return Err(LlmError::Parse(
-            "no valid model entries parsed from catalog response".to_string(),
-        ));
-    }
-    Ok(parsed)
+        let mut stream = resp.bytes_stream();
+        let mut buf = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|e| LlmError::Network(e.to_string()))?;
+            if buf.len().saturating_add(bytes.len()) > MAX_CATALOG_BYTES {
+                return Err(LlmError::Parse(format!(
+                    "catalog payload exceeds {} MiB limit",
+                    MAX_CATALOG_BYTES / (1024 * 1024)
+                )));
+            }
+            buf.extend_from_slice(&bytes);
+        }
+
+        let raw = String::from_utf8(buf).map_err(|e| LlmError::Parse(e.to_string()))?;
+        let parsed = parse_models_dev_payload(&raw, provider_filter);
+        if parsed.is_empty() {
+            return Err(LlmError::Parse(
+                "no valid model entries parsed from catalog response".to_string(),
+            ));
+        }
+        Ok(parsed)
+    };
+    tokio::time::timeout(CATALOG_FETCH_TIMEOUT, fetch_fut)
+        .await
+        .map_err(|_| LlmError::Timeout(CATALOG_FETCH_TIMEOUT))?
 }
 
 /// 将解析出的模型规格合并写入 `~/.minicoding/models.json`（原子写盘 + `0600` 权限）。
@@ -206,6 +241,7 @@ pub fn merge_and_save_local_models(
         .map_err(|e| LlmError::Parse(format!("serialize models.json failed: {e}")))?;
     minicoding_core::util::fs_private::write_private(target.as_std_path(), serialized.as_bytes())
         .map_err(|e| LlmError::Config(format!("write models.json failed: {e}")))?;
+    minicoding_core::provider::reload_local_overrides();
 
     Ok(CatalogSyncReport {
         total_models: merged.len(),
@@ -255,5 +291,15 @@ mod tests {
         let ds = ds_only.get("deepseek-v3.2").expect("deepseek-v3.2");
         assert!(!ds.supports_vision);
         assert_eq!(ds.context_window, 128_000);
+    }
+
+    #[test]
+    fn validate_catalog_url_blocks_non_http_and_metadata_hosts() {
+        assert!(validate_catalog_url("https://models.dev/api.json").is_ok());
+        assert!(validate_catalog_url("http://127.0.0.1:8080/models.json").is_ok());
+        assert!(validate_catalog_url("file:///etc/passwd").is_err());
+        assert!(validate_catalog_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_catalog_url("http://[::ffff:169.254.169.254]/").is_err());
+        assert!(validate_catalog_url("http://metadata.google.internal/").is_err());
     }
 }

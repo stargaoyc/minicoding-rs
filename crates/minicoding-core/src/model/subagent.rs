@@ -200,6 +200,54 @@ pub struct SubagentSpec {
     pub timeout: Duration,
     /// 隔离模式（默认 `Shared`，`design.md` §7.5）。
     pub isolation: Isolation,
+    /// 可选显式 OS 沙箱策略覆盖（仅允许保持或收窄父会话沙箱，绝不允许提权）。
+    #[serde(default)]
+    pub sandbox_policy: Option<crate::sandbox::SandboxPolicy>,
+    /// 可选子代理单次执行美元费用上限（受限于父会话剩余预算）。
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
+    /// 可选轻量共享状态标识（落盘 `<workdir>/.minicoding/team/<key>.json`，用于父子代理协作交换阶段结论）。
+    #[serde(default)]
+    pub shared_state_key: Option<String>,
+}
+
+/// 子代理沙箱权限等级（越小越严格；子代理只允许等于或严格于父会话）。
+const fn sandbox_permissiveness_rank(policy: &crate::sandbox::SandboxPolicy) -> u8 {
+    match policy {
+        crate::sandbox::SandboxPolicy::ReadOnly => 0,
+        crate::sandbox::SandboxPolicy::WorkspaceWrite { .. } => 1,
+        crate::sandbox::SandboxPolicy::ExternalSandbox => 2,
+        crate::sandbox::SandboxPolicy::DangerFullAccess => 3,
+    }
+}
+
+/// 不可提权沙箱收窄器（安全单调性不变量）：
+/// - `read_only == true` 时强制收窄为 `SandboxPolicy::ReadOnly`；
+/// - 若子代理显式请求了比父会话更宽松的 `SandboxPolicy`，直接 fail-closed 拒绝；
+/// - 否则锚定至子代理有效 `workdir` 后返回。
+///
+/// # Errors
+/// 请求策略比父会话更宽松时返回 [`crate::model::RuntimeError::Config`]。
+pub fn clamp_sandbox_policy(
+    parent: &crate::sandbox::SandboxPolicy,
+    requested: Option<&crate::sandbox::SandboxPolicy>,
+    workdir: &Utf8PathBuf,
+    read_only: bool,
+) -> Result<crate::sandbox::SandboxPolicy, crate::model::RuntimeError> {
+    if let Some(req) = requested
+        && sandbox_permissiveness_rank(req) > sandbox_permissiveness_rank(parent)
+    {
+        return Err(crate::model::RuntimeError::Config(format!(
+            "subagent sandbox escalation denied: requested `{}` exceeds parent `{}`",
+            req.preset_tag(),
+            parent.preset_tag()
+        )));
+    }
+    if read_only {
+        return Ok(crate::sandbox::SandboxPolicy::ReadOnly);
+    }
+    let effective = requested.unwrap_or(parent);
+    Ok(effective.with_workdir(workdir))
 }
 
 impl SubagentSpec {
@@ -233,6 +281,9 @@ impl SubagentSpec {
             timeout,
             ty,
             isolation: Isolation::default(),
+            sandbox_policy: None,
+            max_cost_usd: None,
+            shared_state_key: None,
         }
     }
 }

@@ -19,14 +19,14 @@ $MINICODING_HOME/                    # 默认 ~/.minicoding/（Unix 0700）
 ├── memory/                          # long_term.md 与 auto.md（只读导出视图）
 ├── skills/                          # 用户级 SKILL.md 技能包
 ├── mcp.json / mcp_choices.toml      # MCP 配置与项目级 server 审批指纹记录（0600）
-├── tmp/<session>/<call_id>.log      # 大工具输出溢出日志（0600，仅 spill.read 可按会话读取）
-└── backups/                         # `minicoding backup create` 归档包
+└── tmp/<session>/<call_id>.log      # 大工具输出溢出日志（0600，仅 spill.read 可按会话读取）
 ```
 
-项目工作区内的配置文件位于 `<workdir>/.minicoding/`（受 L0/C-23 写保护，Agent 不可静默修改）：
+项目工作区内的配置文件位于 `<workdir>/.minicoding/` 与 `<workdir>/.agents/`（均受 L0/C-23 写保护，Agent 不可静默修改）：
 - `.minicoding/permissions.toml`：项目级声明式白/黑名单规则；
-- `.minicoding/rules/*.md`：路径作用域规则（YAML Frontmatter 支持 `paths:` / `globs:`）；
+- `.minicoding/rules/*.md` 与 `.agents/rules/*.md`：路径作用域规则（YAML Frontmatter 支持 `paths:` / `globs:` / `priority:`）；
 - `.minicoding/progress.md`：跨会话任务进度交接文件（由 `progress.update` 维护）；
+- `.minicoding/team/<key>.json`：子 Agent 轻量协作共享状态（64 KiB 上限、0600 原子写盘、C-04 脱敏、拒符号链接）；
 - `.minicoding/mcp.json`：项目级 MCP server 声明（支持可选 `sha256` 二进制锁定与首次审批）；
 - `.minicoding/skills/*/SKILL.md`：项目级声明式技能；
 - `.minicoding/hooks.json`：项目级生命周期 Hook 配置；
@@ -68,4 +68,4 @@ $MINICODING_HOME/                    # 默认 ~/.minicoding/（Unix 0700）
 
 - **Layer 1（项目规范）**：`AGENTS.md` 按全局 `~/.minicoding/AGENTS.md` → 仓库祖先目录 → 当前目录分层加载（兼容 `AGENTS.override.md`、`CLAUDE.md`、`.cursorrules`、`.clinerules`），置顶于可缓存系统前缀第 3 段；专题约束通过 `.minicoding/rules/*.md` 按活跃路径按需加载。
 - **Layer 2（统一实时记忆与进度）**：`AutoMemoryContributor` 统一实时读取 `long_term.md` 与 SQLite `auto_memories`，共享单一字符预算并支持 `@memory` FTS5 BM25 检索；轮中通过 `memory.write` 写入的内容下一轮立即生效，含祈使指令的 `auto` 写入触发 C-27 受限审批。跨会话阶段进度由 `.minicoding/progress.md` 独立承载。
-- **模型覆盖表（`~/.minicoding/models.json`）**：JSON 映射 `model_name -> ModelSpec`（`context_window`、`max_output`、`supports_vision` 与每百万 token 定价），优先级高于内置目录，低于 `MINICODING_CONTEXT_WINDOW` 环境变量。
+- **模型覆盖表（`~/.minicoding/models.json`）**：JSON 映射 `model_name -> ModelSpec`（`context_window`、`max_output`、`supports_vision` 与每百万 token 定价，可通过 `minicoding models sync` 从 Models.dev 同步，进程内按 `(path, mtime, len)` 自动热更新），优先级高于内置目录，低于 `MINICODING_CONTEXT_WINDOW` 环境变量。

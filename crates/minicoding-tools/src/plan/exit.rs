@@ -52,8 +52,8 @@ impl PlanExit {
                     },
                     "target_mode": {
                         "type": "string",
-                        "enum": ["default", "accept_edits"],
-                        "description": "退出后切换到的模式（默认 default）。"
+                        "enum": ["default", "auto"],
+                        "description": "退出后切换到的模式（默认 default；兼容旧别名 accept_edits 映射到 auto）。"
                     },
                     "plan_was_edited": {
                         "type": "boolean",
@@ -108,14 +108,15 @@ struct ExitPlanModeInput {
 enum TargetMode {
     #[default]
     Default,
-    AcceptEdits,
+    #[serde(alias = "accept_edits")]
+    Auto,
 }
 
 impl TargetMode {
     fn to_permission_mode(self) -> PermissionMode {
         match self {
             Self::Default => PermissionMode::Default,
-            Self::AcceptEdits => PermissionMode::AcceptEdits,
+            Self::Auto => PermissionMode::Auto,
         }
     }
 }
@@ -171,7 +172,7 @@ impl Tool for PlanExit {
                 "plan_path": args.plan_path,
                 "target_mode": match args.target_mode {
                     TargetMode::Default => "default",
-                    TargetMode::AcceptEdits => "accept_edits",
+                    TargetMode::Auto => "auto",
                 },
                 "allowed_prompts_count": args.allowed_prompts.len(),
                 "plan_was_edited": args.plan_was_edited,
@@ -271,7 +272,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_exit_switches_to_accept_edits() {
+    async fn plan_exit_switches_to_auto_and_accepts_legacy_alias() {
         let controller = make_controller(PermissionMode::Plan);
         let tool = PlanExit::new(controller.clone());
         let input = json!({
@@ -279,10 +280,7 @@ mod tests {
             "target_mode": "accept_edits"
         });
         tool.execute(input, &make_ctx()).await.unwrap();
-        assert_eq!(
-            controller.snapshot().await.mode,
-            PermissionMode::AcceptEdits
-        );
+        assert_eq!(controller.snapshot().await.mode, PermissionMode::Auto);
     }
 
     #[tokio::test]

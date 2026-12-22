@@ -80,16 +80,6 @@
         "max_tool_iters": { "type": "integer", "minimum": 1, "default": 50 },
         "turn_timeout_sec": { "type": "integer", "minimum": 1, "default": 600 },
         "compress": { "type": "boolean", "default": true },
-        "predictive_compact_enabled": { "type": "boolean", "default": false },
-        "predictive_baseline_growth_tokens": { "type": "integer", "minimum": 0, "default": 15000 },
-        "post_compact_max_files": { "type": "integer", "minimum": 0, "default": 5 },
-        "post_compact_token_budget": { "type": "integer", "minimum": 0, "default": 50000 },
-        "post_compact_max_tokens_per_file": { "type": "integer", "minimum": 0, "default": 5000 },
-        "compress_breaker_fail_threshold": { "type": "integer", "minimum": 1, "default": 3 },
-        "compress_breaker_force_end_threshold": { "type": "integer", "minimum": 1, "default": 5 },
-        "compress_breaker_thrash_threshold": { "type": "integer", "minimum": 1, "default": 2 },
-        "compress_breaker_cooldown_sec": { "type": "integer", "minimum": 0, "default": 60 },
-        "summarize_ratio": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
         "summarize_max_tokens": { "type": "integer", "minimum": 1, "default": 1024 },
         "summarize_timeout_secs": { "type": "integer", "minimum": 1, "default": 30 },
         "max_budget_usd": { "type": ["number", "null"], "minimum": 0.0, "default": null },
@@ -116,13 +106,13 @@
       "additionalProperties": false,
       "properties": {
         "dir": { "type": "string", "default": "~/.minicoding/sessions" },
-        "backend": { "type": "string", "enum": ["jsonl", "sqlite"], "default": "sqlite" }
+        "backend": { "type": "string", "enum": ["sqlite"], "default": "sqlite" }
       }
     },
     "hooks": {
       "type": "object",
       "properties": {
-        "on_hook_error": { "type": "string", "enum": ["continue", "deny", "abort"], "default": "continue" },
+        "on_hook_error": { "type": "string", "enum": ["continue", "deny", "fail"], "default": "continue" },
         "default_timeout_sec": { "type": "integer", "minimum": 1, "default": 30 }
       }
     },

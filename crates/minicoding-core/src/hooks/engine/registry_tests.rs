@@ -123,8 +123,8 @@ mod dispatch_tests {
     use super::super::super::dispatch::HookErrorAction;
     use super::super::*;
     use minicoding_core::hooks::{
-        AsyncRewakeSpec, DispatchConfig, DispatchResult, HookDecision, HookError, HookEvent,
-        HookInput, HookMatcher, HookOutput, NoopHookRegistry, OnHookError,
+        DispatchConfig, DispatchResult, HookDecision, HookError, HookEvent, HookInput, HookMatcher,
+        HookOutput, NoopHookRegistry, OnHookError,
     };
     use std::sync::Arc;
 
@@ -363,41 +363,6 @@ mod dispatch_tests {
         let result = reg.dispatch(input, config).await;
         assert_eq!(result.decision, HookDecision::Deny);
         assert!(result.reason.as_deref().unwrap().contains("fail-hook"));
-    }
-
-    #[tokio::test]
-    async fn dispatch_async_rewake_only_on_supported_events() {
-        let reg = TestRegistry::new();
-        reg.register(Arc::new(StaticHook {
-            name: "rewake-hook".to_string(),
-            matcher: HookMatcher::for_events(vec![HookEvent::PostToolUse]),
-            output: HookOutput {
-                async_rewake: Some(AsyncRewakeSpec {
-                    estimated_duration_sec: 10,
-                    description: "cargo audit".to_string(),
-                }),
-                ..HookOutput::default()
-            },
-        }));
-        let input = HookInput::new(HookEvent::PostToolUse, "s", 1, Utf8PathBuf::from("/tmp"));
-        let result = reg.dispatch(input, DispatchConfig::default()).await;
-        assert!(result.async_rewake.is_some());
-
-        let reg2 = TestRegistry::new();
-        reg2.register(Arc::new(StaticHook {
-            name: "rewake-hook".to_string(),
-            matcher: HookMatcher::for_events(vec![HookEvent::PreToolUse]),
-            output: HookOutput {
-                async_rewake: Some(AsyncRewakeSpec {
-                    estimated_duration_sec: 10,
-                    description: "should be ignored".to_string(),
-                }),
-                ..HookOutput::default()
-            },
-        }));
-        let input2 = HookInput::new(HookEvent::PreToolUse, "s", 1, Utf8PathBuf::from("/tmp"));
-        let result2 = reg2.dispatch(input2, DispatchConfig::default()).await;
-        assert!(result2.async_rewake.is_none());
     }
 
     struct StaticHook {
@@ -701,38 +666,6 @@ mod dispatch_tests {
         assert_eq!(result.exit_messages.len(), 2);
         assert_eq!(result.exit_messages[0], "exiting 1");
         assert_eq!(result.exit_messages[1], "exiting 2");
-    }
-
-    #[tokio::test]
-    async fn dispatch_async_rewake_first_wins() {
-        let reg = TestRegistry::new();
-        reg.register(Arc::new(StaticHook {
-            name: "rewake-1".to_string(),
-            matcher: HookMatcher::for_events(vec![HookEvent::PostToolUse]),
-            output: HookOutput {
-                async_rewake: Some(AsyncRewakeSpec {
-                    estimated_duration_sec: 10,
-                    description: "first".to_string(),
-                }),
-                ..HookOutput::default()
-            },
-        }));
-        reg.register(Arc::new(StaticHook {
-            name: "rewake-2".to_string(),
-            matcher: HookMatcher::for_events(vec![HookEvent::PostToolUse]),
-            output: HookOutput {
-                async_rewake: Some(AsyncRewakeSpec {
-                    estimated_duration_sec: 20,
-                    description: "second".to_string(),
-                }),
-                ..HookOutput::default()
-            },
-        }));
-        let input = HookInput::new(HookEvent::PostToolUse, "s", 1, Utf8PathBuf::from("/tmp"));
-        let result = reg.dispatch(input, DispatchConfig::default()).await;
-        let spec = result.async_rewake.expect("async_rewake");
-        assert_eq!(spec.description, "first");
-        assert_eq!(spec.estimated_duration_sec, 10);
     }
 
     #[tokio::test]

@@ -213,8 +213,6 @@ pub struct Runtime {
     /// 即永久放行的放大效应）。带路径工具仍按目录粒度
     /// 持久化。std Mutex：临界区仅集合读写、不跨 await。
     pub(crate) session_allows: std::sync::Mutex<HashSet<String>>,
-    /// asyncRewake 调度器（全量接线；默认 Noop 拒绝 spawn）。
-    pub(crate) rewake: Arc<dyn crate::hooks::AsyncRewakeScheduler>,
     /// 沙箱拒绝权威标记防伪 nonce。
     ///
     /// 每次 `Runtime` 构造随机生成（UUID v4）。`build_denial_result` 合成权威

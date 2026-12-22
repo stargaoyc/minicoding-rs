@@ -1,53 +1,31 @@
-//! ACP stdio 适配器：可被 Zed 等支持 ACP 的客户端嵌入。
+//! ACP v1 stdio 适配器：支持 Zed / `JetBrains` 等编辑器嵌入。
 //!
-//! ACP（Agent Client Protocol，<https://agentclientprotocol.com>）是 JSON-RPC 2.0
-//! over stdio 的协议，使用 LSP 风格 `Content-Length` 帧分隔消息。本模块实现
-//! minicoding 作为 ACP agent 端：从 stdin 读 `Request`/`Notification`，向 stdout
-//! 写 `Response`/`Notification`。
-//!
-//! ## ACP 方法映射
-//!
-//! | ACP 方法 | 方向 | minicoding 内部 |
-//! |----------|------|----------------|
-//! | `initialize` | 请求-响应 | 返回 agent 能力（无外部依赖） |
-//! | `newConversation` | 请求-响应 | `SessionManager::create_session` |
-//! | `loadConversation` | 请求-响应 | 校验 session 存在，返回元信息 |
-//! | `prompt` | 请求-响应（流式） | `SessionManager::send_message_boxed` + `session/update` 通知 |
-//! | `cancel` | 通知 | `SessionManager::cancel` |
-//! | `shutdown` | 请求-响应 | 退出主循环 |
-//! | `session/update` | 通知（server→client） | `EventDto` 转 `update` 增量 |
-//! | `session/permissionRequest` | 通知（server→client） | `PermissionRequested` 事件转 ACP 通知 |
-//! | `resolvePermission` | 请求-响应 | `SessionManager::resolve_permission` |
-//!
-//! ## 帧格式
-//!
-//! 每条消息以 ASCII header 开头，header 之间用 `\r\n` 分隔，header 与 body 之间
-//! 用空行 `\r\n\r\n` 分隔：
-//!
-//! ```text
-//! Content-Length: 1234\r\n
-//! \r\n
-//! { ... JSON-RPC message ... }
-//! ```
-//!
-//! ## 安全约束
-//!
-//! - **C-04**：`SessionConfig` 不含 `api_key`，server 用 `default_params`；
-//! - **C-05**：所有 stdout 输出是结构化 JSON-RPC，非 LLM 直接输出；
-//! - **C-01**：副作用工具经 `ServerPrompter` → `session/permissionRequest` 通知 →
-//!   客户端 `resolvePermission` 请求。
-//!
-//! 详见 `docs/dev-plan.md` 、`docs/design.md` §24。
+//! 自动探测客户端传输帧（标准 ACP v1 NDJSON 与旧版 `Content-Length` 帧），
+//! 支持 `initialize`、`session/new`、`session/load`、`session/list`、`session/close`、`session/delete`、
+//! `session/prompt`、`session/set_mode`、`session/cancel` 与双向 `session/request_permission`。
 
+use crate::server::prompter::PendingPermissions;
 use crate::server::runtime_builder::ServerRuntimeParams;
 use crate::server::session_mgr::{SessionManager, SessionManagerError};
 use minicoding_core::model::TurnOutcome;
-use minicoding_core::policy::Decision;
-use minicoding_protocol::event::{EventDto, EventKind};
+use minicoding_core::policy::PromptOption;
+use minicoding_protocol::event::EventKind;
 use minicoding_protocol::jsonrpc::{Error as RpcError, Id, Notification, Response, Version};
+use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(test)]
+use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncWrite, BufReader};
 use tokio::sync::Mutex;
+
+#[path = "acp_wire.rs"]
+mod wire;
+use wire::{
+    AgentCapabilities, AgentInfo, CancelParams, NewConversationParams, PromptParams,
+    ResolvePermissionParams, SetModeParams, SharedWireFormat, WireFormat,
+    build_acp_permission_request, build_acp_v1_session_update, build_legacy_session_update,
+    next_agent_request_id, parse_acp_permission_outcome, read_message_auto, write_framed,
+};
 
 /// ACP 适配器错误。
 #[derive(Debug, thiserror::Error)]
@@ -75,111 +53,6 @@ pub enum AcpError {
 /// 共享 stdout writer（`Mutex` 保护，避免 event forwarder 与 main loop 交叉写）。
 type SharedStdout = Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>>;
 
-/// ACP agent 元信息（`initialize` 响应）。
-#[derive(Debug, serde::Serialize)]
-struct AgentInfo {
-    name: String,
-    version: String,
-    /// 支持的 ACP 方法集（minicoding 实现 + 扩展）。
-    capabilities: AgentCapabilities,
-}
-
-/// ACP 能力声明。
-#[derive(Debug, serde::Serialize)]
-struct AgentCapabilities {
-    /// 支持 `session/update` 流式通知。
-    streaming: bool,
-    /// 支持权限交互（`session/permissionRequest` + `resolvePermission`）。
-    permissions: bool,
-    /// 支持会话恢复（`loadConversation`）。
-    load_conversation: bool,
-}
-
-/// `newConversation` / 标准 ACP v1 `session/new` 请求参数。
-#[derive(Debug, serde::Deserialize, Default)]
-struct NewConversationParams {
-    #[serde(default)]
-    provider: Option<String>,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default, alias = "cwd")]
-    workdir: Option<String>,
-    #[serde(default)]
-    system: Option<String>,
-    #[serde(default)]
-    permission_mode: Option<minicoding_core::policy::PermissionMode>,
-    /// C-22 二次确认：`permission_mode=BypassPermissions` 必须携带 `confirm_danger: true`。
-    #[serde(default)]
-    confirm_danger: Option<bool>,
-}
-
-/// `prompt` / 标准 ACP v1 `session/prompt` 请求参数。
-#[derive(Debug, serde::Deserialize)]
-struct PromptParams {
-    #[serde(alias = "sessionId", alias = "session_id")]
-    conversation_id: String,
-    #[serde(default)]
-    text: Option<String>,
-    /// 标准 ACP v1 `prompt` 字段（支持字符串或 `[{ "type": "text", "text": "..." }]` 内容块数组）。
-    #[serde(default)]
-    prompt: Option<serde_json::Value>,
-}
-
-impl PromptParams {
-    fn extract_text(&self) -> Result<String, AcpError> {
-        if let Some(t) = &self.text {
-            return Ok(t.clone());
-        }
-        if let Some(p) = &self.prompt {
-            if let Some(s) = p.as_str() {
-                return Ok(s.to_string());
-            }
-            if let Some(arr) = p.as_array() {
-                let mut parts = Vec::new();
-                for block in arr {
-                    if let Some(t) = block.get("text").and_then(serde_json::Value::as_str) {
-                        parts.push(t);
-                    }
-                }
-                if !parts.is_empty() {
-                    return Ok(parts.join("\n"));
-                }
-            }
-        }
-        Err(AcpError::Protocol(
-            "prompt requires `text` or ACP v1 `prompt` content blocks".to_string(),
-        ))
-    }
-}
-
-/// `resolvePermission` / `session/resolve_permission` 请求参数。
-#[derive(Debug, serde::Deserialize)]
-struct ResolvePermissionParams {
-    #[serde(alias = "sessionId", alias = "session_id")]
-    conversation_id: String,
-    #[serde(alias = "permissionId")]
-    permission_id: String,
-    decision: Decision,
-}
-
-/// `cancel` / 标准 ACP v1 `session/cancel` 通知参数。
-#[derive(Debug, serde::Deserialize)]
-struct CancelParams {
-    #[serde(alias = "sessionId", alias = "session_id")]
-    conversation_id: String,
-}
-
-/// 标准 ACP v1 `session/set_mode` 请求参数。
-#[derive(Debug, serde::Deserialize)]
-struct SetModeParams {
-    #[serde(alias = "sessionId", alias = "session_id")]
-    conversation_id: String,
-    #[serde(alias = "modeId", alias = "permission_mode")]
-    mode: minicoding_core::policy::PermissionMode,
-    #[serde(default)]
-    confirm_danger: Option<bool>,
-}
-
 /// 启动 ACP server：从 stdin 读 JSON-RPC 消息，向 stdout 写响应/通知。
 ///
 /// 阻塞当前 task，直到 stdin EOF、客户端发 `shutdown`、或发生不可恢复错误。
@@ -203,35 +76,39 @@ pub async fn serve_acp(mgr: Arc<SessionManager>) -> Result<(), AcpError> {
 
     let stdout: Box<dyn AsyncWrite + Send + Unpin> = Box::new(tokio::io::stdout());
     let stdout: SharedStdout = Arc::new(Mutex::new(stdout));
+    let wire_fmt = Arc::new(SharedWireFormat::new(WireFormat::Ndjson));
 
-    //  turn 互斥门（与 NDJSON/LSP 同款）——并发 `prompt` 若各自订阅
-    // 全会话事件并转发，会双份推送 token/工具事件。串行化后单订阅者单转发。
+    // turn 互斥门——并发 `prompt` 串行化，单订阅者单转发，避免双份事件。
     let turn_gate: std::sync::Arc<tokio::sync::Mutex<()>> =
         std::sync::Arc::new(tokio::sync::Mutex::new(()));
 
     // 读 stdin 的 task 与消息消费循环分离：`prompt` 在 turn 期间阻塞，但仍须
-    // 消费后续 `resolvePermission` 请求与 `cancel` 通知，否则权限交互死锁
-    // （turn 等待决策而决策消息躺在 stdin 缓冲区无人读）。
+    // 消费后续权限应答（标准 ACP v1 JSON-RPC Response 或 legacy `resolvePermission`）与 `cancel` 通知。
     let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel::<serde_json::Value>(16);
     let reader_stdout = stdout.clone();
+    let reader_wire = wire_fmt.clone();
     let reader_task = tokio::spawn(async move {
         let mut reader = BufReader::new(tokio::io::stdin());
+        let mut format_locked = false;
         loop {
-            match read_message(&mut reader).await {
-                Ok(payload) => {
+            match read_message_auto(&mut reader).await {
+                Ok((payload, detected)) => {
+                    if !format_locked {
+                        reader_wire.set(detected);
+                        format_locked = true;
+                    }
                     if payload.is_empty() {
                         continue;
                     }
-                    // 解析为通用 JSON-RPC 消息（Request 或 Notification）
+                    // 解析为通用 JSON-RPC 消息（Request / Notification / Response）
                     let msg: serde_json::Value = match serde_json::from_slice(&payload) {
                         Ok(v) => v,
                         Err(e) => {
-                            write_parse_error(&reader_stdout, e).await?;
+                            write_parse_error(&reader_stdout, reader_wire.get(), e).await?;
                             continue;
                         }
                     };
                     if msg_tx.send(msg).await.is_err() {
-                        // 消费端已退出（stdout EOF 等），终止 reader
                         break;
                     }
                 }
@@ -249,8 +126,15 @@ pub async fn serve_acp(mgr: Arc<SessionManager>) -> Result<(), AcpError> {
     });
 
     while let Some(msg) = msg_rx.recv().await {
-        if let Err(e) =
-            dispatch_message(mgr.clone(), &stdout, &mut msg_rx, turn_gate.clone(), &msg).await
+        if let Err(e) = dispatch_message_with_wire(
+            mgr.clone(),
+            &stdout,
+            wire_fmt.get(),
+            &mut msg_rx,
+            turn_gate.clone(),
+            &msg,
+        )
+        .await
         {
             if matches!(e, AcpError::Shutdown) {
                 tracing::info!("ACP client requested shutdown, exiting main loop");
@@ -265,121 +149,66 @@ pub async fn serve_acp(mgr: Arc<SessionManager>) -> Result<(), AcpError> {
     Ok(())
 }
 
-/// 读一条 ACP 消息（Content-Length 帧）。
+/// 读一条 ACP 消息（自动兼容标准 ACP v1 NDJSON 行与 `Content-Length` 帧）。
+#[cfg(test)]
 async fn read_message<R>(reader: &mut BufReader<R>) -> Result<Vec<u8>, AcpError>
 where
     R: AsyncReadExt + Unpin,
 {
-    // 1. 读 headers 直到空行
-    const MAX_HEADER_LINE: usize = 64 * 1024;
-    let mut content_length: Option<usize> = None;
-    loop {
-        let line = match crate::server::bounded_io::read_line_bounded(reader, MAX_HEADER_LINE).await
-        {
-            Ok(Some(Ok(l))) => l,
-            Ok(Some(Err(()))) => {
-                return Err(AcpError::Frame(format!(
-                    "header line exceeds {MAX_HEADER_LINE} bytes"
-                )));
-            }
-            Ok(None) => {
-                return Err(AcpError::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "stdin EOF while reading headers",
-                )));
-            }
-            Err(e) => return Err(AcpError::Io(e)),
-        };
-        // 去除尾部 \r\n
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            // 空行：header 结束
-            break;
-        }
-        // 解析 header（仅识别 `Content-Length: N`，忽略其他如 `Content-Type`）
-        if let Some(rest) = trimmed
-            .strip_prefix("Content-Length:")
-            .or_else(|| trimmed.strip_prefix("content-length:"))
-        {
-            let len: usize = rest
-                .trim()
-                .parse()
-                .map_err(|e| AcpError::Frame(format!("invalid Content-Length `{rest}`: {e}")))?;
-            content_length = Some(len);
-        }
-        // 其他 header 忽略（ACP 可能发送 `Content-Type: application/json` 等）
-    }
-
-    let len = content_length
-        .ok_or_else(|| AcpError::Frame("missing Content-Length header".to_string()))?;
-
-    // Content-Length 无上限——本地客户端可
-    // 声明任意大 len 使 server 分配巨量内存（OOM）。上限 256 MiB 与
-    // web.fetch 等工具的输出上限一致，覆盖真实请求场景（payload 含 session
-    // 历史可能达数 MB），超出则直接拒绝（fail-closed，不读 body）。
-    if len > 256 * 1024 * 1024 {
-        return Err(AcpError::Frame(format!(
-            "Content-Length {len} exceeds maximum (256 MiB)"
-        )));
-    }
-
-    // 2. 读 body
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).await.map_err(AcpError::Io)?;
-    Ok(buf)
+    read_message_auto(reader).await.map(|(payload, _)| payload)
 }
 
-/// 写一条 ACP 消息（Content-Length 帧）到 stdout。
+/// 写一条 ACP 消息（兼容单测辅助：默认 Content-Length 帧）。
+#[cfg(test)]
 async fn write_message(stdout: &SharedStdout, payload: &[u8]) -> Result<(), AcpError> {
-    let mut out = stdout.lock().await;
-    let header = format!("Content-Length: {}\r\n\r\n", payload.len());
-    out.write_all(header.as_bytes()).await?;
-    out.write_all(payload).await?;
-    out.flush().await?;
-    Ok(())
+    write_framed(stdout, WireFormat::ContentLength, payload).await
 }
 
-/// 写一条 JSON-RPC 消息（自动序列化 + 帧）。
+/// 写一条 JSON-RPC 消息（按当前线格式自动序列化并写出）。
 async fn write_jsonrpc<T: serde::Serialize>(
     stdout: &SharedStdout,
+    format: WireFormat,
     msg: &T,
 ) -> Result<(), AcpError> {
     let json = serde_json::to_vec(msg)?;
-    write_message(stdout, &json).await
+    write_framed(stdout, format, &json).await
 }
 
 /// 写 parse error 响应（无法获取 request id）。
-async fn write_parse_error(stdout: &SharedStdout, e: serde_json::Error) -> Result<(), AcpError> {
-    // 此前发自定义 `minicoding/parseError` notification
-    // ——非标准 JSON-RPC 行为，客户端无法按规范处理。按 JSON-RPC 2.0 规范
-    // §5.1 发 -32700 Parse error 响应（id 用 0 占位——无法从损坏 payload 中提取
-    // 原 id，标准行为即如此）。
+async fn write_parse_error(
+    stdout: &SharedStdout,
+    format: WireFormat,
+    e: serde_json::Error,
+) -> Result<(), AcpError> {
     let err = RpcError::parse_error(e.to_string());
     let resp = Response::err(Id::Number(0), err);
-    write_jsonrpc(stdout, &resp).await
+    write_jsonrpc(stdout, format, &resp).await
 }
 
 /// 写 JSON-RPC 错误响应。
 async fn write_error_response(
     stdout: &SharedStdout,
+    format: WireFormat,
     id: Id,
     error: RpcError,
 ) -> Result<(), AcpError> {
     let resp = Response::err(id, error);
-    write_jsonrpc(stdout, &resp).await
+    write_jsonrpc(stdout, format, &resp).await
 }
 
 /// 写 JSON-RPC 成功响应。
 async fn write_ok_response(
     stdout: &SharedStdout,
+    format: WireFormat,
     id: Id,
     result: serde_json::Value,
 ) -> Result<(), AcpError> {
     let resp = Response::ok(id, result);
-    write_jsonrpc(stdout, &resp).await
+    write_jsonrpc(stdout, format, &resp).await
 }
 
-/// 分派 JSON-RPC 消息（Request 或 Notification）。
+/// 分派 JSON-RPC 消息（兼容既有测试入口，默认 `ContentLength` 帧）。
+#[cfg(test)]
 async fn dispatch_message(
     mgr: Arc<SessionManager>,
     stdout: &SharedStdout,
@@ -387,7 +216,26 @@ async fn dispatch_message(
     turn_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
     msg: &serde_json::Value,
 ) -> Result<(), AcpError> {
-    // 区分 Request（有 id）与 Notification（无 id）
+    dispatch_message_with_wire(
+        mgr,
+        stdout,
+        WireFormat::ContentLength,
+        msg_rx,
+        turn_gate,
+        msg,
+    )
+    .await
+}
+
+/// 分派 JSON-RPC 消息（Request 或 Notification，携带当前线格式）。
+async fn dispatch_message_with_wire(
+    mgr: Arc<SessionManager>,
+    stdout: &SharedStdout,
+    format: WireFormat,
+    msg_rx: &mut tokio::sync::mpsc::Receiver<serde_json::Value>,
+    turn_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
+    msg: &serde_json::Value,
+) -> Result<(), AcpError> {
     let has_id = msg.get("id").is_some();
     let method = msg
         .get("method")
@@ -403,6 +251,7 @@ async fn dispatch_message(
         if let Err(e) = dispatch_request(
             mgr.clone(),
             stdout,
+            format,
             msg_rx,
             turn_gate.clone(),
             method,
@@ -411,14 +260,13 @@ async fn dispatch_message(
         )
         .await
         {
-            // Shutdown 是控制流信号，向上传递
             if matches!(e, AcpError::Shutdown) {
                 return Err(e);
             }
-            // 参数校验 / 协议错误尚未写出 JSON-RPC 响应：补发 -32602 错误响应，避免客户端永久挂起等待。
             if matches!(e, AcpError::Protocol(_) | AcpError::Json(_)) {
                 let _ =
-                    write_error_response(stdout, id, RpcError::new(-32602, e.to_string())).await;
+                    write_error_response(stdout, format, id, RpcError::new(-32602, e.to_string()))
+                        .await;
             }
             tracing::warn!(method = %method, error = %e, "request handler errored");
         }
@@ -444,9 +292,11 @@ fn parse_id(id: Option<&serde_json::Value>) -> Result<Id, AcpError> {
 }
 
 /// 分派 JSON-RPC Request（有 id，需响应）。
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_request(
     mgr: Arc<SessionManager>,
     stdout: &SharedStdout,
+    format: WireFormat,
     msg_rx: &mut tokio::sync::mpsc::Receiver<serde_json::Value>,
     turn_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
     method: &str,
@@ -454,27 +304,32 @@ async fn dispatch_request(
     params: serde_json::Value,
 ) -> Result<(), AcpError> {
     match method {
-        "initialize" => handle_initialize(stdout, id).await,
-        "newConversation" | "session/new" => handle_new_conversation(mgr, stdout, id, params).await,
+        "initialize" => handle_initialize_with_wire(stdout, format, id).await,
+        "newConversation" | "session/new" => {
+            handle_new_conversation(mgr, stdout, format, id, params).await
+        }
         "loadConversation" | "session/load" => {
-            handle_load_conversation(mgr, stdout, id, params).await
+            handle_load_conversation(mgr, stdout, format, id, params).await
         }
+        "session/list" => handle_list_sessions(mgr, stdout, format, id).await,
+        "session/close" => handle_close_session(mgr, stdout, format, id, params).await,
+        "session/delete" => handle_delete_session(mgr, stdout, format, id, params).await,
         "prompt" | "session/prompt" => {
-            // 并发 prompt 串行化（锁在 turn 全程持有，防双份事件转发）
             let _gate = turn_gate.lock().await;
-            handle_prompt(mgr, stdout, msg_rx, id, params).await
+            handle_prompt(mgr, stdout, format, msg_rx, id, params).await
         }
-        "session/set_mode" => handle_set_mode(mgr, stdout, id, params).await,
+        "session/set_mode" => handle_set_mode(mgr, stdout, format, id, params).await,
         "shutdown" => {
-            write_ok_response(stdout, id, serde_json::json!({})).await?;
+            write_ok_response(stdout, format, id, serde_json::json!({})).await?;
             Err(AcpError::Shutdown)
         }
         "resolvePermission" | "session/resolve_permission" => {
-            handle_resolve_permission(mgr, stdout, id, params).await
+            handle_resolve_permission(mgr, stdout, format, id, params).await
         }
         other => {
             write_error_response(
                 stdout,
+                format,
                 id,
                 RpcError::method_not_found(format!("unknown method `{other}`")),
             )
@@ -514,9 +369,19 @@ async fn dispatch_notification(
     }
 }
 
+/// `initialize` 处理（测试兼容入口，默认 `ContentLength` 帧）。
+#[cfg(test)]
+async fn handle_initialize(stdout: &SharedStdout, id: Id) -> Result<(), AcpError> {
+    handle_initialize_with_wire(stdout, WireFormat::ContentLength, id).await
+}
+
 /// `initialize` 处理：同时返回标准 ACP v1 握手字段（`protocolVersion`/`agentInfo`/`agentCapabilities`）
 /// 与既有兼容字段（`name`/`version`/`capabilities`）。
-async fn handle_initialize(stdout: &SharedStdout, id: Id) -> Result<(), AcpError> {
+async fn handle_initialize_with_wire(
+    stdout: &SharedStdout,
+    format: WireFormat,
+    id: Id,
+) -> Result<(), AcpError> {
     let info = AgentInfo {
         name: "minicoding".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -528,6 +393,7 @@ async fn handle_initialize(stdout: &SharedStdout, id: Id) -> Result<(), AcpError
     };
     write_ok_response(
         stdout,
+        format,
         id,
         serde_json::json!({
             "protocolVersion": 1,
@@ -537,6 +403,11 @@ async fn handle_initialize(stdout: &SharedStdout, id: Id) -> Result<(), AcpError
             },
             "agentCapabilities": {
                 "loadSession": true,
+                "sessionCapabilities": {
+                    "list": {},
+                    "close": {},
+                    "delete": {},
+                },
                 "promptCapabilities": {
                     "image": true,
                     "embeddedContext": true,
@@ -554,6 +425,7 @@ async fn handle_initialize(stdout: &SharedStdout, id: Id) -> Result<(), AcpError
 async fn handle_new_conversation(
     mgr: Arc<SessionManager>,
     stdout: &SharedStdout,
+    format: WireFormat,
     id: Id,
     params: serde_json::Value,
 ) -> Result<(), AcpError> {
@@ -610,6 +482,7 @@ async fn handle_new_conversation(
             let session_id = session.session_id().clone();
             write_ok_response(
                 stdout,
+                format,
                 id,
                 serde_json::json!({
                     "sessionId": session_id,
@@ -618,14 +491,85 @@ async fn handle_new_conversation(
             )
             .await
         }
-        Err(e) => write_error_response(stdout, id, RpcError::internal(e.to_string())).await,
+        Err(e) => write_error_response(stdout, format, id, RpcError::internal(e.to_string())).await,
     }
+}
+
+/// 标准 ACP v1 `session/list`：返回全部已知会话摘要列表。
+async fn handle_list_sessions(
+    mgr: Arc<SessionManager>,
+    stdout: &SharedStdout,
+    format: WireFormat,
+    id: Id,
+) -> Result<(), AcpError> {
+    let sessions: Vec<serde_json::Value> = mgr
+        .list_sessions()
+        .into_iter()
+        .map(|meta| {
+            serde_json::json!({
+                "sessionId": meta.id,
+                "title": meta.summary,
+                "messageCount": meta.message_count,
+                "updatedAt": meta.last_message_at.to_string(),
+            })
+        })
+        .collect();
+    write_ok_response(
+        stdout,
+        format,
+        id,
+        serde_json::json!({ "sessions": sessions }),
+    )
+    .await
+}
+
+/// 标准 ACP v1 `session/close`：释放活跃内存会话句柄（保留持久化存储）。
+async fn handle_close_session(
+    mgr: Arc<SessionManager>,
+    stdout: &SharedStdout,
+    format: WireFormat,
+    id: Id,
+    params: serde_json::Value,
+) -> Result<(), AcpError> {
+    #[derive(Debug, serde::Deserialize)]
+    struct CloseParams {
+        #[serde(alias = "sessionId", alias = "session_id")]
+        conversation_id: String,
+    }
+    let p: CloseParams = serde_json::from_value(params)?;
+    let closed = mgr.delete(&p.conversation_id);
+    write_ok_response(stdout, format, id, serde_json::json!({ "closed": closed })).await
+}
+
+/// 标准 ACP v1 `session/delete`：原子删除内存与 SQLite 主库中的会话。
+async fn handle_delete_session(
+    mgr: Arc<SessionManager>,
+    stdout: &SharedStdout,
+    format: WireFormat,
+    id: Id,
+    params: serde_json::Value,
+) -> Result<(), AcpError> {
+    #[derive(Debug, serde::Deserialize)]
+    struct DeleteParams {
+        #[serde(alias = "sessionId", alias = "session_id")]
+        conversation_id: String,
+    }
+    let p: DeleteParams = serde_json::from_value(params)?;
+    let deleted = mgr.delete_persistent(&p.conversation_id).await;
+    write_ok_response(
+        stdout,
+        format,
+        id,
+        serde_json::json!({ "deleted": deleted }),
+    )
+    .await
 }
 
 /// `loadConversation` / `session/load` 处理：校验 session 存在，返回元信息。
 async fn handle_load_conversation(
     mgr: Arc<SessionManager>,
     stdout: &SharedStdout,
+    format: WireFormat,
     id: Id,
     params: serde_json::Value,
 ) -> Result<(), AcpError> {
@@ -639,6 +583,7 @@ async fn handle_load_conversation(
         Ok(_) => {
             write_ok_response(
                 stdout,
+                format,
                 id,
                 serde_json::json!({
                     "sessionId": p.conversation_id,
@@ -650,6 +595,7 @@ async fn handle_load_conversation(
         Err(_) => {
             write_error_response(
                 stdout,
+                format,
                 id,
                 RpcError::new(
                     -32602,
@@ -665,6 +611,7 @@ async fn handle_load_conversation(
 async fn handle_set_mode(
     mgr: Arc<SessionManager>,
     stdout: &SharedStdout,
+    format: WireFormat,
     id: Id,
     params: serde_json::Value,
 ) -> Result<(), AcpError> {
@@ -679,6 +626,7 @@ async fn handle_set_mode(
     let Ok(session) = mgr.get_or_load(&p.conversation_id).await else {
         return write_error_response(
             stdout,
+            format,
             id,
             RpcError::new(
                 -32602,
@@ -688,10 +636,11 @@ async fn handle_set_mode(
         .await;
     };
     if let Err(e) = session.actor.set_permission_mode(p.mode).await {
-        return write_error_response(stdout, id, RpcError::internal(e.to_string())).await;
+        return write_error_response(stdout, format, id, RpcError::internal(e.to_string())).await;
     }
     write_ok_response(
         stdout,
+        format,
         id,
         serde_json::json!({
             "sessionId": p.conversation_id,
@@ -701,11 +650,12 @@ async fn handle_set_mode(
     .await
 }
 
-/// `prompt` 处理：后台 task 执行 turn，主循环转发事件为 `session/update` 通知，
-/// turn 完成后返回最终响应。
+/// `prompt` 处理：后台 task 执行 turn，主循环转发事件为 `session/update` 通知或双向 `session/request_permission` 请求。
+#[allow(clippy::too_many_lines)]
 async fn handle_prompt(
     mgr: Arc<SessionManager>,
     stdout: &SharedStdout,
+    format: WireFormat,
     msg_rx: &mut tokio::sync::mpsc::Receiver<serde_json::Value>,
     id: Id,
     params: serde_json::Value,
@@ -715,6 +665,7 @@ async fn handle_prompt(
     let Ok(session) = mgr.get_or_load(&p.conversation_id).await else {
         write_error_response(
             stdout,
+            format,
             id,
             RpcError::new(
                 -32602,
@@ -725,36 +676,40 @@ async fn handle_prompt(
         return Ok(());
     };
 
-    // 先订阅已带 seq 的实时通道，避免 spawn turn task 后错过早期事件
     let mut rx = session.subscribe_sequenced();
-
-    // 后台 task 执行 send_message_boxed
     let mgr_clone = mgr.clone();
     let sid_clone = p.conversation_id.clone();
     let mut turn_task = tokio::spawn(async move {
         SessionManager::send_message_boxed(mgr_clone, sid_clone, prompt_text).await
     });
 
-    // 转发事件到 stdout 为 `session/update` 通知
+    // 双向 ACP v1 权限请求映射：`jsonrpc_req_id -> (session_id, permission_id)`
+    let mut pending_acp_perms: HashMap<u64, (String, String)> = HashMap::new();
     let conv_id = p.conversation_id.clone();
     loop {
         tokio::select! {
             biased;
             turn_result = &mut turn_task => {
-                // 短超时排空尾事件（含仍在途中
-                // 的 TurnEnd）——一次性 try_recv 会漏掉两跳后到达的事件。
                 let tail = crate::server::turn_tail::drain_turn_tail(
                     &mut rx,
                     std::time::Duration::from_millis(500),
                 )
                 .await;
                 for (seq, kind) in tail {
-                    forward_event_as_update(stdout, &conv_id, seq, &kind).await?;
+                    forward_event_as_update(
+                        stdout,
+                        format,
+                        &conv_id,
+                        seq,
+                        &kind,
+                        &session.pending_permissions,
+                        &mut pending_acp_perms,
+                    )
+                    .await?;
                 }
-                // 写最终响应
                 match turn_result {
                     Ok(Ok(TurnOutcome::Finished(_))) => {
-                        write_ok_response(stdout, id, serde_json::json!({
+                        write_ok_response(stdout, format, id, serde_json::json!({
                             "sessionId": conv_id,
                             "conversation_id": conv_id,
                             "stopReason": "end_turn",
@@ -762,7 +717,7 @@ async fn handle_prompt(
                         })).await?;
                     }
                     Ok(Ok(TurnOutcome::Interrupted(_))) => {
-                        write_ok_response(stdout, id, serde_json::json!({
+                        write_ok_response(stdout, format, id, serde_json::json!({
                             "sessionId": conv_id,
                             "conversation_id": conv_id,
                             "stopReason": "cancelled",
@@ -770,13 +725,13 @@ async fn handle_prompt(
                         })).await?;
                     }
                     Ok(Ok(TurnOutcome::Failed(e))) => {
-                        write_error_response(stdout, id, RpcError::internal(format!("turn failed: {e}"))).await?;
+                        write_error_response(stdout, format, id, RpcError::internal(format!("turn failed: {e}"))).await?;
                     }
                     Ok(Err(e)) => {
-                        write_error_response(stdout, id, RpcError::internal(format!("turn error: {e}"))).await?;
+                        write_error_response(stdout, format, id, RpcError::internal(format!("turn error: {e}"))).await?;
                     }
                     Err(e) => {
-                        write_error_response(stdout, id, RpcError::internal(format!("turn task panicked: {e}"))).await?;
+                        write_error_response(stdout, format, id, RpcError::internal(format!("turn task panicked: {e}"))).await?;
                     }
                 }
                 break;
@@ -784,38 +739,45 @@ async fn handle_prompt(
             event_result = rx.recv() => {
                 match event_result {
                     Ok((seq, kind)) => {
-                        forward_event_as_update(stdout, &conv_id, seq, &kind).await?;
+                        forward_event_as_update(
+                            stdout,
+                            format,
+                            &conv_id,
+                            seq,
+                            &kind,
+                            &session.pending_permissions,
+                            &mut pending_acp_perms,
+                        )
+                        .await?;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        // 经 session/update 发送
-                        // lag 提示通知，客户端可据此重新 loadConversation 同步。
                         tracing::warn!(conversation_id = %conv_id, "ACP event consumer lagged");
                         let notif = Notification {
                             jsonrpc: Version,
                             method: "session/update".to_string(),
                             params: Some(serde_json::json!({
+                                "sessionId": conv_id,
                                 "conversation_id": conv_id,
                                 "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": {
+                                        "type": "text",
+                                        "text": "event stream lagged: some events were dropped; reload the conversation to re-sync",
+                                    },
                                     "type": "agent_message",
                                     "text": "event stream lagged: some events were dropped; reload the conversation to re-sync",
                                 },
                             })),
                         };
-                        let _ = write_jsonrpc(stdout, &notif).await;
+                        let _ = write_jsonrpc(stdout, format, &notif).await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
             next_msg = msg_rx.recv() => {
                 if let Some(m) = next_msg {
-                    handle_turn_message(mgr.clone(), stdout, m).await?;
+                    handle_turn_message(mgr.clone(), stdout, format, &mut pending_acp_perms, m).await?;
                 } else {
-                    // stdin EOF：客户端断连，取消当前 turn 并结束。
-                    // EOF 后挂起权限不会永久
-                    // 悬挂——cancel 触发 turn Interrupted（其 id 经 turn_done
-                    // 分支应答），未决 prompt 由 ServerPrompter 超时保护兜底
-                    // （超时 Deny，见 prompter.rs）。此注释记录该闭环供后续
-                    // 维护者核对。
                     tracing::info!(conversation_id = %conv_id, "ACP stdin EOF during turn");
                     let _ = mgr.cancel(&conv_id).await;
                     break;
@@ -826,22 +788,39 @@ async fn handle_prompt(
     Ok(())
 }
 
-/// turn 期间收到的消息处理：`resolvePermission` 请求应答权限、`cancel` 通知
-/// 中断 turn、其余请求回 `method_not_found`（turn 进行中不可用）。
+/// turn 期间收到的消息处理：
+/// 1. 客户端对 `session/request_permission` 的 JSON-RPC Response（含 `id` + `result`/`error`，无 `method`）；
+/// 2. 兼容旧版 `resolvePermission` 请求；
+/// 3. `cancel` / `session/cancel` 通知中断 turn；
+/// 4. 其余请求回 `method_not_found`。
 async fn handle_turn_message(
     mgr: Arc<SessionManager>,
     stdout: &SharedStdout,
+    format: WireFormat,
+    pending_acp_perms: &mut HashMap<u64, (String, String)>,
     m: serde_json::Value,
 ) -> Result<(), AcpError> {
+    // 1. 标准 ACP v1：Client 对 Agent 发出的 `session/request_permission` 的 JSON-RPC Response
+    if m.get("method").is_none()
+        && let Some(resp_id) = m.get("id").and_then(serde_json::Value::as_u64)
+        && let Some((sid, pid)) = pending_acp_perms.remove(&resp_id)
+    {
+        let decision = parse_acp_permission_outcome(&m);
+        if let Err(e) = mgr.resolve_permission(&sid, &pid, decision).await {
+            tracing::warn!(session = %sid, permission_id = %pid, error = %e, "ACP permission response resolve failed");
+        }
+        return Ok(());
+    }
+
     let method = m.get("method").and_then(|v| v.as_str()).unwrap_or("");
     match method {
         "resolvePermission" | "session/resolve_permission" => {
-            // turn 期间应答权限（否则 turn 等待决策而死锁）
             if m.get("id").is_some() {
                 let rid = parse_id(m.get("id"))?;
                 let params = m.get("params").cloned().unwrap_or(serde_json::Value::Null);
-                if let Err(e) = handle_resolve_permission(mgr.clone(), stdout, rid, params).await {
-                    // handle_resolve_permission 已写 error response，继续循环
+                if let Err(e) =
+                    handle_resolve_permission(mgr.clone(), stdout, format, rid, params).await
+                {
                     tracing::warn!(error = %e, "ACP resolvePermission failed");
                 }
             }
@@ -861,11 +840,11 @@ async fn handle_turn_message(
             }
         }
         other => {
-            // turn 进行中不支持的命令：Request 回错误，Notification 忽略
             if m.get("id").is_some() {
                 let rid = parse_id(m.get("id"))?;
                 write_error_response(
                     stdout,
+                    format,
                     rid,
                     RpcError::method_not_found(format!(
                         "turn in progress, method not supported: {other}"
@@ -887,6 +866,7 @@ async fn handle_turn_message(
 async fn handle_resolve_permission(
     mgr: Arc<SessionManager>,
     stdout: &SharedStdout,
+    format: WireFormat,
     id: Id,
     params: serde_json::Value,
 ) -> Result<(), AcpError> {
@@ -895,35 +875,62 @@ async fn handle_resolve_permission(
         .resolve_permission(&p.conversation_id, &p.permission_id, p.decision)
         .await
     {
-        Ok(()) => write_ok_response(stdout, id, serde_json::json!({"resolved": true})).await,
-        Err(e) => write_error_response(stdout, id, RpcError::new(-32602, e.to_string())).await,
+        Ok(()) => {
+            write_ok_response(stdout, format, id, serde_json::json!({"resolved": true})).await
+        }
+        Err(e) => {
+            write_error_response(stdout, format, id, RpcError::new(-32602, e.to_string())).await
+        }
     }
 }
 
-/// 把 `EventKind` 转为 `session/update` 通知并写入 stdout。
-///
-/// `params.update` 字段直接是 `EventDto`（含 `seq` 与 `type`），客户端按 `type`
-/// 分支处理（`token`/`tool_call_started`/`permission_requested`/...）。
+/// 把 `EventKind` 转发至 stdout：
+/// - `WireFormat::Ndjson`（标准 ACP v1）：`PermissionRequested` 发出双向 `session/request_permission` JSON-RPC Request，其余事件映射为标准 `session/update`（含 `sessionUpdate` 判别字段）；
+/// - `WireFormat::ContentLength`（旧版兼容）：保持原有 `EventDto` 透传语义。
 async fn forward_event_as_update(
     stdout: &SharedStdout,
+    format: WireFormat,
     conversation_id: &str,
     seq: u64,
     kind: &EventKind,
+    pending_permissions: &PendingPermissions,
+    pending_acp_perms: &mut HashMap<u64, (String, String)>,
 ) -> Result<(), AcpError> {
-    let dto = EventDto {
-        seq,
-        kind: kind.clone(),
-    };
-    let notif = Notification {
-        jsonrpc: Version,
-        method: "session/update".to_string(),
-        params: Some(serde_json::json!({
-            "sessionId": conversation_id,
-            "conversation_id": conversation_id,
-            "update": dto,
-        })),
-    };
-    write_jsonrpc(stdout, &notif).await
+    if format == WireFormat::Ndjson {
+        if let EventKind::PermissionRequested {
+            id: perm_id,
+            tool,
+            summary,
+            ..
+        } = kind
+        {
+            let options: Vec<PromptOption> = {
+                let guard = pending_permissions.lock().await;
+                guard.get(perm_id).map_or_else(
+                    || vec![PromptOption::AllowOnce, PromptOption::DenyOnce],
+                    |p| p.options.clone(),
+                )
+            };
+            let req_id = next_agent_request_id();
+            pending_acp_perms.insert(req_id, (conversation_id.to_string(), perm_id.clone()));
+            let req = build_acp_permission_request(
+                req_id,
+                conversation_id,
+                perm_id,
+                tool,
+                summary,
+                &options,
+            );
+            return write_jsonrpc(stdout, format, &req).await;
+        }
+        if let Some(notif) = build_acp_v1_session_update(conversation_id, seq, kind) {
+            return write_jsonrpc(stdout, format, &notif).await;
+        }
+        return Ok(());
+    }
+
+    let notif = build_legacy_session_update(conversation_id, seq, kind);
+    write_jsonrpc(stdout, format, &notif).await
 }
 
 #[cfg(test)]

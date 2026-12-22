@@ -40,15 +40,6 @@ pub enum HookEvent {
 }
 
 impl HookEvent {
-    /// 该事件是否支持 `async_rewake`（仅 3 类"事后"事件，见 `hooks.md` §2）。
-    #[must_use]
-    pub fn supports_async_rewake(self) -> bool {
-        matches!(
-            self,
-            Self::PostToolUse | Self::PostToolUseFailure | Self::Stop
-        )
-    }
-
     /// 该事件是否可阻断主流程（见 `hooks.md` §2 "可否阻断"列）。
     #[must_use]
     pub fn can_block(self) -> bool {
@@ -279,9 +270,6 @@ pub struct HookOutput {
     /// 展示给用户的退出消息。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_message: Option<String>,
-    /// 异步唤醒规格（仅 `PostToolUse`/`PostToolUseFailure`/`Stop` 有效，见 `hooks.md` §11）。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub async_rewake: Option<AsyncRewakeSpec>,
 }
 
 fn default_decision() -> HookDecision {
@@ -352,19 +340,6 @@ pub enum HookDecision {
     Continue,
 }
 
-/// 异步唤醒规格（仅 `PostToolUse`/`PostToolUseFailure`/`Stop` 有效，见 `hooks.md` §11）。
-///
-/// Hook 同步返回 `async_rewake = Some(spec)` 后主流程不阻塞，Hook 子进程在后台继续执行，
-/// 完成后唤醒 Agent 注入结果。后台进程遵守凭证隔离（C-04）、沙箱（C-22）、路径沙箱
-/// （C-03）约束（C-26）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AsyncRewakeSpec {
-    /// 后台任务预估执行时长（秒），超时为 `estimated_duration × 2`（C-32）。
-    pub estimated_duration_sec: u32,
-    /// 后台任务的可读描述（用于审计与日志）。
-    pub description: String,
-}
-
 /// Hook 错误。
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum HookError {
@@ -397,7 +372,8 @@ pub enum OnHookError {
     Continue,
     /// 视为 `Deny` 阻断当前操作。
     Deny,
-    /// 视为致命错误，返回 `Err` 中止当前 turn（仅用于强约束场景）。
+    /// 视为致命错误，返回 `Err` 中止当前 turn（兼容旧配置别名 `abort`）。
+    #[serde(alias = "abort")]
     Fail,
 }
 
@@ -440,9 +416,6 @@ pub struct DispatchResult {
     pub inject_contexts: Vec<String>,
     /// 展示给用户的退出消息列表。
     pub exit_messages: Vec<String>,
-    /// 异步唤醒规格（仅 `PostToolUse`/`PostToolUseFailure`/`Stop` 有效，
-    /// 第一个产生的 `async_rewake` 胜出）。
-    pub async_rewake: Option<AsyncRewakeSpec>,
     /// 非致命错误列表（`on_error=Continue` 时收集，供审计）。
     pub errors: Vec<(String, HookError)>,
     /// 是否因 `on_error=Fail` 中止（调用方据此返回 `Err`）。
@@ -539,53 +512,3 @@ impl HookRegistry for NoopHookRegistry {
 #[cfg(test)]
 #[path = "trait_def_tests.rs"]
 mod tests;
-
-// ==================== asyncRewake 调度抽象（全量接线）====================
-
-/// 后台 rewake 任务的完成结果（注入下一轮 prompt）。
-#[derive(Debug, Clone)]
-pub struct RewakeOutcome {
-    /// 关联 Hook 名。
-    pub hook_name: String,
-    /// 注入上下文（Success 为 hook 输出；Timeout/Error 为提示）。
-    pub context: String,
-}
-
-/// asyncRewake 后台调度器（`dyn` 兼容）。
-///
-/// Runtime 在 Hook 返回 `async_rewake = Some(spec)` 时调用 [`Self::try_spawn`]，
-/// 并在 turn 边界 [`Self::poll_completed`] 收取完成结果。默认 `NoopAsyncRewakeScheduler`
-/// 拒绝 spawn（fail-safe：不产生任何后台任务）。
-pub trait AsyncRewakeScheduler: Send + Sync {
-    /// 提交后台任务。返回 `false` 表示拒绝（并发上限/未启用）。
-    fn try_spawn(
-        &self,
-        hook_name: &str,
-        estimated_duration_sec: u32,
-        description: String,
-        fut: crate::provider::BoxFuture<'static, Result<String, String>>,
-    ) -> bool;
-
-    /// 取走全部已完成任务的结果。
-    fn poll_completed(&self) -> BoxFuture<'_, Vec<RewakeOutcome>>;
-}
-
-/// 空实现（默认注入）：`try_spawn` 恒 false。
-#[derive(Debug, Default, Clone, Copy)]
-pub struct NoopAsyncRewakeScheduler;
-
-impl AsyncRewakeScheduler for NoopAsyncRewakeScheduler {
-    fn try_spawn(
-        &self,
-        _hook_name: &str,
-        _estimated_duration_sec: u32,
-        _description: String,
-        _fut: crate::provider::BoxFuture<'static, Result<String, String>>,
-    ) -> bool {
-        false
-    }
-
-    fn poll_completed(&self) -> BoxFuture<'_, Vec<RewakeOutcome>> {
-        Box::pin(async { Vec::new() })
-    }
-}

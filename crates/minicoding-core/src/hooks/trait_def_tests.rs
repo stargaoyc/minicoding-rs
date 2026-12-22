@@ -2,16 +2,6 @@
 use super::*;
 
 #[test]
-fn event_supports_async_rewake() {
-    assert!(HookEvent::PostToolUse.supports_async_rewake());
-    assert!(HookEvent::PostToolUseFailure.supports_async_rewake());
-    assert!(HookEvent::Stop.supports_async_rewake());
-    assert!(!HookEvent::PreToolUse.supports_async_rewake());
-    assert!(!HookEvent::SessionStart.supports_async_rewake());
-    assert!(!HookEvent::PermissionRequest.supports_async_rewake());
-}
-
-#[test]
 fn event_can_block() {
     assert!(HookEvent::UserPromptSubmit.can_block());
     assert!(HookEvent::PreToolUse.can_block());
@@ -209,7 +199,6 @@ fn dispatch_result_default_is_empty() {
         r.exit_messages.is_empty(),
         "expected empty: r.exit_messages"
     );
-    assert!(r.async_rewake.is_none());
     assert!(r.errors.is_empty(), "expected empty: r.errors");
     assert!(r.fatal_error.is_none());
 }
@@ -235,6 +224,8 @@ fn on_hook_error_serde_lowercase() {
         serde_json::to_string(&OnHookError::Fail).expect("ser"),
         "\"fail\""
     );
+    let aliased: OnHookError = serde_json::from_str("\"abort\"").expect("abort alias");
+    assert_eq!(aliased, OnHookError::Fail);
 }
 
 #[test]
@@ -255,18 +246,6 @@ fn hook_decision_serde_snake_case() {
         serde_json::to_string(&HookDecision::Continue).expect("ser"),
         "\"continue\""
     );
-}
-
-#[test]
-fn async_rewake_spec_serde_round_trip() {
-    let spec = AsyncRewakeSpec {
-        estimated_duration_sec: 30,
-        description: "cargo audit".to_string(),
-    };
-    let json = serde_json::to_string(&spec).expect("ser");
-    let back: AsyncRewakeSpec = serde_json::from_str(&json).expect("de");
-    assert_eq!(back.estimated_duration_sec, 30);
-    assert_eq!(back.description, "cargo audit");
 }
 
 #[test]
@@ -323,10 +302,6 @@ fn hook_output_serde_round_trip_full() {
         modify_input: Some(serde_json::json!({"path": "alt.rs"})),
         inject_context: Some("ctx".to_string()),
         exit_message: Some("bye".to_string()),
-        async_rewake: Some(AsyncRewakeSpec {
-            estimated_duration_sec: 5,
-            description: "task".to_string(),
-        }),
     };
     let json = serde_json::to_string(&out).expect("ser");
     let back: HookOutput = serde_json::from_str(&json).expect("de");
@@ -335,7 +310,6 @@ fn hook_output_serde_round_trip_full() {
     assert!(back.modify_input.is_some());
     assert_eq!(back.inject_context.as_deref(), Some("ctx"));
     assert_eq!(back.exit_message.as_deref(), Some("bye"));
-    assert!(back.async_rewake.is_some());
 }
 
 #[test]
@@ -346,7 +320,6 @@ fn hook_output_skip_serializing_none_fields() {
     assert!(!json.contains("modify_input"));
     assert!(!json.contains("inject_context"));
     assert!(!json.contains("exit_message"));
-    assert!(!json.contains("async_rewake"));
 }
 
 #[test]

@@ -3,9 +3,7 @@
 //! 组装顺序：config → provider → context → storage → tools → policy/prompter/audit
 //! → `RuntimeBuilder`。
 
-pub use super::provider_setup::{
-    build_hook_registry_with_audit, build_prompt_pipeline, build_rewake_scheduler,
-};
+pub use super::provider_setup::{build_hook_registry_with_audit, build_prompt_pipeline};
 pub use super::session_load::SessionLoadMode;
 
 use super::provider_setup::{
@@ -431,18 +429,10 @@ fn inner_build_runtime(
                 context_window,
                 Some(summary_provider.clone()),
             )
-            .with_circuit_breaker_config(minicoding_core::context::CircuitBreakerConfig {
-                fail_threshold: config.context.compress_breaker_fail_threshold,
-                force_end_threshold: config.context.compress_breaker_force_end_threshold,
-                thrash_threshold: config.context.compress_breaker_thrash_threshold,
-                cooldown: std::time::Duration::from_secs(
-                    config.context.compress_breaker_cooldown_sec,
-                ),
-            })
             .with_summarize_config(minicoding_core::context::SummarizeConfig {
-                ratio: config.context.summarize_ratio,
                 max_summary_tokens: config.context.summarize_max_tokens,
                 llm_timeout_secs: config.context.summarize_timeout_secs,
+                ..minicoding_core::context::SummarizeConfig::default()
             })
             .with_budget_ratio(f64::from(config.context.budget_ratio))
             .with_hook_registry(hook_registry.clone());
@@ -606,7 +596,6 @@ fn inner_build_runtime(
         .events(event_bus)
         .subagent_runner(subagent_runner)
         .skill_store(skill_store.clone())
-        .with_async_rewake_scheduler(build_rewake_scheduler())
         .with_policy_persist(minicoding_core::paths::policy_path().ok().map(|p| {
             std::sync::Arc::new(minicoding_core::policy::PolicyPersist::with_workdir(
                 p,

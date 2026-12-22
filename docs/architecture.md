@@ -72,7 +72,7 @@
 ### 3.1 System Prompt 顺序与缓存前缀
 `PromptPipeline` 恒常启用，按固定顺序拼装：
 1. **稳定可缓存前缀（第 1–6 段，`cacheable = true`）**：`Identity` → `System` → **`ProjectRules`（`AGENTS.md` 分层文档，按重要性置顶至第 3 位）** → `TaskGuidelines` → `Communication` → `Environment`。
-2. **动态尾段（第 8–10 段，`cacheable = false`）**：`ToolSummary`（含未展开延迟工具单行索引）、`Extension`（**Path-Scoped Rules**、**统一实时记忆 `long_term.md` + `auto_memories`**、跨会话 `.minicoding/progress.md`、Hook 注入）、`Skills`。
+2. **动态尾段（第 7–9 段，`cacheable = false`）**：`ToolSummary`（含未展开延迟工具单行索引）、`Extension`（**Path-Scoped Rules**、**统一实时记忆 `long_term.md` + `auto_memories`**、跨会话 `.minicoding/progress.md`、Hook 注入）、`Skills`。
 3. 稳定前缀与瞬态尾段以 `EPHEMERAL_SYSTEM_DELIMITER` 分隔，Anthropic 适配器仅对稳定前缀与工具定义末位打缓存断点；OpenAI Chat/Responses 透传 `prompt_cache_key`。
 
 ### 3.2 路径作用域规则（Path-Scoped Rules）

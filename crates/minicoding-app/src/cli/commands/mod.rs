@@ -11,7 +11,6 @@
 //! `session`/`doctor`/`mcp`/`cred`/`backup` 不构建 Runtime（无需 API key），直接复用存储层或探测函数。
 //! `exec` 构建完整 Runtime 但强制非交互。`serve` 委托 `minicoding_server::serve`。
 
-pub mod backup;
 pub mod cred;
 pub mod doctor;
 pub mod exec;
@@ -28,7 +27,6 @@ pub mod review;
 pub mod serve;
 pub mod session_cmd;
 
-pub use backup::{BackupCommand, run_backup_command};
 pub use cred::{CredCommand, run_cred_command};
 pub use doctor::DoctorCommand;
 pub use exec::ExecCommand;

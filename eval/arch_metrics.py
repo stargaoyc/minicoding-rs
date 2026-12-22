@@ -214,12 +214,13 @@ def evaluate_invariants() -> dict[str, dict]:
         "exec subcommand must use NonInteractivePrompter for MCP unless --auto-approve is set",
     )
 
-    # 9. backup.rs creates 0600 archive and excludes credentials / lock files
-    backup_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/backup.rs"))
+    # 9. Redundant backup subcommand & tar/flate2 removed from app binary
     record(
-        "backup_private_mode_and_excludes_credentials",
-        "0o600" in backup_rs and '"credentials"' in backup_rs,
-        "backup create must use 0600 permissions and exclude plaintext credentials",
+        "backup_subcommand_and_tar_flate2_removed",
+        not (REPO_ROOT / "crates/minicoding-app/src/cli/commands/backup.rs").exists()
+        and 'tar = ' not in read_text("Cargo.toml")
+        and 'flate2 = ' not in read_text("Cargo.toml"),
+        "Redundant minicoding backup subcommand and tar/flate2 dependencies must stay removed",
     )
 
     # 10. ServerSession breaks Arc strong reference cycle
@@ -355,12 +356,12 @@ def evaluate_invariants() -> dict[str, dict]:
         "task.spawn must use .instrument(span) instead of holding Entered guard across .await",
     )
 
-    # 24. async_rewake uses Drop guard so panics never leak inflight slots
-    rewake = strip_test_module(read_text("crates/minicoding-core/src/hooks/engine/async_rewake.rs"))
+    # 24. Deprecated async_rewake background hook scheduler removed
     record(
-        "async_rewake_panic_safe_inflight_guard",
-        "struct InflightGuard" in rewake,
-        "AsyncRewakeManager must use RAII Drop guard to decrement inflight count on task panic",
+        "async_rewake_removed_sync_hooks_only",
+        not (REPO_ROOT / "crates/minicoding-core/src/hooks/engine/async_rewake.rs").exists()
+        and "AsyncRewakeScheduler" not in read_text("crates/minicoding-core/src/hooks/trait_def.rs"),
+        "AsyncRewakeScheduler must stay removed so hooks remain deterministic and synchronous",
     )
 
     # 25. SSRF URL validation uses parsed.host() to handle bracketed IPv6 literals
@@ -410,7 +411,7 @@ def evaluate_invariants() -> dict[str, dict]:
         "hooks/script.rs and mcp/client/rmcp.rs must reuse minicoding_core::tool::SAFE_ENV_WHITELIST",
     )
 
-    # 30. PostToolUse / PostToolUseFailure hooks consume extras, inject_contexts, and async_rewake
+    # 30. PostToolUse / PostToolUseFailure hooks consume extras and inject_contexts
     perm_rs = (
         strip_test_module(read_text("crates/minicoding-core/src/runtime/permission.rs"))
         + "\n"
@@ -419,7 +420,7 @@ def evaluate_invariants() -> dict[str, dict]:
     record(
         "post_tool_hooks_full_lifecycle",
         "fn consume_post_hook_result(" in perm_rs and "for_event_with_tool(HookEvent::PostToolUse" in perm_rs,
-        "Runtime post-tool hooks must query registry directly, pass extras, buffer inject_contexts, and schedule asyncRewake",
+        "Runtime post-tool hooks must query registry directly, pass extras, and buffer inject_contexts",
     )
 
     # 31. Event sourcing holds event_seq lock across append in both sourcing.rs and plan_handle.rs
@@ -433,11 +434,16 @@ def evaluate_invariants() -> dict[str, dict]:
 
     # 32. Subagent re-anchors OS sandbox to effective workdir & worktree cherry-picks full range
     subagent_rs = strip_test_module(read_text("crates/minicoding-app/src/sdk/subagent.rs"))
+    subagent_model_for_32 = strip_test_module(read_text("crates/minicoding-core/src/model/subagent.rs"))
     worktree_rs = strip_test_module(read_text("crates/minicoding-tools/src/worktree.rs"))
     record(
         "subagent_reanchors_sandbox_and_full_cherrypick",
-        "sandbox_policy.with_workdir(&workdir)" in subagent_rs and 'format!("HEAD..{branch}")' in worktree_rs,
-        "InProcessSubagentRunner must re-anchor sandbox_policy and WorktreeSubagentRunner must cherry-pick HEAD..branch",
+        (
+            "sandbox_policy.with_workdir(&workdir)" in subagent_rs
+            or ("clamp_sandbox_policy(" in subagent_rs and "effective.with_workdir(workdir)" in subagent_model_for_32)
+        )
+        and 'format!("HEAD..{branch}")' in worktree_rs,
+        "InProcessSubagentRunner must re-anchor sandbox_policy (via clamp_sandbox_policy) and WorktreeSubagentRunner must cherry-pick HEAD..branch",
     )
 
     # 33. Hook script uses bounded pipe reader & legacy JSONL reader has zero write/lock unlink
@@ -1772,6 +1778,40 @@ def evaluate_invariants() -> dict[str, dict]:
         and "build_parallel()" in symbol_index_rs
         and "FULL_ACCESS_MODE_OPTION" in web_ui_ts,
         f"Must achieve 0 non-test unwrap/expect (found {unwrap_cnt}), 0 production files >1000 LOC (found {prod_god_count}: {prod_god_list}), remove duplicate bin/server.rs & dead weight/clip/user_rules/shell redact_secrets, delegate SessionSummarizerImpl to core, support ACP v1, add `minicoding models sync`, configure binstall+homebrew, support `.agents/rules` + parallel symbol_index, and ship 3-tier Web permission modes",
+    )
+
+    # 108. RFC-0011 Audit & Flagship Hardening Closure:
+    # `.agents/` C-23 harness protection, ACP v1 NDJSON dual-frame + `locations` + bidirectional permission/elicitation,
+    # parallel lock-free symbol_index + mtime-cached models.json, OnHookError abort alias & fail schema,
+    # slimmed ContextConfig & SQLite-only StorageBackend, AcceptEdits folded into Auto alias,
+    # Subagent monotonic sandbox clamping + max_cost_usd + controlled shared_state, and 0 >1000 LOC files workspace-wide
+    acp_wire_rs = strip_test_module(read_text("crates/minicoding-app/src/server/acp_wire.rs"))
+    subagent_model_rs = strip_test_module(read_text("crates/minicoding-core/src/model/subagent.rs"))
+    subagent_sdk_rs = strip_test_module(read_text("crates/minicoding-app/src/sdk/subagent.rs"))
+    catalog_rs = strip_test_module(read_text("crates/minicoding-core/src/provider/catalog.rs"))
+    policy_trait_rs = strip_test_module(read_text("crates/minicoding-core/src/policy/trait.rs"))
+    all_god_count = hygiene_snap["god_files_gt_1000_loc"]
+    record(
+        "rfc0011_agents_c23_acp_ndjson_bidirectional_subagent_clamping_and_zero_god_files",
+        all_god_count == 0
+        and '".agents"' in patch_rules_rs
+        and "WireFormat::Ndjson" in acp_wire_rs
+        and "session/request_permission" in acp_wire_rs
+        and "elicitation/create" in acp_wire_rs
+        and "extract_acp_locations(" in acp_wire_rs
+        and "BatchFlusher" in symbol_index_rs
+        and "stat_models_json(" in catalog_rs
+        and '#[serde(alias = "abort")]' in hooks_trait_rs
+        and '#[serde(alias = "accept_edits")]' in policy_trait_rs
+        and "AcceptEdits," not in policy_trait_rs
+        and "pub struct FmtOnWrite" not in hooks_builtin_rs
+        and "pub fn clamp_sandbox_policy(" in subagent_model_rs
+        and "clamp_sandbox_policy(" in subagent_sdk_rs
+        and "read_shared_state_snapshot(" in subagent_sdk_rs
+        and "append_shared_state_entry(" in subagent_sdk_rs
+        and "pub user_rules:" not in prompt_ctx_rs
+        and not (REPO_ROOT / "crates/minicoding-core/src/context/engine/compress/predictive.rs").exists(),
+        f"RFC-0011 closure failed: god_files_gt_1000_loc={all_god_count} (expected 0), must protect .agents/ under C-23, ship ACP v1 NDJSON + bidirectional permission/elicitation + locations, lock-free symbol_index, mtime catalog cache, slimmed hooks/config/storage/AcceptEdits, and Subagent sandbox clamping + shared state",
     )
 
     return checks

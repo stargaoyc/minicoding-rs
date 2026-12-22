@@ -22,7 +22,6 @@ pub mod fallback;
 pub mod hard_truncate;
 pub mod mask;
 pub mod post_compact;
-pub mod predictive;
 pub mod state_keep;
 pub mod summarize;
 mod tool_group;
@@ -32,7 +31,6 @@ pub use fallback::{summarize_with_fallback, summarize_with_fallback_focus};
 pub use hard_truncate::hard_truncate;
 pub use mask::{MaskConfig, mask_old_observations};
 pub use post_compact::{PostCompactConfig, extract_read_files, inject_post_compact};
-pub use predictive::{PredictiveTracker, should_predict_compact};
 pub use state_keep::StateKeep;
 pub use summarize::{SummarizeConfig, summarize_old_messages_with_focus};
 

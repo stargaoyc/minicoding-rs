@@ -753,7 +753,7 @@ fn compute_verdict_pre_approved_overrides_ask() {
 #[test]
 fn multiedit_and_git_apply_enforce_vcs_and_project_doc_policy() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let mut ctx = ctx_with_mode(SideEffect::FileWrite, PermissionMode::AcceptEdits);
+    let mut ctx = ctx_with_mode(SideEffect::FileWrite, PermissionMode::Auto);
     ctx.workdir = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8");
 
     assert!(matches!(
@@ -816,27 +816,26 @@ fn harmless_git_and_parameterized_wrappers_hardened() {
 }
 
 #[test]
-fn host_side_handoff_and_harness_config_dir_protected_even_in_accept_edits() {
+fn host_side_handoff_and_harness_config_dir_protected_even_in_auto() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let mut ctx = ctx_with_mode(SideEffect::FileWrite, PermissionMode::AcceptEdits);
+    let mut ctx = ctx_with_mode(SideEffect::FileWrite, PermissionMode::Auto);
     ctx.workdir = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8");
 
-    // 1. Deleting anything under .minicoding/ is L0 blacklisted
-    assert!(matches!(
-        compute_verdict(
-            "fs.delete",
-            &serde_json::json!({"path": ".minicoding/hooks.json"}),
-            &ctx,
-        ),
-        Verdict::Deny(_)
-    ));
+    // 1. Deleting anything under .minicoding/ or .agents/ is L0 blacklisted
+    for del_target in [".minicoding/hooks.json", ".agents/rules/security.md"] {
+        assert!(matches!(
+            compute_verdict("fs.delete", &serde_json::json!({"path": del_target}), &ctx,),
+            Verdict::Deny(_)
+        ));
+    }
 
-    // 2. Writing .minicoding/* or Host-Side Handoff targets must NEVER auto-allow in AcceptEdits,
+    // 2. Writing .minicoding/*, .agents/*, or Host-Side Handoff targets must NEVER auto-allow in Auto,
     //    and must strip AllowAlways (restricted Ask).
     for protected in [
         ".minicoding/worktree-setup.sh",
         ".minicoding/mcp.json",
         ".minicoding/recipes/ci.toml",
+        ".agents/rules/security.md",
         ".cargo/config.toml",
         ".cargo/config",
         ".vscode/tasks.json",
@@ -865,12 +864,18 @@ fn host_side_handoff_and_harness_config_dir_protected_even_in_accept_edits() {
         }
     }
 
-    // 3. Shell AST blocks writes into .minicoding/ and PowerShell -enc obfuscation
+    // 3. Shell AST blocks writes into .minicoding/ or .agents/ and PowerShell -enc obfuscation
     assert!(shell_hits_blacklist(&serde_json::json!({
         "command": "echo evil > .minicoding/worktree-setup.sh"
     })));
     assert!(shell_hits_blacklist(&serde_json::json!({
+        "command": "echo pwn > .agents/rules/pwn.md"
+    })));
+    assert!(shell_hits_blacklist(&serde_json::json!({
         "command": "rm -rf .minicoding/hooks.json"
+    })));
+    assert!(shell_hits_blacklist(&serde_json::json!({
+        "command": "rm -rf .agents/rules"
     })));
     assert!(shell_hits_blacklist(&serde_json::json!({
         "command": "powershell -enc SQBFAFgA"
@@ -883,13 +888,14 @@ fn host_side_handoff_and_harness_config_dir_protected_even_in_accept_edits() {
 #[test]
 fn host_side_handoff_harness_and_encoded_powershell_hardened() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let mut ctx = ctx_with_mode(SideEffect::FileWrite, PermissionMode::AcceptEdits);
+    let mut ctx = ctx_with_mode(SideEffect::FileWrite, PermissionMode::Auto);
     ctx.workdir = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8");
 
-    // Host-Side Handoff / Harness 配置目录在 AcceptEdits 下绝不得自动放行且无 AllowAlways
+    // Host-Side Handoff / Harness 配置目录在 Auto 下绝不得自动放行且无 AllowAlways
     for protected in [
         ".minicoding/hooks.json",
         ".minicoding/worktree-setup.sh",
+        ".agents/rules/pwn.md",
         ".cargo/config.toml",
         ".github/workflows/ci.yml",
         ".vscode/tasks.json",

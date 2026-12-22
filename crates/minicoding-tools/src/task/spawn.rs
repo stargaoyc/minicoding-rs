@@ -92,6 +92,20 @@ impl TaskSpawn {
                     "max_iters": {
                         "type": "integer",
                         "description": "覆盖最大迭代轮次（默认按类型）。"
+                    },
+                    "sandbox": {
+                        "type": "string",
+                        "enum": ["read_only", "workspace_write"],
+                        "description": "可选子代理沙箱收窄策略（仅可等于或严于父会话，不可提权）。"
+                    },
+                    "max_cost_usd": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "description": "可选子代理单次执行美元预算上限（同时受父会话剩余预算约束）。"
+                    },
+                    "shared_state": {
+                        "type": "string",
+                        "description": "可选轻量协作状态键（仅字母/数字/`-`/`_`，在 .minicoding/team/<key>.json 读写阶段结论）。"
                     }
                 },
                 "required": ["prompt"]
@@ -147,6 +161,12 @@ struct SpawnInput {
     model: Option<String>,
     /// 覆盖最大迭代轮次。
     max_iters: Option<u32>,
+    /// 可选沙箱策略覆盖（仅允许保持或收窄）。
+    sandbox: Option<String>,
+    /// 可选单次美元成本配额。
+    max_cost_usd: Option<f64>,
+    /// 可选协作共享状态键。
+    shared_state: Option<String>,
 }
 
 /// `type` 字段反序列化辅助（kebab-case 与 design.md 表格一致）。
@@ -161,7 +181,7 @@ enum SpawnTypeSerde {
 }
 
 impl SpawnTypeSerde {
-    fn into_subagent_type(self, custom_name: Option<String>) -> Result<SubagentType, ToolError> {
+    fn to_subagent_type(&self, custom_name: Option<&str>) -> Result<SubagentType, ToolError> {
         match self {
             Self::Explore => Ok(SubagentType::Explore),
             Self::Plan => Ok(SubagentType::Plan),
@@ -175,7 +195,7 @@ impl SpawnTypeSerde {
                         "custom_name must not be empty".to_string(),
                     ));
                 }
-                Ok(SubagentType::Custom(name))
+                Ok(SubagentType::Custom(name.to_string()))
             }
         }
     }
@@ -200,6 +220,71 @@ impl ThoroughnessSerde {
     }
 }
 
+fn apply_spawn_overrides(
+    spec: &mut SubagentSpec,
+    args: &SpawnInput,
+    workdir: &camino::Utf8PathBuf,
+) -> Result<(), ToolError> {
+    if let Some(t) = args.thoroughness {
+        spec.thoroughness = t.into_thoroughness();
+        // thoroughness 覆盖时同步刷新 max_iters 默认值（仅 Explore 有意义）
+        if matches!(spec.ty, SubagentType::Explore) {
+            spec.max_iters = spec.thoroughness.default_max_iters();
+        }
+    }
+    if let Some(ref m) = args.model {
+        spec.model = Some(m.clone());
+    }
+    if let Some(iters) = args.max_iters {
+        if iters == 0 {
+            return Err(ToolError::InvalidInput("max_iters must be > 0".to_string()));
+        }
+        spec.max_iters = iters;
+    }
+    if let Some(sb) = args.sandbox.as_deref() {
+        spec.sandbox_policy = match sb.trim().to_ascii_lowercase().as_str() {
+            "read_only" | "read-only" | "readonly" => {
+                spec.read_only = true;
+                Some(minicoding_core::sandbox::SandboxPolicy::ReadOnly)
+            }
+            "workspace_write" | "workspace-write" => {
+                Some(minicoding_core::sandbox::SandboxPolicy::WorkspaceWrite {
+                    workdir: workdir.clone(),
+                    writable: Vec::new(),
+                })
+            }
+            other => {
+                return Err(ToolError::InvalidInput(format!(
+                    "unsupported subagent sandbox `{other}` (expected read_only|workspace_write)"
+                )));
+            }
+        };
+    }
+    if let Some(budget) = args.max_cost_usd {
+        if !budget.is_finite() || budget <= 0.0 {
+            return Err(ToolError::InvalidInput(
+                "max_cost_usd must be a positive finite number".to_string(),
+            ));
+        }
+        spec.max_cost_usd = Some(budget);
+    }
+    if let Some(ref key) = args.shared_state {
+        let trimmed = key.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(ToolError::InvalidInput(
+                "shared_state must be 1..=64 ASCII alphanumeric/`-`/`_` characters".to_string(),
+            ));
+        }
+        spec.shared_state_key = Some(trimmed.to_string());
+    }
+    Ok(())
+}
+
 impl Tool for TaskSpawn {
     fn name(&self) -> &'static str {
         "task.spawn"
@@ -221,6 +306,7 @@ impl Tool for TaskSpawn {
         let runner = self.runner.clone();
         let plan_controller = self.plan_controller.clone();
         let cost_tracker = ctx.cost_tracker.clone();
+        let workdir = ctx.workdir.clone();
         // 子代理摘要截断上限（async 块外捕获，闭包 move）
         let max_out = ctx.max_output_bytes;
         Box::pin(async move {
@@ -235,7 +321,7 @@ impl Tool for TaskSpawn {
             let args: SpawnInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
 
-            let mut ty = args.ty.into_subagent_type(args.custom_name)?;
+            let mut ty = args.ty.to_subagent_type(args.custom_name.as_deref())?;
 
             // Plan 模式守卫（design.md §7.3）：SubagentType::Plan 仅在 Plan 模式下可派发，
             // 其它模式下退化为 Explore（不报错，避免模型因模式状态失败重试）。
@@ -251,22 +337,7 @@ impl Tool for TaskSpawn {
             }
 
             let mut spec = SubagentSpec::default_for(ty);
-            if let Some(t) = args.thoroughness {
-                spec.thoroughness = t.into_thoroughness();
-                // thoroughness 覆盖时同步刷新 max_iters 默认值（仅 Explore 有意义）
-                if matches!(spec.ty, SubagentType::Explore) {
-                    spec.max_iters = spec.thoroughness.default_max_iters();
-                }
-            }
-            if let Some(m) = args.model {
-                spec.model = Some(m);
-            }
-            if let Some(iters) = args.max_iters {
-                if iters == 0 {
-                    return Err(ToolError::InvalidInput("max_iters must be > 0".to_string()));
-                }
-                spec.max_iters = iters;
-            }
+            apply_spawn_overrides(&mut spec, &args, &workdir)?;
 
             // Attach subagent span via Instrument so span context follows the future across awaits.
             let span = tracing::info_span!(

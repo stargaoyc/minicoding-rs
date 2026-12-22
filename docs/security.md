@@ -11,7 +11,7 @@
 | Prompt Injection / 工具伪造 | 网页、文件或 MCP 返回中嵌入指令诱导写文件或执行命令 | `<tool_output>` / `<transcript_data>` / `<scoped_rules>` 数据边界；`ScanMcpInjection` PostToolUse 钩子检测 MCP 返回注入；副作用必经 `PermissionPolicy` 与 `Prompter` |
 | 路径穿越与符号链接逃逸 | `../../etc/passwd`、指向工作区外 symlink、`git.apply` 写入 `120000` symlink | `path_sandbox::resolve_under`（读写全覆盖）；`patch_rules::patch_hits_blacklist` 拦截 `120000` 补丁 |
 | Shell 混淆与编码绕过 | `\r\m -rf /`、`sh -c '...'`、`eval`、`find -exec`、`base64 -d \| sh`、`powershell -enc` | 零依赖纯 Rust `shell_ast` 递归解析器与 fail-closed 分析器（`policy/engine/shell_ast/`） |
-| Host-Side Handoff（规则/执行劫持） | 在 `AcceptEdits` / `Auto` 下修改 `.minicoding/*`、`.cargo/config*`、`.github/workflows/*`、`.husky/*`、`.vscode/*`、`.envrc`、`.npmrc` | `patch_rules::{in_harness_config_dir, targets_host_exec_config}`：删除 `.minicoding/` 硬 `Deny`；写入上述路径强制单次审批且禁止 `AllowAlways` |
+| Host-Side Handoff（规则/执行劫持） | 在 `Auto` / `BypassPermissions` 下修改 `.minicoding/*`、`.agents/*`、`.cargo/config*`、`.github/workflows/*`、`.husky/*`、`.vscode/*`、`.envrc`、`.npmrc` | `patch_rules::{in_harness_config_dir, targets_host_exec_config}`：删除 `.minicoding/` 或 `.agents/` 硬 `Deny`；写入上述路径强制单次审批且禁止 `AllowAlways` |
 | 供应链与恶意仓库配置 | 仓库携带 `.minicoding/mcp.json` 或 `.minicoding/worktree-setup.sh` | 项目级 MCP 按命令指纹首次显式批准（C-24）并支持可选 `sha256` 可执行文件哈希校验；Worktree 钩子默认关闭（`allow_worktree_setup_hook = false`） |
 | SSRF 与内网探测 | `web.fetch` 访问 `127.0.0.1`、`169.254.169.254`、RFC1918 私网或 302 跳转至内网 | `policy/engine/ssrf.rs` DNS 解析后逐跳校验 IP 黑名单 |
 | 凭证外泄 | 子进程继承 `OPENAI_API_KEY`、读取 `.env`、日志或 LKG 写明文 | `SAFE_ENV_WHITELIST` 子进程环境白名单；`redact()` 统一脱敏；OS keyring + `0600` 文件权限；`scrubbed_for_lkg` 剥离明文 key |
@@ -26,7 +26,7 @@
 
 ```text
 1. L0 内置硬黑名单（BuiltinPolicy::is_blacklisted）        ← 不可被配置、模式或 Hook 覆盖
-   ├─ 删除受保护约束文件（AGENTS.md / CLAUDE.md / .cursorrules / .clinerules）或 .minicoding/
+   ├─ 删除受保护约束文件（AGENTS.md / CLAUDE.md / .cursorrules / .clinerules）或 .minicoding/ / .agents/
    ├─ 写/删 VCS 元数据（.git / .hg / .svn，覆盖 fs.* 与 git.apply）
    ├─ git.apply 含 symlink mode 120000
    └─ Shell AST 危险命令、编码管道（base64/xxd/... | sh）、PowerShell -enc、写受保护目录
@@ -35,8 +35,8 @@
 
 3. 路径沙箱硬边界（resolve_under(&workdir)）                ← 读/写越界一律 Deny
 
-4. 受保护写目标降级（AGENTS.md / .minicoding/ / Host-Side Handoff）
-   └─ 即使在 AcceptEdits / Auto / BypassPermissions 下也强制单次 Ask，禁止 AllowAlways
+4. 受保护写目标降级（AGENTS.md / .minicoding/ / .agents/ / Host-Side Handoff）
+   └─ 即使在 Auto / BypassPermissions 下也强制单次 Ask，禁止 AllowAlways
 
 5. plan.exit 预批准缓存 + 只读命令白名单（Shell AST 纯只读，无重定向/管道/动态展开）
 

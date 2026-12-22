@@ -254,3 +254,84 @@ async fn parse_id_handles_numbers_and_strings() {
     assert!(parse_id(None).is_err());
     assert!(parse_id(Some(&serde_json::json!(true))).is_err());
 }
+
+#[tokio::test]
+async fn read_message_auto_detects_ndjson_and_content_length() {
+    let ndjson_line = br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+    let mut ndjson_buf = ndjson_line.to_vec();
+    ndjson_buf.push(b'\n');
+    let mut reader = BufReader::new(std::io::Cursor::new(ndjson_buf));
+    let (payload, fmt) = read_message_auto(&mut reader).await.expect("ndjson");
+    assert_eq!(fmt, WireFormat::Ndjson);
+    assert_eq!(payload, ndjson_line);
+
+    let cl_frame = format!("Content-Length: {}\r\n\r\n", ndjson_line.len());
+    let mut cl_buf = cl_frame.into_bytes();
+    cl_buf.extend_from_slice(ndjson_line);
+    let mut reader2 = BufReader::new(std::io::Cursor::new(cl_buf));
+    let (payload2, fmt2) = read_message_auto(&mut reader2).await.expect("cl");
+    assert_eq!(fmt2, WireFormat::ContentLength);
+    assert_eq!(payload2, ndjson_line);
+}
+
+#[test]
+fn acp_v1_tool_call_includes_locations_and_bidirectional_permission_and_elicitation() {
+    use minicoding_core::policy::{Decision, PromptOption};
+
+    let update = build_acp_v1_session_update(
+        "sess-1",
+        7,
+        &EventKind::ToolCallStarted {
+            call_id: "c-1".to_string(),
+            tool: "fs.edit".to_string(),
+            input: serde_json::json!({ "path": "src/main.rs", "line": 42 }),
+        },
+    )
+    .expect("session/update");
+    assert_eq!(update["params"]["update"]["sessionUpdate"], "tool_call");
+    assert_eq!(update["params"]["update"]["kind"], "edit");
+    assert_eq!(
+        update["params"]["update"]["locations"][0]["path"],
+        "src/main.rs"
+    );
+    assert_eq!(update["params"]["update"]["locations"][0]["line"], 42);
+
+    let perm_req = build_acp_permission_request(
+        10001,
+        "sess-1",
+        "perm-1",
+        "fs.write",
+        "write AGENTS.md",
+        &[PromptOption::AllowOnce, PromptOption::DenyOnce],
+    );
+    assert_eq!(perm_req["method"], "session/request_permission");
+    let opts = perm_req["params"]["options"].as_array().expect("options");
+    assert_eq!(opts.len(), 2);
+    assert!(opts.iter().all(|o| o["optionId"] != "allow_always"));
+
+    let allow_resp = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 10001,
+        "result": { "outcome": { "outcome": "selected", "optionId": "allow_once" } }
+    });
+    assert_eq!(parse_acp_permission_outcome(&allow_resp), Decision::Allow);
+
+    let unknown_resp = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 10001,
+        "result": { "outcome": { "outcome": "selected", "optionId": "bogus" } }
+    });
+    assert!(matches!(
+        parse_acp_permission_outcome(&unknown_resp),
+        Decision::Deny(_)
+    ));
+
+    let elicit = super::wire::build_acp_elicitation_request(
+        10002,
+        "sess-1",
+        "Confirm deployment target",
+        &serde_json::json!({ "type": "object", "properties": { "env": { "type": "string" } } }),
+    );
+    assert_eq!(elicit["method"], "elicitation/create");
+    assert_eq!(elicit["params"]["sessionId"], "sess-1");
+}

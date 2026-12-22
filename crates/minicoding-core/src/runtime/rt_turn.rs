@@ -75,17 +75,6 @@ impl Runtime {
             )
             .await;
 
-            // 全量接线：asyncRewake 完成结果注入下一请求 system 头部
-            for r in self.rewake.poll_completed().await {
-                self.pending_hook_contexts
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(format!(
-                        "<async_rewake hook=\"{}\">\n{}\n</async_rewake>",
-                        r.hook_name, r.context
-                    ));
-            }
-
             // 0. 轮前捕获独立 Shadow Git 工作区检查点（ReadOnly 跳过扫描消除首轮冷启动延迟）。
             {
                 let ws_snap = self.workspace_snapshot();

@@ -1,4 +1,4 @@
-//! Provider、PromptPipeline、Hook 与 Rewake 装配原语（自 `builder.rs` 拆分，供 CLI/SDK/Server 复用）。
+//! Provider、PromptPipeline 与 Hook 装配原语（自 `builder.rs` 拆分，供 CLI/SDK/Server 复用）。
 
 use camino::Utf8PathBuf;
 use minicoding_core::config::{ProviderConfig, SmallProviderConfig};
@@ -28,12 +28,6 @@ pub fn build_hook_registry_with_audit(
         minicoding_core::hooks::build_registry_from_config(cfg, sandbox_pair.map(|(d, p)| (d, p)))
             .with_audit(audit),
     ) as Arc<dyn HookRegistry>)
-}
-
-/// 构造 `AsyncRewakeScheduler`（恒常启用受控调度器）。
-#[must_use]
-pub fn build_rewake_scheduler() -> Arc<dyn minicoding_core::hooks::AsyncRewakeScheduler> {
-    Arc::new(minicoding_core::hooks::ManagedRewakeScheduler::new())
 }
 
 /// 构造标准 `PromptPipeline` 与 `PromptContext` 模板（恒常启用，供 CLI/SDK/Server 复用）。

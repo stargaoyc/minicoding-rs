@@ -43,7 +43,7 @@ pub(crate) fn load_session_by_mode(
         | SessionLoadMode::Fork(id) => id,
     };
 
-    let legacy_jsonl = if bundle.backend() == minicoding_core::config::StorageBackend::Sqlite {
+    let legacy_jsonl = if bundle.is_sqlite() {
         StorageBundle::open_legacy_jsonl_readonly().ok()
     } else {
         None
@@ -61,7 +61,7 @@ pub(crate) fn load_session_by_mode(
                 )? {
                     tracing::info!(
                         session = %source_id,
-                        backend = ?candidate.backend(),
+                        backend = candidate.backend_label(),
                         messages = s.messages.len(),
                         "session loaded via event sourcing replay"
                     );

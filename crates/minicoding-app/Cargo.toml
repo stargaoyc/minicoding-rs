@@ -60,8 +60,6 @@ anstream = { workspace = true }
 anstyle = { workspace = true }
 rustyline = { workspace = true }
 rpassword = { workspace = true }
-tar = { workspace = true }
-flate2 = { workspace = true }
 
 # 凭证存储（OS keyring）
 keyring = { workspace = true, optional = true }

@@ -43,17 +43,14 @@ pub enum Decision {
     Deny(String),
 }
 
-/// 权限模式（`design.md` §16.2）。
+/// 权限模式（3 主档 `Plan` / `Auto` / `Default` + 容器专用 `BypassPermissions`）。
 ///
-/// 与 `ApprovalMode`（§9.5）正交：`Plan` 是"工具能力面"约束（禁写），
-/// `ApprovalMode` 是"何时问用户"约束。`Plan` 模式下 `ApprovalMode` 通常配
-/// `OnRequest`，写操作根本进不到"问不问"那一步就被硬门拦了。
+/// 与 `ApprovalMode` 正交：`Plan` 是"工具能力面"约束（禁写），`ApprovalMode` 是"何时问用户"约束。
 ///
-/// - `Default`：§9.3 默认矩阵（写 `Ask`）；
-/// - `AcceptEdits`：文件写入自动 `Allow`，shell 仍 `Ask`（高频编辑场景）；
-/// - `Plan`：只读强制（硬门 + 软引导，见 `design.md` §16.1）；
-/// - `Auto`：分类器自动批准（含降级保护，阶段 6+，当前未启用）；
-/// - `BypassPermissions`：全放行（仅隔离容器内，对齐 CC `bypassPermissions`）。
+/// - `Default`：严格审批，写入与命令默认均需确认；
+/// - `Plan`：只读强制（硬门 + 软引导）；
+/// - `Auto`：智能自动（自动放行工作区内编辑与安全本地构建/测试，高危回退确认；`accept_edits` 作为历史反序列化别名兼容）；
+/// - `BypassPermissions`：容器专用全放行（需 C-22 二次确认）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(
@@ -64,8 +61,8 @@ pub enum Decision {
 pub enum PermissionMode {
     #[default]
     Default,
-    AcceptEdits,
     Plan,
+    #[serde(alias = "accept_edits")]
     Auto,
     BypassPermissions,
 }
@@ -323,8 +320,11 @@ mod tests {
 
     #[test]
     fn permission_mode_serde_snake_case() {
-        let json = serde_json::to_string(&PermissionMode::AcceptEdits).expect("serialize");
-        assert_eq!(json, "\"accept_edits\"");
+        let json = serde_json::to_string(&PermissionMode::Auto).expect("serialize");
+        assert_eq!(json, "\"auto\"");
+        let legacy: PermissionMode =
+            serde_json::from_str("\"accept_edits\"").expect("deserialize legacy alias");
+        assert_eq!(legacy, PermissionMode::Auto);
         let json = serde_json::to_string(&PermissionMode::BypassPermissions).expect("serialize");
         assert_eq!(json, "\"bypass_permissions\"");
         let json = serde_json::to_string(&PermissionMode::Plan).expect("serialize");

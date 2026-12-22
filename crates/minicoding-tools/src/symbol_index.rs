@@ -15,7 +15,6 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
@@ -104,12 +103,69 @@ struct CachedRepoIndex {
 static INDEX_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedRepoIndex>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// 增量刷新并返回工作区全部符号列表（基于 `ignore::WalkBuilder::build_parallel` 多核并行扫盘，仅重新解析新增或 `mtime/len` 发生变化的源码文件）。
-#[must_use]
-pub fn refresh_workspace_symbols(workdir: &Utf8Path) -> Vec<SymbolEntry> {
-    let root = workdir.as_std_path();
-    let canonical_key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+fn parse_cached_file(
+    rel: String,
+    abs_path: &std::path::Path,
+    mtime_ns: u128,
+    len: u64,
+) -> Option<(String, CachedFile)> {
+    let content = std::fs::read_to_string(abs_path).ok()?;
+    let symbols = extract_file_symbols(&rel, &content);
+    let mut idents = HashSet::new();
+    for m in IDENT_WORD_RE.find_iter(&content) {
+        let s = m.as_str();
+        if !idents.contains(s) {
+            idents.insert(s.to_string());
+        }
+    }
+    Some((
+        rel,
+        CachedFile {
+            mtime_ns,
+            len,
+            symbols,
+            idents,
+        },
+    ))
+}
 
+struct BatchFlusher<'a> {
+    collected: &'a Mutex<BTreeMap<String, (PathBuf, u128, u64)>>,
+    file_count: &'a std::sync::atomic::AtomicUsize,
+    batch: Vec<(String, PathBuf, u128, u64)>,
+}
+
+impl BatchFlusher<'_> {
+    fn flush(&mut self) -> bool {
+        if self.batch.is_empty() {
+            return false;
+        }
+        let mut guard = self
+            .collected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut hit_cap = false;
+        for (r, p, mt, l) in self.batch.drain(..) {
+            if guard.len() >= MAX_INDEXED_FILES {
+                hit_cap = true;
+                break;
+            }
+            guard.insert(r, (p, mt, l));
+        }
+        self.file_count
+            .store(guard.len(), std::sync::atomic::Ordering::Relaxed);
+        hit_cap
+    }
+}
+
+impl Drop for BatchFlusher<'_> {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
+/// 并行扫盘收集受 `.gitignore` 约束的受支持源码文件元数据。
+fn collect_workspace_files(root: &std::path::Path) -> BTreeMap<String, (PathBuf, u128, u64)> {
     let collected: Mutex<BTreeMap<String, (PathBuf, u128, u64)>> = Mutex::new(BTreeMap::new());
     let file_count = std::sync::atomic::AtomicUsize::new(0);
     let walker = WalkBuilder::new(root)
@@ -119,10 +175,18 @@ pub fn refresh_workspace_symbols(workdir: &Utf8Path) -> Vec<SymbolEntry> {
         .build_parallel();
 
     walker.run(|| {
-        let collected = &collected;
-        let file_count = &file_count;
+        let mut flusher = BatchFlusher {
+            collected: &collected,
+            file_count: &file_count,
+            batch: Vec::with_capacity(32),
+        };
         Box::new(move |entry_res| {
-            if file_count.load(std::sync::atomic::Ordering::Relaxed) >= MAX_INDEXED_FILES {
+            if flusher
+                .file_count
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= MAX_INDEXED_FILES
+            {
+                let _ = flusher.flush();
                 return ignore::WalkState::Quit;
             }
             let Ok(entry) = entry_res else {
@@ -151,70 +215,116 @@ pub fn refresh_workspace_symbols(workdir: &Utf8Path) -> Vec<SymbolEntry> {
                 .unwrap_or(path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let mut guard = collected
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.len() >= MAX_INDEXED_FILES {
+            flusher
+                .batch
+                .push((rel, path.to_path_buf(), mtime_ns, meta.len()));
+            if flusher.batch.len() >= 32 && flusher.flush() {
                 return ignore::WalkState::Quit;
             }
-            guard.insert(rel, (path.to_path_buf(), mtime_ns, meta.len()));
-            file_count.store(guard.len(), std::sync::atomic::Ordering::Relaxed);
             ignore::WalkState::Continue
         })
     });
-    let current_files = collected
+    collected
         .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
-    let mut cache = INDEX_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !cache.contains_key(&canonical_key)
-        && cache.len() >= MAX_CACHED_WORKDIRS
-        && let Some(evict_key) = cache.keys().next().cloned()
-    {
-        cache.remove(&evict_key);
-    }
-    let repo = cache.entry(canonical_key).or_default();
-    repo.files.retain(|rel, _| current_files.contains_key(rel));
+/// 增量刷新工作区索引缓存并返回规范化缓存键（扫盘与磁盘/正则解析全部在全局锁外并行执行，避免阻塞并发会话）。
+fn ensure_workspace_indexed(workdir: &Utf8Path) -> PathBuf {
+    let root = workdir.as_std_path();
+    let canonical_key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let current_files = collect_workspace_files(root);
 
-    for (rel, (abs_path, mtime_ns, len)) in current_files {
-        let unchanged = repo
-            .files
-            .get(&rel)
-            .is_some_and(|c| c.mtime_ns == mtime_ns && c.len == len);
-        if unchanged {
-            continue;
+    // 1. 短锁 diff：仅筛选出新增或 mtime/len 变更的文件列表，立即释放全局锁
+    let to_parse: Vec<(String, PathBuf, u128, u64)> = {
+        let mut cache = INDEX_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !cache.contains_key(&canonical_key)
+            && cache.len() >= MAX_CACHED_WORKDIRS
+            && let Some(evict_key) = cache.keys().next().cloned()
+        {
+            cache.remove(&evict_key);
         }
-        if let Ok(content) = std::fs::read_to_string(&abs_path) {
-            let symbols = extract_file_symbols(&rel, &content);
-            let mut idents = HashSet::new();
-            for m in IDENT_WORD_RE.find_iter(&content) {
-                let s = m.as_str();
-                if !idents.contains(s) {
-                    idents.insert(s.to_string());
+        let repo = cache.entry(canonical_key.clone()).or_default();
+        repo.files.retain(|rel, _| current_files.contains_key(rel));
+        current_files
+            .into_iter()
+            .filter(|(rel, (_, mtime_ns, len))| {
+                !repo
+                    .files
+                    .get(rel)
+                    .is_some_and(|c| c.mtime_ns == *mtime_ns && c.len == *len)
+            })
+            .map(|(rel, (abs, mt, len))| (rel, abs, mt, len))
+            .collect()
+    };
+
+    // 2. 锁外并行解析变更文件（大仓库首次冷索引充分利用多核，零阻塞其他会话）
+    let parsed_entries: Vec<(String, CachedFile)> = if to_parse.len() < 8 {
+        to_parse
+            .into_iter()
+            .filter_map(|(rel, abs, mt, len)| parse_cached_file(rel, &abs, mt, len))
+            .collect()
+    } else {
+        let threads = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZeroUsize::get)
+            .min(8);
+        let chunk_size = to_parse.len().div_ceil(threads);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = to_parse
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .filter_map(|(rel, abs, mt, len)| {
+                                parse_cached_file(rel.clone(), abs, *mt, *len)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut merged = Vec::with_capacity(to_parse.len());
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    merged.extend(part);
                 }
             }
-            repo.files.insert(
-                rel,
-                CachedFile {
-                    mtime_ns,
-                    len,
-                    symbols,
-                    idents,
-                },
-            );
+            merged
+        })
+    };
+
+    // 3. 短锁回写增量解析结果
+    if !parsed_entries.is_empty() {
+        let mut cache = INDEX_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let repo = cache.entry(canonical_key.clone()).or_default();
+        for (rel, cached) in parsed_entries {
+            repo.files.insert(rel, cached);
         }
     }
+    canonical_key
+}
 
+/// 增量刷新并返回工作区全部符号列表（基于 `ignore::WalkBuilder::build_parallel` 多核并行扫盘，仅重新解析新增或 `mtime/len` 发生变化的源码文件）。
+#[must_use]
+pub fn refresh_workspace_symbols(workdir: &Utf8Path) -> Vec<SymbolEntry> {
+    let key = ensure_workspace_indexed(workdir);
+    let cache = INDEX_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut all = Vec::new();
-    for file in repo.files.values() {
-        all.extend(file.symbols.iter().cloned());
+    if let Some(repo) = cache.get(&key) {
+        for file in repo.files.values() {
+            all.extend(file.symbols.iter().cloned());
+        }
     }
     all
 }
 
-/// 按模糊/精确关键词搜索工作区符号定义（精确命中 > 前缀命中 > 子串命中）。
+/// 按模糊/精确关键词搜索工作区符号定义（精确命中 > 前缀命中 > 子串命中；直接锁内筛选，避免全仓克隆）。
 #[must_use]
 pub fn search_symbols(workdir: &Utf8Path, query: &str, limit: usize) -> Vec<SymbolEntry> {
     let q = query.trim();
@@ -222,29 +332,37 @@ pub fn search_symbols(workdir: &Utf8Path, query: &str, limit: usize) -> Vec<Symb
         return Vec::new();
     }
     let q_lower = q.to_ascii_lowercase();
-    let all = refresh_workspace_symbols(workdir);
-    let mut scored: Vec<(u8, SymbolEntry)> = all
-        .into_iter()
-        .filter_map(|sym| {
-            let name_l = sym.name.to_ascii_lowercase();
-            let scoped = sym
-                .scope
-                .as_ref()
-                .map(|s| format!("{s}::{}", sym.name).to_ascii_lowercase());
-            let rank = if name_l == q_lower || scoped.as_deref() == Some(q_lower.as_str()) {
-                0
-            } else if name_l.starts_with(&q_lower) {
-                1
-            } else if name_l.contains(&q_lower)
-                || scoped.as_deref().is_some_and(|s| s.contains(&q_lower))
-            {
-                2
-            } else {
-                return None;
-            };
-            Some((rank, sym))
+    let key = ensure_workspace_indexed(workdir);
+    let mut scored: Vec<(u8, SymbolEntry)> = {
+        let cache = INDEX_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.get(&key).map_or_default(|repo| {
+            repo.files
+                .values()
+                .flat_map(|f| f.symbols.iter())
+                .filter_map(|sym| {
+                    let name_l = sym.name.to_ascii_lowercase();
+                    let scoped = sym
+                        .scope
+                        .as_ref()
+                        .map(|s| format!("{s}::{}", sym.name).to_ascii_lowercase());
+                    let rank = if name_l == q_lower || scoped.as_deref() == Some(q_lower.as_str()) {
+                        0
+                    } else if name_l.starts_with(&q_lower) {
+                        1
+                    } else if name_l.contains(&q_lower)
+                        || scoped.as_deref().is_some_and(|s| s.contains(&q_lower))
+                    {
+                        2
+                    } else {
+                        return None;
+                    };
+                    Some((rank, sym.clone()))
+                })
+                .collect()
         })
-        .collect();
+    };
     scored.sort_by(|(ra, a), (rb, b)| {
         ra.cmp(rb)
             .then_with(|| a.name.len().cmp(&b.name.len()))
@@ -254,7 +372,7 @@ pub fn search_symbols(workdir: &Utf8Path, query: &str, limit: usize) -> Vec<Symb
     scored.into_iter().take(limit).map(|(_, s)| s).collect()
 }
 
-/// 查找符号的精确定义位置（支持 `Foo` 或 `Scope::Foo`）。
+/// 查找符号的精确定义位置（支持 `Foo` 或 `Scope::Foo`；直接锁内筛选，仅克隆命中项）。
 #[must_use]
 pub fn find_definitions(workdir: &Utf8Path, symbol: &str, limit: usize) -> Vec<SymbolEntry> {
     let trimmed = symbol.trim();
@@ -265,14 +383,23 @@ pub fn find_definitions(workdir: &Utf8Path, symbol: &str, limit: usize) -> Vec<S
         Some((s, n)) => (Some(s.trim()), n.trim()),
         None => (None, trimmed),
     };
-    let all = refresh_workspace_symbols(workdir);
-    let mut matches: Vec<SymbolEntry> = all
-        .into_iter()
-        .filter(|sym| {
-            sym.name == wanted_name
-                && wanted_scope.is_none_or(|ws| sym.scope.as_deref() == Some(ws))
+    let key = ensure_workspace_indexed(workdir);
+    let mut matches: Vec<SymbolEntry> = {
+        let cache = INDEX_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.get(&key).map_or_default(|repo| {
+            repo.files
+                .values()
+                .flat_map(|f| f.symbols.iter())
+                .filter(|sym| {
+                    sym.name == wanted_name
+                        && wanted_scope.is_none_or(|ws| sym.scope.as_deref() == Some(ws))
+                })
+                .cloned()
+                .collect()
         })
-        .collect();
+    };
     matches.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
     matches.truncate(limit);
     matches
@@ -637,22 +764,6 @@ fn clip_line(s: &str, max_chars: usize) -> String {
     format!("{prefix}…")
 }
 
-/// 读取定义点周围的紧凑代码上下文（定义行及其后 4 行），助力模型一步完成符号跳转。
-fn read_definition_snippet(workdir: &Utf8Path, rel_path: &str, line: u32) -> Option<String> {
-    let abs = workdir.join(rel_path);
-    let text = std::fs::read_to_string(abs.as_std_path()).ok()?;
-    let start = line.saturating_sub(1) as usize;
-    let lines: Vec<&str> = text.lines().skip(start).take(5).collect();
-    if lines.is_empty() {
-        return None;
-    }
-    let mut out = String::new();
-    for (i, l) in lines.iter().enumerate() {
-        let _ = writeln!(out, "  {:>4} | {l}", start + i + 1);
-    }
-    Some(out)
-}
-
 /// 大仓库增量符号检索与跳转只读工具（`repo.symbol`）。
 pub struct RepoSymbolTool {
     schema: ToolSchema,
@@ -828,171 +939,10 @@ enum SymbolTarget {
     },
 }
 
-fn render_outline(resolved: &Utf8Path, rel: &str, limit: usize) -> Result<String, ToolError> {
-    let meta = std::fs::metadata(resolved.as_std_path())?;
-    if meta.len() > MAX_INDEX_FILE_BYTES {
-        return Err(ToolError::InvalidInput(format!(
-            "file `{rel}` exceeds {} KiB outline limit (C-07)",
-            MAX_INDEX_FILE_BYTES / 1024
-        )));
-    }
-    let content = std::fs::read_to_string(resolved.as_std_path())?;
-    let syms = extract_file_symbols(rel, &content);
-    if syms.is_empty() {
-        return Ok(format!("(no symbols extracted from {rel})"));
-    }
-    let mut out = format!("# Outline: {rel} ({} symbols)\n", syms.len());
-    for s in syms.into_iter().take(limit) {
-        let scope_prefix = s
-            .scope
-            .as_deref()
-            .map_or_else(String::new, |sc| format!("{sc}::"));
-        let _ = writeln!(
-            out,
-            "  L{}:{}  [{}] {}{} — {}",
-            s.line, s.column, s.kind, scope_prefix, s.name, s.signature
-        );
-    }
-    Ok(out)
-}
-
-fn render_symbol_query(
-    workdir: &Utf8Path,
-    action: &str,
-    query: &str,
-    limit: usize,
-) -> Result<String, ToolError> {
-    match action {
-        "search" => {
-            let hits = search_symbols(workdir, query, limit);
-            if hits.is_empty() {
-                return Ok(format!("(no symbols matching `{query}`)"));
-            }
-            let mut out = format!("# Symbol Search `{query}` ({} matches)\n", hits.len());
-            for s in hits {
-                let scope_prefix = s
-                    .scope
-                    .as_deref()
-                    .map_or_else(String::new, |sc| format!("{sc}::"));
-                let _ = writeln!(
-                    out,
-                    "{}:{}:{}  [{}] {}{}\n    {}",
-                    s.path, s.line, s.column, s.kind, scope_prefix, s.name, s.signature
-                );
-            }
-            Ok(out)
-        }
-        "definition" => {
-            let defs = find_definitions(workdir, query, limit);
-            if defs.is_empty() {
-                let fuzzy = search_symbols(workdir, query, 5);
-                let mut msg = format!("no exact definition found for `{query}`.");
-                if !fuzzy.is_empty() {
-                    msg.push_str(" Closest symbols: ");
-                    let names: Vec<String> = fuzzy
-                        .into_iter()
-                        .map(|s| format!("{} ({}:{})", s.name, s.path, s.line))
-                        .collect();
-                    msg.push_str(&names.join(", "));
-                }
-                return Ok(msg);
-            }
-            let mut out = format!("# Definitions for `{query}` ({} found)\n", defs.len());
-            for d in defs {
-                let scope_prefix = d
-                    .scope
-                    .as_deref()
-                    .map_or_else(String::new, |sc| format!("{sc}::"));
-                let _ = writeln!(
-                    out,
-                    "\n{}:{}:{}  [{}] {}{}",
-                    d.path, d.line, d.column, d.kind, scope_prefix, d.name
-                );
-                if let Some(snippet) = read_definition_snippet(workdir, &d.path, d.line) {
-                    out.push_str(&snippet);
-                }
-            }
-            Ok(out)
-        }
-        "references" => {
-            let refs = find_references(workdir, query, limit);
-            if refs.is_empty() {
-                return Ok(format!("(no cross-file references found for `{query}`)"));
-            }
-            let mut out = format!("# References for `{query}` ({} sites)\n", refs.len());
-            for r in refs {
-                let _ = writeln!(out, "{}:{}:{}  {}", r.path, r.line, r.column, r.preview);
-            }
-            Ok(out)
-        }
-        other => Err(ToolError::InvalidInput(format!(
-            "unsupported repo.symbol action `{other}` (expected search|definition|references|outline)"
-        ))),
-    }
-}
+#[path = "symbol_index_render.rs"]
+mod render;
+use render::{render_outline, render_symbol_query};
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::pedantic)]
-    use super::*;
-    use camino::Utf8PathBuf;
-
-    #[test]
-    fn extracts_rust_impl_scopes_definitions_and_references() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
-        std::fs::write(
-            root.join("engine.rs"),
-            "pub struct Router {\n    pub id: u32,\n}\n\nimpl Router {\n    pub async fn dispatch_turn(&self) {}\n}\n",
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("main.rs"),
-            "fn main() {\n    let r = Router { id: 1 };\n    r.dispatch_turn();\n}\n",
-        )
-        .unwrap();
-
-        let defs = find_definitions(&root, "Router::dispatch_turn", 10);
-        assert_eq!(defs.len(), 1);
-        assert_eq!(defs[0].path, "engine.rs");
-        assert_eq!(defs[0].line, 6);
-        assert_eq!(defs[0].kind, "method");
-        assert_eq!(defs[0].scope.as_deref(), Some("Router"));
-
-        let refs = find_references(&root, "dispatch_turn", 10);
-        assert_eq!(refs.len(), 1);
-        assert_eq!(refs[0].path, "main.rs");
-        assert_eq!(refs[0].line, 3);
-
-        let search_hits = search_symbols(&root, "dispatch", 10);
-        assert!(search_hits.iter().any(|s| s.name == "dispatch_turn"));
-    }
-
-    #[test]
-    fn extracts_ts_and_python_symbols() {
-        let ts = "export class SessionStore {\n  async loadSession(id: string) {\n    return id;\n  }\n}\nexport function createStore() {}\n";
-        let syms = extract_file_symbols("store.ts", ts);
-        assert!(
-            syms.iter()
-                .any(|s| s.name == "SessionStore" && s.kind == "class")
-        );
-        assert!(syms.iter().any(|s| s.name == "loadSession"
-            && s.kind == "method"
-            && s.scope.as_deref() == Some("SessionStore")));
-        assert!(
-            syms.iter()
-                .any(|s| s.name == "createStore" && s.kind == "function")
-        );
-
-        let py = "class Runner:\n    def execute(self):\n        pass\n\ndef top_fn():\n    pass\n";
-        let py_syms = extract_file_symbols("run.py", py);
-        assert!(py_syms.iter().any(|s| s.name == "execute"
-            && s.kind == "method"
-            && s.scope.as_deref() == Some("Runner")));
-        assert!(
-            py_syms
-                .iter()
-                .any(|s| s.name == "top_fn" && s.kind == "def")
-        );
-    }
-}
+#[path = "symbol_index_tests.rs"]
+mod tests;

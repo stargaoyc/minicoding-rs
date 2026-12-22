@@ -1,6 +1,6 @@
 //! Server 端 Runtime 构造（复用 `minicoding-sdk` 单一装配根）。
 //!
-//! 与 CLI/TUI 共享工具注册、Hooks/asyncRewake、AutoMemory、PromptPipeline、
+//! 与 CLI/TUI 共享工具注册、Hooks、AutoMemory、PromptPipeline、
 //! 进程内 Subagent（含 Worktree 隔离）与凭证加载；唯一差异是交互层固定注入
 //! `ServerPrompter`（或 `LspPrompter`）。
 
@@ -300,18 +300,10 @@ pub fn build_runtime_with_storage(
                 context_window,
                 Some(summary_provider.clone()),
             )
-            .with_circuit_breaker_config(minicoding_core::context::CircuitBreakerConfig {
-                fail_threshold: config.context.compress_breaker_fail_threshold,
-                force_end_threshold: config.context.compress_breaker_force_end_threshold,
-                thrash_threshold: config.context.compress_breaker_thrash_threshold,
-                cooldown: std::time::Duration::from_secs(
-                    config.context.compress_breaker_cooldown_sec,
-                ),
-            })
             .with_summarize_config(minicoding_core::context::SummarizeConfig {
-                ratio: config.context.summarize_ratio,
                 max_summary_tokens: config.context.summarize_max_tokens,
                 llm_timeout_secs: config.context.summarize_timeout_secs,
+                ..minicoding_core::context::SummarizeConfig::default()
             })
             .with_budget_ratio(f64::from(config.context.budget_ratio))
             .with_hook_registry(hook_registry.clone());
@@ -387,7 +379,6 @@ pub fn build_runtime_with_storage(
         .event_store(event_store)
         .snapshot_store(snapshot_store)
         .skill_store(skill_store)
-        .with_async_rewake_scheduler(crate::sdk::builder::build_rewake_scheduler())
         .with_policy_persist(minicoding_core::paths::policy_path().ok().map(|p| {
             std::sync::Arc::new(minicoding_core::policy::PolicyPersist::with_workdir(
                 p,

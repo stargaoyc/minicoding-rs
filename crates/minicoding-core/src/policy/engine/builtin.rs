@@ -274,8 +274,8 @@ fn check_file_write(tool: &str, input: &Value, ctx: &PermissionContext) -> Verdi
     };
 
     if targets_project_doc(path) || in_harness_config_dir(path) || targets_host_exec_config(path) {
-        // C-23 & Host-Side Handoff 防护：项目约束、`.minicoding/` 与宿主机隐式执行配置
-        // 绝不因 AcceptEdits/BypassPermissions 自动放行，且禁止 AllowAlways。
+        // C-23 & Host-Side Handoff 防护：项目约束、`.minicoding/` / `.agents/` 与宿主机隐式执行配置
+        // 绝不因 Auto/BypassPermissions 自动放行，且禁止 AllowAlways。
         return Verdict::Ask(make_prompt(
             tool,
             format!("写入受保护约束/执行配置文件 {path}"),
@@ -289,17 +289,12 @@ fn check_file_write(tool: &str, input: &Value, ctx: &PermissionContext) -> Verdi
         Ok(_) => {
             if matches!(
                 ctx.permission_mode,
-                PermissionMode::AcceptEdits
-                    | PermissionMode::Auto
-                    | PermissionMode::BypassPermissions
+                PermissionMode::Auto | PermissionMode::BypassPermissions
             ) && tool != "fs.delete"
             {
                 return Verdict::Allow;
             }
-            if matches!(
-                ctx.permission_mode,
-                PermissionMode::AcceptEdits | PermissionMode::BypassPermissions
-            ) {
+            if matches!(ctx.permission_mode, PermissionMode::BypassPermissions) {
                 return Verdict::Allow;
             }
             Verdict::Ask(make_prompt(

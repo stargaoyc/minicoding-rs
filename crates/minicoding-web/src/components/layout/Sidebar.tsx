@@ -361,22 +361,17 @@ function PermissionModeSwitcher({ sessionId }: { sessionId: string | null }) {
   const { permissionMode, setPermissionMode } = useUIStore();
   const setMode = useSetPermissionMode();
   const [switching, setSwitching] = useState(false);
+  const [confirmingFullAccess, setConfirmingFullAccess] = useState(false);
 
   if (!sessionId) return null;
 
-  const handleClick = async (mode: PermissionMode) => {
+  const applyMode = async (mode: PermissionMode) => {
     if (mode === permissionMode || switching) return;
-    //  切换到 bypass_permissions 需 C-22 二次确认（红色警告弹窗）
-    if (mode === "bypass_permissions") {
-      const confirmed = window.confirm(
-        "⚠ 全自动模式：所有副作用免弹窗自动放行，沙箱被绕过。\n\n请仅在受信隔离容器内启用。确认切换？",
-      );
-      if (!confirmed) return;
-    }
     setSwitching(true);
     try {
       await setMode(sessionId, mode, mode === "bypass_permissions" ? true : undefined);
       setPermissionMode(mode);
+      setConfirmingFullAccess(false);
       const allOpts = [...PERMISSION_MODE_OPTIONS, FULL_ACCESS_MODE_OPTION];
       const label = allOpts.find((o) => o.key === mode)?.label ?? mode;
       notifyToast(`权限模式已切换为「${label}」`, "success", 2_000);
@@ -390,6 +385,17 @@ function PermissionModeSwitcher({ sessionId }: { sessionId: string | null }) {
     }
   };
 
+  const handleClick = (mode: PermissionMode) => {
+    if (mode === permissionMode || switching) return;
+    // 切换到 bypass_permissions 需 C-22 内联二次确认（不阻塞事件循环，零 window.confirm）
+    if (mode === "bypass_permissions") {
+      setConfirmingFullAccess(true);
+      return;
+    }
+    setConfirmingFullAccess(false);
+    void applyMode(mode);
+  };
+
   const isFullAccess = permissionMode === "bypass_permissions";
 
   return (
@@ -399,7 +405,7 @@ function PermissionModeSwitcher({ sessionId }: { sessionId: string | null }) {
         <button
           type="button"
           disabled={switching}
-          onClick={() => void handleClick(isFullAccess ? "auto" : "bypass_permissions")}
+          onClick={() => handleClick(isFullAccess ? "auto" : "bypass_permissions")}
           className={cn(
             "rounded px-1.5 py-0.5 text-[10px] transition-colors",
             isFullAccess
@@ -411,17 +417,40 @@ function PermissionModeSwitcher({ sessionId }: { sessionId: string | null }) {
           {isFullAccess ? "容器全自动 · 开" : "容器全自动"}
         </button>
       </div>
+      {confirmingFullAccess && (
+        <div className="mb-2 rounded-md border border-[var(--color-risk-high)]/40 bg-[var(--color-risk-high)]/8 p-2 text-[10px]">
+          <div className="font-medium text-[var(--color-risk-high)]">
+            容器全自动：绕过沙箱且免弹窗，仅限隔离容器内使用（C-22）
+          </div>
+          <div className="mt-1.5 flex items-center justify-end gap-1.5">
+            <button
+              type="button"
+              disabled={switching}
+              onClick={() => setConfirmingFullAccess(false)}
+              className="rounded px-1.5 py-0.5 text-[var(--color-text-muted)] hover:bg-[var(--color-surface-2)]"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={switching}
+              onClick={() => void applyMode("bypass_permissions")}
+              className="rounded bg-[var(--color-risk-high)] px-1.5 py-0.5 font-medium text-white hover:opacity-90"
+            >
+              确认开启
+            </button>
+          </div>
+        </div>
+      )}
       <div className="grid grid-cols-3 gap-1">
         {PERMISSION_MODE_OPTIONS.map((opt) => {
-          // 历史会话遗留 accept_edits 在 UI 上归并展示至智能自动档位
-          const active =
-            opt.key === permissionMode || (opt.key === "auto" && permissionMode === "accept_edits");
+          const active = opt.key === permissionMode;
           return (
             <button
               key={opt.key}
               type="button"
               disabled={switching}
-              onClick={() => void handleClick(opt.key)}
+              onClick={() => handleClick(opt.key)}
               className={cn(
                 "rounded-md px-1.5 py-1 text-center text-[10px] font-medium transition-colors",
                 active

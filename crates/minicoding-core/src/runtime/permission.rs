@@ -471,43 +471,6 @@ impl Runtime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(ctx_text.clone());
         }
-        // asyncRewake 接线（全量）：hook 声明后台继续时，经调度器在
-        // 后台重新派发同一 hook 收集最终输出（C-26/C-32 由调度器与脚本层保证）。
-        // 契约门控——`PreToolUse` 按协议不支持
-        // async_rewake（trait_def `supports_async_rewake`）。ScriptHookRegistry
-        // 已过滤，此处再校验是对自定义 `HookRegistry` 实现的纵深防御：防止
-        // 未按契约过滤的实现把 PreToolUse 的 rewake 注入本同步路径。
-        if let Some(spec) = result.async_rewake.clone()
-            && HookEvent::PreToolUse.supports_async_rewake()
-        {
-            let hook_input = self
-                .build_hook_input(HookEvent::PreToolUse, call, side_effect, Some(verdict))
-                .await;
-            let cfg2 = dispatch_cfg.clone();
-            let registry = std::sync::Arc::clone(&self.hook_registry);
-            let fut: crate::provider::BoxFuture<'static, Result<String, String>> =
-                Box::pin(async move {
-                    // 后台重跑同一 hook；输出以 exit_messages 汇总（fatal 已由
-                    // dispatch 按 on_error 策略折入 fatal_error 字段）
-                    let out = registry.dispatch(hook_input, cfg2).await;
-                    if out.fatal_error.is_some() {
-                        Err(out
-                            .fatal_error
-                            .map_or_else(|| "unknown".to_string(), |e| e.to_string()))
-                    } else {
-                        Ok(out.exit_messages.join("\n"))
-                    }
-                });
-            let accepted = self.rewake.try_spawn(
-                &call.name,
-                spec.estimated_duration_sec,
-                spec.description.clone(),
-                fut,
-            );
-            if !accepted {
-                tracing::debug!(tool = %call.name, "asyncRewake rejected by scheduler");
-            }
-        }
         Ok((pre_decision, deferred_reason))
     }
 
@@ -830,11 +793,8 @@ impl Runtime {
             "truncated": result.metadata.truncated,
             "output_preview": output_preview,
         });
-        let out = self
-            .hook_registry
-            .dispatch(hook_input.clone(), dispatch_cfg.clone())
-            .await;
-        self.consume_post_hook_result(HookEvent::PostToolUse, call, hook_input, dispatch_cfg, out);
+        let out = self.hook_registry.dispatch(hook_input, dispatch_cfg).await;
+        self.consume_post_hook_result(HookEvent::PostToolUse, call, out);
     }
 
     /// 运行 `PostToolUseFailure` Hook（工具执行失败后）。
@@ -869,26 +829,15 @@ impl Runtime {
         hook_input.extras = serde_json::json!({
             "error": error.to_string(),
         });
-        let out = self
-            .hook_registry
-            .dispatch(hook_input.clone(), dispatch_cfg.clone())
-            .await;
-        self.consume_post_hook_result(
-            HookEvent::PostToolUseFailure,
-            call,
-            hook_input,
-            dispatch_cfg,
-            out,
-        );
+        let out = self.hook_registry.dispatch(hook_input, dispatch_cfg).await;
+        self.consume_post_hook_result(HookEvent::PostToolUseFailure, call, out);
     }
 
-    /// 消费 `PostToolUse` / `PostToolUseFailure` Hook 输出：记录错误/消息、缓冲注入上下文并调度 `asyncRewake`。
+    /// 消费 `PostToolUse` / `PostToolUseFailure` Hook 输出：记录错误/消息并缓冲注入上下文。
     fn consume_post_hook_result(
         &self,
         event: HookEvent,
         call: &ToolCall,
-        hook_input: HookInput,
-        dispatch_cfg: DispatchConfig,
         result: crate::hooks::DispatchResult,
     ) {
         if let Some(fatal) = result.fatal_error {
@@ -902,29 +851,6 @@ impl Runtime {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(ctx_text.clone());
-        }
-        if let Some(spec) = result.async_rewake
-            && event.supports_async_rewake()
-        {
-            let registry = std::sync::Arc::clone(&self.hook_registry);
-            let fut: crate::provider::BoxFuture<'static, Result<String, String>> =
-                Box::pin(async move {
-                    let out = registry.dispatch(hook_input, dispatch_cfg).await;
-                    if let Some(fatal) = out.fatal_error {
-                        Err(fatal.to_string())
-                    } else {
-                        Ok(out.exit_messages.join("\n"))
-                    }
-                });
-            let accepted = self.rewake.try_spawn(
-                &call.name,
-                spec.estimated_duration_sec,
-                spec.description,
-                fut,
-            );
-            if !accepted {
-                tracing::debug!(?event, tool = %call.name, "asyncRewake rejected by scheduler");
-            }
         }
     }
 }

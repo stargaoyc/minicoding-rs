@@ -86,7 +86,7 @@ pub fn run_session_command(cmd: &SessionCommand) -> Result<()> {
 /// 列出会话并按最近活动倒序渲染（主后端为 SQLite 时同时合并只读历史 JSONL 会话，保持与 Server/resume 一致）。
 fn list_sessions(storage: &StorageBundle, limit: usize, all: bool) -> Result<()> {
     let mut metas = storage.list_sessions_sync().context("列出会话失败")?;
-    if storage.backend() == minicoding_core::config::StorageBackend::Sqlite
+    if storage.is_sqlite()
         && let Ok(legacy) = StorageBundle::open_legacy_jsonl_readonly()
         && let Ok(legacy_metas) = legacy.list_sessions_sync()
     {
@@ -196,7 +196,7 @@ fn export_session(
         .load_messages_sync(&sid)
         .with_context(|| format!("读取会话 {id} 消息失败"))?;
     if messages.is_empty()
-        && storage.backend() == minicoding_core::config::StorageBackend::Sqlite
+        && storage.is_sqlite()
         && let Ok(legacy) = StorageBundle::open_legacy_jsonl_readonly()
         && let Ok(legacy_msgs) = legacy.load_messages_sync(&sid)
     {

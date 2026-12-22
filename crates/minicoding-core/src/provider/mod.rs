@@ -6,7 +6,7 @@ mod r#trait;
 
 pub use catalog::{
     ModelSpec, SessionCostStats, estimate_usage_cost_usd, lookup_model,
-    lookup_model_with_overrides, resolve_context_window,
+    lookup_model_with_overrides, reload_local_overrides, resolve_context_window,
 };
 pub use router::{Router, StaticRouter};
 pub use r#trait::{

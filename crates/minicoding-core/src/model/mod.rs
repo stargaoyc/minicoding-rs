@@ -19,7 +19,7 @@ pub use session::{
 };
 pub use subagent::{
     Isolation, MergeStrategy, SubagentResult, SubagentSpec, SubagentType, Thoroughness,
-    WorktreeSpec,
+    WorktreeSpec, clamp_sandbox_policy,
 };
 pub use task::{Task, TaskStatus};
 pub use tool::{

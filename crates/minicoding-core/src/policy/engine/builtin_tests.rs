@@ -459,7 +459,7 @@ async fn file_write_in_workdir_returns_ask() {
 }
 
 #[tokio::test]
-async fn file_write_accept_edits_mode_returns_allow() {
+async fn file_write_auto_mode_returns_allow() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let workdir =
         Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("tempdir path is utf8");
@@ -471,18 +471,18 @@ async fn file_write_accept_edits_mode_returns_allow() {
         side_effect: SideEffect::FileWrite,
         turn: 0,
         history: Vec::new(),
-        permission_mode: PermissionMode::AcceptEdits,
+        permission_mode: PermissionMode::Auto,
         allowed_prompts: Vec::new(),
     };
     let verdict = policy.check("fs.write", &input, &ctx).await.unwrap();
     assert!(
         matches!(verdict, Verdict::Allow),
-        "AcceptEdits 工作区内写入应 Allow，实际 {verdict:?}"
+        "Auto 工作区内写入应 Allow，实际 {verdict:?}"
     );
 }
 
 #[tokio::test]
-async fn file_write_accept_edits_agents_md_still_asks() {
+async fn file_write_auto_agents_md_still_asks() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let workdir =
         Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("tempdir path is utf8");
@@ -494,7 +494,7 @@ async fn file_write_accept_edits_agents_md_still_asks() {
         side_effect: SideEffect::FileWrite,
         turn: 0,
         history: Vec::new(),
-        permission_mode: PermissionMode::AcceptEdits,
+        permission_mode: PermissionMode::Auto,
         allowed_prompts: Vec::new(),
     };
     let verdict = policy.check("fs.write", &input, &ctx).await.unwrap();
@@ -599,7 +599,7 @@ async fn file_read_no_path_field_allows() {
 }
 
 #[tokio::test]
-async fn file_write_accept_edits_path_escape_still_denies() {
+async fn file_write_auto_path_escape_still_denies() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let workdir =
         Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("tempdir path is utf8");
@@ -616,7 +616,7 @@ async fn file_write_accept_edits_path_escape_still_denies() {
         side_effect: SideEffect::FileWrite,
         turn: 0,
         history: Vec::new(),
-        permission_mode: PermissionMode::AcceptEdits,
+        permission_mode: PermissionMode::Auto,
         allowed_prompts: Vec::new(),
     };
     let verdict = policy.check("fs.write", &input, &ctx).await.unwrap();

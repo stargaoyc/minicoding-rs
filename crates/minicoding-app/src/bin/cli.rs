@@ -33,8 +33,8 @@ use minicoding_app::cli::commands::McpCommand;
 #[cfg(feature = "serve")]
 use minicoding_app::cli::commands::ServeCommand;
 use minicoding_app::cli::commands::{
-    BackupCommand, CredCommand, DoctorCommand, ExecCommand, InitCommand, MigrateStorageCommand,
-    ModelsCommand, RecipeCommand, ReviewCommand, SessionCommand,
+    CredCommand, DoctorCommand, ExecCommand, InitCommand, MigrateStorageCommand, ModelsCommand,
+    RecipeCommand, ReviewCommand, SessionCommand,
 };
 use minicoding_app::cli::{commands, otel_init, session};
 use minicoding_core::model::{TurnOutcome, UserInput};
@@ -68,9 +68,6 @@ enum Command {
     #[cfg(feature = "serve")]
     #[command(name = "serve")]
     Serve(ServeCommand),
-    /// 备份管理（create/list）。
-    #[command(name = "backup")]
-    Backup(BackupCommand),
     /// 将历史 JSONL 存储一次性幂等迁移到 SQLite WAL (`state.db`)。
     #[command(name = "migrate-storage")]
     MigrateStorage(MigrateStorageCommand),
@@ -306,10 +303,6 @@ fn main() -> Result<()> {
         }
         Some(Command::Cred(cred_cmd)) => {
             commands::run_cred_command(cred_cmd).context("cred 子命令失败")?;
-            return Ok(());
-        }
-        Some(Command::Backup(backup_cmd)) => {
-            commands::run_backup_command(backup_cmd).context("backup 子命令失败")?;
             return Ok(());
         }
         Some(Command::MigrateStorage(mig_cmd)) => {

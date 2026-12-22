@@ -30,8 +30,8 @@ use tokio::sync::Mutex;
 use super::budget::TokenBudget;
 use super::compress::{
     CircuitBreaker, CircuitBreakerConfig, CompactionPhase, CompressResult, PostCompactConfig,
-    PredictiveTracker, StateKeep, SummarizeConfig, compress_pipeline_with_options,
-    extract_read_files, inject_post_compact, should_predict_compact,
+    StateKeep, SummarizeConfig, compress_pipeline_with_options, extract_read_files,
+    inject_post_compact,
 };
 
 ///  低估检测常量——连续 3 次实际用量超本地估算 20% 触发压缩阈值收紧。
@@ -49,28 +49,45 @@ fn collect_active_files_from_messages(messages: &[Message]) -> Vec<String> {
             break;
         }
         for tc in &msg.tool_calls {
-            if let Some(p) = tc.input.get("path").and_then(serde_json::Value::as_str) {
-                push_active_path(p, &mut seen, &mut out);
-            }
-            if let Some(arr) = tc
-                .input
-                .get("focus_files")
-                .and_then(serde_json::Value::as_array)
-            {
-                for item in arr.iter().filter_map(serde_json::Value::as_str) {
-                    push_active_path(item, &mut seen, &mut out);
-                }
+            extract_paths_from_tool_input(&tc.input, &mut seen, &mut out);
+        }
+        for block in &msg.content {
+            if let minicoding_core::model::ContentBlock::ToolUse(tc) = block {
+                extract_paths_from_tool_input(&tc.input, &mut seen, &mut out);
             }
         }
         if msg.role == minicoding_core::model::Role::User {
             for token in msg.text().split_whitespace() {
-                if token.contains('/') && token.contains('.') && token.len() <= 160 {
+                if (token.contains('/') || token.contains('\\'))
+                    && token.contains('.')
+                    && token.len() <= 160
+                {
                     push_active_path(token, &mut seen, &mut out);
                 }
             }
         }
     }
     out
+}
+
+fn extract_paths_from_tool_input(
+    input: &serde_json::Value,
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    for key in ["path", "file"] {
+        if let Some(p) = input.get(key).and_then(serde_json::Value::as_str) {
+            push_active_path(p, seen, out);
+        }
+    }
+    if let Some(arr) = input
+        .get("focus_files")
+        .and_then(serde_json::Value::as_array)
+    {
+        for item in arr.iter().filter_map(serde_json::Value::as_str) {
+            push_active_path(item, seen, out);
+        }
+    }
 }
 
 fn push_active_path(
@@ -133,7 +150,6 @@ pub struct ContextManagerImpl {
     count: AtomicUsize,
     token_cache: AtomicUsize,
     circuit_breaker: Mutex<CircuitBreaker>,
-    predictive_tracker: Mutex<PredictiveTracker>,
     underestimate_streak: AtomicUsize,
     append_seq: AtomicU64,
     audit: Option<Arc<dyn AuditSink>>,
@@ -176,7 +192,6 @@ impl ContextManagerImpl {
             count: AtomicUsize::new(0),
             token_cache: AtomicUsize::new(0),
             circuit_breaker: Mutex::new(CircuitBreaker::new()),
-            predictive_tracker: Mutex::new(PredictiveTracker::new()),
             underestimate_streak: AtomicUsize::new(0),
             append_seq: AtomicU64::new(0),
             audit: None,
@@ -612,62 +627,24 @@ impl ContextManager for ContextManagerImpl {
         let model = config.provider.model.clone();
         let compress_enabled = config.context.compress;
         let soft_compact_messages = config.context.soft_compact_messages;
-        let predictive_enabled = config.context.predictive_compact_enabled;
-        let predictive_baseline = config.context.predictive_baseline_growth_tokens;
-        let post_compact_cfg = PostCompactConfig {
-            max_files: config.context.post_compact_max_files,
-            token_budget: config.context.post_compact_token_budget,
-            max_tokens_per_file: config.context.post_compact_max_tokens_per_file,
-        };
+        let post_compact_cfg = PostCompactConfig::default();
         Box::pin(async move {
-            //  P1-附加：触发阈值统一用 `effective_compact_threshold()`——
-            // 成功判据（`handle_oversize` 分支，见 compress 内）同样基于该函数
-            // （低估 streak ≥ 3 时收紧至 −40%）。此前触发用基础
-            // `budget.compact_threshold()`，低估检测生效后压缩在基础阈值触发、
-            // 却按收紧阈值判成功——落入两阈值之间的区间即 record_oversize，
-            // 连续 2 次即 thrash 熔断（健康会话被误熔断）。
             let threshold = self.effective_compact_threshold();
             let current_tokens = self.token_count();
 
             // Metrics：请求阶段 token 分布
             metrics::record_context_tokens("request", current_tokens as u64);
 
-            // 阈值判定计入 **system prompt 与
-            // tool schemas** 固定开销——project_doc 可达 32KiB（≈8K token）、
-            // 多工具 schemas 数千 token，此前只统计 messages，小窗口模型即使
-            // 压到"阈值下"实际请求仍超窗。system 构建提前到触发判定之前。
+            // 阈值判定计入 **system prompt 与 tool schemas** 固定开销。
             let base_system = self
                 .build_base_system_prompt(&tool_schemas, &deferred_names)
                 .await?;
             let tools_fixed = self.count_tools_cached(&tool_schemas);
             let fixed_overhead = self.count_system_cached(&base_system) + tools_fixed;
-            // 缓存固定开销供 compress 成功判据复用（见字段注释）
             self.fixed_overhead.store(fixed_overhead, Ordering::SeqCst);
             let effective_tokens = current_tokens + fixed_overhead;
 
-            // C-08：预测性压缩——当前未超阈值但预测下一 turn 会超时提前压缩
-            // 与 reactive 判据同口径，计入 fixed_overhead
-            let need_predictive = predictive_enabled && effective_tokens <= threshold && {
-                let tracker = self.predictive_tracker.lock().await;
-                should_predict_compact(
-                    current_tokens,
-                    threshold,
-                    fixed_overhead,
-                    &tracker,
-                    predictive_baseline,
-                )
-            };
-
-            // 检查是否触发压缩阈值（缓存计数，无需加锁）；超阈值先压缩再读消息，
-            // 避免 compress 的写锁与下方读锁死锁（RwLock 不可重入）。
-            // compress=off 时跳过压缩直通（C-18 软约束，用户显式关闭）。
-            //
-            //  残留修复：read 路径在压缩**前**提取——
-            // 此后在压缩后的历史里提取，恰在 L3/L4 丢弃 fs.read 消息、最需要
-            // 恢复的场景提取恒空（design §3.10 要求的独立环形缓冲仍列为后续项，
-            // 本修复保证"压缩当次"注入有效）。
-            let will_compress =
-                compress_enabled && (effective_tokens > threshold || need_predictive);
+            let will_compress = compress_enabled && effective_tokens > threshold;
             let pre_compress_read_files = if will_compress {
                 let guard = self.messages.read().await;
                 let files = extract_read_files(&guard, post_compact_cfg.max_files);
@@ -799,12 +776,6 @@ impl ContextManager for ContextManagerImpl {
             } else {
                 base_system
             };
-
-            // C-08：记录本 turn token 快照供下次预测
-            if predictive_enabled {
-                let mut tracker = self.predictive_tracker.lock().await;
-                tracker.record_turn(self.token_count());
-            }
 
             let guard = self.messages.read().await;
             // ProviderConfig 暂无 temperature/max_output_tokens 字段，M1 置 None。

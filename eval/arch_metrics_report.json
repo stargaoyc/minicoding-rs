@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 349,
-    "total_rust_loc": 107316,
-    "god_files_gt_1000_loc": 1,
+    "rust_file_count": 350,
+    "total_rust_loc": 105792,
+    "god_files_gt_1000_loc": 0,
     "prod_god_files_gt_1000_loc": 0,
     "prod_god_files_list": [],
-    "large_files_501_1000_loc": 61,
+    "large_files_501_1000_loc": 63,
     "max_file": {
-      "path": "crates/minicoding-core/tests/agent_loop.rs",
-      "loc": 1246
+      "path": "crates/minicoding-tools/src/worktree.rs",
+      "loc": 977
     },
     "ai_diary_comment_lines": 0,
     "top_ai_diary_files": [],
@@ -18,8 +18,8 @@
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 107,
-    "total": 107,
+    "passed": 108,
+    "total": 108,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -54,9 +54,9 @@
         "passed": true,
         "detail": "exec subcommand must use NonInteractivePrompter for MCP unless --auto-approve is set"
       },
-      "backup_private_mode_and_excludes_credentials": {
+      "backup_subcommand_and_tar_flate2_removed": {
         "passed": true,
-        "detail": "backup create must use 0600 permissions and exclude plaintext credentials"
+        "detail": "Redundant minicoding backup subcommand and tar/flate2 dependencies must stay removed"
       },
       "server_session_no_arc_cycle_leak": {
         "passed": true,
@@ -114,9 +114,9 @@
         "passed": true,
         "detail": "task.spawn must use .instrument(span) instead of holding Entered guard across .await"
       },
-      "async_rewake_panic_safe_inflight_guard": {
+      "async_rewake_removed_sync_hooks_only": {
         "passed": true,
-        "detail": "AsyncRewakeManager must use RAII Drop guard to decrement inflight count on task panic"
+        "detail": "AsyncRewakeScheduler must stay removed so hooks remain deterministic and synchronous"
       },
       "ssrf_ipv6_host_parsed": {
         "passed": true,
@@ -140,7 +140,7 @@
       },
       "post_tool_hooks_full_lifecycle": {
         "passed": true,
-        "detail": "Runtime post-tool hooks must query registry directly, pass extras, buffer inject_contexts, and schedule asyncRewake"
+        "detail": "Runtime post-tool hooks must query registry directly, pass extras, and buffer inject_contexts"
       },
       "event_seq_atomic_append_no_gap": {
         "passed": true,
@@ -148,7 +148,7 @@
       },
       "subagent_reanchors_sandbox_and_full_cherrypick": {
         "passed": true,
-        "detail": "InProcessSubagentRunner must re-anchor sandbox_policy and WorktreeSubagentRunner must cherry-pick HEAD..branch"
+        "detail": "InProcessSubagentRunner must re-anchor sandbox_policy (via clamp_sandbox_policy) and WorktreeSubagentRunner must cherry-pick HEAD..branch"
       },
       "hook_script_bounded_pipe_and_no_flock_unlink": {
         "passed": true,
@@ -372,7 +372,7 @@
       },
       "windows_job_memory_limit_smart_init_ablation_and_hygiene": {
         "passed": true,
-        "detail": "Windows sandbox must enforce Job memory cap, doctor must probe WSL/Docker, init must detect stack, ablation.py must exist, and builtin.rs must be <500 LOC (found 389)"
+        "detail": "Windows sandbox must enforce Job memory cap, doctor must probe WSL/Docker, init must detect stack, ablation.py must exist, and builtin.rs must be <500 LOC (found 384)"
       },
       "v2_3_deep_security_and_telemetry_closure": {
         "passed": true,
@@ -436,7 +436,7 @@
       },
       "rfc0010_legacy_jsonl_consolidation_god_file_split_sse_sync_and_unwrap_hygiene": {
         "passed": true,
-        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (642 LOC) and sqlite/mod.rs (679 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 0: [])"
+        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (640 LOC) and sqlite/mod.rs (679 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 0: [])"
       },
       "production_hardening_retry_countdown_symbol_index_micro_compact_and_unified_memory": {
         "passed": true,
@@ -449,6 +449,10 @@
       "flagship_consolidation_acp_v1_models_sync_zero_unwrap_and_god_file_reduction": {
         "passed": true,
         "detail": "Must achieve 0 non-test unwrap/expect (found 0), 0 production files >1000 LOC (found 0: []), remove duplicate bin/server.rs & dead weight/clip/user_rules/shell redact_secrets, delegate SessionSummarizerImpl to core, support ACP v1, add `minicoding models sync`, configure binstall+homebrew, support `.agents/rules` + parallel symbol_index, and ship 3-tier Web permission modes"
+      },
+      "rfc0011_agents_c23_acp_ndjson_bidirectional_subagent_clamping_and_zero_god_files": {
+        "passed": true,
+        "detail": "RFC-0011 closure failed: god_files_gt_1000_loc=0 (expected 0), must protect .agents/ under C-23, ship ACP v1 NDJSON + bidirectional permission/elicitation + locations, lock-free symbol_index, mtime catalog cache, slimmed hooks/config/storage/AcceptEdits, and Subagent sandbox clamping + shared state"
       }
     }
   }

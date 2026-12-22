@@ -55,14 +55,12 @@ pub enum PromptSectionOrder {
     Communication = 5,
     /// 6. 环境信息（工作区/平台/git 信息，会话内稳定）。
     Environment = 6,
-    /// 7. 用户规则（来自 `long_term.md`，跨会话变化）。
-    UserRules = 7,
-    /// 8. 工具摘要（含 MCP 工具）。
-    ToolSummary = 8,
-    /// 9. 扩展注入（动态记忆、路径作用域规则 `.minicoding/rules/*.md` 与跨会话进度）。
-    Extension = 9,
-    /// 10. 技能清单（声明式 SKILL.md 渐进披露）。
-    Skills = 10,
+    /// 7. 工具摘要（含 MCP 工具）。
+    ToolSummary = 7,
+    /// 8. 扩展注入（动态记忆、路径作用域规则 `.minicoding/rules/*.md` / `.agents/rules/*.md` 与跨会话进度）。
+    Extension = 8,
+    /// 9. 技能清单（声明式 SKILL.md 渐进披露）。
+    Skills = 9,
 }
 
 impl PromptSectionOrder {
@@ -75,7 +73,6 @@ impl PromptSectionOrder {
             Self::TaskGuidelines => "task_guidelines",
             Self::Communication => "communication",
             Self::Environment => "environment",
-            Self::UserRules => "user_rules",
             Self::ProjectRules => "project_rules",
             Self::ToolSummary => "tool_summary",
             Self::Extension => "extension",
@@ -174,8 +171,7 @@ mod tests {
             (PromptSectionOrder::TaskGuidelines as u8) < PromptSectionOrder::Communication as u8
         );
         assert!((PromptSectionOrder::Communication as u8) < PromptSectionOrder::Environment as u8);
-        assert!((PromptSectionOrder::Environment as u8) < PromptSectionOrder::UserRules as u8);
-        assert!((PromptSectionOrder::UserRules as u8) < PromptSectionOrder::ToolSummary as u8);
+        assert!((PromptSectionOrder::Environment as u8) < PromptSectionOrder::ToolSummary as u8);
         assert!((PromptSectionOrder::ToolSummary as u8) < PromptSectionOrder::Extension as u8);
     }
 

@@ -163,7 +163,7 @@ impl Default for ProviderConfig {
     }
 }
 
-/// 上下文配置。
+/// 上下文配置（仅暴露高语义旋钮；压缩熔断阈值、预测压缩基线与 post-compact 配额由引擎内部自适应管理）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContextConfig {
@@ -172,37 +172,8 @@ pub struct ContextConfig {
     pub turn_timeout_sec: u64,
     /// 是否启用压缩管道（默认 `true`）。
     ///
-    /// `false` 时 `build_chat_request` 跳过压缩直通（见 `docs/design.md` §3.3、
-    /// AGENTS.md C-18 上下文经济软约束）。配置项 `[context] compress = false`。
+    /// `false` 时 `build_chat_request` 跳过压缩直通（C-18 上下文经济软约束）。
     pub compress: bool,
-    /// C-08：预测性压缩（默认 `false`）。
-    ///
-    /// `true` 时根据历史 turn token 增长估算，在超出窗口前提前 compact，
-    /// 与反应式 compact 互补（见 `design.md` §3.9）。
-    pub predictive_compact_enabled: bool,
-    /// C-08：预测性压缩的基线增长量（默认 `15000` tokens）。
-    ///
-    /// 当历史增长数据不足时使用此基线估算下一 turn 的 token 增长。
-    pub predictive_baseline_growth_tokens: usize,
-    /// C-09：post-compact 后重新注入最近读过的文件数量上限（默认 `5`）。
-    ///
-    /// 压缩后从历史提取最近 read 过的文件路径，按预算截断重新注入，
-    /// 避免模型重新 read（见 `design.md` §3.10）。
-    pub post_compact_max_files: usize,
-    /// C-09：post-compact 重新注入的 token 预算（默认 `50000`）。
-    pub post_compact_token_budget: usize,
-    /// C-09：post-compact 单文件最大 token 数（默认 `5000`）。
-    pub post_compact_max_tokens_per_file: usize,
-    /// 压缩熔断"中止本轮"阈值（默认 3）。
-    pub compress_breaker_fail_threshold: usize,
-    /// 压缩熔断"强制 TurnEnd"阈值（默认 5）。
-    pub compress_breaker_force_end_threshold: usize,
-    /// 压缩 Thrash 判定阈值（默认 2）。
-    pub compress_breaker_thrash_threshold: usize,
-    /// 熔断后半开冷却窗口秒数（默认 60；0 = 永不放行）。
-    pub compress_breaker_cooldown_sec: u64,
-    /// L2 摘要选取比例（默认 0.5）。
-    pub summarize_ratio: f64,
     /// 单次摘要最大 token 数（默认 1024）。
     pub summarize_max_tokens: usize,
     /// L2 摘要 LLM 调用超时秒数（默认 30）。
@@ -227,16 +198,6 @@ impl Default for ContextConfig {
             max_tool_iters: 50,
             turn_timeout_sec: 600,
             compress: true,
-            predictive_compact_enabled: false,
-            predictive_baseline_growth_tokens: 15_000,
-            post_compact_max_files: 5,
-            post_compact_token_budget: 50_000,
-            post_compact_max_tokens_per_file: 5_000,
-            compress_breaker_fail_threshold: 3,
-            compress_breaker_force_end_threshold: 5,
-            compress_breaker_thrash_threshold: 2,
-            compress_breaker_cooldown_sec: 60,
-            summarize_ratio: 0.5,
             summarize_max_tokens: 1024,
             summarize_timeout_secs: 30,
             max_budget_usd: None,
@@ -321,15 +282,29 @@ impl Default for ToolsConfig {
     }
 }
 
-/// 存储后端类型（`[storage] backend = "jsonl" | "sqlite"`）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// 存储后端类型（`[storage] backend = "sqlite"`，SQLite WAL 为唯一必选主库）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StorageBackend {
-    /// 单库 SQLite WAL + FTS5 存储（默认后端，支持单事务 Outbox 与零锁冲突并发）。
+    /// 单库 SQLite WAL + FTS5 存储（唯一必选主库，支持单事务 Outbox 与零锁冲突并发）。
     #[default]
     Sqlite,
-    /// 传统 JSONL 多文件存储（降级为历史只读迁移导入 / 导出与无 sqlite 编译兜底）。
-    Jsonl,
+}
+
+impl<'de> serde::Deserialize<'de> for StorageBackend {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "sqlite" => Ok(Self::Sqlite),
+            "jsonl" => Err(serde::de::Error::custom(
+                "storage.backend = \"jsonl\" is no longer supported; SQLite WAL (`sqlite`) is the mandatory primary backend. Run `minicoding migrate-storage` to import legacy JSONL sessions.",
+            )),
+            other => Err(serde::de::Error::unknown_variant(other, &["sqlite"])),
+        }
+    }
 }
 
 /// 存储配置。
@@ -715,16 +690,6 @@ pub fn config_json_schema() -> serde_json::Value {
                     "max_tool_iters": { "type": "integer", "minimum": 1, "default": 50 },
                     "turn_timeout_sec": { "type": "integer", "minimum": 1, "default": 600 },
                     "compress": { "type": "boolean", "default": true },
-                    "predictive_compact_enabled": { "type": "boolean", "default": false },
-                    "predictive_baseline_growth_tokens": { "type": "integer", "minimum": 0, "default": 15000 },
-                    "post_compact_max_files": { "type": "integer", "minimum": 0, "default": 5 },
-                    "post_compact_token_budget": { "type": "integer", "minimum": 0, "default": 50000 },
-                    "post_compact_max_tokens_per_file": { "type": "integer", "minimum": 0, "default": 5000 },
-                    "compress_breaker_fail_threshold": { "type": "integer", "minimum": 1, "default": 3 },
-                    "compress_breaker_force_end_threshold": { "type": "integer", "minimum": 1, "default": 5 },
-                    "compress_breaker_thrash_threshold": { "type": "integer", "minimum": 1, "default": 2 },
-                    "compress_breaker_cooldown_sec": { "type": "integer", "minimum": 0, "default": 60 },
-                    "summarize_ratio": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
                     "summarize_max_tokens": { "type": "integer", "minimum": 1, "default": 1024 },
                     "summarize_timeout_secs": { "type": "integer", "minimum": 1, "default": 30 },
                     "max_budget_usd": { "type": ["number", "null"], "minimum": 0.0, "default": null },
@@ -751,13 +716,13 @@ pub fn config_json_schema() -> serde_json::Value {
                 "additionalProperties": false,
                 "properties": {
                     "dir": { "type": "string", "default": "~/.minicoding/sessions" },
-                    "backend": { "type": "string", "enum": ["jsonl", "sqlite"], "default": "sqlite" }
+                    "backend": { "type": "string", "enum": ["sqlite"], "default": "sqlite" }
                 }
             },
             "hooks": {
                 "type": "object",
                 "properties": {
-                    "on_hook_error": { "type": "string", "enum": ["continue", "deny", "abort"], "default": "continue" },
+                    "on_hook_error": { "type": "string", "enum": ["continue", "deny", "fail"], "default": "continue" },
                     "default_timeout_sec": { "type": "integer", "minimum": 1, "default": 30 }
                 }
             },

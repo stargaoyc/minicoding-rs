@@ -70,7 +70,7 @@ Embeddable Rust SDK usage is documented in [`docs/api.md`](docs/api.md#3-嵌入�
 
 ### Security & Isolation
 - **Pure-Rust Shell AST**: Zero-dependency POSIX/Bash parser that unwraps `sh -c`, `eval`, and `find -exec`, and blocks encoded pipelines (`base64`/`xxd`/`gzip` into shells) and PowerShell `-enc`.
-- **Permission Layers**: Un-overridable L0 blacklist (`.git`/`.hg`/`.svn`, symlink patches, dangerous shell patterns), `Plan` read-only mode, `Auto` mode safety classifier, project-level `.minicoding/permissions.toml`, and single-use approval (no `AllowAlways`) for `AGENTS.md`, `.minicoding/*`, and host execution configs (`.cargo/config*`, `.vscode/*`, `.github/workflows/*`, `.husky/*`, `.gitmodules`, `.envrc`, `.npmrc`).
+- **Permission Layers**: Un-overridable L0 blacklist (`.git`/`.hg`/`.svn`, `.minicoding/*` & `.agents/*` deletions, symlink patches, dangerous shell patterns), 3 primary modes (`Plan` / `Auto` / `Default`) plus container-only `BypassPermissions` (with `accept_edits` deserialized as an `Auto` alias), project-level `.minicoding/permissions.toml`, and single-use approval (no `AllowAlways`) for `AGENTS.md`, `.minicoding/*`, `.agents/*`, and host execution configs (`.cargo/config*`, `.vscode/*`, `.github/workflows/*`, `.husky/*`, `.gitmodules`, `.envrc`, `.npmrc`).
 - **OS Sandboxes**:
   - Linux: Landlock ABI4, Bubblewrap (`--unshare-net`), and optional `seccomp`.
   - macOS: Seatbelt (`sandbox_init`).
@@ -84,7 +84,7 @@ Embeddable Rust SDK usage is documented in [`docs/api.md`](docs/api.md#3-嵌入�
 - **Deferred Tool Loading**: `tool.search` keeps initial tool schemas small and expands `web.*`, `lsp.*`, `mcp__*`, and background shell tools on demand. Large tool outputs spill to `0600` per-session logs readable via `spill.read`; verbose passing test runs fold into compact summaries.
 
 ### Runtime, Providers & Storage
-- **Providers & Reliability**: OpenAI Chat Completions, OpenAI Responses API (`/v1/responses`), Anthropic (persisted `Thinking` blocks + signatures across tool calls), and Ollama. Supports `minicoding models list|sync` (Models.dev catalog sync), `[[provider.fallbacks]]`, `[provider.roles]` routing, multi-format `Retry-After` parsing with 429 backoff, real-time retry countdowns across CLI/TUI/Web, and `/cost` + `max_budget_usd` caps (including subagent cost rollup).
+- **Providers, Subagents & Reliability**: OpenAI Chat Completions, OpenAI Responses API (`/v1/responses`), Anthropic (persisted `Thinking` blocks + signatures across tool calls), and Ollama. Supports `minicoding models list|sync` (Models.dev catalog sync with mtime hot-reload), `[[provider.fallbacks]]`, `[provider.roles]` routing, multi-format `Retry-After` parsing with 429 backoff, real-time retry countdowns across CLI/TUI/Web, `/cost` + `max_budget_usd` caps, and typed subagents with non-escalating OS sandbox clamping, per-subagent `max_cost_usd` budgets, and controlled `.minicoding/team/<key>.json` shared state.
 - **Per-Session Actor & Checkpoints**: Independent session actor with instant cancellation (`Esc` / `POST /cancel`), mid-turn `/steer`, and isolated Shadow Git checkpoints powering `/undo`, `/rewind`, and workspace diffs without touching the user's `.git`.
 - **Single-Source SQLite Storage**: Mandatory SQLite WAL (`state.db`) for sessions, atomic message/event outbox, FTS5 search, and unified live `long_term.md` + `auto_memories` injection. Legacy JSONL sessions remain readable for migration and `minicoding session export`.
 
@@ -109,7 +109,7 @@ minicoding-rs/
 ├── Cargo.toml                   # 7 core/capability/app crates + 1 desktop crate (edition 2024, MSRV 1.99)
 ├── AGENTS.md                    # Development conventions and architectural constraints
 ├── docs/                        # Reference docs, config.schema.json, rfcs/ (0001-0010), archive/
-├── eval/                        # 8-task benchmark, ablation runner, and 107 invariant checks
+├── eval/                        # 8-task benchmark, ablation runner, and 108 invariant checks
 ├── deploy/observability/        # Docker Compose stack (OTel Collector, Jaeger, Prometheus, Grafana)
 └── crates/
     ├── minicoding-core/         # L1: models, traits, runtime, actor, compaction, Shell AST, policy, hooks
