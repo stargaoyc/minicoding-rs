@@ -96,3 +96,48 @@ pub mod prelude {
     };
     pub use crate::util::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
 }
+
+#[cfg(all(test, feature = "ts"))]
+mod ts_export {
+    use std::path::Path;
+    use ts_rs::TS;
+
+    /// 显式按需导出 `minicoding-core` 的 TypeScript 契约到 `crates/minicoding-web/src/api/generated/`。
+    ///
+    /// 默认 `#[ignore]`，避免常规 `cargo test --all-features` 写盘污染前端生成目录或产生重复 `bindings/` 目录；
+    /// 由 `pnpm --dir crates/minicoding-web run gen-types` 显式调用。
+    #[test]
+    #[ignore = "run via `pnpm --dir crates/minicoding-web run gen-types`"]
+    fn export_ts_bindings() -> Result<(), ts_rs::ExportError> {
+        let out_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../minicoding-web/src/api/generated");
+        crate::model::Role::export_all_to(&out_dir)?;
+        crate::model::ContentBlock::export_all_to(&out_dir)?;
+        crate::model::MessageSource::export_all_to(&out_dir)?;
+        crate::model::MessageMeta::export_all_to(&out_dir)?;
+        crate::model::CompressedRange::export_all_to(&out_dir)?;
+        crate::model::Message::export_all_to(&out_dir)?;
+        crate::model::SessionMeta::export_all_to(&out_dir)?;
+        crate::model::Session::export_all_to(&out_dir)?;
+        crate::model::StopReason::export_all_to(&out_dir)?;
+        crate::model::ContextHint::export_all_to(&out_dir)?;
+        crate::model::Attachment::export_all_to(&out_dir)?;
+        crate::model::TaskStatus::export_all_to(&out_dir)?;
+        crate::model::Task::export_all_to(&out_dir)?;
+        crate::model::SideEffect::export_all_to(&out_dir)?;
+        crate::model::ToolCall::export_all_to(&out_dir)?;
+        crate::model::ToolSchema::export_all_to(&out_dir)?;
+        crate::model::ToolContent::export_all_to(&out_dir)?;
+        crate::model::SandboxDenyInfo::export_all_to(&out_dir)?;
+        crate::model::ToolResultMeta::export_all_to(&out_dir)?;
+        crate::model::ToolResult::export_all_to(&out_dir)?;
+        crate::policy::Decision::export_all_to(&out_dir)?;
+        crate::policy::PermissionMode::export_all_to(&out_dir)?;
+        crate::policy::PreApprovedPrompt::export_all_to(&out_dir)?;
+        crate::policy::PermissionPrompt::export_all_to(&out_dir)?;
+        crate::policy::Risk::export_all_to(&out_dir)?;
+        crate::policy::PromptOption::export_all_to(&out_dir)?;
+        crate::sandbox::SandboxDenyKind::export_all_to(&out_dir)?;
+        Ok(())
+    }
+}

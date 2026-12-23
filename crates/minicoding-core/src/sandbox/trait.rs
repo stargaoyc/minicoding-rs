@@ -195,10 +195,6 @@ pub trait SandboxDriver: Send + Sync {
 /// 经 `ToolResultMeta.sandbox_denied` 透传到各协议层，前端渲染"沙箱拒绝"卡片。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SandboxDenyKind {
     /// 路径越界（C-03，`path_sandbox` 产出）。

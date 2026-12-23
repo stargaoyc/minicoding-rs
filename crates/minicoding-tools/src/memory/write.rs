@@ -8,13 +8,14 @@ use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
-/// 写入目标。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+/// 写入目标（默认统一写入 `Auto` 结构化记忆池，按 C-27 指令检测自动触发审批；显式 `long_term` 保留作兼容全量覆盖）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryWriteTarget {
-    /// 长期记忆（手写，全量覆盖，经 `Ask` 权限）。
+    /// 长期记忆（兼容选项：全量覆盖 `long_term.md`，始终经 `Ask` 权限）。
     LongTerm,
-    /// Auto memory（自动学习，追加条目，默认 `Allow`）。
+    /// 统一默认记忆池（结构化条目按 `topic` 去重落库 SQLite `auto_memories`，非指令内容 `Allow`，指令性内容经 C-27 降级 `Ask`）。
+    #[default]
     Auto,
 }
 
@@ -113,42 +114,41 @@ impl MemoryWrite {
         let schema = ToolSchema {
             name: "memory.write".to_string(),
             description:
-                "写入记忆（target=long_term 全量覆盖手写长期记忆，经 Ask 权限；target=auto \
-                 追加学习条目到 Auto memory，默认 Allow，指令性内容降级 Ask）。"
+                "写入跨会话持久化记忆（默认写入统一结构化记忆池，按 topic 去重更新；非指令性事实自动放行，含指令/规范模式的内容按 C-27 降级人工审批）。"
                     .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "target": {
-                        "type": "string",
-                        "enum": ["long_term", "auto"],
-                        "description": "写入目标：long_term（手写长期记忆，全量覆盖）或 auto（自动学习条目）。"
-                    },
                     "content": {
                         "type": "string",
-                        "description": "记忆内容。long_term 为完整正文；auto 为单条目正文。"
+                        "description": "待记录的记忆正文。"
                     },
                     "topic": {
                         "type": "string",
-                        "description": "（仅 auto）条目主题键，用于去重与更新。"
+                        "description": "可选条目主题键，用于去重与更新（省略时取正文前缀）。"
                     },
                     "category": {
                         "type": "string",
                         "enum": ["correction", "pitfall", "pref", "decision"],
-                        "description": "（仅 auto）条目类别。"
+                        "description": "可选条目类别（默认 pref）。"
                     },
                     "confidence": {
                         "type": "number",
                         "minimum": 0.0,
                         "maximum": 1.0,
-                        "description": "（仅 auto）置信度 [0.0, 1.0]，默认 0.5。"
+                        "description": "可选置信度 [0.0, 1.0]，默认 0.5。"
                     },
                     "source": {
                         "type": "string",
-                        "description": "（仅 auto）条目知识的来源文件路径（如刚读取的 src/main.rs）。"
+                        "description": "可选来源文件路径（如刚读取的 src/main.rs，源文件变更时自动标陈旧）。"
+                    },
+                    "target": {
+                        "type": "string",
+                        "enum": ["auto", "long_term"],
+                        "description": "可选兼容字段（默认 auto 统一记忆池；仅在显式全量覆盖 long_term.md 时传 long_term）。"
                     }
                 },
-                "required": ["target", "content"]
+                "required": ["content"]
             }),
         };
         Self {
@@ -162,6 +162,7 @@ impl MemoryWrite {
 /// 工具输入（反序列化）。
 #[derive(Deserialize)]
 struct MemoryWriteInput {
+    #[serde(default)]
     target: MemoryWriteTarget,
     content: String,
     /// 仅 auto 需要。
@@ -376,6 +377,17 @@ mod tests {
         let input = json!({
             "target": "auto",
             "content": "a short note"
+        });
+        let result = tool.execute(input, &make_ctx()).await.unwrap();
+        assert!(result_text(&result).contains("total 1 entries"));
+    }
+
+    #[tokio::test]
+    async fn write_without_target_defaults_to_unified_pool() {
+        let tool = make_tool();
+        let input = json!({
+            "content": "project builds with rust 2024",
+            "topic": "toolchain"
         });
         let result = tool.execute(input, &make_ctx()).await.unwrap();
         assert!(result_text(&result).contains("total 1 entries"));

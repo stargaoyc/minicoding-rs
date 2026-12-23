@@ -14,7 +14,7 @@ const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
 /// 远端目录拉取总墙钟超时（30s，防慢速流无限挂起，C-07）。
 const CATALOG_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// 校验目录同步 URL：仅放行 `http`/`https`，拦截云元数据地址（防 SSRF）。
+/// 校验目录同步 URL：仅放行 `http`/`https`，按解析后的 `Host`（含 IPv4-mapped IPv6）拦截云元数据地址（防 SSRF）。
 fn validate_catalog_url(raw: &str) -> Result<reqwest::Url, LlmError> {
     let parsed = reqwest::Url::parse(raw)
         .map_err(|e| LlmError::Config(format!("invalid catalog URL `{raw}`: {e}")))?;
@@ -24,18 +24,31 @@ fn validate_catalog_url(raw: &str) -> Result<reqwest::Url, LlmError> {
             parsed.scheme()
         )));
     }
-    let host = parsed
-        .host_str()
-        .unwrap_or_default()
-        .trim_matches(['[', ']'])
-        .to_ascii_lowercase();
-    if host.is_empty()
-        || host == "169.254.169.254"
-        || host == "::ffff:169.254.169.254"
-        || host == "metadata.google.internal"
-    {
+    let Some(host_raw) = parsed.host_str() else {
+        return Err(LlmError::Config("catalog URL missing host".to_string()));
+    };
+    let host_unbracketed = host_raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_raw);
+    let restricted = if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(v4) => v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => {
+                v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        }
+    } else {
+        let d = host_raw.trim_end_matches('.');
+        d.is_empty()
+            || d.eq_ignore_ascii_case("metadata.google.internal")
+            || d.eq_ignore_ascii_case("metadata")
+    };
+    if restricted {
         return Err(LlmError::Config(format!(
-            "refusing to fetch catalog from restricted host `{host}`"
+            "refusing to fetch catalog from restricted host `{}`",
+            parsed.host_str().unwrap_or_default()
         )));
     }
     Ok(parsed)

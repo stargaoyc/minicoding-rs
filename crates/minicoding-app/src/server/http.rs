@@ -88,10 +88,6 @@ fn default_params(cfg: &ServerConfig) -> ServerRuntimeParams {
 /// `SendUserMessage` 请求 body（支持多模态附件与 `context_hint`，RFC-0005 Track D）。
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 struct SendMessageBody {
     text: String,
     #[serde(default)]
@@ -912,6 +908,29 @@ async fn pending_permissions(
 #[must_use]
 pub fn generate_auth_token() -> String {
     minicoding_core::util::generate_auth_token()
+}
+
+#[cfg(all(test, feature = "ts"))]
+mod ts_export {
+    use super::*;
+    use std::path::Path;
+    use ts_rs::TS;
+
+    /// 显式按需导出 `minicoding-app` HTTP DTO 的 TypeScript 契约到 `crates/minicoding-web/src/api/generated/`。
+    #[test]
+    #[ignore = "run via `pnpm --dir crates/minicoding-web run gen-types`"]
+    fn export_ts_bindings() -> Result<(), ts_rs::ExportError> {
+        let out_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../minicoding-web/src/api/generated");
+        SendMessageBody::export_all_to(&out_dir)?;
+        ServerConfigResponse::export_all_to(&out_dir)?;
+        CreateSessionBody::export_all_to(&out_dir)?;
+        CreateSessionResponse::export_all_to(&out_dir)?;
+        ResolvePermissionBody::export_all_to(&out_dir)?;
+        GetSessionResponse::export_all_to(&out_dir)?;
+        ListSessionsResponse::export_all_to(&out_dir)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

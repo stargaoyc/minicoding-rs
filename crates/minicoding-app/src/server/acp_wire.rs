@@ -371,9 +371,20 @@ fn extract_acp_locations(input: &serde_json::Value) -> Vec<serde_json::Value> {
     locations
 }
 
-/// 构造标准 ACP v1 双向 `elicitation/create` 结构化确认/表单 JSON-RPC Request（Agent → Client）。
+/// 标准 ACP v1 `elicitation/create` 响应解析结果（遵循 2026-07-28 稳定规范：未知 action 视为 `Cancel`）。
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ElicitationOutcome {
+    Accept(Option<serde_json::Value>),
+    Decline,
+    Cancel,
+}
+
+/// 构造标准 ACP v1 双向 `elicitation/create` 表单模式 JSON-RPC Request（Agent → Client）。
+///
+/// 遵循 ACP v1 规范：显式声明必填 `"mode": "form"`（不依赖 MCP 缺省回退）。
 #[must_use]
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn build_acp_elicitation_request(
     req_id: u64,
     session_id: &str,
@@ -385,11 +396,52 @@ pub(super) fn build_acp_elicitation_request(
         "id": req_id,
         "method": "elicitation/create",
         "params": {
+            "mode": "form",
             "sessionId": session_id,
             "message": message,
             "requestedSchema": requested_schema,
         }
     })
+}
+
+/// 构造标准 ACP v1 双向 `elicitation/create` URL 模式 JSON-RPC Request（敏感/外部 OAuth 交互专用）。
+#[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn build_acp_url_elicitation_request(
+    req_id: u64,
+    session_id: &str,
+    elicitation_id: &str,
+    message: &str,
+    url: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": Version,
+        "id": req_id,
+        "method": "elicitation/create",
+        "params": {
+            "mode": "url",
+            "sessionId": session_id,
+            "elicitationId": elicitation_id,
+            "message": message,
+            "url": url,
+        }
+    })
+}
+
+/// 解析客户端对 `elicitation/create` 的 JSON-RPC Response（`accept` / `decline` / `cancel`，未知动作 fail-closed 映射为 `Cancel`）。
+#[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn parse_acp_elicitation_response(
+    response_msg: &serde_json::Value,
+) -> ElicitationOutcome {
+    let Some(result) = response_msg.get("result") else {
+        return ElicitationOutcome::Cancel;
+    };
+    match result.get("action").and_then(serde_json::Value::as_str) {
+        Some("accept") => ElicitationOutcome::Accept(result.get("content").cloned()),
+        Some("decline") => ElicitationOutcome::Decline,
+        _ => ElicitationOutcome::Cancel,
+    }
 }
 
 fn acp_tool_kind(tool: &str) -> &'static str {

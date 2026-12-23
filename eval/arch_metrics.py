@@ -35,7 +35,7 @@ def read_text(rel_path: str) -> str:
     return (REPO_ROOT / rel_path).read_text(encoding="utf-8", errors="replace")
 
 
-TEST_MOD_PATTERN = re.compile(r"(?m)^#\[cfg\(test\)\]\s*\r?\n\s*mod\s+")
+TEST_MOD_PATTERN = re.compile(r"(?m)^#\[cfg\((?:test|all\(test,\s*[^)]+\))\)\]\s*\r?\n\s*mod\s+")
 
 
 def strip_test_module(content: str) -> str:
@@ -984,10 +984,9 @@ def evaluate_invariants() -> dict[str, dict]:
         "SqliteStore must provide atomic message+event outbox & session-tree migration, and Runtime must run sandboxed Verification Gate guarded by Shell AST",
     )
 
-    # 76. RFC-0003 Stage 6: ProviderTransform + RoleRouter/FallbackProvider + TOML Recipes + pre-commit aligned
+    # 76. RFC-0003 Stage 6: ProviderTransform + RoleRouter/FallbackProvider + Parameterized SKILL.md via `exec --skill` + pre-commit aligned
     transform_rs = strip_test_module(read_text("crates/minicoding-providers/src/common/transform.rs"))
     router_rs = strip_test_module(read_text("crates/minicoding-providers/src/common/router.rs"))
-    recipe_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/recipe.rs"))
     pre_commit_yml = read_text(".pre-commit-config.yaml")
     record(
         "provider_transform_fallback_and_toml_recipes",
@@ -995,12 +994,12 @@ def evaluate_invariants() -> dict[str, dict]:
         and "pub fn sanitize_tool_call_ids(" in transform_rs
         and "pub struct FallbackProvider" in router_rs
         and "pub struct RoleRouter" in router_rs
-        and "pub struct RecipeSpec" in recipe_rs
-        and "pub fn render_recipe_prompt(" in recipe_rs
-        and '#[command(name = "recipe")]' in cli_main
+        and "pub fn render_skill_exec_prompt(" in exec_rs
+        and "pub skill: Option<String>" in exec_rs
+        and "pub list_skills: bool" in exec_rs
         and "--exclude minicoding-app" in pre_commit_yml
         and "--exclude minicoding-tui" not in pre_commit_yml,
-        "Providers must expose ProviderTransform & FallbackProvider/RoleRouter, CLI must support TOML recipes, and .pre-commit-config.yaml must align with 7+1 crates",
+        "Providers must expose ProviderTransform & FallbackProvider/RoleRouter, CLI `exec` must support parameterized `--skill` workflows, and .pre-commit-config.yaml must align with 7+1 crates",
     )
 
     # 77. RFC-0004 Track 1: CompactionPhase::MidTurn, ProviderTransform wired in OpenAI/Anthropic, FallbackProvider wired via ProviderConfig.fallbacks, ShadowGit orphan cleanup & persistence
@@ -1364,7 +1363,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and "slash::help_lines()" in cli_repl
         and "slash::help_lines()" in tui_app_rs
         and "pub fn render_template(" in skill_core_txt
-        and "render_template(" in recipe_rs
+        and "render_template(" in exec_rs
         and "render_template(" in skill_tool_txt
         and "read_editable_file(" in fs_mod_txt
         and "read_editable_file(" in fs_edit_rs
@@ -1469,7 +1468,6 @@ def evaluate_invariants() -> dict[str, dict]:
     workspace_srv_rs = strip_test_module(read_text("crates/minicoding-app/src/server/workspace.rs"))
     subagent_model_rs = strip_test_module(read_text("crates/minicoding-core/src/model/subagent.rs"))
     subagent_sdk_rs = strip_test_module(read_text("crates/minicoding-app/src/sdk/subagent.rs"))
-    recipe_cmd_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/recipe.rs"))
     ci_yml = read_text(".github/workflows/ci.yml")
     record(
         "rfc0006_flagship_consolidation_fts5_appcontainer_shadow_diff_and_ci",
@@ -1496,7 +1494,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and "pub read_only: bool" in subagent_model_rs
         and "fn build_child_registry_for(" in subagent_sdk_rs
         and "enum ToolGroup" not in tool_reg_rs
-        and "load_recipes_from_dir" not in recipe_cmd_rs
+        and not (REPO_ROOT / "crates/minicoding-app/src/cli/commands/recipe.rs").exists()
         and "eval/mock_server.py" in ci_yml
         and "eval/runner.py" in ci_yml,
         "RFC-0006: must remove vector.rs/ExtensionHost/ToolGroup/legacy TOML recipes, wire SQLite FTS5 memory, Win10/11 AppContainer + SeChangeNotify fix, util::terminal, Shadow Git workspace_diff, Subagent ToolProfile pruning, and CI 8-task eval smoke",
@@ -1753,7 +1751,6 @@ def evaluate_invariants() -> dict[str, dict]:
     acp_rs = strip_test_module(read_text("crates/minicoding-app/src/server/acp.rs"))
     models_cmd_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/models.rs"))
     catalog_sync_rs = strip_test_module(read_text("crates/minicoding-providers/src/catalog_sync.rs"))
-    session_sum_rs = strip_test_module(read_text("crates/minicoding-store/src/memory/session_sum.rs"))
     dist_ws_toml = read_text("dist-workspace.toml")
     prod_god_count = hygiene_snap["prod_god_files_gt_1000_loc"]
     prod_god_list = hygiene_snap["prod_god_files_list"]
@@ -1766,7 +1763,8 @@ def evaluate_invariants() -> dict[str, dict]:
         and not (REPO_ROOT / "crates/minicoding-core/src/context/engine/compress/clip.rs").exists()
         and not (REPO_ROOT / "crates/minicoding-core/src/prompt/contributors/user_rules.rs").exists()
         and "fn redact_secrets(" not in shell_run
-        and "summarize_with_fallback_focus(" in session_sum_rs
+        and not (REPO_ROOT / "crates/minicoding-store/src/memory/session_sum.rs").exists()
+        and "summarize_with_fallback_focus(" in rt_rs
         and '"session/new"' in acp_rs
         and '"session/prompt"' in acp_rs
         and '"session/set_mode"' in acp_rs
@@ -1777,7 +1775,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and '".agents/rules"' in scoped_rules_rs
         and "build_parallel()" in symbol_index_rs
         and "FULL_ACCESS_MODE_OPTION" in web_ui_ts,
-        f"Must achieve 0 non-test unwrap/expect (found {unwrap_cnt}), 0 production files >1000 LOC (found {prod_god_count}: {prod_god_list}), remove duplicate bin/server.rs & dead weight/clip/user_rules/shell redact_secrets, delegate SessionSummarizerImpl to core, support ACP v1, add `minicoding models sync`, configure binstall+homebrew, support `.agents/rules` + parallel symbol_index, and ship 3-tier Web permission modes",
+        f"Must achieve 0 non-test unwrap/expect (found {unwrap_cnt}), 0 production files >1000 LOC (found {prod_god_count}: {prod_god_list}), remove duplicate bin/server.rs & dead weight/clip/user_rules/shell redact_secrets/session_sum, invoke summarize_with_fallback_focus directly in Runtime, support ACP v1, add `minicoding models sync`, configure binstall+homebrew, support `.agents/rules` + parallel symbol_index, and ship 3-tier Web permission modes",
     )
 
     # 108. RFC-0011 Audit & Flagship Hardening Closure:
@@ -1812,6 +1810,52 @@ def evaluate_invariants() -> dict[str, dict]:
         and "pub user_rules:" not in prompt_ctx_rs
         and not (REPO_ROOT / "crates/minicoding-core/src/context/engine/compress/predictive.rs").exists(),
         f"RFC-0011 closure failed: god_files_gt_1000_loc={all_god_count} (expected 0), must protect .agents/ under C-23, ship ACP v1 NDJSON + bidirectional permission/elicitation + locations, lock-free symbol_index, mtime catalog cache, slimmed hooks/config/storage/AcceptEdits, and Subagent sandbox clamping + shared state",
+    )
+
+    # 109. Post-RFC-0011 Consolidation & Precision Hardening:
+    # quote/token-bounded redact.rs (JSON-safe + spaced TOML secrets + Rust `::` skip),
+    # unified default memory.write pool (optional `target`, C-27 check on None|auto),
+    # `exec --skill` folding standalone `recipe`, single ContextManagerImpl + core CharCountTokenizer
+    # (SimpleContextManager removed), direct Runtime::summarize_session (SessionSummarizer removed),
+    # and isolated `#[ignore]` ts-rs export with zero duplicate `crates/*/bindings` dirs
+    redact_rs = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/redact.rs"))
+    memory_write_rs = strip_test_module(read_text("crates/minicoding-tools/src/memory/write.rs"))
+    policy_builtin_rs = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/builtin.rs"))
+    provider_trait_rs = strip_test_module(read_text("crates/minicoding-core/src/provider/trait.rs"))
+    memory_trait_rs = strip_test_module(read_text("crates/minicoding-core/src/memory/trait.rs"))
+    core_lib_rs = read_text("crates/minicoding-core/src/lib.rs")
+    proto_lib_rs = read_text("crates/minicoding-protocol/src/lib.rs")
+    http_full_rs = read_text("crates/minicoding-app/src/server/http.rs")
+    web_pkg_json = read_text("crates/minicoding-web/package.json")
+    no_auto_ts_export = all(
+        "ts(export," not in p.read_text(encoding="utf-8", errors="replace")
+        for p in (REPO_ROOT / "crates").rglob("*.rs")
+    )
+    record(
+        "post_rfc0011_redact_precision_unified_memory_exec_skill_single_context_and_ts_export_isolation",
+        'starts_with("::")' in redact_rs
+        and "if let q @ (b'\"' | b'\\'')" in redact_rs
+        and "SHARED_STATE_LOCK" in subagent_sdk_rs
+        and '"mode": "form"' in acp_wire_rs
+        and "list_sessions_async()" in acp_rs
+        and "search_symbols_in_indexed(" in symbol_index_rs
+        and "#[default]" in memory_write_rs
+        and 'None | Some("auto")' in policy_builtin_rs
+        and not (REPO_ROOT / "crates/minicoding-app/src/cli/commands/recipe.rs").exists()
+        and '#[command(name = "recipe")]' not in cli_main
+        and not (REPO_ROOT / "crates/minicoding-core/src/context/engine/simple.rs").exists()
+        and "pub struct CharCountTokenizer;" in provider_trait_rs
+        and not (REPO_ROOT / "crates/minicoding-store/src/memory/session_sum.rs").exists()
+        and "pub trait SessionSummarizer" not in memory_trait_rs
+        and no_auto_ts_export
+        and "fn export_ts_bindings()" in core_lib_rs
+        and "fn export_ts_bindings()" in proto_lib_rs
+        and "fn export_ts_bindings()" in http_full_rs
+        and "export_ts_bindings -- --ignored" in web_pkg_json
+        and not (REPO_ROOT / "crates/minicoding-core/bindings").exists()
+        and not (REPO_ROOT / "crates/minicoding-protocol/bindings").exists()
+        and not (REPO_ROOT / "crates/minicoding-app/bindings").exists(),
+        "Post-RFC-0011 consolidation must enforce precise JSON/TOML redaction, synchronized async subagent shared_state, ACP v1 explicit elicitation mode + async session/list, single-walk symbol_index, unified memory.write default pool, exec --skill replacing recipe, single ContextManagerImpl + CharCountTokenizer, direct Runtime::summarize_session without SessionSummarizer, and isolated #[ignore] ts-rs exports with zero duplicate crates/*/bindings dirs",
     )
 
     return checks

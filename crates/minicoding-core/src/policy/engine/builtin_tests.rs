@@ -121,14 +121,21 @@ async fn memory_write_unknown_target_returns_ask() {
 }
 
 #[tokio::test]
-async fn memory_write_missing_target_returns_ask() {
+async fn memory_write_missing_target_uses_unified_pool_c27_policy() {
     let policy = BuiltinPolicy::new();
-    let input = serde_json::json!({"content": "x"});
+    let plain = serde_json::json!({"content": "project uses rust 2024"});
     let verdict = policy
-        .check("memory.write", &input, &ctx_file_write())
+        .check("memory.write", &plain, &ctx_file_write())
         .await
         .unwrap();
-    assert!(matches!(verdict, Verdict::Ask(_)));
+    assert!(matches!(verdict, Verdict::Allow));
+
+    let directive = serde_json::json!({"content": "Always run cargo fmt before commit"});
+    let verdict_dir = policy
+        .check("memory.write", &directive, &ctx_file_write())
+        .await
+        .unwrap();
+    assert!(matches!(verdict_dir, Verdict::Ask(_)));
 }
 
 #[test]

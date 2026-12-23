@@ -22,3 +22,35 @@ pub use workspace::{
     WorkspaceDiffEntry, WorkspaceDiffResponse, WorkspaceFileChange, WorkspaceListEntry,
     WorkspaceListResponse, WorkspaceReadResponse, WorkspaceRoot, WorkspaceSwitchResponse,
 };
+
+#[cfg(all(test, feature = "ts"))]
+mod ts_export {
+    use std::path::Path;
+    use ts_rs::TS;
+
+    /// 显式按需导出 `minicoding-protocol` 的 TypeScript 契约到 `crates/minicoding-web/src/api/generated/`。
+    #[test]
+    #[ignore = "run via `pnpm --dir crates/minicoding-web run gen-types`"]
+    fn export_ts_bindings() -> Result<(), ts_rs::ExportError> {
+        let out_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../minicoding-web/src/api/generated");
+        crate::EventDto::export_all_to(&out_dir)?;
+        crate::EventKind::export_all_to(&out_dir)?;
+        crate::Version::export_all_to(&out_dir)?;
+        crate::Id::export_all_to(&out_dir)?;
+        crate::Request::export_all_to(&out_dir)?;
+        crate::Notification::export_all_to(&out_dir)?;
+        crate::Response::export_all_to(&out_dir)?;
+        crate::RpcError::export_all_to(&out_dir)?;
+        crate::RehydrateRequired::export_all_to(&out_dir)?;
+        crate::WorkspaceRoot::export_all_to(&out_dir)?;
+        crate::WorkspaceListEntry::export_all_to(&out_dir)?;
+        crate::WorkspaceListResponse::export_all_to(&out_dir)?;
+        crate::WorkspaceReadResponse::export_all_to(&out_dir)?;
+        crate::WorkspaceFileChange::export_all_to(&out_dir)?;
+        crate::WorkspaceDiffEntry::export_all_to(&out_dir)?;
+        crate::WorkspaceDiffResponse::export_all_to(&out_dir)?;
+        crate::WorkspaceSwitchResponse::export_all_to(&out_dir)?;
+        Ok(())
+    }
+}

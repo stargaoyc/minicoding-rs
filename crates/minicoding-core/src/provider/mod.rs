@@ -10,6 +10,6 @@ pub use catalog::{
 };
 pub use router::{Router, StaticRouter};
 pub use r#trait::{
-    BoxFuture, BoxStream, Capabilities, ChatRequest, Delta, GenerationParams, LlmProvider,
-    Tokenizer, ToolCallDelta, Usage,
+    BoxFuture, BoxStream, Capabilities, CharCountTokenizer, ChatRequest, Delta, GenerationParams,
+    LlmProvider, Tokenizer, ToolCallDelta, Usage,
 };

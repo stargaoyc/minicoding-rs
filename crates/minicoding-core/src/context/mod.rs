@@ -5,7 +5,7 @@ mod r#trait;
 
 pub use engine::{
     CircuitBreaker, CircuitBreakerConfig, CompactionPhase, CompressResult, ContextManagerImpl,
-    MaskConfig, SimpleContextManager, StateKeep, SummarizeConfig, TokenBudget, compress_pipeline,
+    MaskConfig, StateKeep, SummarizeConfig, TokenBudget, compress_pipeline,
     compress_pipeline_with_options, mask_old_observations, summarize_with_fallback,
     summarize_with_fallback_focus,
 };

@@ -174,12 +174,12 @@ fn redact_line(line: &str) -> std::borrow::Cow<'_, str> {
 
 /// 在 `line` 中查找**所有**敏感字段的赋值分隔符位置（`=` 或 `:`）。
 ///
-/// 按空白把行切段，每段内自段首向右扫描分隔符：字段名（段首到分隔符）含
-/// `SECRET_KEYWORDS` 任一关键词即命中（每段只取首个命中，避免值区重复处理）。
-/// 返回 `(sep_idx, is_colon)` 列表，按出现顺序排列。
+/// 支持紧凑形态（`API_KEY=xxx`、`"api_key": "xxx"`、`password: xxx`）与 TOML/配置常见带空格形态
+/// （`api_key = "xxx"`、`password = xxx`），同时跳过 `==` 比较与 Rust `::` 路径分隔符避免误伤代码。
 fn find_secret_assignments(line: &str) -> Vec<(usize, bool)> {
     let mut out = Vec::new();
     let mut seg_start: Option<usize> = None;
+    let mut prev_seg: Option<&str> = None;
     // 以哨兵空白结尾，统一刷新最后一段
     for (i, c) in line
         .char_indices()
@@ -191,31 +191,64 @@ fn find_secret_assignments(line: &str) -> Vec<(usize, bool)> {
         }
         if let Some(start) = seg_start.take() {
             let seg = &line[start..i];
-            for (rel, sc) in seg.char_indices() {
-                if sc != '=' && sc != ':' {
-                    continue;
-                }
-                if is_secret_key(&seg[..rel]) {
-                    out.push((start + rel, sc == ':'));
-                    break;
+            let mut matched_in_seg = false;
+            // 1. 空格分隔形态：`api_key = "value"` / `api_key : value`
+            if let Some(prev) = prev_seg
+                && is_secret_key(prev)
+                && ((seg == "=" || (seg.starts_with('=') && !seg.starts_with("==")))
+                    || (seg == ":" || (seg.starts_with(':') && !seg.starts_with("::"))))
+            {
+                out.push((start, seg.starts_with(':')));
+                matched_in_seg = true;
+            }
+            // 2. 紧凑形态：`API_KEY=value` / `"api_key": "value"` / `password: value`
+            if !matched_in_seg {
+                let seg_bytes = seg.as_bytes();
+                for (rel, sc) in seg.char_indices() {
+                    if sc != '=' && sc != ':' {
+                        continue;
+                    }
+                    let prev_b = rel
+                        .checked_sub(1)
+                        .and_then(|idx| seg_bytes.get(idx))
+                        .copied();
+                    let next_b = seg_bytes.get(rel + 1).copied();
+                    if sc == '='
+                        && (matches!(prev_b, Some(b'=' | b'!' | b'<' | b'>'))
+                            || matches!(next_b, Some(b'=' | b'>')))
+                    {
+                        continue;
+                    }
+                    if sc == ':' && (prev_b == Some(b':') || next_b == Some(b':')) {
+                        continue;
+                    }
+                    if is_secret_key(&seg[..rel]) {
+                        out.push((start + rel, sc == ':'));
+                        break;
+                    }
                 }
             }
+            prev_seg = Some(seg);
         }
     }
     out
 }
 
-/// 把各敏感赋值的 value 部分替换为 `***`，保留 KEY 与分隔符及前置空白。
+/// 把各敏感赋值的 value 部分替换为 `***`，保留 KEY、分隔符及周边 JSON/日志上下文。
 ///
-/// 值的终止边界：下一个敏感赋值所在段的段首；末个赋值为行尾。中间夹带的
-/// 非敏感 token 会一并吞入值区——方向是过度脱敏而非泄漏（fail-closed）。
+/// 值边界策略：
+/// - 引号包裹（`"..."` / `'...'`）：支持转义引号，保留外层引号并将内部值替换为 `***`（保持 JSON/TOML 语法完整）；
+///   未闭合引号按 fail-closed 脱敏至下一敏感键或行尾；
+/// - 非引号值：脱敏至首个空白或结构分隔符（`,` / `;` / `}` / `]` / `)` / `"` / `'`），避免吞掉同行后续正常日志或 JSON 闭合符。
 fn redact_assignments(line: &str, assigns: &[(usize, bool)]) -> String {
-    let _ = assigns.iter().all(|&(_, _)| true); // 保持签名信息性
+    let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut cursor = 0usize;
     for (idx, &(sep_idx, _)) in assigns.iter().enumerate() {
-        // 下一个赋值所在段的段首（跳过其 key 与前置空白）；末个为行尾
-        let value_end = if idx + 1 < assigns.len() {
+        if sep_idx < cursor {
+            continue;
+        }
+        let next_key_bound = if idx + 1 < assigns.len() {
             let next_sep = assigns[idx + 1].0;
             line[..next_sep]
                 .rfind(char::is_whitespace)
@@ -225,14 +258,61 @@ fn redact_assignments(line: &str, assigns: &[(usize, bool)]) -> String {
         } else {
             line.len()
         };
+
         out.push_str(&line[cursor..sep_idx]);
         let sep = &line[sep_idx..=sep_idx];
         let rest = &line[sep_idx + 1..];
         let ws_len = rest.len() - rest.trim_start().len();
+        let v_start = sep_idx + 1 + ws_len;
         out.push_str(sep);
-        out.push_str(&line[sep_idx + 1..sep_idx + 1 + ws_len]);
-        out.push_str("***");
-        cursor = value_end;
+        out.push_str(&line[sep_idx + 1..v_start]);
+
+        if v_start >= line.len() {
+            cursor = line.len();
+            continue;
+        }
+
+        if let q @ (b'"' | b'\'') = bytes[v_start] {
+            // 扫描匹配未转义闭引号；保留外层引号避免破坏 JSON/TOML 结构
+            let mut pos = v_start + 1;
+            let mut escaped = false;
+            let mut closed_at = None;
+            while pos < line.len() {
+                let b = bytes[pos];
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == q {
+                    closed_at = Some(pos);
+                    break;
+                }
+                pos += 1;
+            }
+            if let Some(close_idx) = closed_at {
+                out.push(q as char);
+                out.push_str("***");
+                out.push(q as char);
+                cursor = close_idx + 1;
+            } else {
+                out.push(q as char);
+                out.push_str("***");
+                cursor = next_key_bound.max(v_start + 1);
+            }
+        } else {
+            let slice = &line[v_start..next_key_bound.max(v_start)];
+            let rel_end = slice
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | ';' | '}' | ']' | ')' | '"' | '\'')
+                })
+                .unwrap_or(slice.len());
+            if rel_end > 0 {
+                out.push_str("***");
+                cursor = v_start + rel_end;
+            } else {
+                cursor = v_start;
+            }
+        }
     }
     out.push_str(&line[cursor.min(line.len())..]);
     out
@@ -477,5 +557,34 @@ Authorization: Bearer tok123 postgres://u:p4ss@db.local/app AKIAIOSFODNN7EXAMPLE
         assert!(!out.contains("p4ss"));
         assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"));
         assert!(!out.contains("sk-ant-api03-xyz98765"));
+    }
+
+    #[test]
+    fn redact_preserves_json_structure_inline_context_and_catches_spaced_toml() {
+        // 1. JSON 键值脱敏保留合法 JSON 与后续字段
+        let json_in = r#"{"api_key": "supersecret123", "level": "info"}"#;
+        let json_out = redact(json_in);
+        assert_eq!(json_out, r#"{"api_key": "***", "level": "info"}"#);
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).expect("valid json");
+        assert_eq!(parsed["level"], "info");
+        // 幂等二次脱敏不破坏闭合引号
+        assert_eq!(redact(&json_out), json_out);
+
+        // 2. 同行日志上下文保留（不吞掉后续文本）
+        let log_out = redact("found API_KEY=sk-secret-1234567890abcdef in parser.rs");
+        assert_eq!(log_out, "found API_KEY=*** in parser.rs");
+
+        // 3. TOML 空格赋值 `api_key = "custom-key"` 必须脱敏
+        let toml_out = redact("api_key = \"my-custom-provider-secret\"\nmodel = \"gpt-4o\"\n");
+        assert!(
+            !toml_out.contains("my-custom-provider-secret"),
+            "{toml_out}"
+        );
+        assert!(toml_out.contains("api_key = \"***\""), "{toml_out}");
+        assert!(toml_out.contains("model = \"gpt-4o\""), "{toml_out}");
+
+        // 4. Rust 路径分隔符 `::` 与相等比较 `==` 不误伤
+        let rust_code = "let t = CancellationToken::new();\nif token == \"ok\" {}";
+        assert_eq!(redact(rust_code), rust_code);
     }
 }

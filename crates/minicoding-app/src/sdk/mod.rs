@@ -47,7 +47,7 @@ pub use stream::DeltaStream;
 
 use anyhow::Result;
 use camino::Utf8PathBuf;
-use minicoding_core::context::{ContextManager, SimpleContextManager};
+use minicoding_core::context::{ContextManager, ContextManagerImpl};
 use minicoding_core::model::{RuntimeError, SessionId, TurnOutcome, UserInput};
 use minicoding_core::policy::{
     BuiltinPolicy, CallbackPrompter, Decision, NonInteractivePrompter, PermissionMode,
@@ -346,7 +346,7 @@ impl ClientBuilder {
         self
     }
 
-    /// 设置上下文管理器（默认 `SimpleContextManager`，无压缩）。
+    /// 设置上下文管理器（默认基于 provider 自带 `Tokenizer` 构造 `ContextManagerImpl`，启用正交 V2 压缩）。
     ///
     /// 注入 `minicoding_context::ContextManagerImpl` 启用 4 级压缩 + 熔断
     /// （需提供 `Tokenizer` 与可选 `LlmProvider` 做摘要，见 `minicoding-context`）。
@@ -404,10 +404,15 @@ impl ClientBuilder {
             .system
             .unwrap_or_else(|| "You are minicoding, a terminal AI coding assistant.".to_string());
 
-        // 构造上下文管理器（默认 SimpleContextManager，无压缩）。
-        let ctx: Arc<dyn ContextManager> = self
-            .context_manager
-            .unwrap_or_else(|| Arc::new(SimpleContextManager::new(system_prompt)));
+        // 构造上下文管理器（默认使用 `ContextManagerImpl` + provider 分词器，内置正交 V2 压缩）。
+        let ctx: Arc<dyn ContextManager> = self.context_manager.unwrap_or_else(|| {
+            Arc::new(ContextManagerImpl::new(
+                system_prompt,
+                provider.tokenizer(),
+                provider.capabilities().context_window,
+                Some(provider.clone()),
+            ))
+        });
 
         // 构造存储（默认内存 SQLite，不写盘，统一核心存储引擎）。
         let storage: Arc<dyn Storage> = match self.storage {

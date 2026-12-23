@@ -63,10 +63,6 @@ pub struct AppState {
 /// `GET /config` 响应（server 当前默认配置，不含 API key，C-04）。
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub struct ServerConfigResponse {
     pub(super) provider_kind: String,
     pub(super) provider_name: Option<String>,
@@ -90,10 +86,6 @@ pub struct ServerConfigResponse {
 /// `CreateSession` 请求 body。
 #[derive(Debug, Deserialize, Default)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub(super) struct CreateSessionBody {
     #[serde(default)]
     pub(super) provider: Option<String>,
@@ -135,10 +127,6 @@ pub(super) struct CreateSessionBody {
 /// `CreateSession` 响应。
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub(super) struct CreateSessionResponse {
     pub(super) session_id: String,
 }
@@ -146,10 +134,6 @@ pub(super) struct CreateSessionResponse {
 /// `ResolvePermission` 请求 body。
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub(super) struct ResolvePermissionBody {
     pub(super) decision: Decision,
 }
@@ -157,10 +141,6 @@ pub(super) struct ResolvePermissionBody {
 /// `GetSession` 响应。
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub(super) struct GetSessionResponse {
     pub(super) session_id: String,
     pub(super) messages: Vec<minicoding_core::model::Message>,
@@ -171,10 +151,6 @@ pub(super) struct GetSessionResponse {
 /// `ListSessions` 响应。
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub(super) struct ListSessionsResponse {
     pub(super) sessions: Vec<minicoding_core::model::SessionMeta>,
 }

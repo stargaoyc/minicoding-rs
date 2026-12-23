@@ -333,5 +333,41 @@ fn acp_v1_tool_call_includes_locations_and_bidirectional_permission_and_elicitat
         &serde_json::json!({ "type": "object", "properties": { "env": { "type": "string" } } }),
     );
     assert_eq!(elicit["method"], "elicitation/create");
+    assert_eq!(elicit["params"]["mode"], "form");
     assert_eq!(elicit["params"]["sessionId"], "sess-1");
+
+    let url_elicit = super::wire::build_acp_url_elicitation_request(
+        10003,
+        "sess-1",
+        "elicit-1",
+        "Complete OAuth sign-in",
+        "https://auth.example.com/connect",
+    );
+    assert_eq!(url_elicit["params"]["mode"], "url");
+    assert_eq!(url_elicit["params"]["elicitationId"], "elicit-1");
+
+    assert_eq!(
+        super::wire::parse_acp_elicitation_response(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10002,
+            "result": { "action": "accept", "content": { "env": "staging" } }
+        })),
+        super::wire::ElicitationOutcome::Accept(Some(serde_json::json!({ "env": "staging" })))
+    );
+    assert_eq!(
+        super::wire::parse_acp_elicitation_response(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10002,
+            "result": { "action": "decline" }
+        })),
+        super::wire::ElicitationOutcome::Decline
+    );
+    assert_eq!(
+        super::wire::parse_acp_elicitation_response(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10002,
+            "result": { "action": "unknown_action" }
+        })),
+        super::wire::ElicitationOutcome::Cancel
+    );
 }

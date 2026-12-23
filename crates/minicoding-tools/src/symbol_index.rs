@@ -308,6 +308,36 @@ fn ensure_workspace_indexed(workdir: &Utf8Path) -> PathBuf {
     canonical_key
 }
 
+/// `repo.map` 使用的单文件增量符号快照：`(rel_path, defs(kind, name), idents)`。
+pub(crate) type RepoMapSnapshotEntry = (String, Vec<(String, String)>, HashSet<String>);
+
+/// 为 `repo.map` 提供共享增量符号索引快照（复核 `(path, mtime, len)` 并行缓存，零重复扫盘与正则解析）。
+#[must_use]
+pub(crate) fn snapshot_repo_map_entries(
+    workdir: &Utf8Path,
+    max_files: usize,
+) -> Vec<RepoMapSnapshotEntry> {
+    let key = ensure_workspace_indexed(workdir);
+    let cache = INDEX_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(repo) = cache.get(&key) else {
+        return Vec::new();
+    };
+    repo.files
+        .iter()
+        .take(max_files)
+        .map(|(rel, file)| {
+            let defs = file
+                .symbols
+                .iter()
+                .map(|s| (s.kind.clone(), s.name.clone()))
+                .collect();
+            (rel.clone(), defs, file.idents.clone())
+        })
+        .collect()
+}
+
 /// 增量刷新并返回工作区全部符号列表（基于 `ignore::WalkBuilder::build_parallel` 多核并行扫盘，仅重新解析新增或 `mtime/len` 发生变化的源码文件）。
 #[must_use]
 pub fn refresh_workspace_symbols(workdir: &Utf8Path) -> Vec<SymbolEntry> {
@@ -324,36 +354,38 @@ pub fn refresh_workspace_symbols(workdir: &Utf8Path) -> Vec<SymbolEntry> {
     all
 }
 
-/// 按模糊/精确关键词搜索工作区符号定义（精确命中 > 前缀命中 > 子串命中；直接锁内筛选，避免全仓克隆）。
-#[must_use]
-pub fn search_symbols(workdir: &Utf8Path, query: &str, limit: usize) -> Vec<SymbolEntry> {
+/// 按已索引工作区缓存键执行符号搜索（锁内零多余堆分配，仅克隆命中项）。
+pub(crate) fn search_symbols_in_indexed(
+    key: &std::path::Path,
+    query: &str,
+    limit: usize,
+) -> Vec<SymbolEntry> {
     let q = query.trim();
     if q.is_empty() || limit == 0 {
         return Vec::new();
     }
     let q_lower = q.to_ascii_lowercase();
-    let key = ensure_workspace_indexed(workdir);
     let mut scored: Vec<(u8, SymbolEntry)> = {
         let cache = INDEX_CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.get(&key).map_or_default(|repo| {
+        cache.get(key).map_or_default(|repo| {
             repo.files
                 .values()
                 .flat_map(|f| f.symbols.iter())
                 .filter_map(|sym| {
-                    let name_l = sym.name.to_ascii_lowercase();
-                    let scoped = sym
-                        .scope
-                        .as_ref()
-                        .map(|s| format!("{s}::{}", sym.name).to_ascii_lowercase());
-                    let rank = if name_l == q_lower || scoped.as_deref() == Some(q_lower.as_str()) {
+                    let (scoped_exact, scoped_contains) =
+                        sym.scope.as_deref().map_or((false, false), |s| {
+                            scoped_matches_lower(s, &sym.name, &q_lower)
+                        });
+                    let rank = if sym.name.eq_ignore_ascii_case(&q_lower) || scoped_exact {
                         0
-                    } else if name_l.starts_with(&q_lower) {
-                        1
-                    } else if name_l.contains(&q_lower)
-                        || scoped.as_deref().is_some_and(|s| s.contains(&q_lower))
+                    } else if sym.name.len() >= q_lower.len()
+                        && sym.name.as_bytes()[..q_lower.len()]
+                            .eq_ignore_ascii_case(q_lower.as_bytes())
                     {
+                        1
+                    } else if contains_ignore_ascii_case(&sym.name, &q_lower) || scoped_contains {
                         2
                     } else {
                         return None;
@@ -372,9 +404,22 @@ pub fn search_symbols(workdir: &Utf8Path, query: &str, limit: usize) -> Vec<Symb
     scored.into_iter().take(limit).map(|(_, s)| s).collect()
 }
 
-/// 查找符号的精确定义位置（支持 `Foo` 或 `Scope::Foo`；直接锁内筛选，仅克隆命中项）。
+/// 按模糊/精确关键词搜索工作区符号定义（精确命中 > 前缀命中 > 子串命中；直接锁内零分配筛选，仅克隆命中项）。
 #[must_use]
-pub fn find_definitions(workdir: &Utf8Path, symbol: &str, limit: usize) -> Vec<SymbolEntry> {
+pub fn search_symbols(workdir: &Utf8Path, query: &str, limit: usize) -> Vec<SymbolEntry> {
+    if query.trim().is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let key = ensure_workspace_indexed(workdir);
+    search_symbols_in_indexed(&key, query, limit)
+}
+
+/// 按已索引工作区缓存键查找符号精确定义（避免调用链重复扫盘）。
+pub(crate) fn find_definitions_in_indexed(
+    key: &std::path::Path,
+    symbol: &str,
+    limit: usize,
+) -> Vec<SymbolEntry> {
     let trimmed = symbol.trim();
     if trimmed.is_empty() || limit == 0 {
         return Vec::new();
@@ -383,12 +428,11 @@ pub fn find_definitions(workdir: &Utf8Path, symbol: &str, limit: usize) -> Vec<S
         Some((s, n)) => (Some(s.trim()), n.trim()),
         None => (None, trimmed),
     };
-    let key = ensure_workspace_indexed(workdir);
     let mut matches: Vec<SymbolEntry> = {
         let cache = INDEX_CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.get(&key).map_or_default(|repo| {
+        cache.get(key).map_or_default(|repo| {
             repo.files
                 .values()
                 .flat_map(|f| f.symbols.iter())
@@ -405,7 +449,17 @@ pub fn find_definitions(workdir: &Utf8Path, symbol: &str, limit: usize) -> Vec<S
     matches
 }
 
-/// 跨文件按完整词边界查找符号引用（借助增量缓存中的标识符集合先做内存剪枝，只读命中文件；排除自身定义行，按路径与行号确定性排序）。
+/// 查找符号的精确定义位置（支持 `Foo` 或 `Scope::Foo`；直接锁内筛选，仅克隆命中项）。
+#[must_use]
+pub fn find_definitions(workdir: &Utf8Path, symbol: &str, limit: usize) -> Vec<SymbolEntry> {
+    if symbol.trim().is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let key = ensure_workspace_indexed(workdir);
+    find_definitions_in_indexed(&key, symbol, limit)
+}
+
+/// 跨文件按完整词边界查找符号引用（单次索引刷新 + 标识符集合内存剪枝，只读命中文件；排除自身定义行，按路径与行号确定性排序）。
 #[must_use]
 pub fn find_references(workdir: &Utf8Path, symbol: &str, limit: usize) -> Vec<SymbolReference> {
     let name = symbol.trim().rsplit("::").next().unwrap_or("").trim();
@@ -415,9 +469,8 @@ pub fn find_references(workdir: &Utf8Path, symbol: &str, limit: usize) -> Vec<Sy
     let Ok(word_re) = Regex::new(&format!(r"\b{}\b", regex::escape(name))) else {
         return Vec::new();
     };
-    let defs = find_definitions(workdir, symbol, 64);
-    let root = workdir.as_std_path();
-    let canonical_key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let canonical_key = ensure_workspace_indexed(workdir);
+    let defs = find_definitions_in_indexed(&canonical_key, symbol, 64);
 
     // 先从已刷新的增量缓存按 `idents.contains(name)` 精确剪枝候选文件列表，避免大仓库全盘读 IO
     let candidate_rels: Vec<String> = {
@@ -744,26 +797,6 @@ fn extract_go_symbols(rel_path: &str, content: &str) -> Vec<SymbolEntry> {
     out
 }
 
-fn brace_delta(line: &str) -> i32 {
-    let mut delta = 0i32;
-    for ch in line.chars() {
-        if ch == '{' {
-            delta += 1;
-        } else if ch == '}' {
-            delta -= 1;
-        }
-    }
-    delta
-}
-
-fn clip_line(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
-    }
-    let prefix: String = s.chars().take(max_chars).collect();
-    format!("{prefix}…")
-}
-
 /// 大仓库增量符号检索与跳转只读工具（`repo.symbol`）。
 pub struct RepoSymbolTool {
     schema: ToolSchema,
@@ -941,7 +974,10 @@ enum SymbolTarget {
 
 #[path = "symbol_index_render.rs"]
 mod render;
-use render::{render_outline, render_symbol_query};
+use render::{
+    brace_delta, clip_line, contains_ignore_ascii_case, render_outline, render_symbol_query,
+    scoped_matches_lower,
+};
 
 #[cfg(test)]
 #[path = "symbol_index_tests.rs"]

@@ -18,7 +18,6 @@ use crate::config::{ConfigWatcher, RuntimeConfig};
 use crate::context::ContextManager;
 use crate::hooks::HookRegistry;
 use crate::journal::Journal;
-use crate::memory::SessionSummarizer;
 use crate::model::{Message, RuntimeError, Session, UserInput};
 use crate::policy::{PermissionPolicy, PermissionPrompter, PlanModeController, PlanModeSnapshot};
 use crate::provider::LlmProvider;
@@ -122,11 +121,6 @@ pub struct Runtime {
     pub(crate) cancel_token: std::sync::Mutex<CancellationToken>,
     /// Current turn FSM phase (`TurnPhase` encoded as `u8`).
     pub(crate) turn_phase: std::sync::atomic::AtomicU8,
-    /// 会话摘要生成器（可选）。
-    ///
-    /// `None` 时 `summarize_session` 为 no-op；`Some` 时由 CLI 在会话退出前
-    /// 显式调用 `summarize_session`，将摘要落盘到 `index.json` 供跨会话恢复。
-    pub(crate) session_summarizer: Option<Arc<dyn SessionSummarizer>>,
     /// OS 沙箱驱动（`shell.run` / `git.apply` 在 spawn 子进程前 `apply`，C-22）。
     pub(crate) sandbox_driver: Arc<dyn SandboxDriver>,
     /// 沙箱不可用/初始化失败时 fail-closed（`true` → 拒绝执行而非询问沙箱外运行）。
@@ -552,39 +546,35 @@ impl Runtime {
         self.skill_store.clone()
     }
 
-    /// 生成会话摘要并落盘 `index.json`。
+    /// 生成会话标题/列表摘要并落盘至 `sessions.summary`（供会话列表展示与 `/summary` 命令）。
     ///
-    /// 在会话退出前调用：从 `ContextManager` 快照消息 → 调注入的
-    /// `SessionSummarizer` 生成摘要（降级链：主 provider → 备用 → 启发式兜底，
-    /// C-29 永不失败）→ `Storage::update_summary` 落盘。
-    ///
-    /// 返回 `Ok(Some(summary))` 表示成功生成并落盘；`Ok(None)` 表示 no-op
-    /// （未注入 summarizer 或会话无消息）—— `/summary` 命令与 TUI 展示需要
-    /// 拿回摘要文本，CLI 退出路径忽略返回值。
-    ///
-    /// 摘要的**消费方**仅会话列表展示
-    /// （`Storage::list_sessions` 的 `summary` 字段，server 侧 `session_mgr` 用）——
-    /// "跨会话恢复"（新会话 system 段注入 `session_context` 块，见 rules.md §5
-    /// `[Context]`）的注入半边**未实现**。注入涉及工作目录作用域设计决策
-    /// （`SessionListItem` 无 workdir 字段，无法按项目过滤摘要来源），
-    /// 误注入会把无关项目上下文带入新会话——修复列为设计决策项，不在此
-    /// 半实现（避免行为惊吓）。
-    ///
-    /// `session_summarizer` 未注入或会话无消息时为 no-op（返回 `Ok(None)`）。
-    /// 摘要失败仅记 `warn` 日志，不阻塞会话退出（best effort，与会话生命周期解耦）。
+    /// 直接复用核心降级链 `crate::context::summarize_with_fallback_focus`（主 provider → 启发式兜底，C-29），
+    /// 不再维护独立的 `SessionSummarizer` trait 注入链。会话无消息时为 no-op（返回 `Ok(None)`）。
     ///
     /// # Errors
-    /// 仅当 `Storage::update_summary` 失败时返回 `RuntimeError::Storage`；
-    /// 摘要生成本身永不失败（启发式兜底，C-29）。
+    /// 仅当 `Storage::update_summary` 失败时返回 `RuntimeError::Storage`。
     pub async fn summarize_session(&self) -> Result<Option<String>, RuntimeError> {
-        let Some(summarizer) = &self.session_summarizer else {
-            return Ok(None);
-        };
         let snap = self.ctx.snapshot().await;
         if snap.messages.is_empty() {
             return Ok(None);
         }
-        let summary = match summarizer.summarize(&snap.messages).await {
+        let refs: Vec<&Message> = snap.messages.iter().collect();
+        let cfg = crate::context::SummarizeConfig {
+            ratio: 1.0,
+            max_summary_tokens: 512,
+            llm_timeout_secs: 30,
+        };
+        let summary = match crate::context::summarize_with_fallback_focus(
+            &refs,
+            self.provider.as_ref(),
+            None,
+            &cfg,
+            Some(
+                "Produce a concise session title/summary (<= 500 chars) covering goals, key files changed, and outcome.",
+            ),
+        )
+        .await
+        {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(

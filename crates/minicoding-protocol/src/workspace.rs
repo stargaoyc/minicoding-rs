@@ -18,10 +18,6 @@ use serde::{Deserialize, Serialize};
 /// 工作区根目录信息。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub struct WorkspaceRoot {
     /// 绝对路径。
     pub path: String,
@@ -32,10 +28,6 @@ pub struct WorkspaceRoot {
 /// 目录列表单条条目。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub struct WorkspaceListEntry {
     /// 文件/目录名（不含路径）。
     pub name: String,
@@ -49,10 +41,6 @@ pub struct WorkspaceListEntry {
 /// `GET /workspace/list` 响应。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub struct WorkspaceListResponse {
     /// 请求的目录（绝对路径）。
     pub path: String,
@@ -63,10 +51,6 @@ pub struct WorkspaceListResponse {
 /// `GET /workspace/read` 响应（文件内容）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub struct WorkspaceReadResponse {
     /// 文件内容（≤ 64 KiB，超出截断，C-07 输出上限）。
     pub content: String,
@@ -82,10 +66,6 @@ pub struct WorkspaceReadResponse {
 /// `kind` 标签序列化（前端据此渲染增删对比）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorkspaceFileChange {
     /// 整文件写入（`before` 为 `None` 表示新建）。
@@ -109,10 +89,6 @@ pub enum WorkspaceFileChange {
 /// diff 单条记录（一次操作批次的全部文件改动）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub struct WorkspaceDiffEntry {
     /// 触发该批改动的用户消息 id。
     pub op_id: String,
@@ -125,10 +101,6 @@ pub struct WorkspaceDiffEntry {
 /// `GET /workspace/diff` 响应（会话内全部文件改动历史）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub struct WorkspaceDiffResponse {
     pub entries: Vec<WorkspaceDiffEntry>,
 }
@@ -136,10 +108,6 @@ pub struct WorkspaceDiffResponse {
 /// `POST /workspace` 切换响应。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub struct WorkspaceSwitchResponse {
     /// 切换是否成功（`false` = 用户拒绝审批）。
     pub switched: bool,

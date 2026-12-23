@@ -9,10 +9,6 @@ use serde::{Deserialize, Serialize};
 /// Rehydrate 信号（作为特殊事件推送给客户端）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub struct RehydrateRequired {
     /// 会话 ID。
     pub session_id: String,

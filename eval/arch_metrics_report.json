@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 350,
-    "total_rust_loc": 105792,
+    "rust_file_count": 347,
+    "total_rust_loc": 105549,
     "god_files_gt_1000_loc": 0,
     "prod_god_files_gt_1000_loc": 0,
     "prod_god_files_list": [],
-    "large_files_501_1000_loc": 63,
+    "large_files_501_1000_loc": 65,
     "max_file": {
-      "path": "crates/minicoding-tools/src/worktree.rs",
-      "loc": 977
+      "path": "crates/minicoding-tools/src/symbol_index.rs",
+      "loc": 984
     },
     "ai_diary_comment_lines": 0,
     "top_ai_diary_files": [],
@@ -18,8 +18,8 @@
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 108,
-    "total": 108,
+    "passed": 109,
+    "total": 109,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -324,7 +324,7 @@
       },
       "provider_transform_fallback_and_toml_recipes": {
         "passed": true,
-        "detail": "Providers must expose ProviderTransform & FallbackProvider/RoleRouter, CLI must support TOML recipes, and .pre-commit-config.yaml must align with 7+1 crates"
+        "detail": "Providers must expose ProviderTransform & FallbackProvider/RoleRouter, CLI `exec` must support parameterized `--skill` workflows, and .pre-commit-config.yaml must align with 7+1 crates"
       },
       "compaction_phase_and_fallback_provider_wired": {
         "passed": true,
@@ -436,7 +436,7 @@
       },
       "rfc0010_legacy_jsonl_consolidation_god_file_split_sse_sync_and_unwrap_hygiene": {
         "passed": true,
-        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (640 LOC) and sqlite/mod.rs (679 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 0: [])"
+        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (630 LOC) and sqlite/mod.rs (679 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 0: [])"
       },
       "production_hardening_retry_countdown_symbol_index_micro_compact_and_unified_memory": {
         "passed": true,
@@ -448,11 +448,15 @@
       },
       "flagship_consolidation_acp_v1_models_sync_zero_unwrap_and_god_file_reduction": {
         "passed": true,
-        "detail": "Must achieve 0 non-test unwrap/expect (found 0), 0 production files >1000 LOC (found 0: []), remove duplicate bin/server.rs & dead weight/clip/user_rules/shell redact_secrets, delegate SessionSummarizerImpl to core, support ACP v1, add `minicoding models sync`, configure binstall+homebrew, support `.agents/rules` + parallel symbol_index, and ship 3-tier Web permission modes"
+        "detail": "Must achieve 0 non-test unwrap/expect (found 0), 0 production files >1000 LOC (found 0: []), remove duplicate bin/server.rs & dead weight/clip/user_rules/shell redact_secrets/session_sum, invoke summarize_with_fallback_focus directly in Runtime, support ACP v1, add `minicoding models sync`, configure binstall+homebrew, support `.agents/rules` + parallel symbol_index, and ship 3-tier Web permission modes"
       },
       "rfc0011_agents_c23_acp_ndjson_bidirectional_subagent_clamping_and_zero_god_files": {
         "passed": true,
         "detail": "RFC-0011 closure failed: god_files_gt_1000_loc=0 (expected 0), must protect .agents/ under C-23, ship ACP v1 NDJSON + bidirectional permission/elicitation + locations, lock-free symbol_index, mtime catalog cache, slimmed hooks/config/storage/AcceptEdits, and Subagent sandbox clamping + shared state"
+      },
+      "post_rfc0011_redact_precision_unified_memory_exec_skill_single_context_and_ts_export_isolation": {
+        "passed": true,
+        "detail": "Post-RFC-0011 consolidation must enforce precise JSON/TOML redaction, synchronized async subagent shared_state, ACP v1 explicit elicitation mode + async session/list, single-walk symbol_index, unified memory.write default pool, exec --skill replacing recipe, single ContextManagerImpl + CharCountTokenizer, direct Runtime::summarize_session without SessionSummarizer, and isolated #[ignore] ts-rs exports with zero duplicate crates/*/bindings dirs"
       }
     }
   }

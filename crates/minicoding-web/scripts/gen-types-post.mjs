@@ -7,7 +7,7 @@
  *
  * Usage: `node scripts/gen-types-post.mjs` (after `cargo test --features ts`).
  */
-import { readdirSync, readFileSync, writeFileSync, mkdirSync, cpSync, existsSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync, mkdirSync, cpSync, existsSync, rmSync } from "node:fs";
 import { join, dirname, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -15,15 +15,22 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const genDir = join(root, "src", "api", "generated");
 const cratesRoot = join(root, "..", "..", "crates");
 
-// ── 1. 绑定收敛：收集 crates/*/bindings/**/*.ts → generated/bindings/ ──
+// ── 1. 绑定收敛：将 generated/serde_json/ 或残留 crates/*/bindings/ 统一收拢到 generated/bindings/ ──
 const bindingsDest = join(genDir, "bindings");
 mkdirSync(bindingsDest, { recursive: true });
+
+const directSerdeJson = join(genDir, "serde_json");
+if (existsSync(directSerdeJson)) {
+  const destSerdeJson = join(bindingsDest, "serde_json");
+  mkdirSync(destSerdeJson, { recursive: true });
+  cpSync(directSerdeJson, destSerdeJson, { recursive: true });
+  rmSync(directSerdeJson, { recursive: true, force: true });
+}
 
 const bindingSources = [];
 for (const crate of readdirSync(cratesRoot)) {
   const bdir = join(cratesRoot, crate, "bindings");
   if (!existsSync(bdir)) continue;
-  // 递归收集
   const walk = (dir) => {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, e.name);
@@ -34,14 +41,18 @@ for (const crate of readdirSync(cratesRoot)) {
   walk(bdir);
 }
 for (const { crate, full } of bindingSources) {
-  // 去掉 crate 段：不同 crate 对同一第三方类型的绑定内容一致，取单一规范副本
   const rel = relative(join(cratesRoot, crate, "bindings"), full);
   const dest = join(bindingsDest, rel);
   mkdirSync(dirname(dest), { recursive: true });
   cpSync(full, dest);
 }
+// 清理任何临时 crates/*/bindings/ 目录，保持仓库单一绑定真源
+for (const crate of readdirSync(cratesRoot)) {
+  const bdir = join(cratesRoot, crate, "bindings");
+  if (existsSync(bdir)) rmSync(bdir, { recursive: true, force: true });
+}
 
-// ── 2. 改写 generated/*.ts 中指向源码树的绑定导入 ──
+// ── 2. 改写 generated/*.ts 中指向外部或直接 serde_json/ 的绑定导入 ──
 let rewritten = 0;
 for (const f of readdirSync(genDir)) {
   if (!f.endsWith(".ts") || f === "index.ts") continue;
@@ -52,6 +63,7 @@ for (const f of readdirSync(genDir)) {
     /(["'])((?:\.\.\/)+)minicoding-(?:core|protocol|app)?\/bindings\//g,
     "$1./bindings/",
   );
+  src = src.replaceAll(/(["'])\.\/serde_json\//g, "$1./bindings/serde_json/");
   if (src !== before) {
     writeFileSync(p, src);
     rewritten += 1;

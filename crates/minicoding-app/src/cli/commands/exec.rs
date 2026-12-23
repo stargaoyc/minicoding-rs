@@ -8,10 +8,14 @@
 //! - 非交互：Ask 与未批准的 project MCP server 默认拒绝，`--auto-approve` 显式放行；
 //! - 退出码语义与单次模式一致（0 成功 / 1 错误 / 130 中断）。
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use camino::{Utf8Path, Utf8PathBuf};
 use clap::Args;
 use minicoding_core::model::{TurnOutcome, UserInput};
 use minicoding_core::runtime::Event;
+use minicoding_core::skill::{Skill, SkillStore, render_template};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 
 use crate::cli::builder::SessionLoadMode;
 use minicoding_core::policy::AutoApprovePrompter;
@@ -59,9 +63,9 @@ pub enum OutputFormat {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Args, Debug)]
 pub struct ExecCommand {
-    /// 沙箱策略（默认 `read-only`；需要写权限时显式传 `--sandbox workspace-write`）。
-    #[arg(long, value_enum, default_value_t = SandboxArg::ReadOnly)]
-    pub sandbox: SandboxArg,
+    /// 沙箱策略（缺省 `read-only`；配合 `--skill` 且未显式指定时继承技能 frontmatter 的 `sandbox`）。
+    #[arg(long, value_enum)]
+    pub sandbox: Option<SandboxArg>,
 
     /// 输出格式（`text` 流式文本 | `json` 单行结构化 JSON）。
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
@@ -76,9 +80,21 @@ pub struct ExecCommand {
     #[arg(long)]
     pub i_understand_full_access: bool,
 
-    /// 提问内容（必填，非交互）。
-    #[arg(required = true)]
-    pub prompt: String,
+    /// 提问内容（直接提问时必填；若传入 `--skill` 或 `--list-skills` 可省略）。
+    #[arg(required_unless_present_any = ["skill", "list_skills"])]
+    pub prompt: Option<String>,
+
+    /// 执行参数化 `SKILL.md` 技能工作流（原 `recipe run`，从 `.minicoding/skills/<name>/SKILL.md` 加载）。
+    #[arg(long, value_name = "SKILL_NAME")]
+    pub skill: Option<String>,
+
+    /// 为 `--skill` 传入模板参数（可重复，格式 `KEY=VALUE`）。
+    #[arg(long = "param", value_name = "KEY=VALUE")]
+    pub params: Vec<String>,
+
+    /// 列出当前工作区与用户目录下所有可用参数化 `SKILL.md` 技能后退出。
+    #[arg(long)]
+    pub list_skills: bool,
 
     /// 工作目录（默认当前目录）。
     #[arg(long, default_value = ".")]
@@ -121,29 +137,152 @@ pub struct ExecCommand {
     pub ephemeral: bool,
 }
 
-/// 执行 `exec` 子命令。
+/// 从 `DiskSkillStore` 加载全部可用技能（项目级覆盖用户级，按名称字典序确定性返回）。
+#[must_use]
+pub fn load_available_skills(workdir: &Utf8Path) -> Vec<Skill> {
+    let mut by_name: BTreeMap<String, Skill> = BTreeMap::new();
+    if let Ok(skill_store) = minicoding_store::skills::DiskSkillStore::new(&workdir.to_owned()) {
+        for info in skill_store.list_skills() {
+            if let Ok(Some(skill)) = skill_store.get_skill(&info.name) {
+                by_name.insert(skill.name.clone(), skill);
+            }
+        }
+    }
+    by_name.into_values().collect()
+}
+
+/// 渲染参数化 `SKILL.md` 提示词模板（复用 `minicoding_core::skill::render_template` 单一引擎）。
+///
+/// # Errors
+/// 必填参数缺失时返回错误。
+#[allow(clippy::implicit_hasher)]
+pub fn render_skill_exec_prompt(
+    skill: &Skill,
+    provided: &HashMap<String, String>,
+) -> Result<String> {
+    let mut rendered = render_template(&skill.instructions, &skill.params, provided, &skill.name)
+        .map_err(|e| anyhow::anyhow!("skill {e}"))?;
+    if let Some(ref verify_cmd) = skill.verify_command
+        && !verify_cmd.trim().is_empty()
+    {
+        let _ = write!(
+            rendered,
+            "\n\n[Skill verification expectation: ensure `{verify_cmd}` succeeds before concluding.]"
+        );
+    }
+    Ok(rendered)
+}
+
+fn parse_kv_params(raw_params: &[String]) -> Result<HashMap<String, String>> {
+    let mut map = HashMap::new();
+    for item in raw_params {
+        let Some((k, v)) = item.split_once('=') else {
+            bail!("invalid --param `{item}`: expected KEY=VALUE");
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            bail!("invalid --param `{item}`: empty key");
+        }
+        map.insert(key.to_string(), v.to_string());
+    }
+    Ok(map)
+}
+
+fn parse_skill_sandbox(raw: &str) -> Result<SandboxArg> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "read-only" | "readonly" => Ok(SandboxArg::ReadOnly),
+        "workspace-write" => Ok(SandboxArg::WorkspaceWrite),
+        "external-sandbox" => Ok(SandboxArg::ExternalSandbox),
+        other => bail!(
+            "unsupported skill sandbox `{other}` (danger-full-access is forbidden in declarative SKILL.md)"
+        ),
+    }
+}
+
+/// 解析 `exec` 本次执行的有效 `(prompt, sandbox, verify)`。
+fn resolve_exec_inputs(
+    cmd: &ExecCommand,
+    workdir_path: &Utf8Path,
+) -> Result<(String, SandboxArg, Option<String>)> {
+    if let Some(ref skill_name) = cmd.skill {
+        let skills = load_available_skills(workdir_path);
+        let Some(skill) = skills.into_iter().find(|s| s.name == *skill_name) else {
+            bail!(
+                "skill `{skill_name}` not found (run `minicoding exec --list-skills` to inspect)"
+            );
+        };
+        let kv = parse_kv_params(&cmd.params)?;
+        let mut rendered = render_skill_exec_prompt(&skill, &kv)?;
+        if let Some(ref extra) = cmd.prompt
+            && !extra.trim().is_empty()
+        {
+            let _ = write!(rendered, "\n\n{extra}");
+        }
+        let sb = match (cmd.sandbox, skill.sandbox.as_deref()) {
+            (Some(explicit), _) => explicit,
+            (None, Some(raw_sb)) => parse_skill_sandbox(raw_sb)?,
+            (None, None) => SandboxArg::ReadOnly,
+        };
+        let verify = cmd.verify.clone().or(skill.verify_command);
+        Ok((rendered, sb, verify))
+    } else {
+        let prompt = cmd
+            .prompt
+            .clone()
+            .filter(|p| !p.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("exec requires a prompt or --skill <name>"))?;
+        Ok((
+            prompt,
+            cmd.sandbox.unwrap_or(SandboxArg::ReadOnly),
+            cmd.verify.clone(),
+        ))
+    }
+}
+
+fn print_available_skills(workdir_path: &Utf8Path) {
+    let skills = load_available_skills(workdir_path);
+    if skills.is_empty() {
+        println!(
+            "No parameterized skills found. Place SKILL.md under .minicoding/skills/<name>/ or ~/.minicoding/skills/<name>/."
+        );
+    } else {
+        for s in skills {
+            let sb = s.sandbox.as_deref().unwrap_or("read-only");
+            println!("{:<24} [sandbox={sb}] {}", s.name, s.description);
+        }
+    }
+}
+
+/// 执行 `exec` 子命令（支持直接提问与 `--skill <name> --param k=v` 参数化工作流）。
 ///
 /// 构建 Runtime（注入指定沙箱策略）→ 单轮对话 → 流式渲染 → 返回退出码。
 ///
 /// # Errors
-/// Runtime 构建失败、turn 执行失败时返回错误。
+/// 技能不存在、参数缺失、Runtime 构建失败或 turn 执行失败时返回错误。
 pub fn run_exec_command(cmd: &ExecCommand) -> Result<i32> {
-    let workdir_path = camino::Utf8PathBuf::from(&cmd.workdir)
+    let workdir_path = Utf8PathBuf::from(&cmd.workdir)
         .canonicalize_utf8()
-        .unwrap_or_else(|_| camino::Utf8PathBuf::from(&cmd.workdir));
+        .unwrap_or_else(|_| Utf8PathBuf::from(&cmd.workdir));
 
-    let sandbox_policy = cmd.sandbox.to_policy(workdir_path.clone());
+    if cmd.list_skills {
+        print_available_skills(&workdir_path);
+        return Ok(0);
+    }
+
+    let (effective_prompt, effective_sandbox, effective_verify) =
+        resolve_exec_inputs(cmd, &workdir_path)?;
+
+    let sandbox_policy = effective_sandbox.to_policy(workdir_path.clone());
 
     // C-22：danger-full-access 需 red 警告 + 二次确认。非交互场景以
-    // `--i-understand-full-access` 旗标作为确认等价物，缺失即拒绝执行
-    //。
-    if matches!(cmd.sandbox, SandboxArg::DangerFullAccess) && !cmd.i_understand_full_access {
+    // `--i-understand-full-access` 旗标作为确认等价物，缺失即拒绝执行。
+    if matches!(effective_sandbox, SandboxArg::DangerFullAccess) && !cmd.i_understand_full_access {
         eprintln!(
             "\x1b[31m错误: --sandbox danger-full-access 需同时传入 --i-understand-full-access 以确认放弃 OS 级隔离（C-22）。\x1b[0m"
         );
         return Ok(2);
     }
-    if matches!(cmd.sandbox, SandboxArg::DangerFullAccess) {
+    if matches!(effective_sandbox, SandboxArg::DangerFullAccess) {
         eprintln!("\x1b[31m警告: --sandbox danger-full-access 已选定，不应用任何隔离。\x1b[0m");
         eprintln!("副作用工具（文件写、shell 执行）将不受 OS 沙箱约束。");
         eprintln!("仅限受信环境使用。");
@@ -176,8 +315,8 @@ pub fn run_exec_command(cmd: &ExecCommand) -> Result<i32> {
     )
     .context("构建 Runtime 失败")?;
 
-    if cmd.verify.is_some() {
-        rt.set_verify_command(cmd.verify.clone());
+    if effective_verify.is_some() {
+        rt.set_verify_command(effective_verify);
     }
     if cmd.max_budget_usd.is_some() {
         rt.set_max_budget_usd(cmd.max_budget_usd);
@@ -212,7 +351,7 @@ pub fn run_exec_command(cmd: &ExecCommand) -> Result<i32> {
             eprintln!("初始化事件流失败: {e}");
             return 1;
         }
-        run_single_turn(&rt, cmd.prompt.clone(), cmd.output).await
+        run_single_turn(&rt, effective_prompt, cmd.output).await
     });
     if exit_code == 0 && (cmd.review || rt.verify_review_diff()) {
         let review_rc = crate::cli::commands::review::run_review_sensor(
@@ -329,5 +468,37 @@ mod tests {
             }
             other => panic!("expected WorkspaceWrite, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn loads_and_renders_parameterized_skill_markdown() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let skill_dir = tmp.path().join(".minicoding/skills/fix-lint");
+        std::fs::create_dir_all(&skill_dir).expect("mkdir");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: fix-lint\ndescription: Run clippy and fix warnings\nsandbox: workspace-write\nverify_command: cargo clippy --workspace -- -D warnings\nparams: crate*, severity=all\n---\nInspect crate {{crate}} and resolve {{severity}} warnings.\n",
+        )
+        .expect("write SKILL.md");
+
+        let wd = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8");
+        let skills = load_available_skills(&wd);
+        let spec = skills
+            .iter()
+            .find(|s| s.name == "fix-lint")
+            .expect("fix-lint skill loaded");
+        assert_eq!(spec.sandbox.as_deref(), Some("workspace-write"));
+
+        let kv = parse_kv_params(&["crate=minicoding-core".to_string()]).expect("parse kv");
+        let rendered = render_skill_exec_prompt(spec, &kv).expect("render");
+        assert!(rendered.contains("Inspect crate minicoding-core and resolve all warnings."));
+        assert!(rendered.contains("cargo clippy --workspace -- -D warnings"));
+
+        // 缺少必填参数报错
+        let missing = render_skill_exec_prompt(spec, &HashMap::new());
+        assert!(missing.is_err());
+
+        // 禁止在声明式 SKILL.md 中声明 danger-full-access
+        assert!(parse_skill_sandbox("danger-full-access").is_err());
     }
 }

@@ -166,6 +166,25 @@ pub trait Tokenizer: Send + Sync {
     fn id(&self) -> &'static str;
 }
 
+/// 零依赖兜底分词器：按字符数保守估算 token（Tiktoken 构造失败或离线测试时供 `ContextManagerImpl` 统一兜底，
+/// 消除无压缩的 `SimpleContextManager` 双实现）。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CharCountTokenizer;
+
+impl Tokenizer for CharCountTokenizer {
+    fn count(&self, text: &str) -> usize {
+        text.chars().count()
+    }
+
+    fn count_messages(&self, msgs: &[Message]) -> usize {
+        msgs.iter().map(|m| self.count(&m.full_text())).sum()
+    }
+
+    fn id(&self) -> &'static str {
+        "char-count-fallback"
+    }
+}
+
 // `LlmError` → `RuntimeError` 由 `#[from]` 自动实现（见 `model::error`）。
 
 #[cfg(test)]

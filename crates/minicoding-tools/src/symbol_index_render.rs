@@ -1,11 +1,78 @@
 //! `repo.symbol` 输出渲染与代码上下文片段提取辅助（自 `symbol_index.rs` 拆分）。
 
 use super::{
-    MAX_INDEX_FILE_BYTES, extract_file_symbols, find_definitions, find_references, search_symbols,
+    MAX_INDEX_FILE_BYTES, ensure_workspace_indexed, extract_file_symbols,
+    find_definitions_in_indexed, find_references, search_symbols, search_symbols_in_indexed,
 };
 use camino::Utf8Path;
 use minicoding_core::model::ToolError;
 use std::fmt::Write as _;
+
+/// 零堆分配 ASCII 忽略大小写子串包含检测（用于 `search_symbols` 锁内高速筛选）。
+pub(super) fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if hb.len() < nb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+/// 零堆分配判断 `scope::name` 是否匹配 `needle_lower`（避免锁内 `format!` 与 `to_ascii_lowercase` 堆分配）。
+pub(super) fn scoped_matches_lower(scope: &str, name: &str, needle_lower: &str) -> (bool, bool) {
+    let exact = scope.len() + 2 + name.len() == needle_lower.len()
+        && needle_lower.as_bytes().get(scope.len()..scope.len() + 2) == Some(b"::")
+        && scope
+            .as_bytes()
+            .eq_ignore_ascii_case(&needle_lower.as_bytes()[..scope.len()])
+        && name
+            .as_bytes()
+            .eq_ignore_ascii_case(&needle_lower.as_bytes()[scope.len() + 2..]);
+    if exact {
+        return (true, true);
+    }
+    if contains_ignore_ascii_case(scope, needle_lower)
+        || contains_ignore_ascii_case(name, needle_lower)
+    {
+        return (false, true);
+    }
+    if needle_lower.contains(':')
+        && let Some((left, right)) = needle_lower.split_once("::")
+    {
+        let left_ok = left.is_empty()
+            || (scope.len() >= left.len()
+                && scope.as_bytes()[scope.len() - left.len()..]
+                    .eq_ignore_ascii_case(left.as_bytes()));
+        let right_ok = right.is_empty()
+            || (name.len() >= right.len()
+                && name.as_bytes()[..right.len()].eq_ignore_ascii_case(right.as_bytes()));
+        return (false, left_ok && right_ok);
+    }
+    (false, false)
+}
+
+pub(super) fn brace_delta(line: &str) -> i32 {
+    let mut delta = 0i32;
+    for ch in line.chars() {
+        if ch == '{' {
+            delta += 1;
+        } else if ch == '}' {
+            delta -= 1;
+        }
+    }
+    delta
+}
+
+pub(super) fn clip_line(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let prefix: String = s.chars().take(max_chars).collect();
+    format!("{prefix}…")
+}
 
 /// 读取定义点周围的紧凑代码上下文（定义行及其后 4 行），助力模型一步完成符号跳转。
 pub(super) fn read_definition_snippet(
@@ -86,9 +153,10 @@ pub(super) fn render_symbol_query(
             Ok(out)
         }
         "definition" => {
-            let defs = find_definitions(workdir, query, limit);
+            let key = ensure_workspace_indexed(workdir);
+            let defs = find_definitions_in_indexed(&key, query, limit);
             if defs.is_empty() {
-                let fuzzy = search_symbols(workdir, query, 5);
+                let fuzzy = search_symbols_in_indexed(&key, query, 5);
                 let mut msg = format!("no exact definition found for `{query}`.");
                 if !fuzzy.is_empty() {
                     msg.push_str(" Closest symbols: ");

@@ -9,10 +9,6 @@ use time::OffsetDateTime;
 /// 消息角色。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     System,
@@ -24,10 +20,6 @@ pub enum Role {
 /// 消息内容块。一条消息可含多个块（如文本 + 工具调用）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
     Text {
@@ -59,10 +51,6 @@ pub enum ContentBlock {
 /// 消息来源（用于 `MessageMeta` 审计与 `OTel` span）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageSource {
     #[default]
@@ -75,10 +63,6 @@ pub enum MessageSource {
 /// 消息元数据。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub struct MessageMeta {
     /// 该消息的输出 token 数（LLM 返回或启发式估算）。
     pub tokens: Option<usize>,
@@ -108,10 +92,6 @@ pub struct MessageMeta {
 /// 压缩追溯区间：本消息替代的事件 seq 区间。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub struct CompressedRange {
     /// 被替代区间起始事件 seq（含）。
     pub from_seq: u64,
@@ -124,10 +104,6 @@ pub struct CompressedRange {
 /// 一条对话消息。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub struct Message {
     pub id: String,
     pub role: Role,

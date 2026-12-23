@@ -495,7 +495,7 @@ async fn handle_new_conversation(
     }
 }
 
-/// 标准 ACP v1 `session/list`：返回全部已知会话摘要列表。
+/// 标准 ACP v1 `session/list`：异步返回全部已知会话摘要列表（避免在 Tokio worker 线程上阻塞 SQLite）。
 async fn handle_list_sessions(
     mgr: Arc<SessionManager>,
     stdout: &SharedStdout,
@@ -503,7 +503,8 @@ async fn handle_list_sessions(
     id: Id,
 ) -> Result<(), AcpError> {
     let sessions: Vec<serde_json::Value> = mgr
-        .list_sessions()
+        .list_sessions_async()
+        .await
         .into_iter()
         .map(|meta| {
             serde_json::json!({

@@ -8,46 +8,22 @@
 //! - 在 `token_budget`（默认 1500 tokens ≈ 6000 字符）内输出紧凑代码骨架，帮助模型冷启动快速定位。
 
 use camino::Utf8Path;
-use ignore::WalkBuilder;
 use minicoding_core::model::{SideEffect, ToolError, ToolResult, ToolSchema};
 use minicoding_core::provider::BoxFuture;
 use minicoding_core::tool::{Tool, ToolContext, ToolRegistry};
-use regex::Regex;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 /// 默认输出 token 预算（按 ~4 字符/token 换算）。
 const DEFAULT_TOKEN_BUDGET: usize = 1500;
-/// 最多扫描文件数（防超大 monorepo 拖慢工具调用，C-07）。
+/// 最多参与 `PageRank` 构图的文件数（防超大 monorepo 拖慢工具调用，C-07）。
 const MAX_SCANNED_FILES: usize = 400;
-/// 单文件最大扫描字节数（256 KiB）。
-const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// `PageRank` 阻尼系数。
 const PAGERANK_DAMPING: f64 = 0.85;
 /// `PageRank` 幂迭代轮次。
 const PAGERANK_ITERS: usize = 15;
-
-static RUST_DEF_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(fn|struct|enum|trait|type|const|mod)\s+([A-Za-z_][A-Za-z0-9_]*)")
-        .unwrap_or_else(|_| unreachable!())
-});
-static TS_DEF_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(function|class|interface|type|enum)\s+([A-Za-z_][A-Za-z0-9_]*)")
-        .unwrap_or_else(|_| unreachable!())
-});
-static PY_DEF_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^(?:async\s+)?(def|class)\s+([A-Za-z_][A-Za-z0-9_]*)")
-        .unwrap_or_else(|_| unreachable!())
-});
-static GO_DEF_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^(func(?:\s*\([^)]*\))?|type)\s+([A-Za-z_][A-Za-z0-9_]*)")
-        .unwrap_or_else(|_| unreachable!())
-});
-static IDENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b").unwrap_or_else(|_| unreachable!())
-});
 
 #[derive(Debug, Clone)]
 struct FileEntry {
@@ -241,70 +217,14 @@ pub fn build_repo_map(workdir: &Utf8Path, token_budget: usize, focus_files: &[St
 }
 
 fn collect_source_entries(workdir: &Utf8Path) -> Vec<FileEntry> {
-    let mut by_path: BTreeMap<String, FileEntry> = BTreeMap::new();
-    let walker = WalkBuilder::new(workdir.as_std_path())
-        .hidden(true)
-        .git_ignore(true)
-        .max_depth(Some(8))
-        .build();
-
-    for entry in walker.flatten() {
-        if by_path.len() >= MAX_SCANNED_FILES {
-            break;
-        }
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        let path = entry.path();
-        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-            continue;
-        };
-        let def_re = match ext.to_ascii_lowercase().as_str() {
-            "rs" => &*RUST_DEF_RE,
-            "ts" | "tsx" | "js" | "jsx" | "mts" | "mjs" => &*TS_DEF_RE,
-            "py" | "pyi" => &*PY_DEF_RE,
-            "go" => &*GO_DEF_RE,
-            _ => continue,
-        };
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.len() > MAX_FILE_BYTES {
-            continue;
-        }
-        let Ok(content) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        let rel = path
-            .strip_prefix(workdir.as_std_path())
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let defs: Vec<(String, String)> = def_re
-            .captures_iter(&content)
-            .filter_map(|cap| {
-                let kind = cap.get(1)?.as_str().trim().to_string();
-                let name = cap.get(2)?.as_str().to_string();
-                Some((kind, name))
-            })
-            .collect();
-        let mut idents: HashSet<String> = HashSet::new();
-        for m in IDENT_RE.find_iter(&content) {
-            let s = m.as_str();
-            if !idents.contains(s) {
-                idents.insert(s.to_string());
-            }
-        }
-        by_path.insert(
-            rel.clone(),
-            FileEntry {
-                rel_path: rel,
-                defs,
-                idents,
-            },
-        );
-    }
-    by_path.into_values().collect()
+    crate::symbol_index::snapshot_repo_map_entries(workdir, MAX_SCANNED_FILES)
+        .into_iter()
+        .map(|(rel_path, defs, idents)| FileEntry {
+            rel_path,
+            defs,
+            idents,
+        })
+        .collect()
 }
 
 /// 注册 `repo.map` 与 `repo.symbol` 增量代码导航工具到 `ToolRegistry`。

@@ -112,7 +112,7 @@ description: Web 前端状态与类型约定
 服务端状态统一放 TanStack Query，纯 UI 状态放 Zustand，禁止手改 `src/api/generated/`。
 ```
 
-- **声明式技能（`SKILL.md`）**：在 `~/.minicoding/skills/<name>/SKILL.md` 或 `<workdir>/.minicoding/skills/<name>/SKILL.md` 定义技能，通过 `skill.list` / `skill.read` 渐进加载，或用 `minicoding recipe run <name> --param k=v` 参数化执行。
+- **声明式技能（`SKILL.md`）**：在 `~/.minicoding/skills/<name>/SKILL.md` 或 `<workdir>/.minicoding/skills/<name>/SKILL.md` 定义技能，通过 `skill.list` / `skill.read` 渐进加载，或用 `minicoding exec --list-skills` / `minicoding exec --skill <name> --param k=v` 参数化执行。
 
 ### 3.4 HTTP/SSE Server、Web UI、ACP 与 MCP
 

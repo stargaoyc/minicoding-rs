@@ -11,10 +11,6 @@ pub type SessionId = String;
 /// 会话元数据（轻量列出，不加载消息）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub struct SessionMeta {
     pub id: SessionId,
     #[cfg_attr(feature = "ts", ts(type = "string"))]
@@ -38,10 +34,6 @@ pub struct SessionMeta {
 /// 会话（运行时镜像，与 storage 一致）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub struct Session {
     pub id: SessionId,
     #[cfg_attr(feature = "ts", ts(type = "string"))]
@@ -73,10 +65,6 @@ impl Session {
 /// LLM 停止原因。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
     EndTurn,
@@ -106,10 +94,6 @@ pub enum TurnOutcome {
 /// 用户输入提示类型（影响上下文构建）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextHint {
     /// 普通提问。
@@ -127,10 +111,6 @@ pub enum ContextHint {
 /// 反序列化同时兼容 Base64 字符串与历史 `Vec<u8>` 字节数组，保持完全向后兼容。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Attachment {
     File(#[cfg_attr(feature = "ts", ts(type = "string"))] Utf8PathBuf),

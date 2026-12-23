@@ -27,10 +27,6 @@ pub enum Verdict {
 /// 交互后的最终决策（不再含 Ask）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
     Allow,
@@ -53,10 +49,6 @@ pub enum Decision {
 /// - `BypassPermissions`：容器专用全放行（需 C-22 二次确认）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
     #[default]
@@ -73,10 +65,6 @@ pub enum PermissionMode {
 /// `"cargo build"` 匹配 `"cargo build --release"`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub struct PreApprovedPrompt {
     /// 工具名（如 `"shell.run"`）。
     pub tool: String,
@@ -116,10 +104,6 @@ pub struct PermissionContext {
 /// 权限请求提示（点对点交互）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 pub struct PermissionPrompt {
     pub id: String,
     pub tool: String,
@@ -134,10 +118,6 @@ pub struct PermissionPrompt {
 /// 风险等级。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 #[serde(rename_all = "snake_case")]
 pub enum Risk {
     Low,
@@ -148,10 +128,6 @@ pub enum Risk {
 /// 交互选项。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(
-    feature = "ts",
-    ts(export, export_to = "../../minicoding-web/src/api/generated/")
-)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptOption {
     AllowOnce,

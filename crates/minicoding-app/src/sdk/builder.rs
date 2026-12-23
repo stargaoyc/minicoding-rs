@@ -13,9 +13,9 @@ use super::session_load::load_session_by_mode;
 use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
 use minicoding_core::config::{RuntimeConfig, config_hash};
-use minicoding_core::context::{ContextManagerImpl, SimpleContextManager};
+use minicoding_core::context::ContextManagerImpl;
 use minicoding_core::hooks::HookRegistry;
-use minicoding_core::memory::{MemoryStore, SessionSummarizer};
+use minicoding_core::memory::MemoryStore;
 use minicoding_core::model::{MemoryError, ToolError};
 use minicoding_core::policy::{
     BuiltinPolicy, InteractivePrompter, NonInteractivePrompter, PermissionMode, PermissionPolicy,
@@ -27,9 +27,7 @@ use minicoding_core::sandbox::{SandboxDriver, SandboxPolicy};
 use minicoding_core::storage::AuditSink;
 use minicoding_core::tool::ToolRegistry;
 use minicoding_providers::{OLLAMA_PROVIDER_ID, RetryConfig, RetryProvider, TiktokenTokenizer};
-use minicoding_store::{
-    AutoCategory, AutoMemory, LongTermMemory, SessionSummarizerImpl, StorageBundle,
-};
+use minicoding_store::{AutoCategory, AutoMemory, LongTermMemory, StorageBundle};
 use minicoding_tools::{
     AutoMemoryWriter, MemoryCategory, MemoryWrite, register_readonly_tools, register_shell_tools,
     register_task_tools, register_write_tools,
@@ -399,53 +397,39 @@ fn inner_build_runtime(
     let hook_registry: Option<Arc<dyn HookRegistry>> =
         build_hook_registry_with_audit(&config.hooks, sandbox_pair.as_ref(), audit.clone());
 
-    // 5. 构造 context manager（2/3：ContextManagerImpl + 4 级压缩 + 熔断）
-    //    注入 TiktokenTokenizer 做精确 token 计数；L2 摘要 provider 用 small（如有）
-    //    降本，回退到主 provider。分词器构造失败时降级为 SimpleContextManager（无压缩）。
-    //
-    //    `extensions` feature 启用时注入 PromptPipeline（动态 system prompt，9 段拼接）；
-    //    未启用时走静态 `system_prompt`（已含 project_doc 注入）。
-    //
-    //    B1：tokenizer 提前构造并保底——子 Agent runner（11b-0 步）需同一实例；
-    //    tiktoken 不可用时子代理退化为字符计数分词（仅影响预算精度，不影响正确性）。
-    let tokenizer: Option<Arc<dyn Tokenizer>> =
-        match TiktokenTokenizer::new_for_model(&config.provider.model) {
-            Ok(t) => Some(Arc::new(t)),
-            Err(e) => {
-                tracing::warn!(
-                    "Tiktoken 分词器构造失败（{e}），主上下文降级 SimpleContextManager，\
-                     子代理降级字符计数分词"
-                );
-                None
-            }
-        };
-    let ctx: Arc<dyn minicoding_core::context::ContextManager> = match tokenizer.clone() {
-        Some(tokenizer) => {
-            // Always derive context_window from the main conversation provider (not summary_provider).
-            let context_window = main_provider.capabilities().context_window;
-            let mut mgr = ContextManagerImpl::new(
-                system_prompt.clone(),
-                tokenizer,
-                context_window,
-                Some(summary_provider.clone()),
-            )
-            .with_summarize_config(minicoding_core::context::SummarizeConfig {
-                max_summary_tokens: config.context.summarize_max_tokens,
-                llm_timeout_secs: config.context.summarize_timeout_secs,
-                ..minicoding_core::context::SummarizeConfig::default()
-            })
-            .with_budget_ratio(f64::from(config.context.budget_ratio))
-            .with_hook_registry(hook_registry.clone());
-            mgr.set_audit(audit.clone());
-            let mgr = if let Some((pipeline, ctx_template)) = prompt_pipeline {
-                mgr.with_prompt_pipeline(pipeline, ctx_template)
-            } else {
-                mgr
-            };
-            Arc::new(mgr)
+    // 5. 构造 context manager（统一使用 ContextManagerImpl；Tiktoken 不可用时无缝回退 CharCountTokenizer）
+    let tokenizer: Arc<dyn Tokenizer> = match TiktokenTokenizer::new_for_model(
+        &config.provider.model,
+    ) {
+        Ok(t) => Arc::new(t),
+        Err(e) => {
+            tracing::warn!(
+                "Tiktoken 分词器构造失败（{e}），主上下文与子代理统一回退 CharCountTokenizer 保持 V2 压缩可用"
+            );
+            super::subagent::fallback_tokenizer()
         }
-        None => Arc::new(SimpleContextManager::new(system_prompt.clone())),
     };
+    let context_window = main_provider.capabilities().context_window;
+    let mut mgr = ContextManagerImpl::new(
+        system_prompt.clone(),
+        tokenizer.clone(),
+        context_window,
+        Some(summary_provider),
+    )
+    .with_summarize_config(minicoding_core::context::SummarizeConfig {
+        max_summary_tokens: config.context.summarize_max_tokens,
+        llm_timeout_secs: config.context.summarize_timeout_secs,
+        ..minicoding_core::context::SummarizeConfig::default()
+    })
+    .with_budget_ratio(f64::from(config.context.budget_ratio))
+    .with_hook_registry(hook_registry.clone());
+    mgr.set_audit(audit.clone());
+    let mgr = if let Some((pipeline, ctx_template)) = prompt_pipeline {
+        mgr.with_prompt_pipeline(pipeline, ctx_template)
+    } else {
+        mgr
+    };
+    let ctx: Arc<dyn minicoding_core::context::ContextManager> = Arc::new(mgr);
 
     // 6. 从统一存储包获取 Storage + EventStore + SnapshotStore
     let storage = storage_bundle.storage();
@@ -497,18 +481,7 @@ fn inner_build_runtime(
     let session =
         load_session_by_mode(&storage_bundle, mode, workdir_path.clone(), config_hash_val)?;
 
-    // 10. 构造 SessionSummarizer（会话结束时生成摘要落盘 index.json）
-    //     primary = small provider（如有，便宜模型降本），secondary = 主 provider
-    //     （降级兜底）。降级链终端为启发式兜底（C-29），永不失败。
-    //     small_provider 已 clone 给 summary_provider；此处再用 main_provider_view
-    //     作为 secondary。
-    let summarizer_primary: Arc<dyn LlmProvider> = summary_provider.clone();
-    let summarizer: Arc<dyn SessionSummarizer> = Arc::new(SessionSummarizerImpl::new(
-        summarizer_primary,
-        Some(main_provider_view),
-    ));
-
-    // 11. 组装 Runtime（provider/ctx 已是 Arc，直接传入）
+    // 10. 组装 Runtime（provider/ctx 已是 Arc，直接传入）
     //     `config` 在此处 move 进 builder，所有需读 `config` 字段的逻辑（如 hooks）
     //     必须在 move 之前完成（见下方 hooks registry 提前构建）。
     //     B1：先克隆一份给子 Agent runner（子配置在此基础上 max_tool_iters 减半）。
@@ -545,12 +518,9 @@ fn inner_build_runtime(
     //        注入必须在 `build()` 之前——`task.spawn` 工具经 `rt.subagent_runner()`
     //        拿到的引用即此处注入的实现（12 步）。
     //        sandbox_pair 来自 4c 步预构建（行 348），此处直接使用。
-    let child_tokenizer: Arc<dyn Tokenizer> = tokenizer
-        .clone()
-        .unwrap_or_else(super::subagent::fallback_tokenizer);
     let subagent_inner = super::subagent::InProcessSubagentRunner::new(
         main_provider.clone(),
-        child_tokenizer,
+        tokenizer,
         system_prompt.clone(),
         storage.clone(),
         prompter.clone(),
@@ -591,7 +561,6 @@ fn inner_build_runtime(
         .policy(policy)
         .prompter(prompter)
         .audit(audit)
-        .session_summarizer(summarizer)
         .permission_mode(initial_mode)
         .events(event_bus)
         .subagent_runner(subagent_runner)

@@ -10,7 +10,6 @@ use crate::config::{ConfigWatcher, RuntimeConfig};
 use crate::context::ContextManager;
 use crate::hooks::{HookRegistry, NoopHookRegistry};
 use crate::journal::Journal;
-use crate::memory::SessionSummarizer;
 use crate::model::RuntimeError;
 use crate::model::Session;
 use crate::policy::{
@@ -47,8 +46,6 @@ pub struct RuntimeBuilder {
     cancel_token: Option<CancellationToken>,
     /// 预加载会话（`--resume`/`--fork-session` 用，默认 `None` → 新建）。
     session: Option<Session>,
-    /// 会话摘要生成器（默认 `None`，会话结束时由 CLI 调用 `Runtime::summarize_session`）。
-    session_summarizer: Option<Arc<dyn SessionSummarizer>>,
     /// OS 沙箱驱动（默认 `NoopDriver`，M4 由 CLI 注入 `detect_driver()` 结果）。
     sandbox_driver: Option<Arc<dyn SandboxDriver>>,
     /// OS 沙箱策略（默认 `WorkspaceWrite { workdir, [] }`，由 `--sandbox`/`--preset` 设定）。
@@ -132,7 +129,6 @@ impl RuntimeBuilder {
             audit: None,
             cancel_token: None,
             session: None,
-            session_summarizer: None,
             sandbox_driver: None,
             sandbox_policy: None,
             sandbox_fail_closed: false,
@@ -276,16 +272,6 @@ impl RuntimeBuilder {
     #[must_use]
     pub fn session(mut self, s: Session) -> Self {
         self.session = Some(s);
-        self
-    }
-
-    /// 设置会话摘要生成器（默认 `None`）。
-    ///
-    /// 注入后 CLI 可调用 `Runtime::summarize_session` 在会话结束时生成摘要
-    /// 并落盘 `index.json`。未注入时 `summarize_session` 为 no-op。
-    #[must_use]
-    pub fn session_summarizer(mut self, s: Arc<dyn SessionSummarizer>) -> Self {
-        self.session_summarizer = Some(s);
         self
     }
 
@@ -539,7 +525,6 @@ impl RuntimeBuilder {
             root_cancel_token,
             cancel_token: std::sync::Mutex::new(turn_cancel_token),
             turn_phase: std::sync::atomic::AtomicU8::new(crate::runtime::TurnPhase::Idle as u8),
-            session_summarizer: self.session_summarizer,
             sandbox_driver: self.sandbox_driver.unwrap_or_else(|| Arc::new(NoopDriver)),
             sandbox_fail_closed: self.sandbox_fail_closed,
             journal: self.journal,

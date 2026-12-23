@@ -184,11 +184,11 @@ fn check_memory_write(tool: &str, input: &Value) -> Verdict {
                 project_doc_options(),
             ))
         }
-        Some("auto") => {
+        None | Some("auto") => {
             if minicoding_core::util::contains_directive(content) {
                 Verdict::Ask(make_prompt(
                     tool,
-                    "写入 Auto memory：内容含指令性模式，需确认（C-27）".to_string(),
+                    "写入记忆：内容含指令性模式，需人工确认（C-27）".to_string(),
                     Risk::Medium,
                     project_doc_options(),
                 ))
@@ -196,7 +196,7 @@ fn check_memory_write(tool: &str, input: &Value) -> Verdict {
                 Verdict::Allow
             }
         }
-        _ => Verdict::Ask(make_prompt(
+        Some(_) => Verdict::Ask(make_prompt(
             tool,
             "写入记忆（未知 target）".to_string(),
             Risk::Medium,

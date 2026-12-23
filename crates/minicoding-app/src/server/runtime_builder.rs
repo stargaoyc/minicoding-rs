@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
 use minicoding_core::config::SmallProviderConfig;
 use minicoding_core::context::ContextManagerImpl;
-use minicoding_core::memory::{MemoryStore, SessionSummarizer};
+use minicoding_core::memory::MemoryStore;
 use minicoding_core::model::Session;
 use minicoding_core::policy::{
     BuiltinPolicy, PermissionMode, PermissionPolicy, PermissionPrompter,
@@ -21,8 +21,8 @@ use minicoding_core::storage::AuditSink;
 use minicoding_core::tool::ToolRegistry;
 use minicoding_providers::{OLLAMA_PROVIDER_ID, RetryConfig, RetryProvider, TiktokenTokenizer};
 use minicoding_store::{
-    AutoMemory, DiskSkillStore, LongTermMemory, ProjectDocLoaderImpl, SessionSummarizerImpl,
-    StorageBundle, find_repo_root, inject_project_doc_sync,
+    AutoMemory, DiskSkillStore, LongTermMemory, ProjectDocLoaderImpl, StorageBundle,
+    find_repo_root, inject_project_doc_sync,
 };
 use std::sync::Arc;
 
@@ -282,43 +282,38 @@ pub fn build_runtime_with_storage(
         }
     };
 
-    // 5. 构造 context manager（ContextManagerImpl + TiktokenTokenizer + 4 级压缩 + 审计 + Hook + PromptPipeline）
-    let tokenizer: Option<Arc<dyn Tokenizer>> =
+    // 5. 构造 context manager（统一使用 ContextManagerImpl；Tiktoken 不可用时无缝回退 CharCountTokenizer）
+    let tokenizer: Arc<dyn Tokenizer> =
         match TiktokenTokenizer::new_for_model(&config.provider.model) {
-            Ok(t) => Some(Arc::new(t)),
+            Ok(t) => Arc::new(t),
             Err(e) => {
-                tracing::warn!("Tiktoken 构造失败（{e}），降级为 SimpleContextManager（无压缩）");
-                None
+                tracing::warn!(
+                    "Tiktoken 构造失败（{e}），回退 CharCountTokenizer 保持 V2 压缩可用"
+                );
+                crate::sdk::subagent::fallback_tokenizer()
             }
         };
-    let ctx: Arc<dyn minicoding_core::context::ContextManager> = match tokenizer.clone() {
-        Some(tok) => {
-            let context_window = main_provider.capabilities().context_window;
-            let mut mgr = ContextManagerImpl::new(
-                system_prompt.clone(),
-                tok,
-                context_window,
-                Some(summary_provider.clone()),
-            )
-            .with_summarize_config(minicoding_core::context::SummarizeConfig {
-                max_summary_tokens: config.context.summarize_max_tokens,
-                llm_timeout_secs: config.context.summarize_timeout_secs,
-                ..minicoding_core::context::SummarizeConfig::default()
-            })
-            .with_budget_ratio(f64::from(config.context.budget_ratio))
-            .with_hook_registry(hook_registry.clone());
-            mgr.set_audit(audit.clone());
-            let mgr = if let Some((pipeline, ctx_template)) = prompt_pipeline {
-                mgr.with_prompt_pipeline(pipeline, ctx_template)
-            } else {
-                mgr
-            };
-            Arc::new(mgr)
-        }
-        None => Arc::new(minicoding_core::context::SimpleContextManager::new(
-            system_prompt.clone(),
-        )),
+    let context_window = main_provider.capabilities().context_window;
+    let mut mgr = ContextManagerImpl::new(
+        system_prompt.clone(),
+        tokenizer.clone(),
+        context_window,
+        Some(summary_provider),
+    )
+    .with_summarize_config(minicoding_core::context::SummarizeConfig {
+        max_summary_tokens: config.context.summarize_max_tokens,
+        llm_timeout_secs: config.context.summarize_timeout_secs,
+        ..minicoding_core::context::SummarizeConfig::default()
+    })
+    .with_budget_ratio(f64::from(config.context.budget_ratio))
+    .with_hook_registry(hook_registry.clone());
+    mgr.set_audit(audit.clone());
+    let mgr = if let Some((pipeline, ctx_template)) = prompt_pipeline {
+        mgr.with_prompt_pipeline(pipeline, ctx_template)
+    } else {
+        mgr
     };
+    let ctx: Arc<dyn minicoding_core::context::ContextManager> = Arc::new(mgr);
 
     // 6. 从统一存储包获取 Storage + EventStore + SnapshotStore
     let storage = storage_bundle.storage();
@@ -336,15 +331,10 @@ pub fn build_runtime_with_storage(
     // 8. 构造权限策略
     let policy: Arc<dyn PermissionPolicy> = Arc::new(BuiltinPolicy::new());
 
-    // 9. 构造 SessionSummarizer 与 SubagentRunner（含 Worktree 隔离）
-    let summarizer: Arc<dyn SessionSummarizer> = Arc::new(SessionSummarizerImpl::new(
-        summary_provider,
-        Some(main_provider.clone()),
-    ));
-    let child_tokenizer = tokenizer.unwrap_or_else(crate::sdk::subagent::fallback_tokenizer);
+    // 9. 构造 SubagentRunner（含 Worktree 隔离）
     let subagent_inner = crate::sdk::InProcessSubagentRunner::new(
         main_provider.clone(),
-        child_tokenizer,
+        tokenizer,
         system_prompt,
         storage.clone(),
         prompter.clone(),
@@ -372,7 +362,6 @@ pub fn build_runtime_with_storage(
         .policy(policy)
         .prompter(prompter)
         .audit(audit)
-        .session_summarizer(summarizer)
         .permission_mode(permission_mode)
         .events(event_bus)
         .subagent_runner(subagent_runner)
