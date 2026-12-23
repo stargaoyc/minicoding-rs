@@ -255,6 +255,8 @@ impl SubagentRunner for InProcessSubagentRunner {
         let sandbox = self.sandbox.clone();
         let mut system_prompt = self.resolve_system_prompt(&spec);
         let workdir = spec.workdir.clone().unwrap_or_else(|| self.workdir.clone());
+        // 共享协作状态始终锚定父会话主工作区根目录（而非临时隔离 worktree），确保多 worktree 子代理间可共享且清理后不丢失。
+        let shared_state_root = self.workdir.clone();
         let shared_state_key = spec.shared_state_key.clone();
         let subagent_ty_label = spec.ty.as_str().to_string();
         let semaphore = self.semaphore.clone();
@@ -270,7 +272,7 @@ impl SubagentRunner for InProcessSubagentRunner {
 
             // 异步阻塞池读取共享协作状态，避免阻塞 Tokio async worker，并包裹 C-05 非指令数据边界。
             if let Some(ref key) = shared_state_key {
-                let wd_read = workdir.clone();
+                let wd_read = shared_state_root.clone();
                 let key_read = key.clone();
                 if let Ok(Some(snapshot)) = tokio::task::spawn_blocking(move || {
                     read_shared_state_snapshot(&wd_read, &key_read)
@@ -343,7 +345,7 @@ impl SubagentRunner for InProcessSubagentRunner {
             let child_cost = rt.cost_stats();
             let summary = truncate_summary(&text);
             if let Some(ref key) = shared_state_key {
-                let wd_write = workdir.clone();
+                let wd_write = shared_state_root.clone();
                 let key_write = key.clone();
                 let ty_write = subagent_ty_label.clone();
                 let summary_write = summary.clone();

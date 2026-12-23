@@ -253,12 +253,15 @@ def evaluate_invariants() -> dict[str, dict]:
         "TUI runtime_bridge must use Send+Sync SessionHandle without LocalSet so CancelTurn is never blocked",
     )
 
-    # 13. FileChangeJournal reconciles total_bytes on undo and reset
-    journal = strip_test_module(read_text("crates/minicoding-core/src/journal/journal_impl.rs"))
+    # 13. Shadow Git is the sole undo/diff engine (legacy in-memory FileChangeJournal removed)
+    rt_cp_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt_checkpoint.rs"))
     record(
         "journal_reconciles_total_bytes",
-        "struct JournalState" in journal and "retry_changes.reverse()" in journal,
-        "FileChangeJournal must use unified state lock, reclaim total_bytes on undo/reset, and preserve retry order",
+        not (REPO_ROOT / "crates/minicoding-core/src/journal/journal_impl.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-tools/src/fs/journal_helper.rs").exists()
+        and "pub async fn undo_workspace(" in rt_cp_rs
+        and "RewindMode::CodeOnly" in rt_cp_rs,
+        "Legacy in-memory FileChangeJournal must stay removed and ShadowGitCheckpointStore must serve as the sole undo/diff engine",
     )
 
     # 14. Windows sandbox terminates child on assign failure instead of resuming it
@@ -396,10 +399,9 @@ def evaluate_invariants() -> dict[str, dict]:
         "workdir_switch_syncs_all_anchors",
         "sandbox_policy" in workdir_rs
         and "policy_persist" in workdir_rs
-        and "journal.set_workdir(" in workdir_rs
         and "ctx.set_workdir_hint(" in workdir_rs
         and "skill_store.set_workdir(" in workdir_rs,
-        "Runtime::switch_workdir must synchronize sandbox_policy, policy_persist, journal, ctx, and skill_store",
+        "Runtime::switch_workdir must synchronize sandbox_policy, policy_persist, ctx, and skill_store",
     )
 
     # 29. Subprocess env whitelists in hooks and MCP reuse core SAFE_ENV_WHITELIST
@@ -530,14 +532,13 @@ def evaluate_invariants() -> dict[str, dict]:
         "RmcpClient must block project-scoped sensitive host env expansion and validate HTTP MCP URLs",
     )
 
-    # 42. MCP Server ToolExposer enforces L0 policy Deny boundaries and serve.rs wires it
-    mcp_expose = strip_test_module(read_text("crates/minicoding-tools/src/mcp/server/expose.rs"))
+    # 42. Reverse `--as-mcp-server` tool exposure removed (ACP v1 + MCP client retained)
     record(
         "mcp_server_enforces_l0_policy_deny",
-        "pub async fn serve_as_mcp_server_with_policy(" in mcp_expose
-        and "Verdict::Deny(reason)" in mcp_expose
-        and "serve_as_mcp_server_with_policy(" in serve_rs,
-        "ToolExposer must enforce L0 Verdict::Deny and CLI serve must call serve_as_mcp_server_with_policy",
+        not (REPO_ROOT / "crates/minicoding-tools/src/mcp/server").exists()
+        and "as_mcp_server" not in serve_rs
+        and "serve_as_mcp_server" not in serve_rs,
+        "Reverse --as-mcp-server exposure and mcp/server module must stay removed while retaining MCP client and ACP v1",
     )
 
     # 43. Phase 3: SQLite WAL + FTS5 single-source-of-truth store implements all 4 storage traits
@@ -1540,9 +1541,9 @@ def evaluate_invariants() -> dict[str, dict]:
         and "open_legacy_jsonl_readonly()" in tui_bin_rs
         and "SessionAction::Export" in session_cmd_rs
         and "export_session_jsonl(" in session_cmd_rs
-        and "match self.undo_via_checkpoint_fallback(steps).await" in rt_rs
-        and "if let Ok(cp_store) = minicoding_store::ShadowGitCheckpointStore::open_default()" in sdk_builder
-        and "if let Ok(cp_store) = minicoding_store::ShadowGitCheckpointStore::open_default()" in server_builder
+        and "self.undo_via_checkpoint_fallback(steps).await" in rt_rs
+        and "let Ok(cp_store) = minicoding_store::ShadowGitCheckpointStore::open_default()" in sdk_builder
+        and "let Ok(cp_store) = minicoding_store::ShadowGitCheckpointStore::open_default()" in server_builder
         and "def _existing_report_is_real(" in eval_ablation_py
         and "Benchmark Mode:" in eval_ablation_py
         and "Benchmark Mode:" in ablation_md,
@@ -1592,7 +1593,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and '"default": "sqlite"' in config_schema_json
         and "pub const fn open_readonly(" in legacy_jsonl_rs
         and "LegacyJsonlReader::open_readonly(" in bundle_rs
-        and "if !ephemeral {" in sdk_builder
+        and ("if !ephemeral {" in sdk_builder or "if !ephemeral &&" in sdk_builder)
         and "fn context_breakdown_for_request(" in ctx_mgr
         and "context_breakdown_for_request(" in rt_rs
         and "fn is_safe_windows_dir_switch(" in shell_ast_analyzer
@@ -1611,7 +1612,7 @@ def evaluate_invariants() -> dict[str, dict]:
     hooks_registry_rs = strip_test_module(read_text("crates/minicoding-core/src/hooks/engine/registry.rs"))
     mcp_trait_rs = strip_test_module(read_text("crates/minicoding-core/src/mcp/trait_def.rs"))
     progress_contrib_rs = strip_test_module(read_text("crates/minicoding-core/src/prompt/contributors/progress.rs"))
-    progress_tool_rs = strip_test_module(read_text("crates/minicoding-core/src/tool/progress.rs"))
+    task_mod_rs = strip_test_module(read_text("crates/minicoding-tools/src/task/mod.rs"))
     web_app_tsx = read_text("crates/minicoding-web/src/App.tsx")
     web_sidebar_tsx = read_text("crates/minicoding-web/src/components/layout/Sidebar.tsx")
     web_perm_tsx = read_text("crates/minicoding-web/src/components/permission/PermissionDialog.tsx")
@@ -1625,7 +1626,8 @@ def evaluate_invariants() -> dict[str, dict]:
         and "pub sha256: Option<String>" in mcp_trait_rs
         and "fn verify_stdio_binary_sha256(" in mcp_rmcp
         and "pub struct ProgressContributor" in progress_contrib_rs
-        and "pub struct ProgressUpdate" in progress_tool_rs
+        and not (REPO_ROOT / "crates/minicoding-core/src/tool/progress.rs").exists()
+        and "fn sync_tasks_to_progress(" in task_mod_rs
         and "ProgressContributor" in provider_setup_rs
         and "pub supports_vision: Option<bool>" in core_cfg
         and '"memory"' not in app_cargo_txt
@@ -1641,7 +1643,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and 'key: "auto"' in web_ui_ts
         and "useDeleteSession" in web_sidebar_tsx
         and "onKeyDown" in web_perm_tsx,
-        "RFC-0009: must implement Auto Mode classifier, HookDecision::Defer, MCP SHA-256 pinning & ScanMcpInjection hook, ProgressContributor + progress.update, supports_vision override, empty feature & deprecated cleanup, and flagship Web/Desktop UX (CommandPalette, Toaster without window.alert, Auto Mode, session search/delete, keyboard permission approval)",
+        "RFC-0009: must implement Auto Mode classifier, HookDecision::Defer, MCP SHA-256 pinning & ScanMcpInjection hook, ProgressContributor synced from task.*, supports_vision override, empty feature & deprecated cleanup, and flagship Web/Desktop UX (CommandPalette, Toaster without window.alert, Auto Mode, session search/delete, keyboard permission approval)",
     )
 
     # 104. RFC-0010: Internal Structural Debt Reduction (SSE sync subscribe before spawn,
@@ -1705,10 +1707,10 @@ def evaluate_invariants() -> dict[str, dict]:
         and not (REPO_ROOT / "crates/minicoding-store/src/sqlite/sessions.rs").exists()
         and "pub struct RepoSymbolTool" in symbol_index_rs
         and "builtin_symbol_index_fallback" in lsp_tools_rs
-        and "pub const fn with_unified_long_term(" in auto_contrib_rs
-        and "with_unified_long_term(true)" in provider_setup_rs
+        and not (REPO_ROOT / "crates/minicoding-store/src/memory/long_term.rs").exists()
+        and "LEGACY_LONG_TERM_FILE" in auto_mem_rs
         and "load_long_term_content_sync" not in provider_setup_rs,
-        "Must wire live LlmRetrying countdown (backend+Web), parse_retry_after_ms, EventCursor::allocate_ephemeral_seq, soft_compact_messages L1 micro-compaction, O(1) delete_persistent, remove dead command.rs & unmounted split files, provide repo.symbol + LSP fallback, and unify live long_term+auto memory injection",
+        "Must wire live LlmRetrying countdown (backend+Web), parse_retry_after_ms, EventCursor::allocate_ephemeral_seq, soft_compact_messages L1 micro-compaction, O(1) delete_persistent, remove dead command.rs & unmounted split files, provide repo.symbol + LSP fallback, and consolidate memory into single-source SQLite AutoMemory",
     )
 
     # 106. Context Engineering Excellence: Incremental delta structured compaction (anti-Context-Collapse),
@@ -1856,6 +1858,49 @@ def evaluate_invariants() -> dict[str, dict]:
         and not (REPO_ROOT / "crates/minicoding-protocol/bindings").exists()
         and not (REPO_ROOT / "crates/minicoding-app/bindings").exists(),
         "Post-RFC-0011 consolidation must enforce precise JSON/TOML redaction, synchronized async subagent shared_state, ACP v1 explicit elicitation mode + async session/list, single-walk symbol_index, unified memory.write default pool, exec --skill replacing recipe, single ContextManagerImpl + CharCountTokenizer, direct Runtime::summarize_session without SessionSummarizer, and isolated #[ignore] ts-rs exports with zero duplicate crates/*/bindings dirs",
+    )
+
+    # 110. Verification-First Hardening & Final Architecture Deduplication:
+    # Read-only bucket PostToolUse/PostToolUseFailure (closing ScanMcpInjection bypass for read-only MCP),
+    # no double PostToolUse on tool failure, Stop/UserPromptSubmit/SubagentStop lifecycle hooks wired,
+    # ACP v1 session/load history replay, unified supports_vision across all 4 providers (incl. Ollama images),
+    # non-blocking spawn_blocking permission diff preview, worktree_tests split,
+    # progress.update folded into task.*, FileChangeJournal removed (Shadow Git sole undo/diff),
+    # LongTermMemory consolidated into SQLite AutoMemory, --as-mcp-server removed,
+    # dead core/provider/router.rs removed, and 45-turn compaction + Python/JS eval tasks added
+    dispatch_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/dispatch.rs"))
+    perm_exec_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/permission_exec.rs"))
+    rt_turn_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt_turn.rs"))
+    anthropic_rs = strip_test_module(read_text("crates/minicoding-providers/src/anthropic.rs"))
+    ollama_rs = strip_test_module(read_text("crates/minicoding-providers/src/ollama.rs"))
+    responses_rs = strip_test_module(read_text("crates/minicoding-providers/src/openai_responses.rs"))
+    comp_eval_rs = read_text("crates/minicoding-core/tests/compression_eval.rs")
+    mock_srv_py = read_text("eval/mock_server.py")
+    record(
+        "verification_first_bugfixes_single_undo_single_memory_task_progress_and_multilang_eval",
+        "HookEvent::PostToolUse" in dispatch_rs
+        and "HookEvent::PostToolUseFailure" in dispatch_rs
+        and "tool_failed_term" in perm_exec_rs
+        and "HookEvent::SubagentStop" in perm_exec_rs
+        and "HookEvent::Stop" in rt_turn_rs
+        and "HookEvent::UserPromptSubmit" in rt_turn_rs
+        and '"user_message_chunk"' in acp_rs
+        and "with_supports_vision(" in anthropic_rs
+        and "with_supports_vision(" in ollama_rs
+        and "with_supports_vision(" in responses_rs
+        and "spawn_blocking(move || {" in perm_rs
+        and (REPO_ROOT / "crates/minicoding-tools/src/worktree_tests.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-core/src/provider/router.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-core/src/tool/progress.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-core/src/journal/journal_impl.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-store/src/memory/long_term.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-tools/src/mcp/server").exists()
+        and "long_horizon_45_turn_incremental_compaction_retains_early_constraints" in comp_eval_rs
+        and (REPO_ROOT / "eval/tasks/L4_py_bugfix/fixtures/limiter.py").exists()
+        and (REPO_ROOT / "eval/tasks/L4_ts_bugfix/fixtures/config_merge.mjs").exists()
+        and '"L4-012"' in mock_srv_py
+        and '"L4-013"' in mock_srv_py,
+        "Must enforce read-only PostToolUse (ScanMcpInjection), no double PostToolUse on failure, Stop/UserPromptSubmit/SubagentStop hooks, ACP session/load replay, supports_vision across all 4 providers, async permission diff preview, worktree_tests split, single Shadow Git undo, single SQLite AutoMemory, task.* progress sync, no --as-mcp-server, and 45-turn compaction + Python/JS eval tasks",
     )
 
     return checks

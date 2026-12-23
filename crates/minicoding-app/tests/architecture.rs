@@ -18,7 +18,6 @@ fn capability_matrix_server_matches_sdk_assembly() {
     let event_bus_sdk = minicoding_core::runtime::EventBus::new();
     let sdk = minicoding_app::sdk::builder::assemble_sdk_tool_registry(
         &event_bus_sdk,
-        std::sync::Arc::new(minicoding_store::LongTermMemory::default()),
         std::sync::Arc::new(minicoding_store::AutoMemory::default()),
         std::sync::Arc::new(minicoding_core::skill::NoopSkillStore),
     );

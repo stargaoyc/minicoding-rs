@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible A/B ablation benchmark harness for minicoding-rs (RFC-0005 Track E).
 
-Compares two harness profiles on the same 8-task benchmark suite (`eval/tasks/`):
+Compares harness profiles on the benchmark suite (`eval/tasks/`, 10 cross-language tasks):
   - `baseline`: minimal 6-tool profile, compression disabled, no verification gate
   - `v2-full`: full v2.3 harness (Hashline + repo.map + LSP + V2 compaction + stale-read mask
     + Verification Gate `--verify "cargo test --quiet"` on Rust tasks)

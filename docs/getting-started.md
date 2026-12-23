@@ -114,16 +114,13 @@ description: Web 前端状态与类型约定
 
 - **声明式技能（`SKILL.md`）**：在 `~/.minicoding/skills/<name>/SKILL.md` 或 `<workdir>/.minicoding/skills/<name>/SKILL.md` 定义技能，通过 `skill.list` / `skill.read` 渐进加载，或用 `minicoding exec --list-skills` / `minicoding exec --skill <name> --param k=v` 参数化执行。
 
-### 3.4 HTTP/SSE Server、Web UI、ACP 与 MCP
+### 3.4 HTTP/SSE Server、Web UI 与 ACP v1
 
 ```bash
 # 构建并托管 Web 前端（默认打印随机 SERVER_TOKEN；本地调试可加 --no-auth）
 pnpm --dir crates/minicoding-web install --frozen-lockfile
 pnpm --dir crates/minicoding-web run build
 minicoding serve --bind 127.0.0.1:8080 --web ./crates/minicoding-web/dist
-
-# 作为 MCP Server 通过 stdio 暴露内置只读工具
-minicoding serve --as-mcp-server
 
 # 作为标准 ACP v1 stdio 适配器接入编辑器（Zed / JetBrains）
 minicoding serve --acp

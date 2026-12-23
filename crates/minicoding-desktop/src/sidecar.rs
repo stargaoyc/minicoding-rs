@@ -1,4 +1,4 @@
-//! sidecar 进程管理：启动 `minicoding-server` 作为子进程，读取监听端口。
+//! sidecar 进程管理：启动 `minicoding serve` 作为子进程，读取监听端口。
 //!
 //! 详见 `docs/design.md` §26.5。
 //!
@@ -69,9 +69,9 @@ fn build_provider_args_from_config() -> Vec<String> {
     args
 }
 
-/// 启动 `minicoding-server` sidecar 并返回监听端口（独立版本，无 Tauri 依赖）。
+/// 启动 `minicoding serve` sidecar 并返回监听端口（独立版本，无 Tauri 依赖）。
 ///
-/// sidecar 命令：`minicoding-server --bind 127.0.0.1:0 [--web <dir>] [--provider ...]`
+/// sidecar 命令：`minicoding serve --bind 127.0.0.1:0 [--web <dir>] [--provider ...]`
 /// 启动后在 stdout 输出实际监听端口（如 `listening on 127.0.0.1:12345`）。
 ///
 /// provider 非敏感配置（`api_base`/`model`/`name`）从 `config.toml` 读取并通过 CLI 参数传递；

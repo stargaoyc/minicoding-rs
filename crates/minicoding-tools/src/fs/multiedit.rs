@@ -1,8 +1,6 @@
 //! `fs.multiedit`：同文件多次顺序替换（原子性）。
 
-use crate::fs::journal_helper::record_change;
 use crate::util::resolve_path;
-use minicoding_core::journal::FileChange;
 use minicoding_core::model::{SideEffect, ToolError, ToolResult, ToolSchema};
 use minicoding_core::provider::BoxFuture;
 use minicoding_core::tool::{RenderIntent, Tool, ToolContext};
@@ -120,7 +118,6 @@ impl Tool for FsMultiEdit {
         ctx: &ToolContext,
     ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
         let workdir = ctx.workdir.clone();
-        let journal = ctx.journal.clone();
         let max_read_bytes = ctx.max_read_bytes;
         Box::pin(async move {
             let args: MultiEditInput = serde_json::from_value(input)
@@ -132,8 +129,6 @@ impl Tool for FsMultiEdit {
             // 文件保持原状（磁盘上的内容始终未被修改）。
             let mut content =
                 crate::fs::read_editable_file(&path, &args.path, max_read_bytes).await?;
-            // journal 需要编辑前的原始内容（C-28），必须在替换前捕获
-            let before_bytes = content.clone().into_bytes();
 
             let edit_count = args.edits.len();
             let summary = if let Some(ref checksum) = args.checksum {
@@ -220,18 +215,6 @@ impl Tool for FsMultiEdit {
             crate::util::atomic_write(&path, content.as_bytes())
                 .await
                 .map_err(ToolError::Io)?;
-
-            // 记入 journal（若注入；C-28）。multiedit 是一次原子操作，
-            // 故记录单个 Edited（before=编辑前全文，after=编辑后全文）。
-            record_change(
-                journal.as_ref(),
-                FileChange::Edited {
-                    path: path.clone(),
-                    before: before_bytes,
-                    after: content.into_bytes(),
-                },
-            )
-            .await;
 
             Ok(ToolResult::ok_text(summary))
         })

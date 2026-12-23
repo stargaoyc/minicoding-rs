@@ -331,7 +331,6 @@ mod tests {
             max_read_bytes: 10_000,
             sandbox_driver: None,
             sandbox_policy: None,
-            journal: None,
             prompter: None,
             events: None,
             audit: None,

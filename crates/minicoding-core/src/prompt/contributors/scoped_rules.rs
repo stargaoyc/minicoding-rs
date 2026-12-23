@@ -179,7 +179,7 @@ fn load_matching_scoped_rules(workdir: &Utf8Path, active_files: &[String]) -> Op
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// 按 `(path, mtime_ns, len)` 增量缓存解析后的规则文件，避免多步工具循环每步重复读盘与解析 YAML。
+/// 按 `(path, mtime_ns, len)` 增量缓存解析后的规则文件（盘读与 YAML 解析在全局锁外执行，避免并发会话阻塞）。
 fn load_parsed_rules_cached(
     dir_path: &std::path::Path,
     files: &BTreeMap<String, PathBuf>,
@@ -187,19 +187,9 @@ fn load_parsed_rules_cached(
     let key = dir_path
         .canonicalize()
         .unwrap_or_else(|_| dir_path.to_path_buf());
-    let mut cache = RULES_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !cache.contains_key(&key)
-        && cache.len() >= MAX_CACHED_RULE_DIRS
-        && let Some(evict) = cache.keys().next().cloned()
-    {
-        cache.remove(&evict);
-    }
-    let dir_cache = cache.entry(key).or_default();
-    dir_cache.retain(|rel, _| files.contains_key(rel));
 
-    let mut result = Vec::with_capacity(files.len());
+    // 1. 锁外 stat：过滤符号链接并采集当前 `(mtime_ns, len)`
+    let mut stat_list: Vec<(String, PathBuf, u128, u64)> = Vec::with_capacity(files.len());
     for (rel_name, abs_path) in files {
         let Ok(meta) = std::fs::symlink_metadata(abs_path) else {
             continue;
@@ -212,15 +202,44 @@ fn load_parsed_rules_cached(
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos());
-        let len = meta.len();
-        if let Some(hit) = dir_cache.get(rel_name)
-            && hit.mtime_ns == mtime_ns
-            && hit.len == len
+        stat_list.push((rel_name.clone(), abs_path.clone(), mtime_ns, meta.len()));
+    }
+
+    // 2. 短锁查表：直接复用命中项，仅收集需要重读解析的变更文件
+    let mut result: Vec<ParsedRuleFile> = Vec::with_capacity(stat_list.len());
+    let mut to_parse: Vec<(String, PathBuf, u128, u64)> = Vec::new();
+    {
+        let mut cache = RULES_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !cache.contains_key(&key)
+            && cache.len() >= MAX_CACHED_RULE_DIRS
+            && let Some(evict) = cache.keys().next().cloned()
         {
-            result.push(hit.parsed.clone());
-            continue;
+            cache.remove(&evict);
         }
-        let Ok(raw_bytes) = std::fs::read(abs_path) else {
+        let dir_cache = cache.entry(key.clone()).or_default();
+        dir_cache.retain(|rel, _| files.contains_key(rel));
+
+        for (rel_name, abs_path, mtime_ns, len) in stat_list {
+            if let Some(hit) = dir_cache.get(&rel_name)
+                && hit.mtime_ns == mtime_ns
+                && hit.len == len
+            {
+                result.push(hit.parsed.clone());
+            } else {
+                to_parse.push((rel_name, abs_path, mtime_ns, len));
+            }
+        }
+    }
+
+    // 3. 锁外读取与解析未命中/变更文件
+    if to_parse.is_empty() {
+        return result;
+    }
+    let mut freshly_parsed: Vec<(String, CachedRuleEntry)> = Vec::with_capacity(to_parse.len());
+    for (rel_name, abs_path, mtime_ns, len) in to_parse {
+        let Ok(raw_bytes) = std::fs::read(&abs_path) else {
             continue;
         };
         let sliced = if raw_bytes.len() > MAX_SINGLE_RULE_BYTES {
@@ -229,16 +248,27 @@ fn load_parsed_rules_cached(
             &raw_bytes
         };
         let raw_text = String::from_utf8_lossy(sliced);
-        let parsed = parse_rule_markdown(rel_name, &raw_text);
-        dir_cache.insert(
-            rel_name.clone(),
+        let parsed = parse_rule_markdown(&rel_name, &raw_text);
+        result.push(parsed.clone());
+        freshly_parsed.push((
+            rel_name,
             CachedRuleEntry {
                 mtime_ns,
                 len,
-                parsed: parsed.clone(),
+                parsed,
             },
-        );
-        result.push(parsed);
+        ));
+    }
+
+    // 4. 短锁回写增量解析条目
+    if !freshly_parsed.is_empty() {
+        let mut cache = RULES_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir_cache = cache.entry(key).or_default();
+        for (rel_name, entry) in freshly_parsed {
+            dir_cache.insert(rel_name, entry);
+        }
     }
     result
 }

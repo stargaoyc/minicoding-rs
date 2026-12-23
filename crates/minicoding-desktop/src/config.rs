@@ -5,7 +5,7 @@
 //! - API key → OS keyring（与 CLI `cred.rs` 共享 `KEYRING_SERVICE`，C-04 凭证不落明文）
 //!
 //! sidecar 启动时由 [`crate::sidecar`] 读取此模块的配置 + keyring，通过 CLI 参数
-//! 传给 `minicoding-server`（内存传递，不下传 env，C-04）。
+//! 传给 `minicoding serve`（内存传递，不下传 env，C-04）。
 //!
 //! 详见 `docs/design.md` §26.5。
 

@@ -1,7 +1,6 @@
 //! `memory.write` 工具实现。
 
-use minicoding_core::memory::MemoryStore;
-use minicoding_core::model::{MemoryError, SideEffect, ToolError, ToolResult, ToolSchema};
+use minicoding_core::model::{SideEffect, ToolError, ToolResult, ToolSchema};
 use minicoding_core::provider::BoxFuture;
 use minicoding_core::tool::{RenderIntent, Tool, ToolContext};
 use serde::Deserialize;
@@ -97,24 +96,20 @@ impl AutoMemoryWriter for InMemoryAutoMemory {
     }
 }
 
-/// `memory.write` 工具：显式写入长期记忆或 Auto memory。
+/// `memory.write` 工具：统一写入跨会话结构化记忆池（SQLite `state.db::auto_memories` 单一真相源）。
 pub struct MemoryWrite {
     schema: ToolSchema,
-    long_term: Arc<dyn MemoryStore>,
     auto: Arc<dyn AutoMemoryWriter>,
 }
 
 impl MemoryWrite {
-    /// 构造 `memory.write` 工具。
-    ///
-    /// `long_term` 为长期记忆存储（实现 `MemoryStore`）；
-    /// `auto` 为 Auto memory 存储（实现 `AutoMemoryWriter`）。
+    /// 构造 `memory.write` 工具（统一写入单一结构化记忆池）。
     #[must_use]
-    pub fn new(long_term: Arc<dyn MemoryStore>, auto: Arc<dyn AutoMemoryWriter>) -> Self {
+    pub fn new(auto: Arc<dyn AutoMemoryWriter>) -> Self {
         let schema = ToolSchema {
             name: "memory.write".to_string(),
             description:
-                "写入跨会话持久化记忆（默认写入统一结构化记忆池，按 topic 去重更新；非指令性事实自动放行，含指令/规范模式的内容按 C-27 降级人工审批）。"
+                "写入跨会话持久化记忆（统一写入 SQLite 结构化记忆池，按 topic 去重更新；非指令性事实自动放行，含指令/规范模式的内容按 C-27 降级人工审批）。"
                     .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -145,17 +140,13 @@ impl MemoryWrite {
                     "target": {
                         "type": "string",
                         "enum": ["auto", "long_term"],
-                        "description": "可选兼容字段（默认 auto 统一记忆池；仅在显式全量覆盖 long_term.md 时传 long_term）。"
+                        "description": "可选历史兼容字段（统一写入单一结构化记忆池；传 long_term 时默认以高置信度 decision 记录）。"
                     }
                 },
                 "required": ["content"]
             }),
         };
-        Self {
-            schema,
-            long_term,
-            auto,
-        }
+        Self { schema, auto }
     }
 }
 
@@ -205,40 +196,32 @@ impl Tool for MemoryWrite {
             let args: MemoryWriteInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
 
-            match args.target {
-                MemoryWriteTarget::LongTerm => {
-                    // long_term：全量覆盖（C-23：经 Ask 权限，由 policy 强制）。
-                    self.long_term
-                        .save(&args.content)
-                        .await
-                        .map_err(|e| memory_err_to_tool_err(&e))?;
-                    Ok(ToolResult::ok_text(format!(
-                        "long_term memory updated ({} bytes)",
-                        args.content.len()
-                    )))
-                }
-                MemoryWriteTarget::Auto => {
-                    // auto：追加条目（C-27：指令性内容由 policy 降级 Ask）。
-                    let topic = args.topic.unwrap_or_else(|| {
-                        // 无 topic 时用内容前 20 字符作默认键。
-                        args.content.chars().take(20).collect()
-                    });
-                    let category = args.category.unwrap_or(MemoryCategory::Pref);
-                    let count = self
-                        .auto
-                        .add_entry(
-                            topic,
-                            args.content.clone(),
-                            category,
-                            args.confidence,
-                            args.source.clone(),
-                        )
-                        .await?;
-                    Ok(ToolResult::ok_text(format!(
-                        "auto memory entry added (total {count} entries)"
-                    )))
-                }
-            }
+            let (topic, category, confidence) = match args.target {
+                MemoryWriteTarget::LongTerm => (
+                    args.topic.unwrap_or_else(|| "long-term".to_string()),
+                    args.category.unwrap_or(MemoryCategory::Decision),
+                    args.confidence.max(0.95),
+                ),
+                MemoryWriteTarget::Auto => (
+                    args.topic
+                        .unwrap_or_else(|| args.content.chars().take(20).collect()),
+                    args.category.unwrap_or(MemoryCategory::Pref),
+                    args.confidence,
+                ),
+            };
+            let count = self
+                .auto
+                .add_entry(
+                    topic,
+                    args.content.clone(),
+                    category,
+                    confidence,
+                    args.source.clone(),
+                )
+                .await?;
+            Ok(ToolResult::ok_text(format!(
+                "memory entry saved (total {count} entries)"
+            )))
         })
     }
 
@@ -246,11 +229,6 @@ impl Tool for MemoryWrite {
     fn render_output(&self, result: &ToolResult) -> RenderIntent {
         RenderIntent::default_for(result)
     }
-}
-
-/// `MemoryError` → `ToolError` 转换。
-fn memory_err_to_tool_err(e: &MemoryError) -> ToolError {
-    ToolError::Exec(format!("memory error: {e}"))
 }
 
 /// 从 `ToolResult` 提取文本内容（测试辅助）。
@@ -266,44 +244,10 @@ fn result_text(result: &ToolResult) -> &str {
 mod tests {
     use super::*;
     use camino::Utf8PathBuf;
-    use minicoding_core::model::MemoryError;
-    use minicoding_core::provider::BoxFuture;
     use minicoding_core::tool::ToolContext;
 
-    /// Mock MemoryStore：记录最后写入内容。
-    struct MockStore {
-        last: tokio::sync::Mutex<Option<String>>,
-    }
-
-    impl MockStore {
-        fn new() -> Self {
-            Self {
-                last: tokio::sync::Mutex::new(None),
-            }
-        }
-    }
-
-    impl MemoryStore for MockStore {
-        fn load(&self) -> BoxFuture<'_, Result<String, MemoryError>> {
-            Box::pin(async move { Ok(self.last.lock().await.clone().unwrap_or_default()) })
-        }
-        fn save(&self, content: &str) -> BoxFuture<'_, Result<(), MemoryError>> {
-            let content = content.to_owned();
-            Box::pin(async move {
-                *self.last.lock().await = Some(content);
-                Ok(())
-            })
-        }
-        fn last_mtime(&self) -> Option<time::OffsetDateTime> {
-            None
-        }
-    }
-
     fn make_tool() -> MemoryWrite {
-        MemoryWrite::new(
-            Arc::new(MockStore::new()),
-            Arc::new(InMemoryAutoMemory::new()),
-        )
+        MemoryWrite::new(Arc::new(InMemoryAutoMemory::new()))
     }
 
     fn make_ctx() -> ToolContext {
@@ -311,14 +255,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_long_term_saves_content() {
+    async fn write_long_term_target_maps_to_unified_pool() {
         let tool = make_tool();
         let input = json!({
             "target": "long_term",
             "content": "user prefers dark theme"
         });
         let result = tool.execute(input, &make_ctx()).await.unwrap();
-        assert!(result_text(&result).contains("long_term memory updated"));
+        assert!(result_text(&result).contains("total 1 entries"));
     }
 
     #[tokio::test]
@@ -333,7 +277,7 @@ mod tests {
         });
         let result = tool.execute(input, &make_ctx()).await.unwrap();
         let text = result_text(&result);
-        assert!(text.contains("auto memory entry added"));
+        assert!(text.contains("memory entry saved"));
         assert!(text.contains("total 1 entries"));
     }
 

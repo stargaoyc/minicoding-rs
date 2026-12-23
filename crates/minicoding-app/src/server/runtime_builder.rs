@@ -8,7 +8,6 @@ use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
 use minicoding_core::config::SmallProviderConfig;
 use minicoding_core::context::ContextManagerImpl;
-use minicoding_core::memory::MemoryStore;
 use minicoding_core::model::Session;
 use minicoding_core::policy::{
     BuiltinPolicy, PermissionMode, PermissionPolicy, PermissionPrompter,
@@ -21,8 +20,8 @@ use minicoding_core::storage::AuditSink;
 use minicoding_core::tool::ToolRegistry;
 use minicoding_providers::{OLLAMA_PROVIDER_ID, RetryConfig, RetryProvider, TiktokenTokenizer};
 use minicoding_store::{
-    AutoMemory, DiskSkillStore, LongTermMemory, ProjectDocLoaderImpl, StorageBundle,
-    find_repo_root, inject_project_doc_sync,
+    AutoMemory, DiskSkillStore, ProjectDocLoaderImpl, StorageBundle, find_repo_root,
+    inject_project_doc_sync,
 };
 use std::sync::Arc;
 
@@ -68,14 +67,8 @@ pub fn assemble_server_tool_registry(
     event_bus: &minicoding_core::runtime::EventBus,
     skill_store: Arc<dyn SkillStore>,
 ) -> ToolRegistry {
-    let long_term_store: Arc<dyn MemoryStore> = Arc::new(LongTermMemory::default());
     let auto_memory: Arc<AutoMemory> = Arc::new(AutoMemory::default());
-    crate::sdk::builder::assemble_sdk_tool_registry(
-        event_bus,
-        long_term_store,
-        auto_memory,
-        skill_store,
-    )
+    crate::sdk::builder::assemble_sdk_tool_registry(event_bus, auto_memory, skill_store)
 }
 
 /// 构造 server 端 `Runtime`。
@@ -240,7 +233,6 @@ pub fn build_runtime_with_storage(
         audit.clone(),
     );
 
-    let long_term_store: Arc<dyn MemoryStore> = Arc::new(LongTermMemory::default());
     let auto_memory: Arc<AutoMemory> = Arc::new(AutoMemory::default_with_bundle(&storage_bundle));
     let skill_store: Arc<dyn SkillStore> = match DiskSkillStore::new(&workdir) {
         Ok(s) => Arc::new(s),
@@ -257,7 +249,6 @@ pub fn build_runtime_with_storage(
         crate::sdk::builder::build_prompt_pipeline(
             &workdir,
             auto_memory.clone(),
-            long_term_store.clone(),
             &skill_store,
             &storage_bundle,
         )
@@ -323,7 +314,6 @@ pub fn build_runtime_with_storage(
     // 7. 构造 tool registry（与 SDK 共用单一装配函数）
     let tools = crate::sdk::builder::assemble_sdk_tool_registry(
         &event_bus,
-        long_term_store,
         auto_memory,
         skill_store.clone(),
     );
@@ -395,14 +385,9 @@ pub fn build_runtime_with_storage(
         builder = builder.hook_registry(registry);
     }
 
-    // RFC-0007 Track 6：Shadow Git 作为唯一主撤销与 `/workspace/diff` 引擎，仅初始化失败时回退纯内存 Journal。
+    // Shadow Git 作为唯一撤销与 `/workspace/diff` 引擎。
     if let Ok(cp_store) = minicoding_store::ShadowGitCheckpointStore::open_default() {
         builder = builder.checkpoint_store(Arc::new(cp_store));
-    } else {
-        let journal: Arc<dyn minicoding_core::journal::Journal> = Arc::new(
-            minicoding_core::journal::FileChangeJournal::new(Some(workdir.clone())),
-        );
-        builder = builder.journal(journal);
     }
 
     if let Some(s) = preloaded {

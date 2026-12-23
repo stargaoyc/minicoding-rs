@@ -6,7 +6,6 @@ mod edit;
 mod glob;
 mod grep;
 pub mod hashline;
-mod journal_helper;
 mod list;
 mod multiedit;
 mod read;

@@ -153,6 +153,56 @@ TASK_ACTIONS: dict[str, list[tuple[str, dict]]] = {
             },
         )
     ],
+    "L4-012": [
+        (
+            "fs.multiedit",
+            {
+                "path": "limiter.py",
+                "edits": [
+                    {
+                        "old_string": "        while bucket and bucket[0] < cutoff:",
+                        "new_string": "        while bucket and bucket[0] <= cutoff:",
+                    },
+                    {
+                        "old_string": "        if len(bucket) > self.max_requests:",
+                        "new_string": "        if len(bucket) >= self.max_requests:",
+                    },
+                ],
+            },
+        )
+    ],
+    "L4-013": [
+        (
+            "fs.edit",
+            {
+                "path": "config_merge.mjs",
+                "old_string": (
+                    "  for (const [key, val] of Object.entries(override)) {\n"
+                    "    // BUG 1: does not skip __proto__ / constructor / prototype keys\n"
+                    "    // BUG 2: typeof [] === \"object\", so arrays are mistakenly merged as plain objects\n"
+                    "    if (val && typeof val === \"object\" && result[key] && typeof result[key] === \"object\") {\n"
+                    "      result[key] = deepMerge(result[key], val);\n"
+                    "    } else {\n"
+                    "      result[key] = val;\n"
+                    "    }\n"
+                    "  }"
+                ),
+                "new_string": (
+                    "  for (const [key, val] of Object.entries(override)) {\n"
+                    "    if (key === \"__proto__\" || key === \"constructor\" || key === \"prototype\") {\n"
+                    "      continue;\n"
+                    "    }\n"
+                    "    const isPlainObj = (v) => Boolean(v) && typeof v === \"object\" && !Array.isArray(v);\n"
+                    "    if (isPlainObj(val) && isPlainObj(result[key])) {\n"
+                    "      result[key] = deepMerge(result[key], val);\n"
+                    "    } else {\n"
+                    "      result[key] = Array.isArray(val) ? [...val] : val;\n"
+                    "    }\n"
+                    "  }"
+                ),
+            },
+        )
+    ],
 }
 
 

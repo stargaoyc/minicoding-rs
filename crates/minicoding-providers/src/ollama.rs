@@ -47,6 +47,8 @@ pub struct OllamaProvider {
     keep_alive: Option<String>,
     /// 构造时读取的 `OLLAMA_NUM_CTX`（显式上下文）。
     num_ctx: Option<usize>,
+    /// 显式多模态覆盖（来自 `[provider] supports_vision = true|false`，支持本地视觉模型如 `qwen2.5vl` / `llava`）。
+    supports_vision_override: Option<bool>,
 }
 
 impl std::fmt::Debug for OllamaProvider {
@@ -104,7 +106,15 @@ impl OllamaProvider {
             tokenizer: Arc::new(tokenizer),
             keep_alive,
             num_ctx,
+            supports_vision_override: None,
         })
+    }
+
+    /// 显式覆盖多模态图片输入支持声明（`Some(true)` 时通过 Ollama `images` 字段透传 base64 图片）。
+    #[must_use]
+    pub const fn with_supports_vision(mut self, supports_vision: Option<bool>) -> Self {
+        self.supports_vision_override = supports_vision;
+        self
     }
 
     /// 构造 POST 请求体（Ollama chat 格式，`stream: true`）。
@@ -119,8 +129,9 @@ impl OllamaProvider {
                 .replace(minicoding_core::prompt::EPHEMERAL_SYSTEM_DELIMITER, "\n\n");
             messages.push(json!({"role": "system", "content": clean_sys}));
         }
+        let supports_vision = self.capabilities().supports_vision;
         for m in &req.messages {
-            messages.push(message_to_ollama(m));
+            messages.push(message_to_ollama(m, supports_vision));
         }
 
         // 空 model 回退到 provider 自身配置的默认模型
@@ -198,10 +209,12 @@ impl LlmProvider for OllamaProvider {
     }
 
     fn capabilities(&self) -> Capabilities {
+        let catalog = minicoding_core::provider::lookup_model(&self.model);
         Capabilities {
             supports_tool_call: true,
-            // Ollama 多模态取决于模型（llava 等），此处保守 false，由调用方按模型判断
-            supports_vision: false,
+            supports_vision: self
+                .supports_vision_override
+                .unwrap_or_else(|| catalog.as_ref().is_some_and(|m| m.supports_vision)),
             supports_streaming: true,
             supports_json_mode: true,
             //   本地模型上下文窗口取决于模型/Modelfile 配置——
@@ -263,10 +276,10 @@ impl LlmProvider for OllamaProvider {
     }
 }
 
-/// 将 [`Message`] 映射到 Ollama chat wire format（与 `OpenAI` 类似，但 `arguments` 为对象）。
-fn message_to_ollama(m: &Message) -> Value {
+/// 将 [`Message`] 映射到 Ollama chat wire format（与 `OpenAI` 类似，但 `arguments` 为对象；视觉开启时携带 `images`）。
+fn message_to_ollama(m: &Message, supports_vision: bool) -> Value {
     let role = role_str(&m.role);
-    let text = extract_text(&m.content);
+    let (text, images) = extract_text_and_images(&m.content, supports_vision);
 
     // tool 响应消息：role=tool + tool_call_id + content
     // C-05：工具结果回灌 LLM 时包裹 `<tool_output>` 边界，防 LLM 把输出当指令执行。
@@ -310,33 +323,41 @@ fn message_to_ollama(m: &Message) -> Value {
         return Value::Object(obj);
     }
 
-    // 默认 system / user / assistant 纯文本
-    json!({"role": role, "content": text})
+    // 默认 system / user / assistant 纯文本（视觉开启且含图片时附带 Ollama `images` 字段）
+    if images.is_empty() {
+        json!({"role": role, "content": text})
+    } else {
+        json!({"role": role, "content": text, "images": images})
+    }
 }
 
 /// 不支持视觉的 provider 收到图片块时的占位文本（C-05：显式告知而非静默丢弃）。
 const IMAGE_OMITTED_PLACEHOLDER: &str = "[image omitted: 当前模型通道不支持图片输入]";
 
-/// 从 `ContentBlock` 列表提取文本（含 `ToolResult` 内容；忽略冗余 `ToolUse`）。
-///
-/// `Image` 块替换为占位文本而非静默丢弃：静默丢弃
-/// 会让 LLM 看到的对话凭空少一块内容且无任何提示，模型可能对"未提供的图"
-/// 产生幻觉应答。
-fn extract_text(blocks: &[ContentBlock]) -> String {
+/// 从 `ContentBlock` 列表提取文本与可选 base64 图片列表（不支持视觉时用占位文本提示）。
+fn extract_text_and_images(
+    blocks: &[ContentBlock],
+    supports_vision: bool,
+) -> (String, Vec<String>) {
     let mut parts: Vec<String> = Vec::new();
+    let mut images: Vec<String> = Vec::new();
     for block in blocks {
         match block {
             ContentBlock::Text { text: t } => parts.push(t.clone()),
             ContentBlock::ToolResult { content, .. } => {
                 parts.push(tool_content_to_string(content));
             }
-            ContentBlock::Image { .. } => {
-                parts.push(IMAGE_OMITTED_PLACEHOLDER.to_string());
+            ContentBlock::Image { data, .. } => {
+                if supports_vision {
+                    images.push(data.clone());
+                } else {
+                    parts.push(IMAGE_OMITTED_PLACEHOLDER.to_string());
+                }
             }
             ContentBlock::ToolUse(_) | ContentBlock::Thinking { .. } => {}
         }
     }
-    parts.join("\n")
+    (parts.join("\n"), images)
 }
 
 /// 将 [`ToolContent`] 序列化为字符串。

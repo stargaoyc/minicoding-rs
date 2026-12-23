@@ -371,3 +371,68 @@ fn acp_v1_tool_call_includes_locations_and_bidirectional_permission_and_elicitat
         super::wire::ElicitationOutcome::Cancel
     );
 }
+
+#[tokio::test]
+async fn acp_v1_ndjson_session_load_replays_history_chunks() {
+    let _lock = crate::server::test_support::ENV_LOCK.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir_str = dir.path().to_str().expect("utf8").to_string();
+    let _guard = crate::server::test_support::EnvGuard::set(&dir_str);
+
+    let mgr = Arc::new(SessionManager::new(test_params(), Duration::from_secs(5)));
+    let session = mgr.create_session(None).expect("create session");
+    let sid = session.session_id().clone();
+    session
+        .runtime
+        .context()
+        .append(minicoding_core::model::Message::user_text("hello acp"))
+        .await;
+    session
+        .runtime
+        .context()
+        .append(minicoding_core::model::Message::assistant_text("hi editor"))
+        .await;
+
+    let (stdout, mut rx) = capture_stdout().await;
+    let load_msg = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "session/load",
+        "params": { "sessionId": sid },
+    });
+    dispatch_message_with_wire(
+        mgr,
+        &stdout,
+        WireFormat::Ndjson,
+        &mut empty_msg_rx(),
+        Arc::new(tokio::sync::Mutex::new(())),
+        &load_msg,
+    )
+    .await
+    .expect("session/load");
+    drop(stdout);
+    let raw = String::from_utf8_lossy(&drain_reader(&mut rx).await).into_owned();
+    let lines: Vec<serde_json::Value> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid ndjson line"))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "expected 2 replay updates + 1 response, got: {raw}"
+    );
+    assert_eq!(lines[0]["method"], "session/update");
+    assert_eq!(
+        lines[0]["params"]["update"]["sessionUpdate"],
+        "user_message_chunk"
+    );
+    assert_eq!(lines[0]["params"]["update"]["content"]["text"], "hello acp");
+    assert_eq!(
+        lines[1]["params"]["update"]["sessionUpdate"],
+        "agent_message_chunk"
+    );
+    assert_eq!(lines[1]["params"]["update"]["content"]["text"], "hi editor");
+    assert_eq!(lines[2]["id"], 99);
+    assert_eq!(lines[2]["result"]["sessionId"], sid);
+}

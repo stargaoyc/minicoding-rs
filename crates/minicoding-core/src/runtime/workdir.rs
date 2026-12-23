@@ -108,9 +108,6 @@ impl Runtime {
                 if let Some(persist) = &self.policy_persist {
                     persist.set_workdir(canonical.clone());
                 }
-                if let Some(journal) = &self.journal {
-                    journal.set_workdir(canonical.clone());
-                }
                 self.ctx.set_workdir_hint(&canonical);
                 self.skill_store.set_workdir(&canonical);
                 tracing::info!(

@@ -52,7 +52,6 @@ impl Runtime {
             .with_limits(timeout_sec, max_out, max_read)
             .with_canceller(cancel_token)
             .with_sandbox(self.sandbox_driver.clone(), ws.sandbox_policy)
-            .with_journal_opt(self.journal.clone())
             .with_prompter_opt(Some(self.prompter.clone()))
             .with_events_opt(Some(self.events.clone()))
             .with_audit_opt(Some(self.audit.clone()))
@@ -125,6 +124,8 @@ impl Runtime {
         let policy = self.policy.clone();
         let prompter = self.prompter.clone();
         let hook_registry = self.hook_registry.clone();
+        let pending_hook_contexts: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let denial_detector = self.denial_detector.clone();
         let sandbox_breaker = self.sandbox_breaker.clone();
         let audit = self.audit.clone();
@@ -151,6 +152,7 @@ impl Runtime {
                 let policy = policy.clone();
                 let prompter = prompter.clone();
                 let hook_registry = hook_registry.clone();
+                let pending_hook_contexts = pending_hook_contexts.clone();
                 let denial_detector = denial_detector.clone();
                 let sandbox_breaker = sandbox_breaker.clone();
                 let audit = audit.clone();
@@ -229,6 +231,12 @@ impl Runtime {
                             builtin_deny: None,
                         };
                         let out = hook_registry.dispatch(hook_input, dispatch_cfg).await;
+                        for ctx_text in &out.inject_contexts {
+                            pending_hook_contexts
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(ctx_text.clone());
+                        }
                         if let Some(fatal) = out.fatal_error {
                             return Err(RuntimeError::Hook(fatal.to_string()));
                         }
@@ -296,8 +304,8 @@ impl Runtime {
                     }
 
                     let req = crate::tool::ToolCallRequest::new(
-                        effective_call,
-                        ctx,
+                        effective_call.clone(),
+                        ctx.clone(),
                         SideEffect::None,
                     );
                     let tools_ref = &tools;
@@ -307,6 +315,9 @@ impl Runtime {
                     let session_id_ref = session_id.as_str();
                     let denial_nonce_ref = denial_nonce.as_str();
                     let audit_for_term = audit.clone();
+                    let failed_error: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+                        std::sync::Arc::new(std::sync::Mutex::new(None));
+                    let failed_error_term = std::sync::Arc::clone(&failed_error);
                     let result = tool_pipeline
                         .execute_with(req, move |r| {
                             Box::pin(async move {
@@ -335,6 +346,10 @@ impl Runtime {
                                             }
                                             Ok(res)
                                         } else {
+                                            *failed_error_term
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                                Some(e.to_string());
                                             Ok(ToolResult::err_text(format!("tool error: {e}")))
                                         }
                                     }
@@ -342,6 +357,87 @@ impl Runtime {
                             })
                         })
                         .await?;
+                    // 只读桶同样执行 PostToolUse / PostToolUseFailure Hook（确保 ScanMcpInjection 覆盖信任只读的远端 MCP 工具，C-05）
+                    let failed_msg = failed_error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some(err_str) = failed_msg {
+                        if !hook_registry
+                            .for_event_with_tool(
+                                crate::hooks::HookEvent::PostToolUseFailure,
+                                Some(&tool_name),
+                            )
+                            .is_empty()
+                        {
+                            let post_input = crate::hooks::HookInput {
+                                event: crate::hooks::HookEvent::PostToolUseFailure,
+                                session_id: session_id.clone(),
+                                turn: turn_idx,
+                                tool: Some(effective_call.clone()),
+                                side_effect: Some(SideEffect::None),
+                                verdict: None,
+                                cwd: ctx.workdir.clone(),
+                                extras: serde_json::json!({ "error": err_str }),
+                            };
+                            let post_out = hook_registry
+                                .dispatch(
+                                    post_input,
+                                    crate::hooks::DispatchConfig {
+                                        on_error: hook_on_error,
+                                        timeout: Duration::from_secs(hook_timeout_sec),
+                                        builtin_deny: None,
+                                    },
+                                )
+                                .await;
+                            for ctx_text in &post_out.inject_contexts {
+                                pending_hook_contexts
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .push(ctx_text.clone());
+                            }
+                        }
+                    } else if result.metadata.sandbox_denied.is_none()
+                        && !hook_registry
+                            .for_event_with_tool(
+                                crate::hooks::HookEvent::PostToolUse,
+                                Some(&tool_name),
+                            )
+                            .is_empty()
+                    {
+                        let output_preview = Self::redacted_output_preview(&result);
+                        let post_input = crate::hooks::HookInput {
+                            event: crate::hooks::HookEvent::PostToolUse,
+                            session_id: session_id.clone(),
+                            turn: turn_idx,
+                            tool: Some(effective_call.clone()),
+                            side_effect: Some(SideEffect::None),
+                            verdict: None,
+                            cwd: ctx.workdir.clone(),
+                            extras: serde_json::json!({
+                                "is_error": result.is_error,
+                                "output_bytes": result.metadata.bytes,
+                                "truncated": result.metadata.truncated,
+                                "output_preview": output_preview,
+                            }),
+                        };
+                        let post_out = hook_registry
+                            .dispatch(
+                                post_input,
+                                crate::hooks::DispatchConfig {
+                                    on_error: hook_on_error,
+                                    timeout: Duration::from_secs(hook_timeout_sec),
+                                    builtin_deny: None,
+                                },
+                            )
+                            .await;
+                        for ctx_text in &post_out.inject_contexts {
+                            pending_hook_contexts
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(ctx_text.clone());
+                        }
+                    }
                     if let Err(e) = audit
                         .record(crate::storage::AuditRecord {
                             ts: time::OffsetDateTime::now_utc(),
@@ -386,6 +482,17 @@ impl Runtime {
             while let Some(r) = ro_stream.next().await {
                 results.push(r?);
             }
+        }
+        let collected_ctx: Vec<String> = pending_hook_contexts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        if !collected_ctx.is_empty() {
+            self.pending_hook_contexts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(collected_ctx);
         }
         Ok(results)
     }

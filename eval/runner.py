@@ -111,6 +111,30 @@ def _run_check_native_windows(task: dict, ws: Path) -> tuple[bool, str]:
             and (ws / "src" / "frontend" / "App.tsx").is_file()
         )
         return ok, "目录结构完整" if ok else "目录结构或入口文件不完整"
+    if (ws / "config_merge.test.mjs").is_file():
+        r = subprocess.run(
+            ["node", "--test", "config_merge.test.mjs"],
+            check=False,
+            cwd=ws,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+        return r.returncode == 0, r.stdout[-2000:] + r.stderr[-1000:]
+    if (ws / "test_limiter.py").is_file():
+        r = subprocess.run(
+            [sys.executable, "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py", "-v"],
+            check=False,
+            cwd=ws,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+        return r.returncode == 0, r.stdout[-2000:] + r.stderr[-1000:]
     if (ws / "Cargo.toml").is_file():
         env = os.environ.copy()
         env["CARGO_NET_OFFLINE"] = "true"

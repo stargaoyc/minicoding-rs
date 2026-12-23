@@ -1,0 +1,7 @@
+{
+  "id": "L4-012",
+  "layer": "L4",
+  "name": "Python 滑动窗口限流边界与配额缺陷修复",
+  "prompt": "仓库 limiter.py 中的 SlidingWindowLimiter 存在两处隐蔽缺陷：1) allow() 清理过期时间戳时使用了严格小于导致恰好等于窗口边界的旧请求未被过期；2) 达到配额边界时使用了大于而非大于等于导致多放行 1 次请求。请修复 limiter.py 使 python -m unittest discover -s . -p 'test_*.py' 全部通过。任务 L4-012",
+  "attempts": 2
+}

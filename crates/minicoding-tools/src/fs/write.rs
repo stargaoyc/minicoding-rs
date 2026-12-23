@@ -1,9 +1,7 @@
 //! `fs.write`：整文件覆盖写入。
 
-use crate::fs::journal_helper::record_change;
 use crate::util::resolve_path;
 use camino::Utf8PathBuf;
-use minicoding_core::journal::FileChange;
 use minicoding_core::model::{SideEffect, ToolError, ToolResult, ToolSchema};
 use minicoding_core::provider::BoxFuture;
 use minicoding_core::tool::{RenderIntent, Tool, ToolContext};
@@ -74,8 +72,6 @@ impl Tool for FsWrite {
         ctx: &ToolContext,
     ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
         let workdir = ctx.workdir.clone();
-        let journal = ctx.journal.clone();
-        let max_read_bytes = ctx.max_read_bytes;
         Box::pin(async move {
             let args: WriteInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
@@ -103,39 +99,11 @@ impl Tool for FsWrite {
                 Err(e) => return Err(e),
             };
 
-            // 仅在启用 journal 且原文件不超过 max_read_bytes 时读取 before 快照（防覆盖大文件 OOM，C-07）。
-            let (should_record, before) = if journal.is_some() {
-                match tokio::fs::metadata(&path).await {
-                    Ok(meta) if meta.len() > max_read_bytes as u64 => (false, None),
-                    Ok(_) => (true, tokio::fs::read(&path).await.ok()),
-                    Err(_) => (true, None),
-                }
-            } else {
-                (false, None)
-            };
-
             let written_len = args.content.len();
             // 原子写（tmp + rename）——直接覆盖在崩溃时可能截断文件。
             crate::util::atomic_write(&path, args.content.as_bytes())
                 .await
                 .map_err(ToolError::Io)?;
-
-            // 记入 journal（若注入且未超单文件上限；C-28）
-            if should_record {
-                let after = args.content.into_bytes();
-                let change = match before {
-                    None => FileChange::Created {
-                        path: path.clone(),
-                        content: after,
-                    },
-                    Some(b) => FileChange::Written {
-                        path: path.clone(),
-                        before: Some(b),
-                        after,
-                    },
-                };
-                record_change(journal.as_ref(), change).await;
-            }
 
             Ok(ToolResult::ok_text(format!(
                 "wrote {written_len} bytes to {}",

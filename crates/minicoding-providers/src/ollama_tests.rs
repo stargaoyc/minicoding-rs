@@ -138,7 +138,7 @@ fn tool_result_message_maps_to_tool_role() {
     let mut msg = Message::user_text("result");
     msg.role = Role::Tool;
     msg.tool_call_id = Some("call_01".into());
-    let v = message_to_ollama(&msg);
+    let v = message_to_ollama(&msg, false);
     assert_eq!(v["role"], "tool");
     assert_eq!(v["tool_call_id"], "call_01");
     assert_eq!(v["content"], "<tool_output>\nresult\n</tool_output>");
@@ -152,7 +152,7 @@ fn assistant_with_tool_calls_emits_function_array() {
         name: "fs.read".into(),
         input: json!({"path": "/tmp"}),
     }];
-    let v = message_to_ollama(&msg);
+    let v = message_to_ollama(&msg, false);
     assert_eq!(v["role"], "assistant");
     assert_eq!(v["content"], "thinking");
     assert_eq!(v["tool_calls"][0]["function"]["name"], "fs.read");
@@ -162,9 +162,30 @@ fn assistant_with_tool_calls_emits_function_array() {
 #[test]
 fn system_message_kept_in_messages() {
     let msg = Message::system_text("you are helpful");
-    let v = message_to_ollama(&msg);
+    let v = message_to_ollama(&msg, false);
     assert_eq!(v["role"], "system");
     assert_eq!(v["content"], "you are helpful");
+}
+
+#[test]
+fn vision_enabled_emits_ollama_images_array() {
+    let mut msg = Message::user_text("describe this");
+    msg.content.push(ContentBlock::Image {
+        mime: "image/png".to_string(),
+        data: "iVBORw0KGgo=".to_string(),
+    });
+    let v_on = message_to_ollama(&msg, true);
+    assert_eq!(v_on["content"], "describe this");
+    assert_eq!(v_on["images"][0], "iVBORw0KGgo=");
+
+    let v_off = message_to_ollama(&msg, false);
+    assert!(v_off.get("images").is_none());
+    assert!(
+        v_off["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("不支持图片输入")
+    );
 }
 
 #[test]
@@ -592,7 +613,7 @@ fn extract_text_with_tool_result() {
         is_error: false,
         metadata: minicoding_core::model::ToolResultMeta::default(),
     }];
-    assert_eq!(extract_text(&blocks), "result text");
+    assert_eq!(extract_text_and_images(&blocks, false).0, "result text");
 }
 
 #[test]
@@ -605,7 +626,7 @@ fn extract_text_joins_multiple_blocks() {
             text: "line2".into(),
         },
     ];
-    assert_eq!(extract_text(&blocks), "line1\nline2");
+    assert_eq!(extract_text_and_images(&blocks, false).0, "line1\nline2");
 }
 
 #[test]

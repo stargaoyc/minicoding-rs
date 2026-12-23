@@ -1,34 +1,20 @@
-//! `serve` 子命令：启动 HTTP/SSE server（`serve` feature）、
-//! MCP stdio server（`mcp` feature）或 ACP stdio server。
+//! `serve` 子命令：启动 HTTP/SSE server（`serve` feature）或 ACP stdio server。
 //!
-//! 默认等价于独立运行 `minicoding-server`，通过 `minicoding serve` 统一入口。
-//! 构造 `ServerConfig` 并调用 `crate::server::serve`（阻塞当前 task）。
-//!
-//! `--as-mcp-server` 时切换为 MCP server 模式：把内置工具通过 stdio 暴露给
-//! 外部 MCP client（Claude Desktop 等），不启动 HTTP server。
+//! 默认通过 `minicoding serve` 统一入口构造 `ServerConfig` 并调用 `crate::server::serve`。
 //!
 //! `--acp` 时切换为 ACP stdio 模式：支持 ACP（Agent Client Protocol）的客户端
-//! （如 Zed 编辑器）通过 JSON-RPC over stdio 嵌入 minicoding，复用 `SessionManager`
-//! + `ServerPrompter`，不启动 HTTP server。帧格式为 `Content-Length` JSON-RPC 2.0。
+//! （如 Zed / `JetBrains`）通过 JSON-RPC over stdio 嵌入 minicoding，复用 `SessionManager`
+//! + `ServerPrompter`，不启动 HTTP server。
 //!
 //! ```text
 //! minicoding serve --bind 127.0.0.1:8080
 //! minicoding serve --port 8080
-//! minicoding serve --as-mcp-server       # stdio MCP server
-//! minicoding serve --acp                 # stdio ACP server（Zed 等支持 ACP 的客户端）
+//! minicoding serve --acp                 # stdio ACP server（Zed / JetBrains）
 //! ```
 
 use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
 use clap::Args;
-#[cfg(feature = "mcp")]
-use {
-    minicoding_core::tool::{CancellationToken, ToolContext, ToolRegistry},
-    minicoding_tools::{
-        register_readonly_tools, register_shell_tools, register_task_tools, register_write_tools,
-    },
-    std::sync::Arc,
-};
 
 /// `serve` 子命令参数。
 #[allow(clippy::struct_excessive_bools)]
@@ -77,17 +63,11 @@ pub struct ServeCommand {
     #[arg(long, default_value_t = 300)]
     permission_timeout_sec: u64,
 
-    /// MCP server 模式（--as-mcp-server）下额外暴露**写类工具**
-    /// （fs.write/edit/delete、shell.run 等）。默认只暴露只读工具
-    /// （stdio 对端无交互审批通道，写操作默认 fail-closed）。
-    #[arg(long)]
-    expose_write_tools: bool,
-
     /// 静态资源目录（`--web`，托管前端 SPA）。
     ///
     /// 设为前端构建产物目录（如 `crates/minicoding-web/dist`）时，HTTP server
     /// 用 `ServeDir` 托管静态文件，`GET /` 返回 `index.html`，支持 SPA history
-    /// 路由。仅 HTTP 模式生效（`--acp`/`--as-mcp-server` 忽略）。
+    /// 路由。仅 HTTP 模式生效（`--acp` 忽略）。
     #[arg(long)]
     web: Option<String>,
 
@@ -118,16 +98,6 @@ pub struct ServeCommand {
     #[arg(long, default_value_t = false)]
     i_understand_full_access: bool,
 
-    /// 切换为 MCP stdio server 模式：把内置工具通过 MCP 协议暴露给
-    /// 外部 MCP client（如 Claude Desktop），不启动 HTTP server。
-    ///
-    /// 启用后 `--bind`/`--port`/`--provider`/`--api-base`/`--api-key`/`--model`/
-    /// `--system`/`--permission-timeout-sec` 均被忽略（MCP server 模式不需要 LLM
-    /// provider——只把工具调用转发给本地 `ToolRegistry` 执行）。
-    #[cfg(feature = "mcp")]
-    #[arg(long, default_value_t = false)]
-    as_mcp_server: bool,
-
     /// 切换为 ACP stdio server 模式：支持 ACP（Agent Client Protocol）
     /// 的客户端（如 Zed 编辑器）通过 JSON-RPC over stdio 嵌入 minicoding。
     ///
@@ -135,16 +105,14 @@ pub struct ServeCommand {
     /// `--api-base`/`--api-key`/`--model`/`--workdir`/`--system`/
     /// `--permission-timeout-sec` 仍生效（用于构造默认 `ServerRuntimeParams`）。
     ///
-    /// 协议：JSON-RPC 2.0 over stdio，`Content-Length` 帧分隔。
-    /// 方法：`initialize`/`newConversation`/`prompt`/`cancel`/`shutdown`/
-    /// `resolvePermission` + `session/update` 通知。
+    /// 协议：JSON-RPC 2.0 over stdio（自动探测标准 ACP v1 NDJSON 与旧版 `Content-Length` 帧）。
+    /// 方法：`initialize`/`session/new`/`session/load`/`session/list`/`session/close`/`session/delete`/
+    /// `session/prompt`/`session/cancel`/`session/set_mode` + 双向 `session/request_permission`。
     #[arg(long, default_value_t = false)]
     acp: bool,
 }
 
 /// 从 `config.toml` 与命令行覆盖项解析出的统一 Server Provider / 上下文配置。
-///
-/// 由 `minicoding serve` 与独立 `minicoding-server` 二进制共同复用，消除双入口漂移。
 #[derive(Debug, Clone)]
 pub struct ResolvedServeConfig {
     pub provider_kind: String,
@@ -225,20 +193,13 @@ fn resolve_provider_config(cmd: &ServeCommand) -> ResolvedServeConfig {
     )
 }
 
-/// 运行 `serve` 子命令：根据 `--as-mcp-server`/`--acp` 分派到对应模式，默认启动 HTTP/SSE server。
+/// 运行 `serve` 子命令：根据 `--acp` 分派到 ACP stdio 模式，默认启动 HTTP/SSE server。
 ///
 /// # Errors
 /// - bind 地址解析失败（HTTP 模式）；
 /// - server 运行时错误（bind 冲突、IO 错误等）；
-/// - MCP server 模式下 rmcp 握手失败或 stdio IO 错误；
 /// - ACP 模式下帧解析或 stdio IO 错误。
 pub async fn run_serve_command(cmd: &ServeCommand) -> Result<()> {
-    // `--as-mcp-server` 切换为 MCP stdio server 模式
-    #[cfg(feature = "mcp")]
-    if cmd.as_mcp_server {
-        return run_as_mcp_server(cmd).await;
-    }
-
     // `--acp` 切换为 ACP stdio server 模式
     if cmd.acp {
         return run_as_acp_server(cmd).await;
@@ -286,86 +247,7 @@ pub async fn run_serve_command(cmd: &ServeCommand) -> Result<()> {
         .context("HTTP server 运行失败")
 }
 
-/// 启动 MCP stdio server：暴露内置工具，强制执行 L0 权限策略、OS 沙箱与审计日志。
-#[cfg(feature = "mcp")]
-async fn run_as_mcp_server(cmd: &ServeCommand) -> Result<()> {
-    let workdir = Utf8PathBuf::from(&cmd.workdir)
-        .canonicalize_utf8()
-        .unwrap_or_else(|_| Utf8PathBuf::from(&cmd.workdir));
-
-    // 默认仅暴露只读工具（SideEffect::None）；副作用工具组须显式传入 `--expose-write-tools`。
-    let mut tools = ToolRegistry::new();
-    register_readonly_tools(&mut tools);
-    register_task_tools(&mut tools, None);
-    if cmd.expose_write_tools {
-        register_write_tools(&mut tools);
-        register_shell_tools(&mut tools);
-        minicoding_tools::register_git_tools(&mut tools);
-        #[cfg(feature = "web")]
-        minicoding_tools::register_web_tools(&mut tools);
-    } else {
-        let mut git_all = ToolRegistry::new();
-        minicoding_tools::register_git_tools(&mut git_all);
-        if let Some(diff) = git_all.get("git.diff") {
-            tools.register(diff.clone());
-        }
-    }
-
-    #[cfg(feature = "sandbox")]
-    let (sandbox_driver, sandbox_policy) = {
-        let driver: Arc<dyn minicoding_core::sandbox::SandboxDriver> =
-            Arc::from(minicoding_sandbox::detect_driver());
-        let policy = if cmd.expose_write_tools {
-            minicoding_core::sandbox::SandboxPolicy::WorkspaceWrite {
-                workdir: workdir.clone(),
-                writable: Vec::new(),
-            }
-        } else {
-            minicoding_core::sandbox::SandboxPolicy::ReadOnly
-        };
-        (Some(driver), Some(policy))
-    };
-    #[cfg(not(feature = "sandbox"))]
-    let (sandbox_driver, sandbox_policy) = (None, None);
-
-    let ctx_template = ToolContext {
-        workdir: workdir.clone(),
-        session_id: "mcp-stdio".to_string(),
-        canceller: CancellationToken::new(),
-        env: minicoding_core::tool::sanitized_env(),
-        timeout: std::time::Duration::from_secs(cmd.permission_timeout_sec),
-        max_output_bytes: 1024 * 1024,
-        max_read_bytes: 1024 * 1024,
-        sandbox_driver,
-        sandbox_policy,
-        journal: None,
-        prompter: None,
-        events: None,
-        audit: None,
-        sandbox_fail_closed: false,
-        cost_tracker: None,
-    };
-
-    let registry = Arc::new(tools);
-    let audit_path = minicoding_core::paths::audit_log_path().ok().map(|p| {
-        std::sync::Arc::new(minicoding_store::FileAuditSink::new(p))
-            as std::sync::Arc<dyn minicoding_core::storage::AuditSink>
-    });
-    let policy: Arc<dyn minicoding_core::policy::PermissionPolicy> =
-        Arc::new(minicoding_core::policy::BuiltinPolicy::new());
-    minicoding_tools::mcp::serve_as_mcp_server_with_policy(
-        registry,
-        ctx_template,
-        "minicoding",
-        env!("CARGO_PKG_VERSION"),
-        audit_path,
-        Some(policy),
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("MCP server 运行失败: {e}"))
-}
-
-/// HTTP Server 启动期安全守卫（`minicoding serve` 与独立 `minicoding-server` 单一事实源）。
+/// HTTP Server 启动期安全守卫（`minicoding serve` 单一事实源）。
 ///
 /// # Errors
 /// 非本机绑定且禁用鉴权，或启用 `full-access` 但未确认 `--i-understand-full-access` 时返回错误。
@@ -391,7 +273,7 @@ pub fn validate_http_startup_guards(
     Ok(())
 }
 
-/// 解析 HTTP Server 鉴权 Token 并按来源输出（`minicoding serve` 与 `minicoding-server` 共用）。
+/// 解析 HTTP Server 鉴权 Token 并按来源输出。
 ///
 /// 当 Token 来自 `MINICODING_AUTH_TOKEN`（如 Desktop sidecar 注入）时仅打印掩码，避免明文落日志（C-04）。
 #[must_use]

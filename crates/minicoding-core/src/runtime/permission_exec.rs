@@ -100,6 +100,8 @@ impl Runtime {
         });
         let sandbox_denied = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let sandbox_denied_term = std::sync::Arc::clone(&sandbox_denied);
+        let tool_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tool_failed_term = std::sync::Arc::clone(&tool_failed);
         let req =
             crate::tool::ToolCallRequest::new(effective_call.clone(), ctx.clone(), side_effect);
         let result = self
@@ -124,11 +126,14 @@ impl Runtime {
                                 match self.tools.dispatch(&r.call, &fallback_ctx).await {
                                     Ok(res) => Ok(res),
                                     Err(e2) => {
+                                        tool_failed_term
+                                            .store(true, std::sync::atomic::Ordering::SeqCst);
                                         self.run_post_failure_hook(&r.call, side_effect, &e2).await;
                                         Ok(ToolResult::err_text(format!("tool error: {e2}")))
                                     }
                                 }
                             } else {
+                                tool_failed_term.store(true, std::sync::atomic::Ordering::SeqCst);
                                 self.run_post_failure_hook(&r.call, side_effect, &e).await;
                                 Ok(ToolResult::err_text(format!("tool error: {e}")))
                             }
@@ -144,9 +149,23 @@ impl Runtime {
             });
             return Ok((original_call.id.clone(), result));
         }
-        // PostToolUse Hook（执行成功后）
-        self.run_post_success_hook(effective_call, side_effect, &result)
-            .await;
+        // PostToolUse Hook：仅在工具成功执行后触发（失败路径已触发 PostToolUseFailure，避免双重派发）
+        if !tool_failed.load(std::sync::atomic::Ordering::SeqCst) {
+            self.run_post_success_hook(effective_call, side_effect, &result)
+                .await;
+        }
+        // SubagentStop Hook：子 Agent 调用结束后触发（使全部 10 类 HookEvent 闭环可达）
+        if original_call.name == "task.spawn" {
+            let _ = self
+                .run_lifecycle_hook(
+                    crate::hooks::HookEvent::SubagentStop,
+                    serde_json::json!({
+                        "call_id": original_call.id,
+                        "is_error": result.is_error,
+                    }),
+                )
+                .await;
+        }
         self.events.emit(Event::ToolCallFinished {
             call_id: original_call.id.clone(),
             result: result.clone(),

@@ -9,7 +9,6 @@ use crate::agent::{NoopSubagentRunner, SubagentRunner};
 use crate::config::{ConfigWatcher, RuntimeConfig};
 use crate::context::ContextManager;
 use crate::hooks::{HookRegistry, NoopHookRegistry};
-use crate::journal::Journal;
 use crate::model::RuntimeError;
 use crate::model::Session;
 use crate::policy::{
@@ -56,8 +55,6 @@ pub struct RuntimeBuilder {
     /// （`NoopDriver`/`apply` 失败 = 无 OS 隔离 = 不执行），避免 CI/exec 场景
     /// 自动批准为 `DangerFullAccess` 静默裸奔。由 `exec --sandbox`/CI 配置注入。
     sandbox_fail_closed: bool,
-    /// 文件改动 journal（默认 `None`，仅 `file-undo` feature 启用时注入）。
-    journal: Option<Arc<dyn Journal>>,
     /// 独立 Shadow Git 检查点存储（默认 `NoopCheckpointStore`）。
     checkpoints: Option<Arc<dyn crate::journal::CheckpointStore>>,
     /// 沙箱拒绝检测器（默认 `NoopDenialDetector`， 由 sandbox 注入）。
@@ -132,7 +129,6 @@ impl RuntimeBuilder {
             sandbox_driver: None,
             sandbox_policy: None,
             sandbox_fail_closed: false,
-            journal: None,
             checkpoints: None,
             denial_detector: None,
             sandbox_breaker: None,
@@ -331,16 +327,6 @@ impl RuntimeBuilder {
         self
     }
 
-    /// 设置文件改动 journal（默认 `None`，仅 `file-undo` feature 启用时注入）。
-    ///
-    /// 注入后 `fs.write`/`fs.edit`/`fs.delete` 成功后调 `Journal::record` 记录
-    /// 改动用于 `/undo`（C-28）。未注入时不记录，`/undo` 不可用。
-    #[must_use]
-    pub fn journal(mut self, j: Arc<dyn Journal>) -> Self {
-        self.journal = Some(j);
-        self
-    }
-
     /// 设置 Hook 注册表（默认 `NoopHookRegistry`，M5 由 CLI 注入 `HookRegistryImpl`）。
     ///
     /// 注入后 `execute_side_effect_call` 在 `policy.check` 之后触发
@@ -527,7 +513,6 @@ impl RuntimeBuilder {
             turn_phase: std::sync::atomic::AtomicU8::new(crate::runtime::TurnPhase::Idle as u8),
             sandbox_driver: self.sandbox_driver.unwrap_or_else(|| Arc::new(NoopDriver)),
             sandbox_fail_closed: self.sandbox_fail_closed,
-            journal: self.journal,
             checkpoints: self
                 .checkpoints
                 .unwrap_or_else(|| Arc::new(crate::journal::NoopCheckpointStore)),

@@ -1,12 +1,12 @@
 //! # minicoding-desktop
 //!
-//! Tauri 2.x 桌面壳（M9，低优先级）。启动 `minicoding-server` 作为 sidecar 进程，
+//! Tauri 2.x 桌面壳（M9）。启动 `minicoding serve` 作为 sidecar 进程，
 //! Tauri `WebView` 加载 `minicoding-web` 构建产物。架构设计见 `docs/design.md` §26、
 //! 模块职责见 `docs/modules.md` §19。
 //!
 //! ## 设计要点
 //!
-//! - **sidecar 管理**：Tauri 启动 `minicoding-server --bind 127.0.0.1:0`（随机端口），
+//! - **sidecar 管理**：Tauri 启动 `minicoding serve --bind 127.0.0.1:0`（随机端口），
 //!   读取 stdout 获取实际监听端口，注入前端；
 //! - **IPC 桥接**：前端通过 Tauri `invoke('start_session')` 获取 sidecar 端口，后续通信
 //!   走 HTTP/SSE（同源，无 CORS 问题）；
@@ -42,7 +42,7 @@ pub struct SessionInfo {
     pub token: String,
 }
 
-/// 解析 `minicoding-server` sidecar 的 web 目录。
+/// 解析 `minicoding serve` sidecar 的 web 目录。
 ///
 /// 桌面模式默认托管打包内嵌的 `minicoding-web/dist`。开发模式可通过
 /// `MINICODING_WEB_DIR` 环境变量指向源码目录。

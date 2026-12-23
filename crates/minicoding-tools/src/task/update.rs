@@ -106,9 +106,10 @@ impl Tool for TaskUpdate {
     fn execute(
         &self,
         input: serde_json::Value,
-        _ctx: &ToolContext,
+        ctx: &ToolContext,
     ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
         let store = self.store.clone();
+        let workdir = ctx.workdir.clone();
         Box::pin(async move {
             let args: UpdateInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
@@ -119,6 +120,7 @@ impl Tool for TaskUpdate {
                 add_blocked_by: args.add_blocked_by,
             };
             let task = store.update(args.task_id, patch).await?;
+            crate::task::sync_tasks_to_progress(&workdir, &store).await;
             Ok(ToolResult::ok_json(serde_json::to_value(&task).map_err(
                 |e| ToolError::InvalidInput(format!("serialize task: {e}")),
             )?))

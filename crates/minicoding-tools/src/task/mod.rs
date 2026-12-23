@@ -250,6 +250,25 @@ fn has_cycle(tasks: &[Task]) -> bool {
     false
 }
 
+/// 将当前任务列表自动渲染并原子同步至 `<workdir>/.minicoding/progress.md`（收口原 `progress.update` 重复工具）。
+///
+/// 安全约束：拒绝 `.minicoding` 或 `progress.md` 为符号链接（C-03），内容经 C-04 脱敏并截断至 `MAX_PROGRESS_BYTES`（8 KiB），
+/// 使用 `write_private`（0600）原子落盘；失败仅记 debug 日志不阻塞任务状态流转。
+pub(crate) async fn sync_tasks_to_progress(workdir: &camino::Utf8Path, store: &Arc<dyn TaskStore>) {
+    let tasks = store.list(None).await;
+    if tasks.is_empty() {
+        return;
+    }
+    let workdir_owned = workdir.to_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        minicoding_core::prompt::contributors::progress::sync_tasks_to_progress(
+            &workdir_owned,
+            &tasks,
+        );
+    })
+    .await;
+}
+
 /// 注册全部任务工具到 `registry`（共享一个 `InMemoryTaskStore`）。
 ///
 /// `events` 为 `Some` 时，存储在 `create`/`update` 成功后广播 `Event::TaskUpdated`，

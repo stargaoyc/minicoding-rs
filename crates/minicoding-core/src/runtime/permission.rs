@@ -58,15 +58,15 @@ impl Runtime {
         });
     }
 
-    /// 派发生命周期 Hook（SessionStart/UserPromptSubmit，全量接线）。
+    /// 派发生命周期 Hook（`SessionStart`/`UserPromptSubmit`/`Stop`/`SubagentStop`）。
     ///
-    /// `inject_context` 收集进 pending 缓冲（下一请求 system 头部）；fatal 错误
-    /// 仅 warn——生命周期阶段失败不阻塞会话。
+    /// 返回完整 `DispatchResult` 供调用方执行阻断/续跑决策（如 `UserPromptSubmit` / `Stop` 返回 `Deny`）；
+    /// `inject_context` 自动收集进 pending 缓冲（下一请求 system 尾段）。
     pub(crate) async fn run_lifecycle_hook(
         &self,
         event: crate::hooks::HookEvent,
         extras: serde_json::Value,
-    ) {
+    ) -> crate::hooks::DispatchResult {
         let input = crate::hooks::HookInput {
             event,
             session_id: self.session.id.clone(),
@@ -89,8 +89,8 @@ impl Runtime {
             }
         };
         let result = self.hook_registry.dispatch(input, cfg).await;
-        if let Some(fatal) = result.fatal_error {
-            tracing::warn!(error = %fatal, "lifecycle hook fatal error (ignored)");
+        if let Some(ref fatal) = result.fatal_error {
+            tracing::warn!(event = event.as_str(), error = %fatal, "lifecycle hook fatal error");
         }
         for ctx_text in &result.inject_contexts {
             self.pending_hook_contexts
@@ -98,6 +98,7 @@ impl Runtime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(ctx_text.clone());
         }
+        result
     }
 
     /// 执行一个副作用工具调用（权限链完整入口，C-01）。
@@ -598,12 +599,18 @@ impl Runtime {
                         let mut prompt_with_preview = prompt.clone();
                         if prompt_with_preview.preview.is_none() {
                             let ws_dir = self.workspace_snapshot().workdir;
-                            prompt_with_preview.preview =
+                            let preview_tool = call.name.clone();
+                            let preview_input = call.input.clone();
+                            prompt_with_preview.preview = tokio::task::spawn_blocking(move || {
                                 super::harness::build_permission_diff_preview(
-                                    &call.name,
-                                    &call.input,
+                                    &preview_tool,
+                                    &preview_input,
                                     &ws_dir,
-                                );
+                                )
+                            })
+                            .await
+                            .ok()
+                            .flatten();
                         }
                         let prompt_id = prompt_with_preview.id.clone();
                         self.events.emit(Event::PermissionRequested {
@@ -738,6 +745,30 @@ impl Runtime {
         })
     }
 
+    /// 构造经 C-04 脱敏的工具输出预览（最多 4096 字符，供 `PostToolUse` Hook 如 `ScanMcpInjection` 复用）。
+    pub(super) fn redacted_output_preview(result: &ToolResult) -> String {
+        match &result.content {
+            crate::model::ToolContent::Text(t) => {
+                crate::policy::redact(&t.chars().take(4096).collect::<String>())
+            }
+            crate::model::ToolContent::Json(v) => {
+                crate::policy::redact(&v.to_string().chars().take(4096).collect::<String>())
+            }
+            crate::model::ToolContent::Image { .. } => String::new(),
+            crate::model::ToolContent::Mixed(parts) => {
+                let joined = parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        crate::model::ToolContent::Text(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                crate::policy::redact(&joined.chars().take(4096).collect::<String>())
+            }
+        }
+    }
+
     /// 运行 `PostToolUse` Hook（工具执行成功后）。
     pub(super) async fn run_post_success_hook(
         &self,
@@ -767,26 +798,7 @@ impl Runtime {
         let mut hook_input = self
             .build_hook_input(HookEvent::PostToolUse, call, side_effect, None)
             .await;
-        let output_preview: String = match &result.content {
-            crate::model::ToolContent::Text(t) => {
-                crate::policy::redact(&t.chars().take(4096).collect::<String>())
-            }
-            crate::model::ToolContent::Json(v) => {
-                crate::policy::redact(&v.to_string().chars().take(4096).collect::<String>())
-            }
-            crate::model::ToolContent::Image { .. } => String::new(),
-            crate::model::ToolContent::Mixed(parts) => {
-                let joined = parts
-                    .iter()
-                    .filter_map(|p| match p {
-                        crate::model::ToolContent::Text(t) => Some(t.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                crate::policy::redact(&joined.chars().take(4096).collect::<String>())
-            }
-        };
+        let output_preview = Self::redacted_output_preview(result);
         hook_input.extras = serde_json::json!({
             "is_error": result.is_error,
             "output_bytes": result.metadata.bytes,

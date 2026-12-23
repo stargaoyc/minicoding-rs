@@ -1,21 +1,20 @@
-//! `minicoding memory list`/`read`/`clear` 子命令：查看与管理本地自动/长期记忆。
+//! `minicoding memory list`/`read`/`clear` 子命令：查看与管理统一 SQLite 跨会话记忆（`state.db::auto_memories`）。
 
 use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
-use minicoding_core::memory::MemoryStore;
-use minicoding_store::{AutoMemory, LongTermMemory};
+use minicoding_store::AutoMemory;
 use std::io::IsTerminal;
 
 /// `memory` 子命令动作。
 #[derive(clap::Subcommand, Debug)]
 pub enum MemoryAction {
-    /// 列出记忆（auto + `long_term` 的渲染正文）。
+    /// 列出已保存的跨会话记忆条目。
     List,
-    /// 打印记忆全文（auto + `long_term`）。
+    /// 打印记忆全文。
     Read,
-    /// 清空 auto 记忆；`--long-term` 一并清空长期记忆。
+    /// 清空跨会话记忆。
     Clear {
-        /// 一并清空长期记忆（破坏性操作，需二次确认）。
+        /// 兼容旧旗标（历史 `long_term.md` 已统一迁入 SQLite 记忆池；一并清理遗留 `long_term.md`）。
         #[arg(long, default_value_t = false)]
         long_term: bool,
         /// 跳过二次确认（CI/脚本用）。
@@ -70,30 +69,16 @@ fn open_auto_memory(dir: &camino::Utf8Path) -> AutoMemory {
     AutoMemory::with_dir(dir)
 }
 
-/// 读取 auto + `long_term` 记忆正文，返回 `(auto, long_term)`。
-async fn load_both() -> Result<(String, String)> {
+/// 列出统一记忆正文。
+async fn list_memory() -> Result<()> {
     let dir = memory_dir()?;
     let auto = open_auto_memory(&dir);
-    let auto_text = auto.load_rendered().await.context("读取 auto 记忆失败")?;
-    let long = LongTermMemory::with_dir(&dir);
-    let long_text = long.load().await.context("读取 long_term 记忆失败")?;
-    Ok((auto_text, long_text))
-}
-
-/// 列出记忆。
-async fn list_memory() -> Result<()> {
-    let (auto_text, long_text) = load_both().await?;
-    println!("== auto memory ==");
-    if auto_text.trim().is_empty() {
+    let text = auto.load_rendered().await.context("读取记忆失败")?;
+    println!("== memory (SQLite state.db::auto_memories) ==");
+    if text.trim().is_empty() {
         println!("(空)");
     } else {
-        println!("{auto_text}");
-    }
-    println!("\n== long_term ==");
-    if long_text.trim().is_empty() {
-        println!("(空)");
-    } else {
-        println!("{long_text}");
+        println!("{text}");
     }
     Ok(())
 }
@@ -103,13 +88,13 @@ async fn read_memory() -> Result<()> {
     list_memory().await
 }
 
-/// 清空 auto 记忆（可选一并清空 `long_term`）。
+/// 清空统一记忆（`--long-term` 一并删除历史遗留 `long_term.md`）。
 async fn clear_memory(long_term: bool, force: bool) -> Result<()> {
     let dir = memory_dir()?;
     let scope = if long_term {
-        "auto + long_term"
+        "统一记忆 + 历史 long_term.md"
     } else {
-        "auto"
+        "统一记忆"
     };
     if !force {
         let input = prompt_confirm(&format!("确认清空记忆（{scope}）？此操作不可恢复 [y/N]: "))?;
@@ -120,13 +105,15 @@ async fn clear_memory(long_term: bool, force: bool) -> Result<()> {
     }
 
     let auto = open_auto_memory(&dir);
-    auto.clear().await.context("清空 auto 记忆失败")?;
-    println!("auto 记忆已清空");
+    auto.clear().await.context("清空记忆失败")?;
+    println!("统一记忆已清空");
 
     if long_term {
-        let long = LongTermMemory::with_dir(&dir);
-        long.save("").await.context("清空 long_term 记忆失败")?;
-        println!("long_term 记忆已清空");
+        let legacy_path = dir.join("long_term.md");
+        if legacy_path.as_std_path().is_file() {
+            let _ = std::fs::remove_file(legacy_path.as_std_path());
+            println!("历史 long_term.md 已移除");
+        }
     }
     Ok(())
 }

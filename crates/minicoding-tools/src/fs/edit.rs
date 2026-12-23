@@ -1,8 +1,6 @@
 //! `fs.edit`：精确字符串替换 + 唯一性校验。
 
-use crate::fs::journal_helper::record_change;
 use crate::util::resolve_path;
-use minicoding_core::journal::FileChange;
 use minicoding_core::model::{SideEffect, ToolError, ToolResult, ToolSchema};
 use minicoding_core::provider::BoxFuture;
 use minicoding_core::tool::{RenderIntent, Tool, ToolContext};
@@ -111,7 +109,6 @@ impl Tool for FsEdit {
         ctx: &ToolContext,
     ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
         let workdir = ctx.workdir.clone();
-        let journal = ctx.journal.clone();
         let max_read_bytes = ctx.max_read_bytes;
         Box::pin(async move {
             let args: EditInput = serde_json::from_value(input)
@@ -137,7 +134,6 @@ impl Tool for FsEdit {
 
             let content = crate::fs::read_editable_file(&path, &args.path, max_read_bytes).await?;
 
-            let before_bytes = content.as_bytes().to_vec();
             let (new_content, summary) = if use_hashline {
                 let checksum = args.checksum.as_deref().ok_or_else(|| {
                     ToolError::InvalidInput("Hashline mode requires `checksum`".into())
@@ -200,22 +196,10 @@ impl Tool for FsEdit {
                 };
                 (updated, format!("edited {}", args.path))
             };
-            let after_bytes = new_content.as_bytes().to_vec();
             // 原子写（tmp + rename）
             crate::util::atomic_write(&path, new_content.as_bytes())
                 .await
                 .map_err(ToolError::Io)?;
-
-            // 记入 journal（若注入；C-28）
-            record_change(
-                journal.as_ref(),
-                FileChange::Edited {
-                    path: path.clone(),
-                    before: before_bytes,
-                    after: after_bytes,
-                },
-            )
-            .await;
 
             Ok(ToolResult::ok_text(summary))
         })

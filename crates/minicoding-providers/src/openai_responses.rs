@@ -32,6 +32,8 @@ pub struct OpenAiResponsesProvider {
     model: String,
     client: reqwest::Client,
     tokenizer: Arc<TiktokenTokenizer>,
+    /// 显式多模态覆盖（来自 `[provider] supports_vision = true|false`），优先于内置模型目录。
+    supports_vision_override: Option<bool>,
 }
 
 impl std::fmt::Debug for OpenAiResponsesProvider {
@@ -84,7 +86,15 @@ impl OpenAiResponsesProvider {
             model: model_str,
             client,
             tokenizer: Arc::new(tokenizer),
+            supports_vision_override: None,
         })
+    }
+
+    /// 显式覆盖多模态图片输入支持声明（适配目录未收录的自定义兼容网关模型）。
+    #[must_use]
+    pub const fn with_supports_vision(mut self, supports_vision: Option<bool>) -> Self {
+        self.supports_vision_override = supports_vision;
+        self
     }
 
     /// 构造 `/v1/responses` POST 请求体。
@@ -95,8 +105,9 @@ impl OpenAiResponsesProvider {
         } else {
             &req.params.model
         };
-        let supports_vision =
-            minicoding_core::provider::lookup_model(model).is_some_and(|m| m.supports_vision);
+        let supports_vision = self.supports_vision_override.unwrap_or_else(|| {
+            minicoding_core::provider::lookup_model(model).is_some_and(|m| m.supports_vision)
+        });
 
         let mut input_items: Vec<Value> = Vec::with_capacity(req.messages.len());
         for m in &req.messages {
@@ -178,7 +189,9 @@ impl LlmProvider for OpenAiResponsesProvider {
         let catalog = minicoding_core::provider::lookup_model(&self.model);
         Capabilities {
             supports_tool_call: true,
-            supports_vision: catalog.as_ref().is_some_and(|m| m.supports_vision),
+            supports_vision: self
+                .supports_vision_override
+                .unwrap_or_else(|| catalog.as_ref().is_some_and(|m| m.supports_vision)),
             supports_streaming: true,
             supports_json_mode: true,
             context_window: minicoding_core::provider::resolve_context_window(&self.model, 128_000),

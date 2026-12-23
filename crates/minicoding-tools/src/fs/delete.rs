@@ -1,8 +1,6 @@
 //! `fs.delete`：删除文件。
 
-use crate::fs::journal_helper::record_change;
 use crate::util::resolve_path;
-use minicoding_core::journal::FileChange;
 use minicoding_core::model::{SideEffect, ToolError, ToolResult, ToolSchema};
 use minicoding_core::provider::BoxFuture;
 use minicoding_core::tool::{RenderIntent, Tool, ToolContext};
@@ -67,8 +65,6 @@ impl Tool for FsDelete {
         ctx: &ToolContext,
     ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
         let workdir = ctx.workdir.clone();
-        let journal = ctx.journal.clone();
-        let max_read_bytes = ctx.max_read_bytes;
         Box::pin(async move {
             let args: DeleteInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
@@ -87,26 +83,7 @@ impl Tool for FsDelete {
                 ))));
             }
 
-            // 仅在启用 journal 且文件不超过 max_read_bytes 时读取备份内容（防删除大文件 OOM，C-07）。
-            let content_for_journal = if journal.is_some() && meta.len() <= max_read_bytes as u64 {
-                Some(tokio::fs::read(&path).await.map_err(ToolError::Io)?)
-            } else {
-                None
-            };
-
             tokio::fs::remove_file(&path).await.map_err(ToolError::Io)?;
-
-            // 记入 journal（若注入且未超单文件上限；C-28）
-            if let Some(content) = content_for_journal {
-                record_change(
-                    journal.as_ref(),
-                    FileChange::Deleted {
-                        path: path.clone(),
-                        content,
-                    },
-                )
-                .await;
-            }
 
             Ok(ToolResult::ok_text(format!("deleted {}", args.path)))
         })

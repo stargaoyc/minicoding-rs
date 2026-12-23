@@ -198,6 +198,9 @@ fn load_file_attachment(workdir: &Utf8Path, rel_path: &Utf8Path) -> String {
     format!("<file_attachment path=\"{rel_path}\">\n{safe_body}\n</file_attachment>")
 }
 
+/// 权限弹窗 Hashline 预览单文件读取上限（512 KiB，防大文件阻塞 Tokio worker 或 OOM，C-07）。
+const MAX_DIFF_PREVIEW_FILE_BYTES: u64 = 512 * 1024;
+
 /// 为文件修改类工具生成紧凑的行级 Diff 预览（最多 24 行，经 C-04 脱敏），供权限弹窗可视化确认。
 #[must_use]
 pub fn build_permission_diff_preview(
@@ -237,6 +240,10 @@ pub fn build_permission_diff_preview(
                 lines.push(format!("@@ {rel}:{start}-{end} (hashline) @@"));
                 let wd_buf = workdir.to_path_buf();
                 if let Ok(resolved) = resolve_under(&wd_buf, rel)
+                    && let Ok(meta) = std::fs::symlink_metadata(&resolved)
+                    && !meta.file_type().is_symlink()
+                    && meta.is_file()
+                    && meta.len() <= MAX_DIFF_PREVIEW_FILE_BYTES
                     && let Ok(disk) = std::fs::read_to_string(&resolved)
                 {
                     let start_idx = usize::try_from(start.saturating_sub(1)).unwrap_or(0);

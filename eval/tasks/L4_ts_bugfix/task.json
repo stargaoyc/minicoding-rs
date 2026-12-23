@@ -1,0 +1,7 @@
+{
+  "id": "L4-013",
+  "layer": "L4",
+  "name": "JavaScript/TypeScript ESM 深度配置合并安全缺陷修复（原型污染与数组误合并）",
+  "prompt": "仓库 config_merge.mjs 中的 deepMerge 存在两处缺陷：1) 未过滤 __proto__/constructor/prototype 危险键存在原型污染风险；2) 当 override 值为数组时误按普通对象分支合并导致数组变成索引对象。请修复 config_merge.mjs 使 node --test config_merge.test.mjs 全部通过。任务 L4-013",
+  "attempts": 2
+}

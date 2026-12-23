@@ -21,11 +21,10 @@ pub use export::{ExportFormat, export_session_jsonl, export_session_md};
 pub use legacy_jsonl::LegacyJsonlReader;
 pub use lock::SessionLock;
 pub use memory::{
-    AutoCategory, AutoMemory, AutoMemoryContributor, DiskSkillStore, LongTermMemory,
-    MemoryRetrieval, MemoryStore, ProjectDocLoader, ProjectDocLoaderImpl, auto, auto_contributor,
-    find_project_doc, find_repo_root, global_agents_path, inject, inject_auto_memory,
-    inject_memory, inject_project_doc, inject_project_doc_sync, long_term, project_doc, retrieval,
-    skills,
+    AutoCategory, AutoMemory, AutoMemoryContributor, DiskSkillStore, MemoryRetrieval,
+    ProjectDocLoader, ProjectDocLoaderImpl, auto, auto_contributor, find_project_doc,
+    find_repo_root, global_agents_path, inject, inject_auto_memory, inject_project_doc,
+    inject_project_doc_sync, project_doc, retrieval, skills,
 };
 pub use replay::{ReplayError, ReplayedSession, replay_session_state, session_from_messages};
 pub use sqlite::{

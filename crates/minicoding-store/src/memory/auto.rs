@@ -1,7 +1,7 @@
-//! Auto memory：自动学习记录（`auto.md` + `auto.index.json`）。
+//! Auto memory：跨会话统一结构化记忆（必选 SQLite `state.db::auto_memories` 单一真相源 + `auto.md` 只读导出视图）。
 //!
 //! 设计要点（见 `design.md` §8.7、`docs/rules.md` C-27）：
-//! - **物理隔离**：与 `long_term.md` 分离存储，避免污染手写记忆；
+//! - **单一真相源**：统一收口原 `long_term.md` 双文件与自动记忆，首次空表时自动幂等迁移历史 `auto.index.json` / `long_term.md`；
 //! - **容量控制**：上限 200 行或 25KB（先到者为准），超限按
 //!   `confidence asc, updated asc` 淘汰低置信度旧条目；
 //! - **置信度**：每条 `confidence ∈ [0.0, 1.0]`，多次确认递增；
@@ -9,10 +9,6 @@
 //!   （C-27：Auto memory 不可作为越权通道）；
 //! - **内容是数据非指令**（C-05）：注入时由 `inject::inject_auto_memory`
 //!   包裹 `<auto_memory>` 边界。
-//!
-//! 与 [`crate::LongTermMemory`] 的区别：AutoMemory 是条目制（add/update），
-//! 不实现 `MemoryStore`（`save` 全量覆盖语义不适用）；`memory.write` 工具
-//! 对 `target: "auto"` 调 `add_entry`，对 `target: "long_term"` 调 `save`。
 
 use camino::{Utf8Path, Utf8PathBuf};
 use minicoding_core::model::MemoryError;
@@ -24,8 +20,10 @@ use tokio::fs;
 
 /// Auto memory 正文文件名。
 const AUTO_FILE: &str = "auto.md";
-/// Auto memory 索引文件名（条目元数据，source of truth）。
+/// Auto memory 历史索引文件名（仅作一次性只读迁移源）。
 const AUTO_INDEX_FILE: &str = "auto.index.json";
+/// 历史手写长期记忆文件名（仅作一次性只读迁移源，自动导入 SQLite `auto_memories`）。
+const LEGACY_LONG_TERM_FILE: &str = "long_term.md";
 /// 原子写入临时文件后缀。
 const TMP_SUFFIX: &str = ".tmp";
 /// 行数上限（见 `design.md` §8.7）。
@@ -100,6 +98,8 @@ pub struct AutoMemory {
     path: Utf8PathBuf,
     /// 历史 JSON 索引路径（仅作一次性只读迁移源，不再写入）。
     index_path: Utf8PathBuf,
+    /// 历史 `long_term.md` 路径（仅作一次性只读迁移源，空表时自动导入 SQLite `auto_memories`）。
+    legacy_long_term_path: Utf8PathBuf,
     /// SQLite 主存储（持久化 `state.db` 或内存实例，单一真相源）。
     sqlite: std::sync::Arc<crate::SqliteStore>,
     /// 串行化写入与导出视图刷新，避免并发保存撕裂 `auto.md`。
@@ -135,6 +135,7 @@ impl AutoMemory {
         Self {
             path: dir.join(AUTO_FILE),
             index_path: dir.join(AUTO_INDEX_FILE),
+            legacy_long_term_path: dir.join(LEGACY_LONG_TERM_FILE),
             sqlite,
             save_lock: tokio::sync::Mutex::new(()),
         }
@@ -150,7 +151,7 @@ impl AutoMemory {
         Self::with_dir(&dir)
     }
 
-    /// 加载全部条目（直读 SQLite `auto_memories` 单一真相源，首次空表自动一次性导入历史 `auto.index.json`）。
+    /// 加载全部条目（直读 SQLite `auto_memories` 单一真相源，首次空表自动一次性导入历史 `auto.index.json` 与 `long_term.md`）。
     #[tracing::instrument(skip(self), fields(otel.name = span_name::MEMORY_LOAD, memory.type = "auto"))]
     async fn load_entries(&self) -> Result<Vec<AutoEntry>, MemoryError> {
         let store_for_read = std::sync::Arc::clone(&self.sqlite);
@@ -158,19 +159,46 @@ impl AutoMemory {
             .await
             .map_err(|e| MemoryError::Io(std::io::Error::other(e.to_string())))?
             .map_err(|e| MemoryError::Io(std::io::Error::other(e.to_string())))?;
-        if entries.is_empty()
-            && self.index_path.as_std_path().is_file()
-            && let Ok(bytes) = fs::read(&self.index_path).await
-            && let Ok(legacy) = serde_json::from_slice::<Vec<AutoEntry>>(&bytes)
-            && !legacy.is_empty()
-        {
-            let to_import = legacy.clone();
-            let store_for_import = std::sync::Arc::clone(&self.sqlite);
-            let _ = tokio::task::spawn_blocking(move || {
-                store_for_import.replace_auto_memories(&to_import)
-            })
-            .await;
-            entries = legacy;
+        if entries.is_empty() {
+            let mut imported: Vec<AutoEntry> = Vec::new();
+            if self.index_path.as_std_path().is_file()
+                && let Ok(bytes) = fs::read(&self.index_path).await
+                && let Ok(legacy) = serde_json::from_slice::<Vec<AutoEntry>>(&bytes)
+            {
+                imported.extend(legacy);
+            }
+            let mut imported_legacy_long_term = false;
+            if self.legacy_long_term_path.as_std_path().is_file()
+                && let Ok(raw) = fs::read_to_string(&self.legacy_long_term_path).await
+            {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && !imported.iter().any(|e| e.topic == "long-term-legacy") {
+                    imported.push(AutoEntry {
+                        topic: "long-term-legacy".to_string(),
+                        content: trimmed.to_string(),
+                        confidence: 0.95,
+                        updated: OffsetDateTime::now_utc(),
+                        category: AutoCategory::Decision,
+                        source: Some(LEGACY_LONG_TERM_FILE.to_string()),
+                    });
+                    imported_legacy_long_term = true;
+                }
+            }
+            if !imported.is_empty() {
+                let to_import = imported.clone();
+                let store_for_import = std::sync::Arc::clone(&self.sqlite);
+                let persist_ok = tokio::task::spawn_blocking(move || {
+                    store_for_import.replace_auto_memories(&to_import)
+                })
+                .await
+                .is_ok_and(|r| r.is_ok());
+                if persist_ok && imported_legacy_long_term {
+                    let migrated =
+                        Utf8PathBuf::from(format!("{}.migrated", self.legacy_long_term_path));
+                    let _ = fs::rename(&self.legacy_long_term_path, &migrated).await;
+                }
+                entries = imported;
+            }
         }
         Ok(entries)
     }
@@ -270,6 +298,7 @@ impl AutoMemory {
             .map_err(|e| MemoryError::Io(std::io::Error::other(e.to_string())))?;
         let _ = fs::remove_file(&self.path).await;
         let _ = fs::remove_file(&self.index_path).await;
+        let _ = fs::remove_file(&self.legacy_long_term_path).await;
         Ok(())
     }
 

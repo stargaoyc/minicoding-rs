@@ -100,25 +100,9 @@ fn compute_verdict(tool: &str, input: &Value, ctx: &PermissionContext) -> Verdic
     {
         return Verdict::Allow;
     }
-    // memory.write 特殊路由（C-23/C-27）：按 target 与内容模式细分。
+    // memory.write 特殊路由（C-23/C-27）：统一记忆池指令检测。
     if tool == "memory.write" {
         return check_memory_write(tool, input);
-    }
-    // progress.update 特殊路由（RFC-0009）：仅写固定 `.minicoding/progress.md`，
-    // 常规进度自动放行，若含疑似指令性越权文本则降级为受限 Ask（同 C-27）。
-    if tool == "progress.update" {
-        let content = input.get("content").and_then(|v| v.as_str()).unwrap_or("");
-        return if minicoding_core::util::contains_directive(content) {
-            Verdict::Ask(make_prompt(
-                tool,
-                "更新跨会话进度文件（.minicoding/progress.md）：内容含指令性模式，需确认（C-27）"
-                    .to_string(),
-                Risk::Medium,
-                project_doc_options(),
-            ))
-        } else {
-            Verdict::Allow
-        };
     }
     match ctx.side_effect {
         SideEffect::None => check_file_read(input, ctx),
@@ -177,7 +161,7 @@ fn check_memory_write(tool: &str, input: &Value) -> Verdict {
             Verdict::Ask(make_prompt(
                 tool,
                 format!(
-                    "写入长期记忆（**全量覆盖** long_term.md，{} 字节）：{preview}",
+                    "写入高置信度长期记忆条目（SQLite 统一记忆池，{} 字节）：{preview}",
                     content.len()
                 ),
                 Risk::Medium,

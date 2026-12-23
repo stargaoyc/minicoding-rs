@@ -106,29 +106,18 @@ impl Runtime {
         Ok(report)
     }
 
-    /// 统一文件撤销入口（RFC-0007 Track 6：由 `ShadowGitCheckpointStore` 全面主导）：
-    /// 优先通过独立 Shadow Git 检查点回溯工作区代码（`RewindMode::CodeOnly`，同时覆盖 `fs.*`
-    /// 与 `shell.run` 改动并支持跨重启）；仅当 Shadow Git 无检查点（如 `NoopCheckpointStore`
-    /// 单测或无 git 环境回退）且注入了内存 `FileChangeJournal` 时才回退内存账本，并统一落 C-28 审计。
+    /// 统一文件撤销入口（由 `ShadowGitCheckpointStore` 单一引擎承载）：
+    /// 通过独立 Shadow Git 检查点回溯工作区代码（`RewindMode::CodeOnly`，同时覆盖 `fs.*`
+    /// 与 `shell.run` 改动并支持跨重启），并统一落 C-28 审计。
     ///
     /// # Errors
-    /// 路径越界、无可撤销条目、文件冲突或底层 IO 失败时返回 [`crate::model::JournalError`]。
+    /// 路径越界、无可撤销检查点或底层 IO 失败时返回 [`crate::model::JournalError`]。
     pub async fn undo_workspace(
         &self,
         steps: usize,
     ) -> Result<crate::journal::UndoReport, crate::model::JournalError> {
         let steps = steps.max(1);
-        let outcome = match self.undo_via_checkpoint_fallback(steps).await {
-            Ok(report) => Ok(report),
-            Err(crate::model::JournalError::NoEntries) => {
-                if let Some(journal) = &self.journal {
-                    journal.undo(steps).await
-                } else {
-                    Err(crate::model::JournalError::NoEntries)
-                }
-            }
-            Err(e) => Err(e),
-        };
+        let outcome = self.undo_via_checkpoint_fallback(steps).await;
 
         let (decision, detail) = match &outcome {
             Ok(report) => (
@@ -159,12 +148,12 @@ impl Runtime {
         outcome
     }
 
-    /// 统一工作区文件差异入口（RFC-0006 Track 5）：
-    /// 优先返回独立 Shadow Git 检查点自会话起点至今的持久化差异（涵盖 `fs.*` 与 `shell.run` 改动，
-    /// 跨重启不丢失且已按 C-04 脱敏）；若尚未产生检查点则回退至内存 `FileChangeJournal`。
+    /// 统一工作区文件差异入口（由 `ShadowGitCheckpointStore` 单一引擎承载）：
+    /// 返回独立 Shadow Git 检查点自会话起点至今的持久化差异（涵盖 `fs.*` 与 `shell.run` 改动，
+    /// 跨重启不丢失且已按 C-04 脱敏）。
     ///
     /// # Errors
-    /// Shadow Git 或内存账本读取失败时返回 [`crate::model::JournalError`]。
+    /// Shadow Git 读取失败时返回 [`crate::model::JournalError`]。
     pub async fn workspace_diff(
         &self,
     ) -> Result<Vec<crate::journal::DiffEntry>, crate::model::JournalError> {
@@ -174,16 +163,12 @@ impl Runtime {
             .diff_session(&self.session.id, &workdir)
             .await
         {
-            Ok(entries) if !entries.is_empty() => return Ok(entries),
-            Ok(_) => {}
+            Ok(entries) => Ok(entries),
             Err(e) => {
-                tracing::debug!(error = %e, "shadow git workspace_diff unavailable; falling back to journal");
+                tracing::debug!(error = %e, "shadow git workspace_diff unavailable");
+                Ok(Vec::new())
             }
         }
-        if let Some(journal) = &self.journal {
-            return journal.diff().await;
-        }
-        Ok(Vec::new())
     }
 
     async fn undo_via_checkpoint_fallback(

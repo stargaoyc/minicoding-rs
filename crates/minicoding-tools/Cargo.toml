@@ -31,15 +31,13 @@ time = { workspace = true }
 reqwest = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
-# MCP client/server 可选依赖（feature gate `mcp`，合并自原 minicoding-mcp）
+# MCP client 可选依赖（feature gate `mcp`，消费外部 MCP server）
 tokio-util = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 rmcp = { version = "3.9", default-features = false, optional = true, features = [
     "client",
-    "server",
     "transport-child-process",
-    "transport-io",
     "transport-streamable-http-client-reqwest",
 ] }
 http = { version = "1", optional = true }

@@ -15,7 +15,6 @@ use camino::Utf8PathBuf;
 use minicoding_core::config::{RuntimeConfig, config_hash};
 use minicoding_core::context::ContextManagerImpl;
 use minicoding_core::hooks::HookRegistry;
-use minicoding_core::memory::MemoryStore;
 use minicoding_core::model::{MemoryError, ToolError};
 use minicoding_core::policy::{
     BuiltinPolicy, InteractivePrompter, NonInteractivePrompter, PermissionMode, PermissionPolicy,
@@ -27,7 +26,7 @@ use minicoding_core::sandbox::{SandboxDriver, SandboxPolicy};
 use minicoding_core::storage::AuditSink;
 use minicoding_core::tool::ToolRegistry;
 use minicoding_providers::{OLLAMA_PROVIDER_ID, RetryConfig, RetryProvider, TiktokenTokenizer};
-use minicoding_store::{AutoCategory, AutoMemory, LongTermMemory, StorageBundle};
+use minicoding_store::{AutoCategory, AutoMemory, StorageBundle};
 use minicoding_tools::{
     AutoMemoryWriter, MemoryCategory, MemoryWrite, register_readonly_tools, register_shell_tools,
     register_task_tools, register_write_tools,
@@ -73,7 +72,6 @@ impl AutoMemoryWriter for AutoMemoryAdapter {
 #[must_use]
 pub fn assemble_sdk_tool_registry(
     event_bus: &minicoding_core::runtime::EventBus,
-    long_term_store: Arc<dyn MemoryStore>,
     auto_memory: Arc<AutoMemory>,
     skill_store: Arc<dyn minicoding_core::skill::SkillStore>,
 ) -> ToolRegistry {
@@ -88,13 +86,11 @@ pub fn assemble_sdk_tool_registry(
     #[cfg(feature = "web")]
     minicoding_tools::register_web_tools(&mut tools);
     // 任务管理工具（SideEffect::None，单 in_progress 约束 + 依赖图成环检测）
-    // 注入 EventBus clone，task.create/update 成功后广播 TaskUpdated
+    // 注入 EventBus clone，task.create/update 成功后广播 TaskUpdated 并自动同步 .minicoding/progress.md
     register_task_tools(&mut tools, Some(event_bus.clone()));
-    // 6b. 注册 memory.write 工具（long_term + auto memory）
-    //     long_term 走 MemoryStore trait（C-23：经 Ask 权限）；
-    //     auto 走 AutoMemoryWriter trait（C-27：默认 Allow，指令性内容降级 Ask）。
+    // 6b. 注册 memory.write 工具（统一写入 SQLite `auto_memories` 单一记忆池，C-27 指令内容降级 Ask）
     let auto_store: Arc<dyn AutoMemoryWriter> = Arc::new(AutoMemoryAdapter { inner: auto_memory });
-    tools.register(Arc::new(MemoryWrite::new(long_term_store, auto_store)));
+    tools.register(Arc::new(MemoryWrite::new(auto_store)));
     // 6c. 注册技能工具（skill.list / skill.read，SideEffect::None 只读）
     minicoding_tools::register_skill_tools(&mut tools, skill_store);
     // 6d. 注册会话级溢出日志分页回读工具（spill.read，与 ToolOutputSpillMiddleware 配套，不放宽 fs.read 沙箱）
@@ -103,8 +99,7 @@ pub fn assemble_sdk_tool_registry(
     minicoding_tools::register_repo_map_tool(&mut tools);
     #[cfg(feature = "lsp-client")]
     minicoding_tools::register_lsp_tools(&mut tools, minicoding_tools::LspClientManager::shared());
-    // 6f. 注册跨会话进度更新工具（progress.update）与延迟工具展开元工具（tool.search）
-    tools.register(Arc::new(minicoding_core::tool::ProgressUpdate::new()));
+    // 6f. 注册延迟工具展开元工具（tool.search）；跨会话进度由 `task.*` 状态变更自动同步至 `.minicoding/progress.md`
     tools.register_tool_search();
     tools
 }
@@ -320,15 +315,12 @@ fn inner_build_runtime(
     };
     let audit: Arc<dyn AuditSink> = storage_bundle.audit_sink();
 
-    // 4b-0. Auto memory 实例（单一真相源 `state.db::auto_memories` + `auto.md` 只读导出视图）。
+    // 4b-0. Auto memory 实例（单一真相源 `state.db::auto_memories` + `auto.md` 只读导出视图，历史 `long_term.md` 自动一次性迁移）。
     let auto_memory: Arc<AutoMemory> = if ephemeral {
         Arc::new(AutoMemory::default())
     } else {
         Arc::new(AutoMemory::default_with_bundle(&storage_bundle))
     };
-
-    // 检索语料扩展为 auto + long_term 分节（与 6b 的 memory.write 共享实例）
-    let long_term_store: Arc<dyn MemoryStore> = Arc::new(LongTermMemory::default());
 
     // 4b2. 构造技能存储（声明式 SKILL.md，`SkillStore` trait 实现在 memory）。
     //      全局 `~/.minicoding/skills` + 项目 `<workdir>/.minicoding/skills` 两级；
@@ -345,7 +337,6 @@ fn inner_build_runtime(
         build_prompt_pipeline(
             &workdir_path,
             auto_memory.clone(),
-            long_term_store.clone(),
             &skill_store,
             &storage_bundle,
         )
@@ -437,12 +428,7 @@ fn inner_build_runtime(
     let snapshot_store = storage_bundle.snapshot_store();
 
     // 6. 构造 tool registry（复用上方已创建的 EventBus）
-    let tools = assemble_sdk_tool_registry(
-        &event_bus,
-        long_term_store.clone(),
-        auto_memory.clone(),
-        skill_store.clone(),
-    );
+    let tools = assemble_sdk_tool_registry(&event_bus, auto_memory.clone(), skill_store.clone());
 
     // 7. 构造权限策略 + 交互器（C-01：副作用必须经权限）
     //    TTY → InteractivePrompter（stdin 读 y/n）；非 TTY → NonInteractivePrompter
@@ -611,19 +597,10 @@ fn inner_build_runtime(
             ));
     }
 
-    // 11c. 注入独立 Shadow Git 检查点存储作为唯一主撤销/Diff 引擎（RFC-0007 Track 6：
-    //      覆盖 fs.* 与 shell.run 且跨重启持久，避免生产期双存 50 MiB 内存文件副本）；
-    //      无痕模式（ephemeral）跳过落盘检查点以保证 `~/.minicoding/` 零写入副作用；
-    //      常规模式下仅当 Shadow Git 初始化失败且启用 `file-undo` 时回退纯内存 `FileChangeJournal`。
-    if !ephemeral {
-        if let Ok(cp_store) = minicoding_store::ShadowGitCheckpointStore::open_default() {
-            builder = builder.checkpoint_store(Arc::new(cp_store));
-        } else {
-            let journal: Arc<dyn minicoding_core::journal::Journal> = Arc::new(
-                minicoding_core::journal::FileChangeJournal::new(Some(workdir_path.clone())),
-            );
-            builder = builder.journal(journal);
-        }
+    // 11c. 注入独立 Shadow Git 检查点存储作为唯一撤销/Diff 引擎（覆盖 fs.* 与 shell.run 且跨重启持久）；
+    //      无痕模式（ephemeral）跳过落盘检查点以保证 `~/.minicoding/` 零写入副作用。
+    if !ephemeral && let Ok(cp_store) = minicoding_store::ShadowGitCheckpointStore::open_default() {
+        builder = builder.checkpoint_store(Arc::new(cp_store));
     }
 
     // 11d. 注入 Hook 注册表（恒常启用；`hook_registry` 在 4c 步预构建，ctx 侧已复用同一实例）。

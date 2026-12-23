@@ -89,12 +89,11 @@ pub fn path_to_file_uri(path: &Utf8Path) -> String {
         encoded.push_str("file:///");
     }
     for b in stripped.bytes() {
-        match b {
-            b'%' | b' ' | b'#' | b'?' | b'[' | b']' => {
-                use std::fmt::Write as _;
-                let _ = write!(encoded, "%{b:02X}");
-            }
-            _ => encoded.push(b as char),
+        if matches!(b, b'%' | b' ' | b'#' | b'?' | b'[' | b']') || !(0x20..0x80).contains(&b) {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "%{b:02X}");
+        } else {
+            encoded.push(b as char);
         }
     }
     encoded

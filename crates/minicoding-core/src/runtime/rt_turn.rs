@@ -61,19 +61,40 @@ impl Runtime {
                 .session_start_done
                 .swap(true, std::sync::atomic::Ordering::SeqCst)
             {
-                self.run_lifecycle_hook(
-                    crate::hooks::HookEvent::SessionStart,
-                    serde_json::Value::Null,
-                )
-                .await;
+                let _ = self
+                    .run_lifecycle_hook(
+                        crate::hooks::HookEvent::SessionStart,
+                        serde_json::Value::Null,
+                    )
+                    .await;
             }
 
-            // 全量接线：UserPromptSubmit（携带 prompt 文本）
-            self.run_lifecycle_hook(
-                crate::hooks::HookEvent::UserPromptSubmit,
-                serde_json::json!({ "prompt": user_input.text }),
-            )
-            .await;
+            // 全量接线：UserPromptSubmit（携带 prompt 文本；支持 HookDecision::Deny 阻断本次提交）
+            let submit_hook = self
+                .run_lifecycle_hook(
+                    crate::hooks::HookEvent::UserPromptSubmit,
+                    serde_json::json!({ "prompt": user_input.text }),
+                )
+                .await;
+            if submit_hook.decision == crate::hooks::HookDecision::Deny {
+                let reason = submit_hook
+                    .reason
+                    .unwrap_or_else(|| "UserPromptSubmit hook rejected prompt".to_string());
+                let notice = format!("[UserPromptSubmit Hook 拦截：{reason}]");
+                tracing::info!(reason = %reason, "turn blocked by UserPromptSubmit hook");
+                self.append_terminal_notice(&notice).await;
+                let event = Event::TurnEnd {
+                    stop_reason: StopReason::Stopped,
+                };
+                self.persist_event(&event).await;
+                self.events.emit(event);
+                drop(turn_guard);
+                self.pending_hook_contexts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
+                return Ok(TurnOutcome::Finished(Message::assistant_text(notice)));
+            }
 
             // 0. 轮前捕获独立 Shadow Git 工作区检查点（ReadOnly 跳过扫描消除首轮冷启动延迟）。
             {
@@ -104,10 +125,18 @@ impl Runtime {
                 }
             }
 
-            // 1. 构造用户消息并入库（消费多模态 attachments 与 context_hint）
+            // 1. 构造用户消息并入库（含附件时移入阻塞线程池，避免同步文件读取阻塞 Tokio worker）
             let ws_dir_for_input = self.workspace_snapshot().workdir;
-            let user_msg =
-                super::harness::build_user_message_from_input(user_input, &ws_dir_for_input);
+            let user_msg = if user_input.attachments.is_empty() {
+                super::harness::build_user_message_from_input(user_input, &ws_dir_for_input)
+            } else {
+                let wd_owned = ws_dir_for_input.clone();
+                tokio::task::spawn_blocking(move || {
+                    super::harness::build_user_message_from_input(user_input, &wd_owned)
+                })
+                .await
+                .map_err(|e| RuntimeError::Config(format!("attachment loader join failed: {e}")))?
+            };
             self.persist_message_and_emit(user_msg).await?;
 
             // 配置快照：锁内短读后克隆
@@ -122,10 +151,12 @@ impl Runtime {
             let turn_timeout = Duration::from_secs(config_snapshot.context.turn_timeout_sec);
 
             let turn_fut = async move {
+                const MAX_STOP_HOOK_CONTINUES: u32 = 3;
                 let mut call_signatures: Vec<String> = Vec::new();
                 let mut fingerprint_streaks: HashMap<String, u32> = HashMap::new();
                 let mut reminded_levels: HashMap<String, u32> = HashMap::new();
                 let mut verify_attempts: u32 = 0;
+                let mut stop_hook_continues: u32 = 0;
 
                 for iter in 0..max_iters {
                     self.current_turn
@@ -251,6 +282,38 @@ impl Runtime {
                                 .await
                             {
                                 let fb_msg = Message::user_text(failure_feedback);
+                                self.persist_message_and_emit(fb_msg).await?;
+                                continue;
+                            }
+                        }
+                        // Stop Hook：仅在非 Filtered/Interrupted 的正常回合结束路径触发；返回 Deny 时要求模型继续修复（最多 3 次防死循环）。
+                        let allow_stop_hook = !matches!(
+                            llm_stop_reason,
+                            Some(StopReason::Filtered { .. } | StopReason::Interrupted)
+                        );
+                        if allow_stop_hook && stop_hook_continues < MAX_STOP_HOOK_CONTINUES {
+                            let stop_res = self
+                                .run_lifecycle_hook(
+                                    crate::hooks::HookEvent::Stop,
+                                    serde_json::json!({
+                                        "assistant_text": assistant_msg.text(),
+                                        "attempt": stop_hook_continues,
+                                    }),
+                                )
+                                .await;
+                            if stop_res.decision == crate::hooks::HookDecision::Deny {
+                                stop_hook_continues += 1;
+                                let reason = stop_res.reason.unwrap_or_else(|| {
+                                    "Stop hook requested continuation before concluding".to_string()
+                                });
+                                tracing::info!(
+                                    attempt = stop_hook_continues,
+                                    reason = %reason,
+                                    "Stop hook rejected turn completion; continuing loop"
+                                );
+                                let fb_msg = Message::user_text(format!(
+                                    "[Stop Hook 要求继续执行（第 {stop_hook_continues}/{MAX_STOP_HOOK_CONTINUES} 次）]\n{reason}"
+                                ));
                                 self.persist_message_and_emit(fb_msg).await?;
                                 continue;
                             }

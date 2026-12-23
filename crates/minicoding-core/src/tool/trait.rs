@@ -2,7 +2,6 @@
 //!
 //! 手动 `Pin<Box<dyn Future + Send>>` 返回类型保证 `dyn` 兼容。
 
-use crate::journal::Journal;
 use crate::model::{SideEffect, ToolError, ToolResult, ToolSchema};
 use crate::provider::BoxFuture;
 use crate::sandbox::{SandboxDriver, SandboxPolicy};
@@ -74,8 +73,6 @@ pub struct ToolContext {
     pub sandbox_driver: Option<Arc<dyn SandboxDriver>>,
     /// OS 沙箱策略（可选，与 `sandbox_driver` 配套）。
     pub sandbox_policy: Option<SandboxPolicy>,
-    /// 文件改动 journal（可选，`fs.write`/`fs.edit`/`fs.delete` 用）。
-    pub journal: Option<Arc<dyn Journal>>,
     /// 点对点交互器（可选，`ui.ask` 类主动提问工具用，见 `design.md` §9.1）。
     ///
     /// Runtime 注入真实实现（Interactive/Tui/Web Prompter）；未注入时
@@ -103,7 +100,6 @@ impl std::fmt::Debug for ToolContext {
             .field("session_id", &self.session_id)
             .field("timeout", &self.timeout)
             .field("has_sandbox", &self.sandbox_driver.is_some())
-            .field("has_journal", &self.journal.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -122,7 +118,6 @@ impl ToolContext {
             max_read_bytes: 1024 * 1024,
             sandbox_driver: None,
             sandbox_policy: None,
-            journal: None,
             prompter: None,
             events: None,
             audit: None,
@@ -188,20 +183,6 @@ impl ToolContext {
     #[must_use]
     pub fn with_sandbox_fail_closed(mut self, fail_closed: bool) -> Self {
         self.sandbox_fail_closed = fail_closed;
-        self
-    }
-
-    /// 链式注入 journal。
-    #[must_use]
-    pub fn with_journal(mut self, journal: Arc<dyn Journal>) -> Self {
-        self.journal = Some(journal);
-        self
-    }
-
-    /// 链式注入可选 journal（`Option` 版本，便于 `Runtime` 透传 `Option<Arc<...>>`）。
-    #[must_use]
-    pub fn with_journal_opt(mut self, journal: Option<Arc<dyn Journal>>) -> Self {
-        self.journal = journal;
         self
     }
 

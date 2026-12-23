@@ -17,7 +17,6 @@ use super::plan_handle::PlanControllerHandle;
 use crate::config::{ConfigWatcher, RuntimeConfig};
 use crate::context::ContextManager;
 use crate::hooks::HookRegistry;
-use crate::journal::Journal;
 use crate::model::{Message, RuntimeError, Session, UserInput};
 use crate::policy::{PermissionPolicy, PermissionPrompter, PlanModeController, PlanModeSnapshot};
 use crate::provider::LlmProvider;
@@ -125,8 +124,6 @@ pub struct Runtime {
     pub(crate) sandbox_driver: Arc<dyn SandboxDriver>,
     /// 沙箱不可用/初始化失败时 fail-closed（`true` → 拒绝执行而非询问沙箱外运行）。
     pub(crate) sandbox_fail_closed: bool,
-    /// 文件改动 journal（可选，`fs.write/edit/delete` 成功后 `record`，C-28）。
-    pub(crate) journal: Option<Arc<dyn Journal>>,
     /// 沙箱拒绝检测器（抽象注入，默认 `NoopDenialDetector` 兜底）。
     pub(crate) denial_detector: Arc<dyn crate::sandbox::SandboxDenialDetector>,
     /// 当前 turn 内 LLM 迭代下标（0-based，每次工具循环迭代覆写）。
@@ -478,14 +475,6 @@ impl Runtime {
     #[must_use]
     pub fn subagent_runner(&self) -> Arc<dyn crate::agent::SubagentRunner> {
         self.subagent_runner.clone()
-    }
-
-    /// 返回 `Journal` 引用（`/undo` REPL 命令用，M5 ）。
-    ///
-    /// `file-undo` feature 未启用时返回 `None`，CLI 据此决定 `/undo` 是否可用。
-    #[must_use]
-    pub fn journal(&self) -> Option<Arc<dyn Journal>> {
-        self.journal.clone()
     }
 
     /// 注册依赖 Runtime 自身引用的工具（`plan.exit`/`task.spawn`，M5 ）。

@@ -623,3 +623,200 @@ async fn smoke_l4_hard_truncate_reachable() {
         "L4 后应降至阈值下"
     );
 }
+
+/// 验证 40+ 轮长程对话经历多代增量压缩后，早期关键架构约束不因 Context Collapse 丢失，
+/// 且 `tool_use`/`tool_result` 配对完整性与收敛阈值全程保持成立。
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn long_horizon_45_turn_incremental_compaction_retains_early_constraints() {
+    use std::sync::Mutex;
+
+    /// 模拟真实增量合并型摘要模型：接收 `<previous_checkpoint>` 与 `<new_delta_transcript>`，
+    /// 保留前序检查点中的所有约束哨兵并追加新轮次摘要。
+    struct IncrementalMergeProvider {
+        seen_prompts: Mutex<Vec<String>>,
+    }
+
+    impl LlmProvider for IncrementalMergeProvider {
+        fn id(&self) -> &'static str {
+            "incremental-merge-eval"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                supports_tool_call: false,
+                supports_vision: false,
+                supports_streaming: true,
+                supports_json_mode: false,
+                context_window: 8_192,
+                max_output: 1_024,
+            }
+        }
+        fn tokenizer(&self) -> std::sync::Arc<dyn Tokenizer> {
+            std::sync::Arc::new(CharTokenizer)
+        }
+        fn chat_stream(
+            &self,
+            req: ChatRequest,
+        ) -> BoxFuture<'_, Result<BoxStream<'static, Result<Delta, LlmError>>, LlmError>> {
+            let prompt_text: String = req
+                .messages
+                .iter()
+                .map(Message::text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.seen_prompts
+                .lock()
+                .expect("seen_prompts")
+                .push(prompt_text.clone());
+
+            let mut preserved: Vec<&str> = Vec::new();
+            for sentinel in [
+                "ARCH-CONSTRAINT:SQLITE-WAL-ONLY",
+                "SEC-RULE:PROTECT-AGENTS-C23",
+                "API-CONTRACT:/api/v2/sessions",
+            ] {
+                if prompt_text.contains(sentinel) {
+                    preserved.push(sentinel);
+                }
+            }
+            let summary = format!(
+                "Goals & Constraints: [{}]\nCompleted turns merged incrementally.",
+                preserved.join(", ")
+            );
+            let stream: BoxStream<'static, Result<Delta, LlmError>> =
+                Box::pin(futures::stream::iter(vec![
+                    Ok(Delta::Text(summary)),
+                    Ok(Delta::Stop(StopReason::EndTurn)),
+                ]));
+            Box::pin(async move { Ok(stream) })
+        }
+        fn count_tokens(&self, messages: &[Message]) -> BoxFuture<'_, usize> {
+            let n = CharTokenizer.count_messages(messages);
+            Box::pin(async move { n })
+        }
+    }
+
+    let tokenizer = CharTokenizer;
+    let budget = TokenBudget {
+        context_window: 10_000,
+        reserved_output: 500,
+        safety_margin: 0,
+        ratio: 0.85, // compact threshold = 8_075 chars
+    };
+    let provider = IncrementalMergeProvider {
+        seen_prompts: Mutex::new(Vec::new()),
+    };
+
+    let mut msgs = vec![
+        Message::system_text("You are minicoding, a terminal coding assistant."),
+        Message::user_text(
+            "Initial project constraints: ARCH-CONSTRAINT:SQLITE-WAL-ONLY, \
+             SEC-RULE:PROTECT-AGENTS-C23, API-CONTRACT:/api/v2/sessions.",
+        ),
+    ];
+
+    let mut compaction_generations = 0usize;
+    for turn in 0..45usize {
+        msgs.push(Message::user_text(format!(
+            "Turn {turn:02}: inspect and refactor module_{turn:02}.rs keeping all initial constraints."
+        )));
+        msgs.push(assistant_head(turn));
+        msgs.push(tool_result_msg(turn));
+
+        if tokenizer.count_messages(&msgs) > budget.compact_threshold() {
+            let res = compress_pipeline(
+                &mut msgs,
+                &tokenizer,
+                &budget,
+                Some(&provider),
+                Some((turn as u64 + 1) * 3),
+                &SummarizeConfig::default(),
+            )
+            .await
+            .expect("incremental compaction must succeed");
+            if res.summarized_count > 0 {
+                compaction_generations += 1;
+            }
+            assert!(
+                tokenizer.count_messages(&msgs) <= budget.compact_threshold(),
+                "turn {turn}: tokens must converge below threshold"
+            );
+            assert_pairing_invariant(&msgs);
+        }
+    }
+
+    assert!(
+        compaction_generations >= 3,
+        "45 turns must exercise >=3 multi-generation incremental compactions, got {compaction_generations}"
+    );
+    {
+        let prompts = provider.seen_prompts.lock().expect("seen_prompts");
+        assert!(
+            prompts.iter().any(|p| p.contains("<previous_checkpoint>")),
+            "subsequent compactions must feed <previous_checkpoint> into incremental delta merge"
+        );
+    }
+    let joined_history: String = msgs
+        .iter()
+        .map(Message::text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    for sentinel in [
+        "ARCH-CONSTRAINT:SQLITE-WAL-ONLY",
+        "SEC-RULE:PROTECT-AGENTS-C23",
+        "API-CONTRACT:/api/v2/sessions",
+    ] {
+        assert!(
+            joined_history.contains(sentinel),
+            "early constraint `{sentinel}` lost after {compaction_generations} compaction generations"
+        );
+    }
+
+    // 同步验证离线启发式降级路径在 45 轮多代压缩下同样保留早期约束与配对完整
+    let failing = MockSummaryProvider::failing();
+    let mut offline_msgs = vec![
+        Message::system_text("You are minicoding, a terminal coding assistant."),
+        Message::user_text(
+            "Initial project constraints: ARCH-CONSTRAINT:SQLITE-WAL-ONLY, \
+             SEC-RULE:PROTECT-AGENTS-C23.",
+        ),
+    ];
+    let mut offline_gens = 0usize;
+    for turn in 0..45usize {
+        offline_msgs.push(Message::user_text(format!(
+            "Offline turn {turn:02}: work on crate_{turn:02}."
+        )));
+        offline_msgs.push(assistant_head(turn));
+        offline_msgs.push(tool_result_msg(turn));
+        if tokenizer.count_messages(&offline_msgs) > budget.compact_threshold() {
+            let res = compress_pipeline(
+                &mut offline_msgs,
+                &tokenizer,
+                &budget,
+                Some(&failing),
+                Some((turn as u64 + 1) * 3),
+                &SummarizeConfig::default(),
+            )
+            .await
+            .expect("offline heuristic compaction must succeed");
+            if res.summarized_count > 0 {
+                offline_gens += 1;
+            }
+            assert!(res.fallback_used || res.masked_count > 0);
+            assert_pairing_invariant(&offline_msgs);
+        }
+    }
+    assert!(
+        offline_gens >= 3,
+        "offline path expected >=3 generations, got {offline_gens}"
+    );
+    let offline_text: String = offline_msgs
+        .iter()
+        .map(Message::text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        offline_text.contains("ARCH-CONSTRAINT:SQLITE-WAL-ONLY"),
+        "offline incremental heuristic fallback must preserve early checkpoint constraints"
+    );
+}

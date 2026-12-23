@@ -2,9 +2,9 @@
 //!
 //! - 稳定段（1–6，`cacheable = true`）：`Identity` / `System` / `ProjectRules` /
 //!   `TaskGuidelines` / `Communication` / `Environment`；
-//! - 易变段（8–10，`cacheable = false`）：`ToolSummary` / `Extension` / `Skills`。
+//! - 易变段（7–9，`cacheable = false`）：`ToolSummary` / `Extension` / `Skills`。
 //!
-//! 长期记忆已统一收口至 `AutoMemoryContributor::with_unified_long_term(true)`，不再保留空置的静态 `UserRulesContributor`。
+//! 跨会话记忆已统一收口至 SQLite `state.db::auto_memories`（由 `AutoMemoryContributor` 实时注入）。
 
 pub mod communication;
 pub mod environment;

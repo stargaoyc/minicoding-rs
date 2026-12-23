@@ -7,7 +7,7 @@
 //! POST   /sessions                          → CreateSession
 //! POST   /sessions/{id}/messages            → SendUserMessage（202，turn 异步执行）
 //! POST   /sessions/{id}/cancel              → Cancel
-//! POST   /sessions/{id}/undo                → Undo（journal 回滚最近 n 批文件改动）
+//! POST   /sessions/{id}/undo                → Undo（Shadow Git 检查点回滚）
 //! POST   /sessions/{id}/permission-mode     → SetPermissionMode（权限模式切换）
 //! GET    /sessions                          → ListSessions
 //! GET    /sessions/{id}                     → GetSession
@@ -16,7 +16,7 @@
 //! GET    /sessions/{id}/workspace           → WorkspaceRoot（工作区）
 //! GET    /sessions/{id}/workspace/list      → WorkspaceList（单层，ignore 过滤）
 //! GET    /sessions/{id}/workspace/read      → WorkspaceRead（≤ 64 KiB 截断）
-//! GET    /sessions/{id}/workspace/diff      → WorkspaceDiff（journal 改动历史）
+//! GET    /sessions/{id}/workspace/diff      → WorkspaceDiff（Shadow Git 持久化差异）
 //! POST   /sessions/{id}/workspace           → WorkspaceSwitch（Ask 审批）
 //! ```
 //!
@@ -733,11 +733,9 @@ async fn cancel_turn(
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
-/// `POST /sessions/{id}/undo` — 回滚最近 n 批文件改动。
+/// `POST /sessions/{id}/undo` — 回滚最近 n 步工作区改动（Shadow Git 单一引擎）。
 ///
-/// 入口与 CLI `/undo` 一致：`Runtime` 注入的 `Journal::undo`
-/// （server 端由 `runtime_builder` 注入 `FileChangeJournal`，见其 §11b）。
-/// 冲突文件不强行覆盖，记入 `failed_files` 返回（C-28）；
+/// 入口与 CLI `/undo` 一致：调用 `Runtime::undo_workspace`，
 /// 反向恢复落审计（C-28/AGENTS.md §5.5）。
 ///
 /// # Errors

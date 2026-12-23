@@ -122,7 +122,7 @@ async fn main() -> anyhow::Result<()> {
 | `POST /sessions/{id}/rewind` | Shadow Git 检查点回溯：`{ steps?, mode?: "code_only" \| "conversation_only" \| "both" }` |
 | `POST /sessions/{id}/redo-rewind` | 撤销最近一次 `/rewind` |
 | `GET /sessions/{id}/cost` | 返回累计 token、Prompt Cache 命中率与实时估算美元花费 |
-| `POST /sessions/{id}/undo` | 撤销工作区文件改动（优先走 Shadow Git 检查点，无检查点时回退内存 `FileChangeJournal`） |
+| `POST /sessions/{id}/undo` | 撤销工作区文件改动（由 Shadow Git 独立检查点单一引擎执行，覆盖 `fs.*` 与 `shell.run` 改动并跨重启持久） |
 | `POST /sessions/{id}/permission-mode` | 切换 `plan` / `auto` / `default` / `bypass_permissions`（历史 `accept_edits` 自动映射为 `auto`） |
 | `GET /sessions/{id}/permissions/pending` | 查询待决权限请求（含脱敏红绿行级 Diff 预览与可用选项） |
 | `POST /sessions/{id}/permissions/{pid}` | 提交审批决策（`allow` / `allow_always` / `{ deny }` / `{ deny_always }`） |
@@ -144,5 +144,4 @@ async fn main() -> anyhow::Result<()> {
 
 | 入口 | 启动方式 | 用途 |
 | :--- | :--- | :--- |
-| **ACP v1** | `minicoding serve --acp` | 面向编辑器（Zed / JetBrains）的标准 ACP v1 JSON-RPC over stdio 适配（首帧自动探测标准 NDJSON 与旧 `Content-Length`；支持 `session/new|load|list|close|delete|prompt|cancel|set_mode`、工具 `locations` 跳转、`session/request_permission` 双向审批与 `elicitation/create`） |
-| **MCP Server** | `minicoding serve --as-mcp-server`（`mcp` feature） | 将内置工具通过 stdio 暴露给其他 MCP Client（默认仅只读工具，写工具需显式 `--expose-write-tools` 并经权限与审计） |
+| **ACP v1** | `minicoding serve --acp` | 面向编辑器（Zed / JetBrains）的标准 ACP v1 JSON-RPC over stdio 适配（首帧自动探测标准 NDJSON 与旧 `Content-Length`；支持 `session/new|load|list|close|delete|prompt|cancel|set_mode`、重载历史回放、工具 `locations` 跳转、`session/request_permission` 双向审批与 `elicitation/create`） |

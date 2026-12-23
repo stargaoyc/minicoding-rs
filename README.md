@@ -86,7 +86,7 @@ Embeddable Rust SDK usage is documented in [`docs/api.md`](docs/api.md#3-嵌入�
 ### Runtime, Providers & Storage
 - **Providers, Subagents & Reliability**: OpenAI Chat Completions, OpenAI Responses API (`/v1/responses`), Anthropic (persisted `Thinking` blocks + signatures across tool calls), and Ollama. Supports `minicoding models list|sync` (Models.dev catalog sync with mtime hot-reload), `[[provider.fallbacks]]`, `[provider.roles]` routing, multi-format `Retry-After` parsing with 429 backoff, real-time retry countdowns across CLI/TUI/Web, `/cost` + `max_budget_usd` caps, and typed subagents with non-escalating OS sandbox clamping, per-subagent `max_cost_usd` budgets, and controlled `.minicoding/team/<key>.json` shared state.
 - **Per-Session Actor & Checkpoints**: Independent session actor with instant cancellation (`Esc` / `POST /cancel`), mid-turn `/steer`, and isolated Shadow Git checkpoints powering `/undo`, `/rewind`, and workspace diffs without touching the user's `.git`.
-- **Single-Source SQLite Storage**: Mandatory SQLite WAL (`state.db`) for sessions, atomic message/event outbox, FTS5 search, and unified live `long_term.md` + `auto_memories` injection. Legacy JSONL sessions remain readable for migration and `minicoding session export`.
+- **Single-Source SQLite Storage**: Mandatory SQLite WAL (`state.db`) for sessions, atomic message/event outbox, FTS5 search, and single-source `auto_memories` (automatically migrating legacy `long_term.md` on startup). Legacy JSONL sessions remain readable for migration and `minicoding session export`.
 
 ---
 
@@ -109,7 +109,7 @@ minicoding-rs/
 ├── Cargo.toml                   # 7 core/capability/app crates + 1 desktop crate (edition 2024, MSRV 1.99)
 ├── AGENTS.md                    # Development conventions and architectural constraints
 ├── docs/                        # Reference docs, config.schema.json, rfcs/ (0001-0010), archive/
-├── eval/                        # 8-task benchmark, ablation runner, and 109 invariant checks
+├── eval/                        # 10-task Rust/Python/JS benchmark, ablation runner, and 110 invariant checks
 ├── deploy/observability/        # Docker Compose stack (OTel Collector, Jaeger, Prometheus, Grafana)
 └── crates/
     ├── minicoding-core/         # L1: models, traits, runtime, actor, compaction, Shell AST, policy, hooks
@@ -118,7 +118,7 @@ minicoding-rs/
     ├── minicoding-providers/    # L2: OpenAI/Responses/Anthropic/Ollama, Transform, Retry, Fallback, RoleRouter
     ├── minicoding-store/        # L2: SQLite WAL/FTS5/Outbox, Shadow Git, memory, skills, read-only JSONL
     ├── minicoding-tools/        # L2: fs (Hashline), shell, web, git, repo.map, repo.symbol, LSP, worktree, MCP
-    ├── minicoding-app/          # L3: single composition root (CLI, TUI, SDK, HTTP/SSE, ACP, MCP server)
+    ├── minicoding-app/          # L3: single composition root (CLI, TUI, SDK, HTTP/SSE, ACP v1)
     ├── minicoding-desktop/      # Tauri 2.x desktop shell (feature `desktop`)
     └── minicoding-web/          # React 19 + TypeScript 7 + Vite 8 + Tailwind v4 SPA
 ```

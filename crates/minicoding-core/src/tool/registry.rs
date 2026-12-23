@@ -259,7 +259,6 @@ pub fn tool_allowed_in_profile(name: &str, profile: crate::config::ToolProfile) 
         "task.spawn",
         "skill.list",
         "skill.read",
-        "progress.update",
         "tool.search",
     ];
     match profile {

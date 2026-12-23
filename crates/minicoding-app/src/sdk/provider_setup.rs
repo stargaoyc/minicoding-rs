@@ -3,7 +3,6 @@
 use camino::Utf8PathBuf;
 use minicoding_core::config::{ProviderConfig, SmallProviderConfig};
 use minicoding_core::hooks::HookRegistry;
-use minicoding_core::memory::MemoryStore;
 use minicoding_core::model::SessionId;
 use minicoding_core::provider::LlmProvider;
 use minicoding_core::sandbox::{SandboxDriver, SandboxPolicy};
@@ -33,15 +32,12 @@ pub fn build_hook_registry_with_audit(
 /// 构造标准 `PromptPipeline` 与 `PromptContext` 模板（恒常启用，供 CLI/SDK/Server 复用）。
 ///
 /// 采用清晰的 2 层记忆与规则架构：
-/// - Layer 1（项目规则）：`AGENTS.md` 分层文档（`ProjectRulesContributor`）；
-/// - Layer 2（统一实时记忆与跨会话进度）：`AutoMemoryContributor` 启用 `with_unified_long_term(true)`
-///   统一实时加载 `long_term.md` + SQLite `auto_memories` + FTS5 检索并共享单一字符预算（消除启动期
-///   静态快照 `user_rules` 导致的双份读盘与轮中陈旧问题），搭配 `ProgressContributor` 注入 `.minicoding/progress.md`。
+/// - Layer 1（项目规则）：`AGENTS.md` 分层文档（`ProjectRulesContributor`）与路径作用域规则（`ScopedRulesContributor`）；
+/// - Layer 2（统一实时记忆与跨会话进度）：`AutoMemoryContributor` 直连 SQLite `auto_memories` + FTS5 检索（历史 `long_term.md` 自动一次性迁移导入），搭配 `ProgressContributor` 注入由 `task.*` 自动同步的 `.minicoding/progress.md`。
 #[must_use]
 pub fn build_prompt_pipeline(
     workdir: &Utf8PathBuf,
     auto_memory: Arc<AutoMemory>,
-    long_term_store: Arc<dyn MemoryStore>,
     skill_store: &Arc<dyn minicoding_core::skill::SkillStore>,
     storage_bundle: &minicoding_store::StorageBundle,
 ) -> Option<(
@@ -61,9 +57,7 @@ pub fn build_prompt_pipeline(
     let mut auto_contrib = minicoding_store::auto_contributor::AutoMemoryContributor::new(
         auto_memory,
         minicoding_store::auto_contributor::DEFAULT_MAX_CHARS,
-    )
-    .with_long_term_store(long_term_store)
-    .with_unified_long_term(true);
+    );
     if let Some(sqlite) = storage_bundle.sqlite_store() {
         auto_contrib = auto_contrib.with_sqlite_store(sqlite);
     }
@@ -146,23 +140,24 @@ fn build_single_provider(
             OpenAiProvider::with_name(name, api_base, api_key, model)?
                 .with_supports_vision(supports_vision),
         )),
-        OPENAI_RESPONSES_PROVIDER_ID => Ok(Arc::new(OpenAiResponsesProvider::with_name(
-            name, api_base, api_key, model,
-        )?)),
-        ANTHROPIC_PROVIDER_ID => Ok(Arc::new(AnthropicProvider::with_name(
-            name, api_base, api_key, model,
-        )?)),
+        OPENAI_RESPONSES_PROVIDER_ID => Ok(Arc::new(
+            OpenAiResponsesProvider::with_name(name, api_base, api_key, model)?
+                .with_supports_vision(supports_vision),
+        )),
+        ANTHROPIC_PROVIDER_ID => Ok(Arc::new(
+            AnthropicProvider::with_name(name, api_base, api_key, model)?
+                .with_supports_vision(supports_vision),
+        )),
         OLLAMA_PROVIDER_ID => {
             let resolved_base = if api_base.is_empty() {
                 OLLAMA_DEFAULT_API_BASE.to_string()
             } else {
                 api_base.to_string()
             };
-            Ok(Arc::new(OllamaProvider::with_name(
-                name,
-                resolved_base,
-                model,
-            )?))
+            Ok(Arc::new(
+                OllamaProvider::with_name(name, resolved_base, model)?
+                    .with_supports_vision(supports_vision),
+            ))
         }
         other => Err(minicoding_core::model::LlmError::Client {
             status: 400,

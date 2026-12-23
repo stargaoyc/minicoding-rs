@@ -581,7 +581,36 @@ async fn handle_load_conversation(
     }
     let p: LoadParams = serde_json::from_value(params)?;
     match mgr.get_or_load(&p.conversation_id).await {
-        Ok(_) => {
+        Ok(session) => {
+            // 标准 ACP v1 `session/load`：返回响应前按顺序回放历史消息（user_message_chunk / agent_message_chunk），
+            // 供 Zed / JetBrains 在重载会话时完整恢复聊天视图（旧 ContentLength 兼容模式保持原行为）。
+            if format == WireFormat::Ndjson {
+                let snap = session.runtime.context().snapshot().await;
+                for msg in &snap.messages {
+                    let text = msg.text();
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let update_kind = match msg.role {
+                        minicoding_core::model::Role::User => "user_message_chunk",
+                        minicoding_core::model::Role::Assistant => "agent_message_chunk",
+                        minicoding_core::model::Role::System
+                        | minicoding_core::model::Role::Tool => continue,
+                    };
+                    let notif = serde_json::json!({
+                        "jsonrpc": Version,
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": p.conversation_id,
+                            "update": {
+                                "sessionUpdate": update_kind,
+                                "content": { "type": "text", "text": text },
+                            }
+                        }
+                    });
+                    write_jsonrpc(stdout, format, &notif).await?;
+                }
+            }
             write_ok_response(
                 stdout,
                 format,

@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 347,
-    "total_rust_loc": 105549,
+    "rust_file_count": 340,
+    "total_rust_loc": 103219,
     "god_files_gt_1000_loc": 0,
     "prod_god_files_gt_1000_loc": 0,
     "prod_god_files_list": [],
-    "large_files_501_1000_loc": 65,
+    "large_files_501_1000_loc": 66,
     "max_file": {
       "path": "crates/minicoding-tools/src/symbol_index.rs",
       "loc": 984
@@ -18,8 +18,8 @@
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 109,
-    "total": 109,
+    "passed": 110,
+    "total": 110,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -72,7 +72,7 @@
       },
       "journal_reconciles_total_bytes": {
         "passed": true,
-        "detail": "FileChangeJournal must use unified state lock, reclaim total_bytes on undo/reset, and preserve retry order"
+        "detail": "Legacy in-memory FileChangeJournal must stay removed and ShadowGitCheckpointStore must serve as the sole undo/diff engine"
       },
       "windows_sandbox_terminates_on_assign_failure": {
         "passed": true,
@@ -132,7 +132,7 @@
       },
       "workdir_switch_syncs_all_anchors": {
         "passed": true,
-        "detail": "Runtime::switch_workdir must synchronize sandbox_policy, policy_persist, journal, ctx, and skill_store"
+        "detail": "Runtime::switch_workdir must synchronize sandbox_policy, policy_persist, ctx, and skill_store"
       },
       "unified_subprocess_env_whitelist": {
         "passed": true,
@@ -188,7 +188,7 @@
       },
       "mcp_server_enforces_l0_policy_deny": {
         "passed": true,
-        "detail": "ToolExposer must enforce L0 Verdict::Deny and CLI serve must call serve_as_mcp_server_with_policy"
+        "detail": "Reverse --as-mcp-server exposure and mcp/server module must stay removed while retaining MCP client and ACP v1"
       },
       "phase3_sqlite_wal_fts5_unified_store": {
         "passed": true,
@@ -348,7 +348,7 @@
       },
       "eval_runner_modernized_and_expanded_benchmarks": {
         "passed": true,
-        "detail": "eval/runner.py must build minicoding-app, eval/metrics.py must support SQLite+cache metrics, and eval/tasks must have >=8 tasks (found 8)"
+        "detail": "eval/runner.py must build minicoding-app, eval/metrics.py must support SQLite+cache metrics, and eval/tasks must have >=8 tasks (found 10)"
       },
       "v2_2_deep_audit_closure": {
         "passed": true,
@@ -372,7 +372,7 @@
       },
       "windows_job_memory_limit_smart_init_ablation_and_hygiene": {
         "passed": true,
-        "detail": "Windows sandbox must enforce Job memory cap, doctor must probe WSL/Docker, init must detect stack, ablation.py must exist, and builtin.rs must be <500 LOC (found 384)"
+        "detail": "Windows sandbox must enforce Job memory cap, doctor must probe WSL/Docker, init must detect stack, ablation.py must exist, and builtin.rs must be <500 LOC (found 368)"
       },
       "v2_3_deep_security_and_telemetry_closure": {
         "passed": true,
@@ -432,15 +432,15 @@
       },
       "rfc0009_auto_mode_defer_supply_chain_progress_and_flagship_web_ux": {
         "passed": true,
-        "detail": "RFC-0009: must implement Auto Mode classifier, HookDecision::Defer, MCP SHA-256 pinning & ScanMcpInjection hook, ProgressContributor + progress.update, supports_vision override, empty feature & deprecated cleanup, and flagship Web/Desktop UX (CommandPalette, Toaster without window.alert, Auto Mode, session search/delete, keyboard permission approval)"
+        "detail": "RFC-0009: must implement Auto Mode classifier, HookDecision::Defer, MCP SHA-256 pinning & ScanMcpInjection hook, ProgressContributor synced from task.*, supports_vision override, empty feature & deprecated cleanup, and flagship Web/Desktop UX (CommandPalette, Toaster without window.alert, Auto Mode, session search/delete, keyboard permission approval)"
       },
       "rfc0010_legacy_jsonl_consolidation_god_file_split_sse_sync_and_unwrap_hygiene": {
         "passed": true,
-        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (630 LOC) and sqlite/mod.rs (679 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 0: [])"
+        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (619 LOC) and sqlite/mod.rs (679 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 0: [])"
       },
       "production_hardening_retry_countdown_symbol_index_micro_compact_and_unified_memory": {
         "passed": true,
-        "detail": "Must wire live LlmRetrying countdown (backend+Web), parse_retry_after_ms, EventCursor::allocate_ephemeral_seq, soft_compact_messages L1 micro-compaction, O(1) delete_persistent, remove dead command.rs & unmounted split files, provide repo.symbol + LSP fallback, and unify live long_term+auto memory injection"
+        "detail": "Must wire live LlmRetrying countdown (backend+Web), parse_retry_after_ms, EventCursor::allocate_ephemeral_seq, soft_compact_messages L1 micro-compaction, O(1) delete_persistent, remove dead command.rs & unmounted split files, provide repo.symbol + LSP fallback, and consolidate memory into single-source SQLite AutoMemory"
       },
       "incremental_compaction_priority_project_rules_scoped_rules_and_cursor_eviction": {
         "passed": true,
@@ -457,6 +457,10 @@
       "post_rfc0011_redact_precision_unified_memory_exec_skill_single_context_and_ts_export_isolation": {
         "passed": true,
         "detail": "Post-RFC-0011 consolidation must enforce precise JSON/TOML redaction, synchronized async subagent shared_state, ACP v1 explicit elicitation mode + async session/list, single-walk symbol_index, unified memory.write default pool, exec --skill replacing recipe, single ContextManagerImpl + CharCountTokenizer, direct Runtime::summarize_session without SessionSummarizer, and isolated #[ignore] ts-rs exports with zero duplicate crates/*/bindings dirs"
+      },
+      "verification_first_bugfixes_single_undo_single_memory_task_progress_and_multilang_eval": {
+        "passed": true,
+        "detail": "Must enforce read-only PostToolUse (ScanMcpInjection), no double PostToolUse on failure, Stop/UserPromptSubmit/SubagentStop hooks, ACP session/load replay, supports_vision across all 4 providers, async permission diff preview, worktree_tests split, single Shadow Git undo, single SQLite AutoMemory, task.* progress sync, no --as-mcp-server, and 45-turn compaction + Python/JS eval tasks"
       }
     }
   }

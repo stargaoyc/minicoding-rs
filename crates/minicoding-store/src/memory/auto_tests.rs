@@ -699,3 +699,27 @@ fn render_multiple_entries_includes_all_topics() {
     assert!(rendered.contains("[pref]"));
     assert!(rendered.contains("[decision]"));
 }
+
+#[tokio::test]
+async fn legacy_long_term_md_migrates_once_and_does_not_resurrect_after_clear() {
+    let tmp = tempfile::tempdir().unwrap();
+    let legacy_path = tmp.path().join(LEGACY_LONG_TERM_FILE);
+    std::fs::write(&legacy_path, "Use SQLite WAL as single source of truth.\n").unwrap();
+
+    let mem = make(tmp.path());
+    let rendered = mem.load_rendered().await.unwrap();
+    assert!(rendered.contains("long-term-legacy"));
+    assert!(rendered.contains("Use SQLite WAL as single source of truth."));
+    assert!(
+        !legacy_path.exists(),
+        "legacy long_term.md 迁移后应重命名为 .migrated"
+    );
+    assert!(tmp.path().join("long_term.md.migrated").exists());
+
+    mem.clear().await.unwrap();
+    let after_clear = mem.load_rendered().await.unwrap();
+    assert!(
+        after_clear.is_empty(),
+        "clear 后不得从历史 long_term.md 复活"
+    );
+}
