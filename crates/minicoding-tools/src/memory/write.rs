@@ -96,6 +96,44 @@ impl AutoMemoryWriter for InMemoryAutoMemory {
     }
 }
 
+impl super::read::AutoMemoryReader for InMemoryAutoMemory {
+    fn read_by_topic(&self, topic: String) -> BoxFuture<'_, Result<Option<String>, ToolError>> {
+        Box::pin(async move {
+            let entries = self.entries.lock().await;
+            let found = entries
+                .iter()
+                .find(|(t, _, _, _, _)| t.eq_ignore_ascii_case(&topic))
+                .map(|(t, c, cat, conf, _)| {
+                    format!("## [{cat:?}] {t}\n\n{c}\n\n- confidence: {conf:.2}\n")
+                });
+            Ok(found)
+        })
+    }
+
+    fn search_entries(
+        &self,
+        query: String,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<String>, ToolError>> {
+        Box::pin(async move {
+            let q_lower = query.to_ascii_lowercase();
+            let entries = self.entries.lock().await;
+            let hits = entries
+                .iter()
+                .filter(|(t, c, _, _, _)| {
+                    t.to_ascii_lowercase().contains(&q_lower)
+                        || c.to_ascii_lowercase().contains(&q_lower)
+                })
+                .take(limit)
+                .map(|(t, c, cat, conf, _)| {
+                    format!("## [{cat:?}] {t}\n\n{c}\n\n- confidence: {conf:.2}\n")
+                })
+                .collect();
+            Ok(hits)
+        })
+    }
+}
+
 /// `memory.write` 工具：统一写入跨会话结构化记忆池（SQLite `state.db::auto_memories` 单一真相源）。
 pub struct MemoryWrite {
     schema: ToolSchema,

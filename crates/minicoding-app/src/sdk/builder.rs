@@ -28,8 +28,8 @@ use minicoding_core::tool::ToolRegistry;
 use minicoding_providers::{OLLAMA_PROVIDER_ID, RetryConfig, RetryProvider, TiktokenTokenizer};
 use minicoding_store::{AutoCategory, AutoMemory, StorageBundle};
 use minicoding_tools::{
-    AutoMemoryWriter, MemoryCategory, MemoryWrite, register_readonly_tools, register_shell_tools,
-    register_task_tools, register_write_tools,
+    AutoMemoryReader, AutoMemoryWriter, MemoryCategory, MemoryRead, MemoryWrite,
+    register_readonly_tools, register_shell_tools, register_task_tools, register_write_tools,
 };
 use std::io::IsTerminal;
 use std::sync::Arc;
@@ -66,6 +66,30 @@ impl AutoMemoryWriter for AutoMemoryAdapter {
     }
 }
 
+impl AutoMemoryReader for AutoMemoryAdapter {
+    fn read_by_topic(&self, topic: String) -> BoxFuture<'_, Result<Option<String>, ToolError>> {
+        Box::pin(async move {
+            self.inner
+                .read_by_topic(&topic)
+                .await
+                .map_err(|e: MemoryError| ToolError::Exec(format!("auto memory: {e}")))
+        })
+    }
+
+    fn search_entries(
+        &self,
+        query: String,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<String>, ToolError>> {
+        Box::pin(async move {
+            self.inner
+                .search_entries(&query, limit)
+                .await
+                .map_err(|e: MemoryError| ToolError::Exec(format!("auto memory: {e}")))
+        })
+    }
+}
+
 /// SDK 侧真实工具装配（测试守卫与生产共用，与 Server 共享同一注册表）。
 ///
 /// 注册集：readonly + ui + write + shell + git + web(optional) + task + memory.write + skill.*。
@@ -88,9 +112,13 @@ pub fn assemble_sdk_tool_registry(
     // 任务管理工具（SideEffect::None，单 in_progress 约束 + 依赖图成环检测）
     // 注入 EventBus clone，task.create/update 成功后广播 TaskUpdated 并自动同步 .minicoding/progress.md
     register_task_tools(&mut tools, Some(event_bus.clone()));
-    // 6b. 注册 memory.write 工具（统一写入 SQLite `auto_memories` 单一记忆池，C-27 指令内容降级 Ask）
-    let auto_store: Arc<dyn AutoMemoryWriter> = Arc::new(AutoMemoryAdapter { inner: auto_memory });
-    tools.register(Arc::new(MemoryWrite::new(auto_store)));
+    // 6b. 注册 memory.read（只读按需展开主题索引）与 memory.write（统一写入 SQLite `auto_memories` 单一记忆池，C-27 指令内容降级 Ask）
+    let auto_adapter = Arc::new(AutoMemoryAdapter { inner: auto_memory });
+    let auto_reader: Arc<dyn AutoMemoryReader> =
+        Arc::clone(&auto_adapter) as Arc<dyn AutoMemoryReader>;
+    let auto_writer: Arc<dyn AutoMemoryWriter> = auto_adapter;
+    tools.register(Arc::new(MemoryRead::new(auto_reader)));
+    tools.register(Arc::new(MemoryWrite::new(auto_writer)));
     // 6c. 注册技能工具（skill.list / skill.read，SideEffect::None 只读）
     minicoding_tools::register_skill_tools(&mut tools, skill_store);
     // 6d. 注册会话级溢出日志分页回读工具（spill.read，与 ToolOutputSpillMiddleware 配套，不放宽 fs.read 沙箱）

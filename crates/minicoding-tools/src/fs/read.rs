@@ -95,15 +95,29 @@ impl Tool for FsRead {
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
             let path = resolve_path(&workdir, &args.path)?;
 
-            // 先查文件大小再读——此前全量
-            // read_to_string 入内存后才截断，超大文本（如误指二进制/日志）
-            // 可打爆内存。超限直接报错并提示 offset/limit 分段读取。
+            // 先查文件大小：若超过单次全量读上限，当调用方显式指定 offset/limit 且未启用
+            // with_hashes 时，走有界流式按行切片读取（避免报错提示“use offset/limit”却仍拒绝的矛盾）；
+            // 否则直接拒绝并引导分段读取。
             if let Ok(meta) = tokio::fs::metadata(&path).await
                 && meta.len() > max_read_bytes as u64
             {
+                if (args.offset.is_some() || args.limit.is_some()) && !args.with_hashes {
+                    let offset = args.offset.unwrap_or(0);
+                    let limit = args.limit.unwrap_or(200);
+                    let segment = read_large_file_segment(
+                        &path,
+                        &args.path,
+                        offset,
+                        limit,
+                        max_read_bytes,
+                        max_output_bytes,
+                    )
+                    .await?;
+                    return Ok(segment);
+                }
                 return Err(ToolError::Io(std::io::Error::other(format!(
                     "file too large: {} bytes > limit {} bytes; \
-                     use offset/limit to read in segments",
+                     use offset/limit (without with_hashes) to read in segments",
                     meta.len(),
                     max_read_bytes
                 ))));
@@ -175,6 +189,84 @@ impl Tool for FsRead {
             _ => RenderIntent::default_for(result),
         }
     }
+}
+
+/// 对超过 `max_read_bytes` 的大文件按行流式读取 `[offset, offset + limit)` 片段，
+/// 严格控制单行与累计读取字节数防 OOM（C-07），并保持 UTF-8 校验与敏感文件 C-04 脱敏一致。
+async fn read_large_file_segment(
+    path: &camino::Utf8Path,
+    display_path: &str,
+    offset: usize,
+    limit: usize,
+    max_read_bytes: usize,
+    max_output_bytes: usize,
+) -> Result<ToolResult, ToolError> {
+    use tokio::io::AsyncBufReadExt;
+
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => ToolError::NotFound(display_path.to_string()),
+            _ => ToolError::Io(e),
+        })?;
+    let mut reader = tokio::io::BufReader::new(file);
+    let mut raw_line = Vec::new();
+    let mut selected: Vec<String> = Vec::new();
+    let mut line_idx = 0usize;
+    let mut collected_bytes = 0usize;
+    let mut scanned_bytes = 0usize;
+    // 流式扫描上限：允许向前跳过最多 `max_read_bytes * 8`（下限 16 MiB），防恶意巨型文件长时间空转
+    let scan_cap = max_read_bytes.saturating_mul(8).max(16 * 1024 * 1024);
+    let sensitive = is_sensitive_path(path);
+
+    while selected.len() < limit {
+        raw_line.clear();
+        let n = reader
+            .read_until(b'\n', &mut raw_line)
+            .await
+            .map_err(ToolError::Io)?;
+        if n == 0 {
+            break;
+        }
+        scanned_bytes = scanned_bytes.saturating_add(n);
+        if scanned_bytes > scan_cap && selected.is_empty() {
+            return Err(ToolError::Io(std::io::Error::other(format!(
+                "file offset {offset} exceeds streaming scan budget ({scan_cap} bytes)"
+            ))));
+        }
+        if raw_line.ends_with(b"\n") {
+            raw_line.pop();
+            if raw_line.ends_with(b"\r") {
+                raw_line.pop();
+            }
+        }
+        let Ok(line_str) = std::str::from_utf8(&raw_line) else {
+            return Ok(ToolResult::err_text(format!(
+                "文件是二进制（非 UTF-8 文本，位于第 {} 行）：无法直接读取，请改用 shell 命令（如 `file`/`xxd`）分析",
+                line_idx + 1
+            )));
+        };
+        if line_idx >= offset {
+            let safe_line = if sensitive {
+                minicoding_core::policy::redact(line_str)
+            } else {
+                line_str.to_string()
+            };
+            collected_bytes = collected_bytes.saturating_add(safe_line.len() + 1);
+            selected.push(safe_line);
+            if collected_bytes > max_output_bytes {
+                break;
+            }
+        }
+        line_idx += 1;
+    }
+
+    let (text, truncated) = truncate_output(selected.join("\n"), max_output_bytes);
+    let bytes = text.len();
+    let mut result = ToolResult::ok_text(text);
+    result.metadata.truncated = truncated;
+    result.metadata.bytes = bytes;
+    Ok(result)
 }
 
 /// 判断路径是否为敏感文件（应脱敏）——委托 `fs::is_sensitive_path`（共享）。
@@ -439,5 +531,51 @@ mod tests {
             tool.render_output(&result),
             RenderIntent::Json { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn large_file_allows_streaming_offset_limit_and_redacts_sensitive() {
+        let dir = tempdir().unwrap();
+        let workdir = camino::Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
+        let mut lines = Vec::new();
+        for i in 0..30 {
+            lines.push(format!(
+                "line-{i:02} API_KEY=sk-secret-1234567890abcdef padding"
+            ));
+        }
+        let body = lines.join("\n");
+        tokio::fs::write(workdir.join(".env").as_std_path(), &body)
+            .await
+            .unwrap();
+
+        let mut ctx = make_ctx(&workdir);
+        ctx.max_read_bytes = 128; // 小于文件体积，强制走流式分段分支
+        let tool = FsRead::new();
+
+        // 不带 offset/limit 拒绝整文件读取
+        let err = tool
+            .execute(serde_json::json!({"path": ".env"}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("file too large"));
+
+        // 显式 offset/limit 流式分段读取成功且敏感内容脱敏
+        let res = tool
+            .execute(
+                serde_json::json!({"path": ".env", "offset": 5, "limit": 3}),
+                &ctx,
+            )
+            .await
+            .expect("streaming segment should succeed");
+        let text = result_text(&res);
+        assert!(
+            text.contains("line-05") && text.contains("line-07"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("line-04") && !text.contains("line-08"),
+            "{text}"
+        );
+        assert!(!text.contains("sk-secret-1234567890abcdef"), "{text}");
     }
 }

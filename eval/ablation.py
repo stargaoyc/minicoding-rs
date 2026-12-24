@@ -3,8 +3,9 @@
 
 Compares harness profiles on the benchmark suite (`eval/tasks/`, 10 cross-language tasks):
   - `baseline`: minimal 6-tool profile, compression disabled, no verification gate
-  - `v2-full`: full v2.3 harness (Hashline + repo.map + LSP + V2 compaction + stale-read mask
-    + Verification Gate `--verify "cargo test --quiet"` on Rust tasks)
+  - `v2-standard`: balanced standard profile + V2 compaction + stale-read mask + auto language Verification Gate
+  - `v2-full`: full harness (Hashline + repo.map + repo.symbol + LSP + V2 compaction + stale-read mask
+    + cross-language Verification Gate: `cargo test --quiet` / `python -m unittest` / `node --test`)
 
 Usage:
   python3 eval/ablation.py --dry-run
@@ -16,6 +17,7 @@ import argparse
 import datetime
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,22 +33,35 @@ PROFILES: dict[str, dict] = {
     "baseline": {
         "description": "Minimal 6-tool profile, compression off, no verification gate",
         "extra_args": [],
-        "verify_rust": False,
+        "verify_auto": False,
         "config_toml": '[tools]\nprofile = "minimal"\n[context]\ncompress = false\n[storage]\nbackend = "sqlite"\n',
     },
     "v2-standard": {
-        "description": "Balanced Standard tool profile + V2 compaction + stale-read mask + Verification Gate",
+        "description": "Balanced Standard tool profile + V2 compaction + stale-read mask + cross-language Verification Gate",
         "extra_args": [],
-        "verify_rust": True,
+        "verify_auto": True,
         "config_toml": '[tools]\nprofile = "standard"\n[context]\ncompress = true\n[storage]\nbackend = "sqlite"\n',
     },
     "v2-full": {
-        "description": "Full v2.3 harness (Hashline + repo.map + V2 compaction + stale-read mask + Verification Gate)",
+        "description": "Full harness (Hashline + repo.map + repo.symbol + V2 compaction + stale-read mask + cross-language Verification Gate)",
         "extra_args": [],
-        "verify_rust": True,
+        "verify_auto": True,
         "config_toml": '[tools]\nprofile = "full"\n[context]\ncompress = true\n[storage]\nbackend = "sqlite"\n',
     },
 }
+
+
+def verify_command_for_workspace(ws: Path) -> str | None:
+    """按任务工作区语言自动匹配 Verification Gate 验证命令（Rust / Python / JS-TS）。"""
+    if (ws / "Cargo.toml").is_file():
+        return "cargo test --quiet"
+    if any(ws.glob("test_*.py")):
+        py = "python" if os.name == "nt" else ("python3" if shutil.which("python3") else "python")
+        return f"{py} -m unittest discover -s . -p test_*.py"
+    js_tests = sorted(p.name for p in ws.glob("*.test.mjs"))
+    if js_tests:
+        return f"node --test {' '.join(js_tests)}"
+    return None
 
 
 def run_profile(
@@ -101,8 +116,10 @@ def run_profile(
                 *base_extra,
                 *profile_cfg["extra_args"],
             ]
-            if profile_cfg["verify_rust"] and (ws / "Cargo.toml").exists():
-                cmd += ["--verify", "cargo test --quiet"]
+            if profile_cfg.get("verify_auto"):
+                verify_cmd = verify_command_for_workspace(ws)
+                if verify_cmd:
+                    cmd += ["--verify", verify_cmd]
             cmd.append(task["prompt"])
 
             t0 = time.time()

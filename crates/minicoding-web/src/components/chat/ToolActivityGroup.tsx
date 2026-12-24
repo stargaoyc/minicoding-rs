@@ -115,8 +115,10 @@ export function describeToolAction(tool: string, input?: JsonValue): ActionMeta 
     }
     case "tool.search":
       return { verb: "加载扩展工具", target: clip(str("query")), icon: Search };
-    case "progress.update":
-      return { verb: "更新工作进度", target: ".minicoding/progress.md", icon: ListChecks };
+    case "memory.read":
+      return { verb: "读取记忆", target: clip(str("topic") || str("query")), icon: Search };
+    case "memory.write":
+      return { verb: "写入记忆", target: clip(str("topic") || str("content")), icon: ListChecks };
     default: {
       const fallbackTarget =
         str("path") || str("command") || str("query") || str("pattern") || str("url") || "";

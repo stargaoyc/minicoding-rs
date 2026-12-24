@@ -102,14 +102,42 @@ impl SessionManager {
             }),
             sandbox_preset: s.state.sandbox_preset.clone(),
         });
-        let events = bundle
-            .event_store()
-            .load(&sid)
-            .await
-            .map_err(|e| SessionManagerError::BuildFailed(format!("事件流加载失败: {e}")))?;
+        let events = if let Some(snap) = snapshot.as_ref() {
+            bundle
+                .event_store()
+                .load_after(&sid, snap.seq)
+                .await
+                .map_err(|e| SessionManagerError::BuildFailed(format!("事件流加载失败: {e}")))?
+        } else {
+            bundle
+                .event_store()
+                .load(&sid)
+                .await
+                .map_err(|e| SessionManagerError::BuildFailed(format!("事件流加载失败: {e}")))?
+        };
         if !events.is_empty() || snapshot.is_some() {
             match replay_session_state(snapshot.as_ref(), events) {
-                Ok(replayed) => return Ok((replayed.session, security)),
+                Ok(replayed) => {
+                    let has_mode_event = replayed.audit_trail.iter().any(|ev| {
+                        matches!(
+                            ev,
+                            minicoding_core::storage::PersistedEvent::PermissionModeChanged { .. }
+                        )
+                    });
+                    let merged_security = match (security, has_mode_event) {
+                        (Some(mut sec), true) => {
+                            sec.permission_mode = Some(replayed.final_permission_mode);
+                            Some(sec)
+                        }
+                        (Some(sec), false) => Some(sec),
+                        (None, true) => Some(RestoredSecurityContext {
+                            permission_mode: Some(replayed.final_permission_mode),
+                            sandbox_preset: None,
+                        }),
+                        (None, false) => None,
+                    };
+                    return Ok((replayed.session, merged_security));
+                }
                 Err(e) => {
                     tracing::warn!(
                         session = %session_id,

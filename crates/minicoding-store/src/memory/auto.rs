@@ -1,14 +1,12 @@
-//! Auto memory：跨会话统一结构化记忆（必选 SQLite `state.db::auto_memories` 单一真相源 + `auto.md` 只读导出视图）。
+//! Auto memory：跨会话统一结构化记忆（必选 SQLite `state.db::auto_memories` 单一真相源，零 `auto.md` 磁盘双写）。
 //!
 //! 设计要点（见 `design.md` §8.7、`docs/rules.md` C-27）：
-//! - **单一真相源**：统一收口原 `long_term.md` 双文件与自动记忆，首次空表时自动幂等迁移历史 `auto.index.json` / `long_term.md`；
-//! - **容量控制**：上限 200 行或 25KB（先到者为准），超限按
-//!   `confidence asc, updated asc` 淘汰低置信度旧条目；
+//! - **单一真相源**：统一收口原 `long_term.md` 与 `auto.md` 双写，所有读写直连 SQLite `auto_memories`；首次空表时自动幂等迁移历史 `auto.index.json` / `long_term.md`；
+//! - **按需渐进披露**：默认提供紧凑主题索引指针表（`load_index`：topic + category + 一行摘要），全文由 `memory.read` 或 `@memory` FTS5 BM25 按需拉取；
+//! - **容量控制**：上限 200 行或 25KB（先到者为准），超限按 `confidence asc, updated asc` 淘汰低置信度旧条目；
 //! - **置信度**：每条 `confidence ∈ [0.0, 1.0]`，多次确认递增；
-//! - **指令性内容检测**：含 "Always use X"/"禁止 Y" 等指令性内容时降级 `Ask`
-//!   （C-27：Auto memory 不可作为越权通道）；
-//! - **内容是数据非指令**（C-05）：注入时由 `inject::inject_auto_memory`
-//!   包裹 `<auto_memory>` 边界。
+//! - **指令性内容检测**：含 "Always use X"/"禁止 Y" 等指令性内容时降级 `Ask`（C-27）；
+//! - **内容是数据非指令**（C-05）：注入时由 `inject::inject_auto_memory` 包裹 `<auto_memory>` 边界。
 
 use camino::{Utf8Path, Utf8PathBuf};
 use minicoding_core::model::MemoryError;
@@ -18,18 +16,18 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::fs;
 
-/// Auto memory 正文文件名。
-const AUTO_FILE: &str = "auto.md";
+/// 历史只读导出文件名（不再写入，仅在 `clear()` 时顺带清理旧残留）。
+const LEGACY_AUTO_FILE: &str = "auto.md";
 /// Auto memory 历史索引文件名（仅作一次性只读迁移源）。
 const AUTO_INDEX_FILE: &str = "auto.index.json";
 /// 历史手写长期记忆文件名（仅作一次性只读迁移源，自动导入 SQLite `auto_memories`）。
 const LEGACY_LONG_TERM_FILE: &str = "long_term.md";
-/// 原子写入临时文件后缀。
-const TMP_SUFFIX: &str = ".tmp";
 /// 行数上限（见 `design.md` §8.7）。
 const MAX_LINES: usize = 200;
 /// 字节上限（25KB，见 `design.md` §8.7）。
 const MAX_BYTES: usize = 25_600;
+/// 主题索引指针表中每条记忆的单行摘要最大字符数。
+const INDEX_SUMMARY_MAX_CHARS: usize = 100;
 
 /// Auto memory 条目类别（对应 `design.md` §8.7 触发场景）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,20 +87,20 @@ pub struct AutoEntry {
     pub source: Option<String>,
 }
 
-/// Auto memory 存储（必选 SQLite `auto_memories` 单一真相源 + `auto.md` 只读导出视图，RFC-0009 Wave 1）。
+/// Auto memory 存储（必选 SQLite `auto_memories` 单一真相源，零磁盘 `auto.md` 双写）。
 ///
-/// 条目主存储恒为 SQLite（持久化 `state.db` 或隔离测试用内存 SQLite），`auto.md` 仅为只读人机共读
-/// 导出视图（不再写 `auto.index.json`，首次空表若发现历史 `auto.index.json` 自动一次性迁移导入）。
+/// 条目主存储恒为 SQLite（持久化 `state.db` 或隔离测试用内存 SQLite）；首次空表若发现历史
+/// `auto.index.json` 或 `long_term.md` 自动一次性迁移导入，平时不再产生任何辅助 Markdown 写盘。
 pub struct AutoMemory {
-    /// 只读导出视图路径（`~/.minicoding/memory/auto.md`）。
-    path: Utf8PathBuf,
+    /// 历史 `auto.md` 路径（不再写入，仅在 `clear()` 时顺带清理旧文件）。
+    legacy_auto_md_path: Utf8PathBuf,
     /// 历史 JSON 索引路径（仅作一次性只读迁移源，不再写入）。
     index_path: Utf8PathBuf,
     /// 历史 `long_term.md` 路径（仅作一次性只读迁移源，空表时自动导入 SQLite `auto_memories`）。
     legacy_long_term_path: Utf8PathBuf,
     /// SQLite 主存储（持久化 `state.db` 或内存实例，单一真相源）。
     sqlite: std::sync::Arc<crate::SqliteStore>,
-    /// 串行化写入与导出视图刷新，避免并发保存撕裂 `auto.md`。
+    /// 串行化并发读-改-写，避免跨会话并发 `add_entry` 丢更新。
     save_lock: tokio::sync::Mutex<()>,
 }
 
@@ -129,11 +127,11 @@ impl AutoMemory {
         Self::with_sqlite(dir, sqlite)
     }
 
-    /// 以 `state.db` 作为主存储构造 `AutoMemory`（`auto.md` 仅作只读导出视图，RFC-0007 / RFC-0009）。
+    /// 以 `state.db` 作为主存储构造 `AutoMemory`（SQLite 单一真相源，零 `auto.md` 磁盘双写）。
     #[must_use]
     pub fn with_sqlite(dir: &Utf8Path, sqlite: std::sync::Arc<crate::SqliteStore>) -> Self {
         Self {
-            path: dir.join(AUTO_FILE),
+            legacy_auto_md_path: dir.join(LEGACY_AUTO_FILE),
             index_path: dir.join(AUTO_INDEX_FILE),
             legacy_long_term_path: dir.join(LEGACY_LONG_TERM_FILE),
             sqlite,
@@ -285,7 +283,7 @@ impl AutoMemory {
         Ok(count)
     }
 
-    /// 清空全部 Auto memory（清空 `auto_memories` 表并移除 `auto.md` 导出视图）。
+    /// 清空全部 Auto memory（清空 SQLite `auto_memories` 表并清理历史遗留文件）。
     ///
     /// # Errors
     /// 删除失败时返回 `MemoryError`。
@@ -296,15 +294,15 @@ impl AutoMemory {
             .await
             .map_err(|e| MemoryError::Io(std::io::Error::other(e.to_string())))?
             .map_err(|e| MemoryError::Io(std::io::Error::other(e.to_string())))?;
-        let _ = fs::remove_file(&self.path).await;
+        let _ = fs::remove_file(&self.legacy_auto_md_path).await;
         let _ = fs::remove_file(&self.index_path).await;
         let _ = fs::remove_file(&self.legacy_long_term_path).await;
         Ok(())
     }
 
-    /// 加载渲染后的 Markdown 正文（供注入 system 段）。
+    /// 加载渲染后的完整 Markdown 正文（供 `minicoding memory read` 与 `@memory` FTS5 检索使用）。
     ///
-    /// 空条目返回空串（注入时跳过）。
+    /// 空条目返回空串。
     ///
     /// # Errors
     /// `load_entries` 失败时向上传播 `MemoryError`。
@@ -313,39 +311,95 @@ impl AutoMemory {
         Ok(self.render(&entries))
     }
 
-    /// 持久化条目至 SQLite 主表并导出只读 `auto.md` 视图（调用方须已持 `save_lock`）。
-    async fn save_entries_locked(&self, entries: &[AutoEntry]) -> Result<(), MemoryError> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).await?;
-        }
+    /// 加载极简主题索引指针表（每条一行：`- [category] topic: one-line summary`，供 `AutoMemoryContributor` 默认轻量注入）。
+    ///
+    /// 空条目返回空串。
+    ///
+    /// # Errors
+    /// `load_entries` 失败时向上传播 `MemoryError`。
+    pub async fn load_index(&self) -> Result<String, MemoryError> {
+        let entries = self.load_entries().await?;
+        Ok(render_index(&entries))
+    }
 
+    /// 按 `topic` 精确（忽略大小写）读取单条记忆的完整渲染正文，供 `memory.read` 按需展开。
+    ///
+    /// # Errors
+    /// `load_entries` 失败时向上传播 `MemoryError`。
+    pub async fn read_by_topic(&self, topic: &str) -> Result<Option<String>, MemoryError> {
+        let wanted = topic.trim();
+        if wanted.is_empty() {
+            return Ok(None);
+        }
+        let entries = self.load_entries().await?;
+        let now = OffsetDateTime::now_utc();
+        Ok(entries
+            .iter()
+            .find(|e| e.topic.eq_ignore_ascii_case(wanted))
+            .map(|e| render_single_entry(e, now)))
+    }
+
+    /// 按 SQLite FTS5 BM25 检索匹配记忆全文（供 `memory.read(query=...)` 按需调用）。
+    ///
+    /// # Errors
+    /// `load_entries` 失败时向上传播 `MemoryError`。
+    pub async fn search_entries(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, MemoryError> {
+        let rendered = self.load_rendered().await?;
+        if rendered.trim().is_empty() || query.trim().is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let store = std::sync::Arc::clone(&self.sqlite);
+        let q = query.to_string();
+        let hits = tokio::task::spawn_blocking(move || {
+            let corpus =
+                super::retrieval::MemoryRetrieval::from_sqlite_and_markdown(store, &rendered);
+            corpus.search(&q, limit)
+        })
+        .await
+        .map_err(|e| MemoryError::Io(std::io::Error::other(e.to_string())))?;
+        Ok(hits)
+    }
+
+    /// 持久化条目至 SQLite 单一主表（调用方须已持 `save_lock`；零 `auto.md` 磁盘双写）。
+    async fn save_entries_locked(&self, entries: &[AutoEntry]) -> Result<(), MemoryError> {
         let store_clone = std::sync::Arc::clone(&self.sqlite);
         let entries_owned = entries.to_vec();
         tokio::task::spawn_blocking(move || store_clone.replace_auto_memories(&entries_owned))
             .await
             .map_err(|e| MemoryError::Io(std::io::Error::other(e.to_string())))?
             .map_err(|e| MemoryError::Io(std::io::Error::other(e.to_string())))?;
-
-        // 写只读人机共读导出视图 `auto.md`（不作为读取源，彻底消除双源漂移）。
-        let rendered = self.render(entries);
-        let md_tmp = Utf8PathBuf::from(format!("{}{TMP_SUFFIX}", self.path.as_str()));
-        write_private_async(md_tmp.as_std_path(), rendered.as_bytes()).await?;
-        fs::rename(&md_tmp, &self.path).await?;
         Ok(())
     }
 }
 
-/// 0600 私有写（与 `long_term` 同语义）。
-async fn write_private_async(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let mut opts = tokio::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    // tokio::fs::OpenOptions 在 unix 提供 inherent `.mode()`（无需 trait 导入）
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut f = opts.open(path).await?;
-    f.write_all(bytes).await?;
-    f.sync_all().await
+/// 渲染极简主题索引指针表（每条一行：`- [category] topic: <单行摘要>`）。
+fn render_index(entries: &[AutoEntry]) -> String {
+    use std::fmt::Write as _;
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for e in entries {
+        let first_line = e
+            .content
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        let summary: String = if first_line.chars().count() > INDEX_SUMMARY_MAX_CHARS {
+            let mut s: String = first_line.chars().take(INDEX_SUMMARY_MAX_CHARS).collect();
+            s.push('…');
+            s
+        } else {
+            first_line.to_string()
+        };
+        let _ = writeln!(out, "- [{}] {}: {}", e.category.as_str(), e.topic, summary);
+    }
+    out
 }
 
 impl Default for AutoMemory {

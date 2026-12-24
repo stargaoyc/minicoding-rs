@@ -48,6 +48,7 @@ async fn run_nonexistent_command_exits_nonzero() {
         .execute(json!({"command": "this_cmd_does_not_exist_xyz123"}), &ctx)
         .await
         .expect("run returns ok with nonzero exit");
+    assert!(result.is_error, "non-zero exit code must set is_error=true");
     assert!(text_of(&result).contains("[exit code:"));
 }
 
@@ -283,6 +284,18 @@ async fn shell_output_redacts_api_keys() {
     let text = text_of(&result);
     assert!(text.contains("***"), "API key 应被脱敏: {text}");
     assert!(!text.contains("sk-test-key-12345"), "原始 key 不应出现");
+}
+
+#[test]
+fn finalize_shell_output_sets_is_error_on_nonzero_and_signal() {
+    let ok = finalize_shell_output(b"all passed\n", b"", 1024, Some(0));
+    assert!(!ok.is_error);
+
+    let fail = finalize_shell_output(b"1 failed\n", b"", 1024, Some(101));
+    assert!(fail.is_error, "exit code 101 must set is_error=true");
+
+    let sig = finalize_shell_output(b"", b"", 1024, None);
+    assert!(sig.is_error, "terminated by signal must set is_error=true");
 }
 
 #[test]

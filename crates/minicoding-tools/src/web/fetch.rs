@@ -194,21 +194,27 @@ async fn fetch_and_convert_with_ssrf(
     let (body, body_capped) =
         read_body_capped_with_limit(resp, max_bytes.max(MIN_BODY_CAP_BYTES)).await?;
 
-    let markdown = if content_type.contains("text/html") {
-        // 大页面 HTML→Markdown 解析属 CPU 密集任务，移出 async worker 防阻塞事件循环。
-        let convert_res = if body.len() > 64 * 1024 {
-            let body_for_blocking = body.clone();
-            tokio::task::spawn_blocking(move || htmd::convert(&body_for_blocking))
-                .await
-                .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+    let ct_lower = content_type.to_ascii_lowercase();
+    let is_html = ct_lower.contains("text/html") || ct_lower.contains("application/xhtml+xml");
+    let markdown = if is_html {
+        // 大页面 HTML→Markdown 解析属 CPU 密集任务，移出 async worker 防阻塞事件循环（零额外整页克隆）。
+        if body.len() > 64 * 1024 {
+            tokio::task::spawn_blocking(move || match htmd::convert(&body) {
+                Ok(md) => md,
+                Err(e) => {
+                    tracing::warn!(error = %e, "htmd convert failed, returning raw body");
+                    body
+                }
+            })
+            .await
+            .unwrap_or_default()
         } else {
-            htmd::convert(&body)
-        };
-        match convert_res {
-            Ok(md) => md,
-            Err(e) => {
-                tracing::warn!(error = %e, "htmd convert failed, returning raw body");
-                body
+            match htmd::convert(&body) {
+                Ok(md) => md,
+                Err(e) => {
+                    tracing::warn!(error = %e, "htmd convert failed, returning raw body");
+                    body
+                }
             }
         }
     } else {

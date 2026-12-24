@@ -383,7 +383,12 @@ fn finalize_shell_output(
     result_text.push_str(&text);
 
     let bytes = result_text.len();
-    let mut result = ToolResult::ok_text(result_text);
+    let is_error = exit_code != Some(0);
+    let mut result = if is_error {
+        ToolResult::err_text(result_text)
+    } else {
+        ToolResult::ok_text(result_text)
+    };
     result.metadata.truncated = truncated;
     result.metadata.bytes = bytes;
     result

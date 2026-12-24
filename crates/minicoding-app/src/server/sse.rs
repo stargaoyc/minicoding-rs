@@ -206,10 +206,10 @@ async fn forward_live_events(
                 }
             }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                // broadcast 溢出——发 RehydrateRequired（id 填实际 seq）
+                // broadcast 溢出——发 RehydrateRequired（携带实际已交付游标 floor 与当前 seq）
                 let current = session.cursor.lock().await.current_seq();
                 let _ = tx
-                    .send(Ok(format_rehydrate(session.session_id(), 0, current)))
+                    .send(Ok(format_rehydrate(session.session_id(), floor, current)))
                     .await;
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,

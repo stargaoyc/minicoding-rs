@@ -54,8 +54,8 @@ pub use fs::{
 };
 pub use git::{GitApply, GitDiff, register_git_tools};
 pub use memory::{
-    AutoMemoryWriter, InMemoryAutoMemory, MemoryCategory, MemoryWrite, MemoryWriteTarget,
-    register_memory_tools,
+    AutoMemoryReader, AutoMemoryWriter, InMemoryAutoMemory, MemoryCategory, MemoryRead,
+    MemoryWrite, MemoryWriteTarget, register_memory_tools,
 };
 pub use plan::{PlanExit, register_plan_tools};
 pub use repo_map::{RepoMapTool, build_repo_map, register_repo_map_tool};

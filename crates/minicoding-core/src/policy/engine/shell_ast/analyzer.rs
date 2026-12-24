@@ -169,15 +169,43 @@ pub(crate) fn is_safe_auto_dev_command(tool: &str, input: &Value) -> bool {
     let Some((&verb, args)) = words.split_first() else {
         return false;
     };
-    // 禁止包含绝对路径、父目录穿越、URL 或外部配置覆盖
-    if args.iter().any(|a| {
+    // 禁止包含绝对路径、父目录穿越、主目录展开、URL、敏感文件、配置覆盖或跨工作区目录切换参数
+    let has_unsafe_auto_arg = args.iter().any(|a| {
+        let low = a.to_ascii_lowercase();
+        let val_after_eq = a.split_once('=').map(|(_, v)| v);
         a.contains("://")
             || a.contains("..")
-            || *a == "--config"
-            || a.starts_with("--config=")
-            || *a == "-c"
-            || *a == "-C"
-    }) {
+            || matches!(
+                low.as_str(),
+                "--config"
+                    | "-c"
+                    | "-o"
+                    | "-w"
+                    | "-e"
+                    | "--exec"
+                    | "--override-ini"
+                    | "--rootdir"
+                    | "--manifest-path"
+                    | "--target-dir"
+                    | "--prefix"
+                    | "--dir"
+                    | "--cwd"
+                    | "--workspace-root"
+            )
+            || low.starts_with("--config=")
+            || low.starts_with("--override-ini=")
+            || low.starts_with("--rootdir=")
+            || low.starts_with("--manifest-path=")
+            || low.starts_with("--target-dir=")
+            || low.starts_with("--prefix=")
+            || low.starts_with("--dir=")
+            || low.starts_with("--cwd=")
+            || low.starts_with("--workspace-root=")
+            || low.starts_with("--exec=")
+            || arg_targets_outside_or_sensitive(verb, a)
+            || val_after_eq.is_some_and(|v| arg_targets_outside_or_sensitive(verb, v))
+    });
+    if has_unsafe_auto_arg {
         return false;
     }
     match verb {
@@ -308,11 +336,9 @@ pub(crate) fn matches_pre_approved(
     if !cmd.assignments.is_empty() || !cmd.redirects.is_empty() {
         return false;
     }
-    if cmd
-        .words
-        .iter()
-        .any(|w| !w.substitutions.is_empty() || !w.process_subs.is_empty())
-    {
+    if cmd.words.iter().any(|w| {
+        w.has_dynamic_expansion || !w.substitutions.is_empty() || !w.process_subs.is_empty()
+    }) {
         return false;
     }
     let cmd_words: Vec<&str> = cmd.words.iter().map(|w| w.unquoted.as_str()).collect();

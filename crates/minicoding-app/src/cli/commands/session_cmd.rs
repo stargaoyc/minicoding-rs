@@ -170,16 +170,20 @@ fn prune_sessions(storage: &StorageBundle, days: u64, dry_run: bool) -> Result<(
             println!("  {id}");
         }
     } else {
+        for id in &pruned {
+            minicoding_store::ShadowGitCheckpointStore::remove_session_index_default(id);
+        }
         println!("已清理 {} 个超过 {days} 天未活动的会话", pruned.len());
     }
     Ok(())
 }
 
-/// 删除会话（同时清理消息、事件流与快照）。
+/// 删除会话（同时清理消息、事件流、快照与 Shadow Git 检查点索引）。
 fn delete_session(storage: &StorageBundle, id: &str) -> Result<()> {
     storage
         .delete_session_sync(&id.to_string())
         .with_context(|| format!("删除会话 {id} 失败"))?;
+    minicoding_store::ShadowGitCheckpointStore::remove_session_index_default(id);
     println!("已删除会话 {id}");
     Ok(())
 }

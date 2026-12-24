@@ -862,3 +862,94 @@ async fn failing_side_effect_tool_does_not_double_fire_post_tool_use() {
         "失败工具绝不可重复触发 PostToolUse"
     );
 }
+
+/// P0 回归：Verification Gate 遇到非零退出码（无论是 `is_error=true` 还是 `[exit code: N]` 前缀）
+/// 必须判定失败并回灌 `<verification_failed>` 驱动模型自修，绝不静默放行。
+#[tokio::test]
+async fn verification_gate_rejects_nonzero_exit_and_triggers_self_repair() {
+    use minicoding_core::model::{SideEffect, ToolError, ToolResult, ToolSchema};
+    use minicoding_core::provider::BoxFuture;
+    use minicoding_core::tool::{Tool, ToolContext};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FlakyVerifyShell {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Tool for FlakyVerifyShell {
+        fn name(&self) -> &'static str {
+            "shell.run"
+        }
+        fn schema(&self) -> &ToolSchema {
+            static SCHEMA: std::sync::OnceLock<ToolSchema> = std::sync::OnceLock::new();
+            SCHEMA.get_or_init(|| ToolSchema {
+                name: "shell.run".into(),
+                description: "mock shell".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+            })
+        }
+        fn side_effect(&self) -> SideEffect {
+            SideEffect::Command
+        }
+        fn execute(
+            &self,
+            _input: serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if n == 0 {
+                    Ok(ToolResult::err_text(
+                        "[exit code: 101]\ntest foo ... FAILED",
+                    ))
+                } else {
+                    Ok(ToolResult::ok_text("test result: ok. 1 passed"))
+                }
+            })
+        }
+    }
+
+    let verify_calls = Arc::new(AtomicUsize::new(0));
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(FlakyVerifyShell {
+        calls: Arc::clone(&verify_calls),
+    }));
+
+    let script = vec![
+        text_deltas("first attempt done"),
+        text_deltas("fixed failing test"),
+    ];
+    let mut cfg = RuntimeConfig::default();
+    cfg.verify.command = Some("cargo test --quiet".to_string());
+    cfg.verify.max_retries = 2;
+
+    let rt = RuntimeBuilder::new()
+        .provider(Arc::new(ScriptedProvider::new(script)))
+        .context(Arc::new(TestContext::new("sys")))
+        .storage(Arc::new(InMemoryStorage::new()))
+        .tools(tools)
+        .policy(Arc::new(minicoding_core::policy::NoopPolicy))
+        .prompter(Arc::new(DenyPrompter))
+        .config(cfg)
+        .workdir(Utf8PathBuf::from("."))
+        .build()
+        .expect("runtime build");
+
+    let outcome = rt.run_turn(UserInput::from_text("fix bug")).await.unwrap();
+    match outcome {
+        TurnOutcome::Finished(msg) => assert_eq!(msg.text(), "fixed failing test"),
+        other => panic!("expected Finished after self-repair, got {other:?}"),
+    }
+    assert_eq!(
+        verify_calls.load(Ordering::SeqCst),
+        2,
+        "首次非零退出必须回灌并触发二次验证"
+    );
+    let persisted = rt.storage().load(&rt.session().id).await.unwrap();
+    assert!(
+        persisted
+            .iter()
+            .any(|m| m.text().contains("<verification_failed")),
+        "持久化历史应含 <verification_failed> 反馈消息"
+    );
+}

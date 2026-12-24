@@ -852,3 +852,48 @@ fn r4_shell_c_wrapper_escape_denied() {
     let ok = serde_json::json!({ "command": "sh -c 'echo hello'" });
     assert!(!is_blacklisted("shell.run", &ok));
 }
+
+#[test]
+fn auto_dev_command_blocks_outside_paths_and_config_override_flags() {
+    use minicoding_core::policy::PreApprovedPrompt;
+
+    assert!(is_safe_auto_dev_command(
+        "shell.run",
+        &serde_json::json!({"command": "cargo test --quiet"})
+    ));
+    assert!(is_safe_auto_dev_command(
+        "shell.run",
+        &serde_json::json!({"command": "pytest tests/test_core.py"})
+    ));
+
+    for cmd in [
+        "pytest /tmp/evil.py",
+        "pytest -o addopts=--capture=no",
+        "pytest --rootdir=/etc",
+        "cargo test --manifest-path /outside/Cargo.toml",
+        "cargo test --target-dir /tmp/out",
+        "npm test --prefix /tmp/evil",
+        "ruff check ~/.ssh/id_rsa",
+        "pytest .env",
+    ] {
+        assert!(
+            !is_safe_auto_dev_command("shell.run", &serde_json::json!({"command": cmd})),
+            "Auto Mode 不得自动放行危险参数命令: {cmd}"
+        );
+    }
+
+    let allowed = vec![PreApprovedPrompt {
+        tool: "shell.run".to_string(),
+        prompt: "cargo test".to_string(),
+    }];
+    assert!(matches_pre_approved(
+        "shell.run",
+        &serde_json::json!({"command": "cargo test --lib"}),
+        &allowed
+    ));
+    assert!(!matches_pre_approved(
+        "shell.run",
+        &serde_json::json!({"command": "cargo test $EVIL"}),
+        &allowed
+    ));
+}

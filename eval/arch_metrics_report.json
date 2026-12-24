@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 340,
-    "total_rust_loc": 103219,
+    "rust_file_count": 343,
+    "total_rust_loc": 104275,
     "god_files_gt_1000_loc": 0,
     "prod_god_files_gt_1000_loc": 0,
     "prod_god_files_list": [],
-    "large_files_501_1000_loc": 66,
+    "large_files_501_1000_loc": 68,
     "max_file": {
-      "path": "crates/minicoding-tools/src/symbol_index.rs",
-      "loc": 984
+      "path": "crates/minicoding-core/src/policy/engine/shell_ast/analyzer.rs",
+      "loc": 986
     },
     "ai_diary_comment_lines": 0,
     "top_ai_diary_files": [],
@@ -18,8 +18,8 @@
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 110,
-    "total": 110,
+    "passed": 111,
+    "total": 111,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -461,6 +461,10 @@
       "verification_first_bugfixes_single_undo_single_memory_task_progress_and_multilang_eval": {
         "passed": true,
         "detail": "Must enforce read-only PostToolUse (ScanMcpInjection), no double PostToolUse on failure, Stop/UserPromptSubmit/SubagentStop hooks, ACP session/load replay, supports_vision across all 4 providers, async permission diff preview, worktree_tests split, single Shadow Git undo, single SQLite AutoMemory, task.* progress sync, no --as-mcp-server, and 45-turn compaction + Python/JS eval tasks"
+      },
+      "deep_audit_verify_gate_auto_mode_index_first_memory_and_cross_lang_ablation": {
+        "passed": true,
+        "detail": "Deep audit invariant failed: must set shell.run is_error on nonzero exit + dual verify gate check, harden Auto Mode & matches_pre_approved, stream large fs.read segments, load Shadow Git checkpoints off async worker with ConversationOnly redo & Runtime audit, use Index-First AutoMemoryContributor + memory.read + single-corpus MemoryRetrieval without auto.md dual-write, auto-match cross-language verify in ablation.py, and keep symbol_index_extract/checkpoint_tests split"
       }
     }
   }

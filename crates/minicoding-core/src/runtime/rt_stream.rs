@@ -99,16 +99,20 @@ impl Runtime {
             input,
         };
         match self.tools.dispatch(&call, &ctx).await {
-            Ok(res) if !res.is_error => {
-                tracing::info!(attempt, command = %verify_cmd, "verification gate passed");
-                None
-            }
             Ok(res) => {
                 let output = match res.content {
                     crate::model::ToolContent::Text(t) => t,
                     crate::model::ToolContent::Json(v) => v.to_string(),
                     _ => "(non-text verification output)".to_string(),
                 };
+                let trimmed = output.trim_start();
+                let failed = res.is_error
+                    || trimmed.starts_with("[exit code:")
+                    || trimmed.starts_with("[terminated by signal]");
+                if !failed {
+                    tracing::info!(attempt, command = %verify_cmd, "verification gate passed");
+                    return None;
+                }
                 tracing::warn!(attempt, max_retries, command = %verify_cmd, "verification gate failed; feeding back to agent");
                 Some(format!(
                     "<verification_failed attempt=\"{attempt}/{max_retries}\" command=\"{verify_cmd}\">\n\
@@ -182,6 +186,23 @@ impl Runtime {
                                 "llm stream error mid-turn; salvaging partial text output (stop_reason=Stopped)"
                             );
                             let usage = acc.usage().cloned();
+                            if let Some(ref u) = usage {
+                                let mut stats = self
+                                    .cost_stats
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                stats.record_usage(&model_name, u);
+                                metrics::record_llm_tokens(
+                                    &model_name,
+                                    "input",
+                                    u.input_tokens as u64,
+                                );
+                                metrics::record_llm_tokens(
+                                    &model_name,
+                                    "output",
+                                    u.output_tokens as u64,
+                                );
+                            }
                             return Ok((acc.finalize(), Some(StopReason::Stopped), usage));
                         }
                         return Err(e);

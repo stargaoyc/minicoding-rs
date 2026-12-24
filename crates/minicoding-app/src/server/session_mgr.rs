@@ -683,7 +683,11 @@ impl SessionManager {
         let runtime = build_runtime_with_storage(&params, prompter, Some(session), shared)
             .map_err(|e| SessionManagerError::BuildFailed(e.to_string()))?;
         let runtime = Arc::new(runtime);
-        // 3. 回填上下文 + 初始化事件流（幂等：新/旧会话路径见 `init_event_stream`）
+        // 3. 回填历史上下文到 ContextManager + 初始化事件流（幂等：确保重启/驱逐重载后 LLM 与 ACP `session/load` 完整保留上下文）
+        runtime
+            .restore_history()
+            .await
+            .map_err(|e| SessionManagerError::BuildFailed(e.to_string()))?;
         runtime
             .init_event_stream()
             .await
@@ -783,6 +787,11 @@ impl SessionManager {
         } else {
             false
         };
+        let sid_cp = session_id.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            minicoding_store::ShadowGitCheckpointStore::remove_session_index_default(&sid_cp);
+        })
+        .await;
         removed_mem || removed_disk
     }
 

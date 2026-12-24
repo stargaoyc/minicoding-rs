@@ -148,6 +148,15 @@ async fn get_or_load_restores_disk_session() {
     let messages = mgr.get_messages(&disk_id).await.expect("消息应可读");
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].text(), "第一条消息");
+    // P0 回归锁：恢复后的 Runtime ContextManager 必须已回填历史消息（防重启/驱逐后 LLM 失忆与 ACP session/load 空回放）
+    let ctx_snap = session.runtime.context().snapshot().await;
+    assert_eq!(
+        ctx_snap.messages.len(),
+        2,
+        "restore_session 必须调用 restore_history 回填 ContextManager"
+    );
+    assert_eq!(ctx_snap.messages[0].text(), "第一条消息");
+    assert_eq!(ctx_snap.messages[1].text(), "第二条消息");
     let list = mgr.list_sessions();
     let meta = list
         .iter()
@@ -196,6 +205,114 @@ async fn get_or_load_restores_permission_mode_from_snapshot() {
         restored.mode,
         PermissionMode::Plan,
         "恢复后权限模式应来自快照而非 server 默认"
+    );
+    // 快照内消息同样已回填至 ContextManager
+    let ctx_snap = session.runtime.context().snapshot().await;
+    assert_eq!(ctx_snap.messages.len(), 1);
+    assert_eq!(ctx_snap.messages[0].text(), "快照内消息");
+}
+
+#[tokio::test]
+async fn get_or_load_snapshot_plus_events_no_duplication_and_tracks_latest_mode() {
+    use minicoding_core::storage::{EventRecord, PersistedEvent, SessionSnapshot, SessionState};
+
+    let _g = ENV_LOCK.lock().await;
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let dir_str = dir
+        .path()
+        .to_str()
+        .expect("tempdir 路径应为 UTF-8")
+        .to_string();
+    let _guard = EnvGuard::set(&dir_str);
+
+    let disk_id = "01SNAPPOSTMODE".to_string();
+    let mgr = SessionManager::new(test_params(), Duration::from_secs(5));
+    let bundle = mgr.disk.as_ref().expect("disk store").bundle.clone();
+
+    // 写入 seq 1..=3 历史事件 + seq=3 快照 + seq=4 新消息 + seq=5 权限模式变更
+    let m1 = Message::user_text("msg-1");
+    let m2 = Message::assistant_text("msg-2");
+    let m3 = Message::user_text("msg-3-post-snap");
+    for rec in [
+        EventRecord::new(
+            1,
+            disk_id.clone(),
+            PersistedEvent::SessionCreated {
+                id: disk_id.clone(),
+                workdir: ".".to_string(),
+                config_hash: 0,
+                created_at: time::OffsetDateTime::UNIX_EPOCH,
+            },
+        ),
+        EventRecord::new(
+            2,
+            disk_id.clone(),
+            PersistedEvent::MessageAppended {
+                message: m1.clone(),
+            },
+        ),
+        EventRecord::new(
+            3,
+            disk_id.clone(),
+            PersistedEvent::MessageAppended {
+                message: m2.clone(),
+            },
+        ),
+        EventRecord::new(
+            4,
+            disk_id.clone(),
+            PersistedEvent::MessageAppended {
+                message: m3.clone(),
+            },
+        ),
+        EventRecord::new(
+            5,
+            disk_id.clone(),
+            PersistedEvent::PermissionModeChanged {
+                from: PermissionMode::Plan,
+                to: PermissionMode::Auto,
+            },
+        ),
+    ] {
+        bundle
+            .event_store()
+            .append(&disk_id, rec)
+            .await
+            .expect("append event");
+    }
+    let snap = SessionSnapshot::new(
+        3,
+        SessionState {
+            id: disk_id.clone(),
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            workdir: ".".to_string(),
+            config_hash: 0,
+            messages: vec![m1, m2],
+            permission_mode: Some("plan".to_string()),
+            sandbox_preset: Some("workspace-write".to_string()),
+        },
+    );
+    bundle
+        .snapshot_store()
+        .save(snap)
+        .await
+        .expect("save snapshot");
+
+    let session = mgr.get_or_load(&disk_id).await.expect("应恢复成功");
+    let ctx_snap = session.runtime.context().snapshot().await;
+    assert_eq!(
+        ctx_snap.messages.len(),
+        3,
+        "快照内消息不得与历史事件重复叠加"
+    );
+    assert_eq!(ctx_snap.messages[0].text(), "msg-1");
+    assert_eq!(ctx_snap.messages[1].text(), "msg-2");
+    assert_eq!(ctx_snap.messages[2].text(), "msg-3-post-snap");
+    let mode = session.runtime.plan_controller().snapshot().await.mode;
+    assert_eq!(
+        mode,
+        PermissionMode::Auto,
+        "快照之后的 PermissionModeChanged 必须覆盖快照旧模式"
     );
 }
 

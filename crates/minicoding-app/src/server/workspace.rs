@@ -113,7 +113,7 @@ pub async fn workspace_list(
     while let Some(entry) = read_dir.next_entry().await.map_err(|e| io_err_any(&e))? {
         let name = entry.file_name().to_string_lossy().to_string();
         // 隐藏文件/目录默认不展示（`list` 是浏览视图，非工具沙箱逃逸面）
-        if name.starts_with('.') && name != ".minicoding" {
+        if name.starts_with('.') {
             continue;
         }
         let file_type = entry.file_type().await.map_err(|e| io_err_any(&e))?;
@@ -182,7 +182,12 @@ pub async fn workspace_read(
             .map_err(|e| io_err(&path, &e))?,
     );
     let read_cap = MAX_READ_BYTES.saturating_add(1);
-    let mut buf = vec![0u8; read_cap.min(usize::try_from(size).unwrap_or(read_cap))];
+    let alloc_len = if size == 0 {
+        read_cap
+    } else {
+        read_cap.min(usize::try_from(size).unwrap_or(read_cap))
+    };
+    let mut buf = vec![0u8; alloc_len];
     let mut read_total = 0usize;
     while read_total < buf.len() {
         let n = file
@@ -194,7 +199,7 @@ pub async fn workspace_read(
         }
         read_total += n;
     }
-    let truncated = size > MAX_READ_BYTES as u64;
+    let truncated = read_total > MAX_READ_BYTES || size > MAX_READ_BYTES as u64;
     let raw_content = String::from_utf8_lossy(&buf[..read_total.min(MAX_READ_BYTES)]).to_string();
     let content = if minicoding_tools::is_sensitive_path(&path) {
         minicoding_core::policy::redact(&raw_content)

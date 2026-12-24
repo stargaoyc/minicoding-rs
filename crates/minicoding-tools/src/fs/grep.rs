@@ -199,14 +199,21 @@ impl Tool for FsGrep {
                             }
                         }
                     } else {
-                        // 带上下文行（grep -C 语义）：单遍收集命中行号 → 合并区间 → 输出
-                        // 命中行 + 前后各 ctx 行，区间间以 `--` 分隔（同文件内）。
+                        // 带上下文行（grep -C 语义）：先按 head_limit 截断命中行，再合并区间并输出
+                        // 完整前后上下文（保证第 N 个命中行仍保留完整 trailing context）。
                         let lines: Vec<&str> = content.lines().collect();
                         let mut matched_lines: Vec<bool> = vec![false; lines.len()];
                         let mut ranges: Vec<(usize, usize)> = Vec::new();
+                        let mut file_hits = 0usize;
                         for (i, line) in lines.iter().enumerate() {
+                            if let Some(limit) = head_limit
+                                && matches_emitted + file_hits >= limit
+                            {
+                                break;
+                            }
                             if re.is_match(line) {
                                 matched_lines[i] = true;
+                                file_hits += 1;
                                 let start = i.saturating_sub(ctx_lines);
                                 let end = (i + ctx_lines).min(lines.len().saturating_sub(1));
                                 if let Some(last) = ranges.last_mut()
@@ -218,14 +225,10 @@ impl Tool for FsGrep {
                                 }
                             }
                         }
-                        'outer: for (start, end) in ranges {
+                        for (start, end) in ranges {
                             for (i, line) in
                                 lines.iter().enumerate().skip(start).take(end - start + 1)
                             {
-                                match head_limit {
-                                    Some(limit) if matches_emitted >= limit => break 'outer,
-                                    _ => {}
-                                }
                                 let is_hit = matched_lines[i];
                                 let marker = if is_hit { ':' } else { '-' };
                                 let _ = writeln!(out, "{rel}:{}{marker}{}", i + 1, line);
@@ -239,6 +242,11 @@ impl Tool for FsGrep {
                             if end < lines.len().saturating_sub(1) {
                                 let _ = writeln!(out, "--");
                             }
+                        }
+                        if let Some(limit) = head_limit
+                            && matches_emitted >= limit
+                        {
+                            return Ok(out);
                         }
                     }
                 }
@@ -523,5 +531,35 @@ mod tests {
             RenderIntent::Text { .. } => {}
             other => panic!("expected Text fallback, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn grep_context_with_head_limit_preserves_trailing_context() {
+        let (_tmp, workdir) = make_workdir();
+        std::fs::write(
+            workdir.join("sample.txt").as_std_path(),
+            "before_ctx\nHIT_ONE\nafter_ctx\nspacer\nHIT_TWO\nafter_two\n",
+        )
+        .unwrap();
+        let ctx = ToolContext::new(workdir, "test".to_string());
+        let tool = FsGrep::new();
+        let res = tool
+            .execute(
+                json!({"pattern": "HIT_", "context": 1, "head_limit": 1}),
+                &ctx,
+            )
+            .await
+            .expect("grep ok");
+        let text = text_of(&res);
+        assert!(text.contains("before_ctx"), "{text}");
+        assert!(text.contains("HIT_ONE"), "{text}");
+        assert!(
+            text.contains("after_ctx"),
+            "应保留第 1 个命中的后置上下文: {text}"
+        );
+        assert!(
+            !text.contains("HIT_TWO"),
+            "超过 head_limit=1 不应输出第 2 个命中: {text}"
+        );
     }
 }

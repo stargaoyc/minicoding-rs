@@ -1,11 +1,11 @@
-//! `@memory` 记忆检索聚合：基于必选 SQLite FTS5 (`memory_fts` + `bm25()`) 的统一全文检索（RFC-0006 / RFC-0008）。
+//! `@memory` / `memory.read` 记忆检索聚合：基于必选 SQLite FTS5 (`memory_fts` + `bm25()`) 的单一语料全文检索。
 
 use crate::AutoMemory;
 use std::collections::BTreeMap;
 
-/// 记忆检索器（SQLite FTS5 单一真相源）。
+/// 记忆检索器（SQLite FTS5 单一真相源，单语料模型）。
 pub struct MemoryRetrieval {
-    /// 稳定有序的 `title -> 整节原文` 映射（同标题时 `auto` 覆盖 `long_term`）。
+    /// 稳定有序的 `title -> 整节原文` 映射。
     docs: BTreeMap<String, String>,
     /// SQLite FTS5 检索引擎（持久化 `state.db` 或内存 SQLite 实例）。
     sqlite: Option<std::sync::Arc<crate::SqliteStore>>,
@@ -27,51 +27,39 @@ impl MemoryRetrieval {
         }
     }
 
-    /// 从两份 Markdown 正文构建检索器（自动建内存 SQLite FTS5 索引）。
+    /// 从单一 Markdown 语料构建检索器（自动建内存 SQLite FTS5 索引）。
     ///
-    /// 两份语料均按 `## ` 标题分节；首节前的游离文本作为无标题文档入索引。
-    /// 同标题文档以 `auto` 覆盖 `long_term`（更新鲜）。
+    /// 按 `## ` 标题分节；首节前的游离文本作为导语文档入索引。
     #[must_use]
-    pub fn from_markdown(long_term_md: &str, auto_md: &str) -> Self {
+    pub fn from_markdown(corpus_md: &str) -> Self {
         let store = crate::SqliteStore::in_memory()
             .ok()
             .map(std::sync::Arc::new);
-        Self::build_with_optional_sqlite(store, long_term_md, auto_md)
+        Self::build_with_optional_sqlite(store, corpus_md)
     }
 
-    /// 使用持久化 [`crate::SqliteStore`]（`state.db`）的 `memory_fts` 同步并构建检索器。
+    /// 使用持久化 [`crate::SqliteStore`]（`state.db`）的 `memory_fts` 同步并构建单语料检索器。
     #[must_use]
     pub fn from_sqlite_and_markdown(
         store: std::sync::Arc<crate::SqliteStore>,
-        long_term_md: &str,
-        auto_md: &str,
+        corpus_md: &str,
     ) -> Self {
-        Self::build_with_optional_sqlite(Some(store), long_term_md, auto_md)
+        Self::build_with_optional_sqlite(Some(store), corpus_md)
     }
 
     fn build_with_optional_sqlite(
         sqlite: Option<std::sync::Arc<crate::SqliteStore>>,
-        long_term_md: &str,
-        auto_md: &str,
+        corpus_md: &str,
     ) -> Self {
         use sha2::{Digest, Sha256};
 
-        let docs = collect_sections(long_term_md, auto_md);
+        let docs = collect_sections(corpus_md);
         if let Some(ref store) = sqlite {
-            let mut hasher = Sha256::new();
-            hasher.update(long_term_md.as_bytes());
-            hasher.update([0u8]);
-            hasher.update(auto_md.as_bytes());
-            let fingerprint: [u8; 32] = hasher.finalize().into();
-
+            let fingerprint: [u8; 32] = Sha256::digest(corpus_md.as_bytes()).into();
             let rows: Vec<(String, String, String, String)> = docs
                 .iter()
                 .map(|(title, text)| {
-                    let category = if title.starts_with('[') {
-                        "auto".to_string()
-                    } else {
-                        "long_term".to_string()
-                    };
+                    let category = extract_category_tag(title).unwrap_or("memory").to_string();
                     (title.clone(), category, title.clone(), text.clone())
                 })
                 .collect();
@@ -82,13 +70,13 @@ impl MemoryRetrieval {
         Self { docs, sqlite }
     }
 
-    /// 从存储构建检索器（async：`AutoMemory` 走 mtime 缓存加载）。
-    pub async fn from_stores(auto: &AutoMemory, long_term_md: &str) -> Self {
+    /// 从 `AutoMemory` 存储异步构建检索器。
+    pub async fn from_auto_memory(auto: &AutoMemory) -> Self {
         let auto_md = auto.load_rendered().await.unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "检索语料加载 auto memory 失败，退化为仅 long_term");
+            tracing::warn!(error = %e, "检索语料加载 auto memory 失败");
             String::new()
         });
-        Self::from_markdown(long_term_md, &auto_md)
+        Self::from_markdown(&auto_md)
     }
 
     /// FTS5 检索 top-k，返回整节文本（标题 + 正文）。
@@ -126,24 +114,22 @@ impl MemoryRetrieval {
     }
 }
 
-fn collect_sections(long_term_md: &str, auto_md: &str) -> BTreeMap<String, String> {
+fn extract_category_tag(title: &str) -> Option<&str> {
+    let rest = title.strip_prefix('[')?;
+    let (cat, _) = rest.split_once(']')?;
+    let trimmed = cat.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn collect_sections(content: &str) -> BTreeMap<String, String> {
     let mut docs = BTreeMap::new();
-    for (source, content) in [("long_term", long_term_md), ("auto", auto_md)] {
-        for section in split_sections(content) {
-            let title = section.title.unwrap_or_else(|| format!("{source}_intro"));
-            let text = match &section.heading_line {
-                Some(h) => format!("{h}\n{}", section.body),
-                None => section.body.clone(),
-            };
-            if docs.contains_key(&title) {
-                tracing::debug!(
-                    title = %title,
-                    source,
-                    "检索语料同标题覆盖（auto 优先于 long_term）"
-                );
-            }
-            docs.insert(title, text);
-        }
+    for section in split_sections(content) {
+        let title = section.title.unwrap_or_else(|| "memory_intro".to_string());
+        let text = match &section.heading_line {
+            Some(h) => format!("{h}\n{}", section.body),
+            None => section.body.clone(),
+        };
+        docs.insert(title, text);
     }
     docs
 }
@@ -199,11 +185,11 @@ mod tests {
 
     #[test]
     fn chinese_query_ranks_relevant_doc_first() {
-        let lt = "## 异步编程规范\n\
-                  tokio 运行时不混用 async-std，锁用 tokio Mutex。\n\n\
-                  ## 提交规范\n\
-                  提交信息使用 Conventional Commits 中文描述。\n";
-        let r = MemoryRetrieval::from_markdown(lt, "");
+        let corpus = "## [decision] 异步编程规范\n\
+                      tokio 运行时不混用 async-std，锁用 tokio Mutex。\n\n\
+                      ## [pref] 提交规范\n\
+                      提交信息使用 Conventional Commits 中文描述。\n";
+        let r = MemoryRetrieval::from_markdown(corpus);
         assert_eq!(r.len(), 2);
 
         let hits = r.search("并发锁的写法", 1);
@@ -216,19 +202,8 @@ mod tests {
         assert!(!hits[0].contains("Conventional"));
     }
 
-    #[test]
-    fn auto_and_long_term_merged_with_auto_priority() {
-        let lt = "## style\nold content from long term\n";
-        let auto = "## [pref] style\nupdated via auto memory\n";
-        let r = MemoryRetrieval::from_markdown(lt, auto);
-        assert_eq!(r.len(), 2, "不同 id 各自成篇");
-
-        let hits = r.search("style updated", 2);
-        assert!(hits.iter().any(|h| h.contains("updated via auto memory")));
-    }
-
     #[tokio::test]
-    async fn from_stores_includes_auto_entries() {
+    async fn from_auto_memory_indexes_entries() {
         let tmp = tempfile::tempdir().unwrap();
         let mem = make(tmp.path());
         mem.add_entry(
@@ -240,7 +215,7 @@ mod tests {
         .await
         .expect("add_entry 应成功");
 
-        let r = MemoryRetrieval::from_stores(&mem, "").await;
+        let r = MemoryRetrieval::from_auto_memory(&mem).await;
         assert!(!r.is_empty());
         let hits = r.search("MSRV 版本要求", 3);
         assert!(!hits.is_empty(), "中文 query 应命中 auto 条目: {hits:?}");
@@ -261,8 +236,8 @@ mod tests {
 
     #[test]
     fn intro_text_before_first_heading_is_indexed() {
-        let lt = "全局约定：所有代码走 cargo fmt。\n\n## 其他\n正文\n";
-        let r = MemoryRetrieval::from_markdown(lt, "");
+        let corpus = "全局约定：所有代码走 cargo fmt。\n\n## 其他\n正文\n";
+        let r = MemoryRetrieval::from_markdown(corpus);
         assert_eq!(r.len(), 2, "游离导语文档 + 标题节");
         let hits = r.search("cargo fmt 格式化", 1);
         assert!(!hits.is_empty(), "expected non-empty: hits");

@@ -10,7 +10,7 @@ fn make(dir: &std::path::Path) -> AutoMemory {
 }
 
 #[tokio::test]
-async fn add_entry_creates_files() {
+async fn add_entry_persists_in_sqlite_without_dual_writing_markdown() {
     let tmp = tempfile::tempdir().unwrap();
     let mem = make(tmp.path());
     let count = mem
@@ -23,11 +23,22 @@ async fn add_entry_creates_files() {
         .await
         .unwrap();
     assert_eq!(count, 1);
-    assert!(tmp.path().join(AUTO_FILE).exists());
+    assert!(
+        !tmp.path().join(LEGACY_AUTO_FILE).exists(),
+        "SQLite 单一真相源不再双写磁盘 auto.md"
+    );
     assert!(
         !tmp.path().join(AUTO_INDEX_FILE).exists(),
         "SQLite 单源模式不再写出双份 auto.index.json"
     );
+    let idx = mem.load_index().await.unwrap();
+    assert!(idx.contains("- [pref] command-style: prefer cargo fmt"));
+    let detail = mem
+        .read_by_topic("command-style")
+        .await
+        .unwrap()
+        .expect("topic found");
+    assert!(detail.contains("prefer cargo fmt"));
 }
 
 #[tokio::test]
@@ -113,16 +124,16 @@ async fn load_rendered_contains_topic_and_content() {
 }
 
 #[tokio::test]
-async fn clear_removes_files() {
+async fn clear_removes_sqlite_entries_and_legacy_files() {
     let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join(LEGACY_AUTO_FILE), "legacy").unwrap();
     let mem = make(tmp.path());
     mem.add_entry("x".to_string(), "y".to_string(), AutoCategory::Pref, 0.1)
         .await
         .unwrap();
-    assert!(tmp.path().join(AUTO_FILE).exists());
 
     mem.clear().await.unwrap();
-    assert!(!tmp.path().join(AUTO_FILE).exists());
+    assert!(!tmp.path().join(LEGACY_AUTO_FILE).exists());
     assert!(!tmp.path().join(AUTO_INDEX_FILE).exists());
 
     let rendered = mem.load_rendered().await.unwrap();
@@ -622,11 +633,9 @@ async fn concurrent_saves_leave_consistent_file_pair() {
 
     let stored_entries = mem.load_entries().await.expect("SQLite entries readable");
     assert_eq!(stored_entries.len(), 16);
-    let disk_md = std::fs::read_to_string(tmp.path().join(AUTO_FILE)).unwrap();
-    assert_eq!(
-        disk_md.trim_end(),
-        render_entries(&stored_entries).trim_end(),
-        "只读导出视图 auto.md 必须与 SQLite 主表一致（同一次 save_lock 原子产物）"
+    assert!(
+        !tmp.path().join(LEGACY_AUTO_FILE).exists(),
+        "并发写入应全部落入 SQLite 单源，零 auto.md 磁盘双写"
     );
 }
 

@@ -89,9 +89,17 @@ pub fn replay_session_state(
         config_hash: s.state.config_hash,
         messages: s.state.messages.clone(),
     });
-    let mut last_seq = snapshot.as_ref().map_or(0, |s| s.seq);
+    let snap_seq = snapshot.as_ref().map_or(0, |s| s.seq);
+    let mut last_seq = snap_seq;
     let mut audit_trail: Vec<PersistedEvent> = Vec::new();
-    let mut final_permission_mode = PermissionMode::Default;
+    let mut final_permission_mode = snapshot
+        .as_ref()
+        .and_then(|s| s.state.permission_mode.as_deref())
+        .and_then(|raw| {
+            serde_json::from_value::<PermissionMode>(serde_json::Value::String(raw.to_string()))
+                .ok()
+        })
+        .unwrap_or(PermissionMode::Default);
 
     // snapshot schema 版本检查
     if let Some(snap) = snapshot
@@ -104,6 +112,11 @@ pub fn replay_session_state(
     }
 
     for record in events {
+        // 幂等防御：当调用方同时传入 snapshot 与完整事件流（含 seq <= snapshot.seq）时，
+        // 跳过已落入快照的事件，避免重复追加历史消息及误报 seq 跳跃。
+        if snap_seq > 0 && record.seq <= snap_seq {
+            continue;
+        }
         // seq 连续性检查（snapshot 之后首事件应为 `last_seq + 1`）。
         //   SeqGap 不再硬失败——`parse_events` 会跳过中间坏行
         // （崩溃残留/损坏），坏行跳过即 seq 跳跃。硬失败使**整会话报废**且无
@@ -422,5 +435,46 @@ mod tests {
         assert_eq!(session.config_hash, 999);
         // created_at 取首条消息时间
         assert_ne!(session.created_at, OffsetDateTime::UNIX_EPOCH);
+    }
+
+    #[test]
+    fn replay_with_snapshot_skips_already_covered_events_and_preserves_post_snapshot_mode() {
+        let id = "01SNAPDEDUP";
+        let state = SessionState {
+            id: id.to_string(),
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            workdir: "/tmp".to_string(),
+            config_hash: 7,
+            messages: vec![Message::user_text("m1"), Message::assistant_text("m2")],
+            permission_mode: Some("plan".to_string()),
+            sandbox_preset: Some("workspace-write".to_string()),
+        };
+        let snapshot = SessionSnapshot::new(3, state);
+        // 模拟调用方传入全量事件流（含已被 snapshot 覆盖的 seq 1..=3，以及快照之后的 seq 4..=5）
+        let events = vec![
+            make_session_created(1, id),
+            make_message_appended(2, id, "m1"),
+            make_message_appended(3, id, "m2"),
+            make_message_appended(4, id, "m3"),
+            EventRecord::new(
+                5,
+                id.to_string(),
+                PersistedEvent::PermissionModeChanged {
+                    from: PermissionMode::Plan,
+                    to: PermissionMode::Auto,
+                },
+            ),
+        ];
+        let result = replay_session_state(Some(&snapshot), events).unwrap();
+        assert_eq!(
+            result.session.messages.len(),
+            3,
+            "snapshot 已覆盖的消息绝不可重复追加"
+        );
+        assert_eq!(result.session.messages[0].text(), "m1");
+        assert_eq!(result.session.messages[1].text(), "m2");
+        assert_eq!(result.session.messages[2].text(), "m3");
+        assert_eq!(result.last_seq, 5);
+        assert_eq!(result.final_permission_mode, PermissionMode::Auto);
     }
 }

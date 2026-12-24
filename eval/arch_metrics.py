@@ -1903,6 +1903,42 @@ def evaluate_invariants() -> dict[str, dict]:
         "Must enforce read-only PostToolUse (ScanMcpInjection), no double PostToolUse on failure, Stop/UserPromptSubmit/SubagentStop hooks, ACP session/load replay, supports_vision across all 4 providers, async permission diff preview, worktree_tests split, single Shadow Git undo, single SQLite AutoMemory, task.* progress sync, no --as-mcp-server, and 45-turn compaction + Python/JS eval tasks",
     )
 
+    # 111. Deep Audit & Index-First Harness Hardening:
+    # shell.run nonzero exit sets is_error=true + run_verification_gate dual check,
+    # Auto Mode blocks outside paths & config-override flags + matches_pre_approved blocks dynamic expansion,
+    # fs.read streaming large-file segment reader, fs.grep trailing context with head_limit,
+    # ShadowGitCheckpointStore async ensure_session_loaded + ConversationOnly redo alignment + unified Runtime rewind audit,
+    # Index-First AutoMemoryContributor (topic index + memory.read on-demand) + single-corpus MemoryRetrieval + zero auto.md dual-write,
+    # cross-language ablation verify_command_for_workspace, and symbol_index_extract split
+    rt_stream_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt_stream.rs"))
+    rt_checkpoint_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt_checkpoint.rs"))
+    shell_analyzer_rs = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/analyzer.rs"))
+    fs_read_rs = strip_test_module(read_text("crates/minicoding-tools/src/fs/read.rs"))
+    memory_read_rs = strip_test_module(read_text("crates/minicoding-tools/src/memory/read.rs"))
+    record(
+        "deep_audit_verify_gate_auto_mode_index_first_memory_and_cross_lang_ablation",
+        "let is_error = exit_code != Some(0);" in shell_run
+        and "ToolResult::err_text(result_text)" in shell_run
+        and 'trimmed.starts_with("[exit code:")' in rt_stream_rs
+        and "has_unsafe_auto_arg" in shell_analyzer_rs
+        and "w.has_dynamic_expansion" in shell_analyzer_rs.split("pub(crate) fn matches_pre_approved", 1)[-1]
+        and "async fn read_large_file_segment(" in fs_read_rs
+        and "async fn ensure_session_loaded(" in checkpoint_rs
+        and "pub fn remove_session_index_default(" in checkpoint_rs
+        and "RewindMode::ConversationOnly" in checkpoint_rs
+        and "AuditKind::FileUndone" in rt_checkpoint_rs
+        and "pub async fn load_index(" in auto_mem_rs
+        and "fn write_private_async(" not in auto_mem_rs
+        and "memory.load_index()" in auto_contrib_rs
+        and "pub struct MemoryRead" in memory_read_rs
+        and "pub fn from_markdown(corpus_md: &str)" in retrieval_rs
+        and "pub fn from_sqlite_and_markdown(\n        store: std::sync::Arc<crate::SqliteStore>,\n        corpus_md: &str," in retrieval_rs
+        and "def verify_command_for_workspace(" in eval_ablation_py
+        and (REPO_ROOT / "crates/minicoding-tools/src/symbol_index_extract.rs").exists()
+        and (REPO_ROOT / "crates/minicoding-store/src/checkpoint_tests.rs").exists(),
+        "Deep audit invariant failed: must set shell.run is_error on nonzero exit + dual verify gate check, harden Auto Mode & matches_pre_approved, stream large fs.read segments, load Shadow Git checkpoints off async worker with ConversationOnly redo & Runtime audit, use Index-First AutoMemoryContributor + memory.read + single-corpus MemoryRetrieval without auto.md dual-write, auto-match cross-language verify in ablation.py, and keep symbol_index_extract/checkpoint_tests split",
+    )
+
     return checks
 
 

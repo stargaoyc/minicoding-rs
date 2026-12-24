@@ -1,5 +1,5 @@
 /**
- * HTTP/SSE JSON-RPC 客户端（连接 `minicoding-server`）。
+ * HTTP/SSE JSON-RPC 客户端（连接 `minicoding serve`）。
  *
  * 设计见 AGENTS.md §8.6、design.md §24：
  * - `POST /sessions` 创建会话
@@ -301,7 +301,7 @@ export function readWorkspaceFile(sessionId: string, path: string): Promise<Work
   );
 }
 
-/** `GET /sessions/{id}/workspace/diff` — 会话内文件改动历史（journal）。 */
+/** `GET /sessions/{id}/workspace/diff` — 会话内文件改动历史（Shadow Git）。 */
 export function getWorkspaceDiff(sessionId: string): Promise<WorkspaceDiffResponse> {
   return http<WorkspaceDiffResponse>(`/sessions/${sessionId}/workspace/diff`);
 }

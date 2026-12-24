@@ -94,7 +94,7 @@ impl ShadowGitCheckpointStore {
         }
     }
 
-    fn shadow_repo_dir(&self, workdir: &Utf8Path) -> Utf8PathBuf {
+    fn shadow_repo_dir_for(root_dir: &Utf8Path, workdir: &Utf8Path) -> Utf8PathBuf {
         let canon = std::fs::canonicalize(workdir.as_std_path())
             .ok()
             .and_then(|p| Utf8PathBuf::from_path_buf(p).ok())
@@ -104,10 +104,10 @@ impl ShadowGitCheckpointStore {
         for b in &digest[..8] {
             let _ = write!(hex, "{b:02x}");
         }
-        self.root_dir.join(hex)
+        root_dir.join(hex)
     }
 
-    fn session_index_path(&self, session_id: &str) -> Utf8PathBuf {
+    fn session_index_path_for(root_dir: &Utf8Path, session_id: &str) -> Utf8PathBuf {
         let safe: String = session_id
             .chars()
             .map(|c| {
@@ -123,7 +123,29 @@ impl ShadowGitCheckpointStore {
         } else {
             safe
         };
-        self.root_dir.join("sessions").join(format!("{name}.json"))
+        root_dir.join("sessions").join(format!("{name}.json"))
+    }
+
+    fn session_index_path(&self, session_id: &str) -> Utf8PathBuf {
+        Self::session_index_path_for(&self.root_dir, session_id)
+    }
+
+    /// 清理指定会话的持久化检查点索引文件与内存缓存（删除/裁剪会话时调用，防孤儿索引堆积）。
+    pub fn remove_session_index(&self, session_id: &str) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
+        let path = self.session_index_path(session_id);
+        let _ = std::fs::remove_file(path.as_std_path());
+    }
+
+    /// 清理默认 `~/.minicoding/checkpoints/sessions/<session_id>.json` 检查点索引（best-effort）。
+    pub fn remove_session_index_default(session_id: &str) {
+        if let Ok(root) = paths::checkpoints_dir() {
+            let path = Self::session_index_path_for(&root, session_id);
+            let _ = std::fs::remove_file(path.as_std_path());
+        }
     }
 }
 
@@ -409,6 +431,31 @@ impl Drop for IndexCleanup {
     }
 }
 
+/// 异步加载会话检查点状态到内存缓存（首次未命中时在 `spawn_blocking` 中读盘，绝不持 `Mutex` 阻塞 Tokio worker）。
+async fn ensure_session_loaded(
+    sessions: &Arc<Mutex<HashMap<SessionId, SessionCheckpointState>>>,
+    sid: &SessionId,
+    index_path: &Utf8Path,
+) {
+    let cached = {
+        let guard = sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.contains_key(sid)
+    };
+    if cached {
+        return;
+    }
+    let path_owned = index_path.to_owned();
+    let loaded = tokio::task::spawn_blocking(move || load_persisted_state(&path_owned))
+        .await
+        .unwrap_or_default();
+    let mut guard = sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.entry(sid.clone()).or_insert(loaded);
+}
+
 impl CheckpointStore for ShadowGitCheckpointStore {
     fn capture(
         &self,
@@ -417,17 +464,18 @@ impl CheckpointStore for ShadowGitCheckpointStore {
         turn_index: u32,
         message_count: usize,
     ) -> BoxFuture<'_, Result<Option<CheckpointRecord>, JournalError>> {
-        let repo_dir = self.shadow_repo_dir(workdir);
+        let root_dir = self.root_dir.clone();
         let index_path = self.session_index_path(session_id);
         let wd = workdir.to_owned();
         let sid = session_id.clone();
         let sessions = Arc::clone(&self.sessions);
         Box::pin(async move {
-            let repo_for_capture = repo_dir.clone();
-            let (tree_sha, branch) = tokio::task::spawn_blocking(move || {
-                let sha = capture_tree_sha(&repo_for_capture, &wd)?;
+            ensure_session_loaded(&sessions, &sid, &index_path).await;
+            let (repo_dir, tree_sha, branch) = tokio::task::spawn_blocking(move || {
+                let repo_dir = Self::shadow_repo_dir_for(&root_dir, &wd);
+                let sha = capture_tree_sha(&repo_dir, &wd)?;
                 let branch = detect_user_branch(&wd);
-                Ok::<_, JournalError>((sha, branch))
+                Ok::<_, JournalError>((repo_dir, sha, branch))
             })
             .await
             .map_err(|e| JournalError::Io(std::io::Error::other(e.to_string())))??;
@@ -436,9 +484,7 @@ impl CheckpointStore for ShadowGitCheckpointStore {
                 let mut guard = sessions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let entry = guard
-                    .entry(sid.clone())
-                    .or_insert_with(|| load_persisted_state(&index_path));
+                let entry = guard.entry(sid.clone()).or_default();
                 if entry
                     .history
                     .last()
@@ -491,20 +537,21 @@ impl CheckpointStore for ShadowGitCheckpointStore {
         steps: usize,
         mode: RewindMode,
     ) -> BoxFuture<'_, Result<RewindReport, JournalError>> {
-        let repo_dir = self.shadow_repo_dir(workdir);
+        let root_dir = self.root_dir.clone();
         let index_path = self.session_index_path(session_id);
         let wd = workdir.to_owned();
         let sid = session_id.clone();
         let sessions = Arc::clone(&self.sessions);
         Box::pin(async move {
             let steps = steps.max(1);
+            ensure_session_loaded(&sessions, &sid, &index_path).await;
             let target = {
-                let mut guard = sessions
+                let guard = sessions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let state = guard
-                    .entry(sid.clone())
-                    .or_insert_with(|| load_persisted_state(&index_path));
+                let Some(state) = guard.get(&sid) else {
+                    return Err(JournalError::NoEntries);
+                };
                 if state.history.is_empty() {
                     return Err(JournalError::NoEntries);
                 }
@@ -513,19 +560,19 @@ impl CheckpointStore for ShadowGitCheckpointStore {
             };
 
             let redo_snapshot = if matches!(mode, RewindMode::CodeOnly | RewindMode::Both) {
-                let repo_clone = repo_dir.clone();
                 let wd_clone = wd.clone();
                 let target_branch = target.branch.clone();
                 let target_sha = target.tree_sha.clone();
                 let current_sha = tokio::task::spawn_blocking(move || {
+                    let repo_dir = Self::shadow_repo_dir_for(&root_dir, &wd_clone);
                     verify_branch_guard(target_branch.as_deref(), &wd_clone)?;
-                    let pre_sha = capture_tree_sha(&repo_clone, &wd_clone)?;
-                    restore_tree_sha(&repo_clone, &wd_clone, &target_sha, Some(&pre_sha))?;
+                    let pre_sha = capture_tree_sha(&repo_dir, &wd_clone)?;
+                    restore_tree_sha(&repo_dir, &wd_clone, &target_sha, Some(&pre_sha))?;
                     Ok::<_, JournalError>(pre_sha)
                 })
                 .await
                 .map_err(|e| JournalError::Io(std::io::Error::other(e.to_string())))??;
-                Some(CheckpointRecord {
+                CheckpointRecord {
                     id: ulid::Ulid::new().to_string(),
                     session_id: sid.clone(),
                     turn_index: target.turn_index,
@@ -533,9 +580,18 @@ impl CheckpointStore for ShadowGitCheckpointStore {
                     tree_sha: current_sha,
                     message_count: target.message_count,
                     created_at: OffsetDateTime::now_utc(),
-                })
+                }
             } else {
-                None
+                // `ConversationOnly`：同步压入占位 redo 记录（`tree_sha` 为空），保证与 `Runtime.redo_messages_stack` 1:1 对齐
+                CheckpointRecord {
+                    id: ulid::Ulid::new().to_string(),
+                    session_id: sid.clone(),
+                    turn_index: target.turn_index,
+                    branch: target.branch.clone(),
+                    tree_sha: String::new(),
+                    message_count: target.message_count,
+                    created_at: OffsetDateTime::now_utc(),
+                }
             };
 
             let (redo_available, snapshot_to_save) = {
@@ -543,9 +599,7 @@ impl CheckpointStore for ShadowGitCheckpointStore {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let state = guard.entry(sid).or_default();
-                if let Some(redo) = redo_snapshot {
-                    state.redo_stack.push(redo);
-                }
+                state.redo_stack.push(redo_snapshot);
                 let keep_len = state.history.len().saturating_sub(steps).max(1);
                 state.history.truncate(keep_len);
                 (!state.redo_stack.is_empty(), state.clone())
@@ -570,38 +624,40 @@ impl CheckpointStore for ShadowGitCheckpointStore {
         session_id: &SessionId,
         workdir: &Utf8Path,
     ) -> BoxFuture<'_, Result<RewindReport, JournalError>> {
-        let repo_dir = self.shadow_repo_dir(workdir);
+        let root_dir = self.root_dir.clone();
         let index_path = self.session_index_path(session_id);
         let wd = workdir.to_owned();
         let sid = session_id.clone();
         let sessions = Arc::clone(&self.sessions);
         Box::pin(async move {
+            ensure_session_loaded(&sessions, &sid, &index_path).await;
             // 先 peek 而非 pop：若分支守卫或恢复失败，不丢失 redo 栈条目。
             let redo_target = {
-                let mut guard = sessions
+                let guard = sessions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let state = guard
-                    .entry(sid.clone())
-                    .or_insert_with(|| load_persisted_state(&index_path));
-                state
-                    .redo_stack
-                    .last()
-                    .cloned()
+                guard
+                    .get(&sid)
+                    .and_then(|s| s.redo_stack.last().cloned())
                     .ok_or(JournalError::NoEntries)?
             };
 
-            let repo_clone = repo_dir.clone();
-            let wd_clone = wd.clone();
-            let branch = redo_target.branch.clone();
-            let sha = redo_target.tree_sha.clone();
-            tokio::task::spawn_blocking(move || {
-                verify_branch_guard(branch.as_deref(), &wd_clone)?;
-                let pre_sha = capture_tree_sha(&repo_clone, &wd_clone)?;
-                restore_tree_sha(&repo_clone, &wd_clone, &sha, Some(&pre_sha))
-            })
-            .await
-            .map_err(|e| JournalError::Io(std::io::Error::other(e.to_string())))??;
+            let restored_mode = if redo_target.tree_sha.is_empty() {
+                RewindMode::ConversationOnly
+            } else {
+                let wd_clone = wd.clone();
+                let branch = redo_target.branch.clone();
+                let sha = redo_target.tree_sha.clone();
+                tokio::task::spawn_blocking(move || {
+                    let repo_dir = Self::shadow_repo_dir_for(&root_dir, &wd_clone);
+                    verify_branch_guard(branch.as_deref(), &wd_clone)?;
+                    let pre_sha = capture_tree_sha(&repo_dir, &wd_clone)?;
+                    restore_tree_sha(&repo_dir, &wd_clone, &sha, Some(&pre_sha))
+                })
+                .await
+                .map_err(|e| JournalError::Io(std::io::Error::other(e.to_string())))??;
+                RewindMode::CodeOnly
+            };
 
             let (redo_available, snapshot_to_save) = {
                 let mut guard = sessions
@@ -612,7 +668,9 @@ impl CheckpointStore for ShadowGitCheckpointStore {
                     .redo_stack
                     .pop()
                     .unwrap_or_else(|| redo_target.clone());
-                state.history.push(popped);
+                if !popped.tree_sha.is_empty() {
+                    state.history.push(popped);
+                }
                 (!state.redo_stack.is_empty(), state.clone())
             };
             let _ = tokio::task::spawn_blocking(move || {
@@ -623,7 +681,7 @@ impl CheckpointStore for ShadowGitCheckpointStore {
                 checkpoint_id: redo_target.id,
                 tree_sha: redo_target.tree_sha,
                 restored_message_count: redo_target.message_count,
-                mode: RewindMode::CodeOnly,
+                mode: restored_mode,
                 redo_available,
             })
         })
@@ -637,13 +695,11 @@ impl CheckpointStore for ShadowGitCheckpointStore {
         let index_path = self.session_index_path(session_id);
         let sessions = Arc::clone(&self.sessions);
         Box::pin(async move {
-            let mut guard = sessions
+            ensure_session_loaded(&sessions, &sid, &index_path).await;
+            let guard = sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let state = guard
-                .entry(sid)
-                .or_insert_with(|| load_persisted_state(&index_path));
-            Ok(state.history.clone())
+            Ok(guard.get(&sid).map_or_else(Vec::new, |s| s.history.clone()))
         })
     }
 
@@ -652,28 +708,29 @@ impl CheckpointStore for ShadowGitCheckpointStore {
         session_id: &SessionId,
         workdir: &Utf8Path,
     ) -> BoxFuture<'_, Result<Vec<DiffEntry>, JournalError>> {
-        let repo_dir = self.shadow_repo_dir(workdir);
+        let root_dir = self.root_dir.clone();
         let index_path = self.session_index_path(session_id);
         let wd = workdir.to_owned();
         let sid = session_id.clone();
         let sessions = Arc::clone(&self.sessions);
         Box::pin(async move {
+            ensure_session_loaded(&sessions, &sid, &index_path).await;
             let base_info = {
-                let mut guard = sessions
+                let guard = sessions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let state = guard
-                    .entry(sid)
-                    .or_insert_with(|| load_persisted_state(&index_path));
-                state
-                    .history
-                    .first()
-                    .map(|first| (first.tree_sha.clone(), state.history.len()))
+                guard.get(&sid).and_then(|state| {
+                    state
+                        .history
+                        .first()
+                        .map(|first| (first.tree_sha.clone(), state.history.len()))
+                })
             };
             let Some((base_sha, cp_count)) = base_info else {
                 return Ok(Vec::new());
             };
             tokio::task::spawn_blocking(move || {
+                let repo_dir = Self::shadow_repo_dir_for(&root_dir, &wd);
                 compute_shadow_diff(&repo_dir, &wd, &base_sha, cp_count)
             })
             .await
@@ -796,121 +853,5 @@ fn compute_shadow_diff(
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::pedantic)]
-    use super::*;
-
-    #[tokio::test]
-    async fn shadow_git_captures_dedups_rewinds_and_redos_without_touching_user_git() {
-        let shadow_tmp = tempfile::tempdir().expect("shadow tmp");
-        let work_tmp = tempfile::tempdir().expect("work tmp");
-        let shadow_root = Utf8PathBuf::from_path_buf(shadow_tmp.path().to_path_buf()).unwrap();
-        let workdir = Utf8PathBuf::from_path_buf(work_tmp.path().to_path_buf()).unwrap();
-
-        std::fs::write(workdir.join("main.rs"), "fn main() { println!(\"v1\"); }\n").unwrap();
-        let store = ShadowGitCheckpointStore::with_root(shadow_root.clone());
-        let sid = "sess_cp_1".to_string();
-
-        let cp1 = store
-            .capture(&sid, &workdir, 1, 2)
-            .await
-            .expect("capture 1")
-            .expect("first checkpoint created");
-        // Identical tree must deduplicate to None
-        assert!(
-            store
-                .capture(&sid, &workdir, 2, 4)
-                .await
-                .expect("capture dedup")
-                .is_none()
-        );
-
-        // Simulate shell.run mutating existing file AND creating a brand new file outside FileChangeJournal
-        std::fs::write(workdir.join("main.rs"), "fn main() { println!(\"v2\"); }\n").unwrap();
-        std::fs::create_dir_all(workdir.join("generated")).unwrap();
-        std::fs::write(workdir.join("generated/orphan.rs"), "// newly created\n").unwrap();
-
-        // Reload a brand-new store instance from disk to verify cross-restart persistence (--resume)
-        let reopened = ShadowGitCheckpointStore::with_root(shadow_root.clone());
-        let listed = reopened.list(&sid).await.expect("list after reopen");
-        assert_eq!(listed.len(), 1);
-
-        let report = reopened
-            .rewind(&sid, &workdir, 1, RewindMode::Both)
-            .await
-            .expect("rewind ok");
-        assert_eq!(report.tree_sha, cp1.tree_sha);
-        assert!(report.redo_available);
-        assert_eq!(
-            std::fs::read_to_string(workdir.join("main.rs")).unwrap(),
-            "fn main() { println!(\"v1\"); }\n"
-        );
-        assert!(
-            !workdir.join("generated/orphan.rs").exists(),
-            "files created after checkpoint must be removed on rewind"
-        );
-        assert!(
-            !workdir.join(".git").exists(),
-            "must never create .git inside user workdir"
-        );
-
-        // Redo restores v2 and the newly created file
-        let redo = reopened.redo_rewind(&sid, &workdir).await.expect("redo ok");
-        assert!(!redo.redo_available);
-        assert_eq!(
-            std::fs::read_to_string(workdir.join("main.rs")).unwrap(),
-            "fn main() { println!(\"v2\"); }\n"
-        );
-        assert!(workdir.join("generated/orphan.rs").exists());
-        let _ = redo.tree_sha;
-    }
-
-    #[tokio::test]
-    async fn shadow_git_diff_session_reports_edits_creates_and_redacts_secrets() {
-        let shadow_tmp = tempfile::tempdir().expect("shadow tmp");
-        let work_tmp = tempfile::tempdir().expect("work tmp");
-        let shadow_root = Utf8PathBuf::from_path_buf(shadow_tmp.path().to_path_buf()).unwrap();
-        let workdir = Utf8PathBuf::from_path_buf(work_tmp.path().to_path_buf()).unwrap();
-
-        std::fs::write(workdir.join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
-        let store = ShadowGitCheckpointStore::with_root(shadow_root.clone());
-        let sid = "sess_diff_1".to_string();
-        store
-            .capture(&sid, &workdir, 1, 1)
-            .await
-            .expect("capture")
-            .expect("initial checkpoint");
-
-        // 无变更时 diff 为空
-        assert!(store.diff_session(&sid, &workdir).await.unwrap().is_empty());
-
-        // 模拟 shell.run 修改源码并创建含密钥的 .env
-        std::fs::write(workdir.join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
-        std::fs::write(
-            workdir.join(".env"),
-            "OPENAI_API_KEY=sk-secret-value-9876543210\n",
-        )
-        .unwrap();
-
-        // 跨重启重开后仍可读出完整工作区差异，且 .env 经 C-04 脱敏
-        let reopened = ShadowGitCheckpointStore::with_root(shadow_root);
-        let diffs = reopened
-            .diff_session(&sid, &workdir)
-            .await
-            .expect("diff ok");
-        assert_eq!(diffs.len(), 1);
-        assert!(diffs[0].op_id.starts_with("checkpoint:"));
-        assert_eq!(diffs[0].files.len(), 2);
-
-        let env_change = diffs[0]
-            .files
-            .iter()
-            .find(|f| f.path().as_str() == ".env")
-            .expect(".env change present");
-        let env_text = String::from_utf8_lossy(env_change.after_content());
-        assert!(
-            !env_text.contains("sk-secret-value-9876543210"),
-            "sensitive diff blob must be redacted: {env_text}"
-        );
-    }
-}
+#[path = "checkpoint_tests.rs"]
+mod tests;

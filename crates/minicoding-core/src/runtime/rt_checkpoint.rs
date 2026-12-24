@@ -71,6 +71,28 @@ impl Runtime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(None);
         }
+        // C-28：统一在 Runtime 层落 `FileUndone` 审计（覆盖 CLI / TUI / SDK / HTTP 全部入口）
+        if let Err(e) = self
+            .audit
+            .record(crate::storage::AuditRecord {
+                ts: time::OffsetDateTime::now_utc(),
+                session: self.session.id.clone(),
+                kind: crate::storage::AuditKind::FileUndone,
+                tool: Some("rewind".to_string()),
+                decision: Some("allow".to_string()),
+                detail: format!(
+                    "steps={} mode={:?} checkpoint={} tree_sha={} restored_messages={}",
+                    steps.max(1),
+                    report.mode,
+                    report.checkpoint_id,
+                    report.tree_sha,
+                    report.restored_message_count,
+                ),
+            })
+            .await
+        {
+            tracing::warn!(error = %e, "rewind audit record failed");
+        }
         Ok(report)
     }
 
@@ -95,13 +117,35 @@ impl Runtime {
             .flatten();
         if let Some(messages) = saved_msgs {
             report.restored_message_count = messages.len();
-            report.mode = crate::journal::RewindMode::Both;
+            if report.mode != crate::journal::RewindMode::ConversationOnly {
+                report.mode = crate::journal::RewindMode::Both;
+            }
             self.ctx
                 .restore(crate::context::ContextSnapshot {
                     messages,
                     token_count: 0,
                 })
                 .await;
+        }
+        if let Err(e) = self
+            .audit
+            .record(crate::storage::AuditRecord {
+                ts: time::OffsetDateTime::now_utc(),
+                session: self.session.id.clone(),
+                kind: crate::storage::AuditKind::FileUndone,
+                tool: Some("redo_rewind".to_string()),
+                decision: Some("allow".to_string()),
+                detail: format!(
+                    "mode={:?} checkpoint={} tree_sha={} restored_messages={}",
+                    report.mode,
+                    report.checkpoint_id,
+                    report.tree_sha,
+                    report.restored_message_count,
+                ),
+            })
+            .await
+        {
+            tracing::warn!(error = %e, "redo-rewind audit record failed");
         }
         Ok(report)
     }
