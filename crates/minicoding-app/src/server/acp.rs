@@ -263,10 +263,17 @@ async fn dispatch_message_with_wire(
             if matches!(e, AcpError::Shutdown) {
                 return Err(e);
             }
-            if matches!(e, AcpError::Protocol(_) | AcpError::Json(_)) {
-                let _ =
-                    write_error_response(stdout, format, id, RpcError::new(-32602, e.to_string()))
-                        .await;
+            // 所有带 `id` 的非 IO/Shutdown 请求错误均须回写 JSON-RPC Error Response，
+            // 避免编辑器客户端（Zed / JetBrains）永久等待悬空请求。
+            if !matches!(e, AcpError::Io(_)) {
+                let rpc_err = match &e {
+                    AcpError::Protocol(_) | AcpError::Json(_) | AcpError::Frame(_) => {
+                        RpcError::new(-32602, e.to_string())
+                    }
+                    AcpError::Session(_) => RpcError::internal(e.to_string()),
+                    AcpError::Io(_) | AcpError::Shutdown => unreachable!(),
+                };
+                let _ = write_error_response(stdout, format, id, rpc_err).await;
             }
             tracing::warn!(method = %method, error = %e, "request handler errored");
         }
@@ -691,16 +698,14 @@ async fn handle_prompt(
     params: serde_json::Value,
 ) -> Result<(), AcpError> {
     let p: PromptParams = serde_json::from_value(params)?;
-    let prompt_text = p.extract_text()?;
-    let Ok(session) = mgr.get_or_load(&p.conversation_id).await else {
+    let conv_id = p.conversation_id.clone();
+    let user_input = p.into_user_input()?;
+    let Ok(session) = mgr.get_or_load(&conv_id).await else {
         write_error_response(
             stdout,
             format,
             id,
-            RpcError::new(
-                -32602,
-                format!("conversation {} not found", p.conversation_id),
-            ),
+            RpcError::new(-32602, format!("conversation {conv_id} not found")),
         )
         .await?;
         return Ok(());
@@ -708,14 +713,13 @@ async fn handle_prompt(
 
     let mut rx = session.subscribe_sequenced();
     let mgr_clone = mgr.clone();
-    let sid_clone = p.conversation_id.clone();
+    let sid_clone = conv_id.clone();
     let mut turn_task = tokio::spawn(async move {
-        SessionManager::send_message_boxed(mgr_clone, sid_clone, prompt_text).await
+        SessionManager::send_user_input_boxed(mgr_clone, sid_clone, user_input).await
     });
 
     // 双向 ACP v1 权限请求映射：`jsonrpc_req_id -> (session_id, permission_id)`
     let mut pending_acp_perms: HashMap<u64, (String, String)> = HashMap::new();
-    let conv_id = p.conversation_id.clone();
     loop {
         tokio::select! {
             biased;

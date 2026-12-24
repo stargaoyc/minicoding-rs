@@ -299,9 +299,38 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
         == 0
 }
 
+/// 解码 URL 查询参数中的 `%XX` 百分号编码（兼容前端 `encodeURIComponent(authToken)` 编码含 `+`/`/`/`=` 的令牌）。
+fn percent_decode_query_value(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// 请求是否携带有效凭证。
 ///
-/// `?token=` 查询参数**仅限 SSE 事件端点**
+/// `?token=` 查询参数**仅限 `GET /sessions/{id}/events`（SSE）**
 /// （浏览器 `EventSource` 无法自定义请求头，这是唯一豁免场景）——查询串会
 /// 落入反代访问日志/浏览器历史，POST/DELETE 等常规端点一律仅接受 Bearer
 /// header，把泄漏面压到最小。
@@ -312,15 +341,19 @@ fn request_authorized(req: &axum::extract::Request, expected: &str) -> bool {
     {
         return constant_time_eq(bearer, expected);
     }
-    // 查询参数豁免：仅 `/sessions/{id}/events`（SSE）
+    // 查询参数豁免：仅 `GET /sessions/{id}/events`（SSE）
     let path = req.uri().path();
-    if !path.starts_with("/sessions/") || !path.ends_with("/events") {
+    if req.method() != axum::http::Method::GET
+        || !path.starts_with("/sessions/")
+        || !path.ends_with("/events")
+    {
         return false;
     }
     req.uri().query().is_some_and(|q| {
         q.split('&').any(|kv| {
-            kv.split_once('=')
-                .is_some_and(|(k, v)| k == "token" && constant_time_eq(v, expected))
+            kv.split_once('=').is_some_and(|(k, v)| {
+                k == "token" && constant_time_eq(&percent_decode_query_value(v), expected)
+            })
         })
     })
 }

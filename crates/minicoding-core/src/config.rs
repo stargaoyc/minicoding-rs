@@ -300,7 +300,7 @@ impl<'de> serde::Deserialize<'de> for StorageBackend {
         match raw.trim().to_ascii_lowercase().as_str() {
             "sqlite" => Ok(Self::Sqlite),
             "jsonl" => Err(serde::de::Error::custom(
-                "storage.backend = \"jsonl\" is no longer supported; SQLite WAL (`sqlite`) is the mandatory primary backend. Run `minicoding migrate-storage` to import legacy JSONL sessions.",
+                "storage.backend = \"jsonl\" is no longer supported; SQLite WAL (`sqlite`) is the mandatory primary backend. Run `minicoding session migrate` to import legacy JSONL sessions.",
             )),
             other => Err(serde::de::Error::unknown_variant(other, &["sqlite"])),
         }
@@ -312,7 +312,7 @@ impl<'de> serde::Deserialize<'de> for StorageBackend {
 #[serde(default)]
 pub struct StorageConfig {
     pub dir: String,
-    /// 存储后端（默认 `sqlite` 使用 `~/.minicoding/state.db`；`jsonl` 仅用于兼容迁移或无 sqlite 构建）。
+    /// 存储后端（唯一必选 `sqlite`，使用 `~/.minicoding/state.db`）。
     pub backend: StorageBackend,
 }
 

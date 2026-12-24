@@ -144,7 +144,7 @@ minicoding doctor --security
 minicoding doctor --schema
 
 # 将旧 JSONL 会话一次性幂等迁移至 SQLite WAL (state.db)
-minicoding migrate-storage
+minicoding session migrate
 
 # 会话查看、过期清理与导出
 minicoding session list --limit 20

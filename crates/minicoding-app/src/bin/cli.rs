@@ -33,8 +33,8 @@ use minicoding_app::cli::commands::McpCommand;
 #[cfg(feature = "serve")]
 use minicoding_app::cli::commands::ServeCommand;
 use minicoding_app::cli::commands::{
-    CredCommand, DoctorCommand, ExecCommand, InitCommand, MigrateStorageCommand, ModelsCommand,
-    ReviewCommand, SessionCommand,
+    CredCommand, DoctorCommand, ExecCommand, InitCommand, ModelsCommand, ReviewCommand,
+    SessionCommand,
 };
 use minicoding_app::cli::{commands, otel_init, session};
 use minicoding_core::model::{TurnOutcome, UserInput};
@@ -48,7 +48,7 @@ use minicoding_core::runtime::Event;
 /// `serve` 委托 `minicoding_server::serve`（`serve` feature）。
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// 会话管理（列出 / 删除）。
+    /// 会话管理（list / delete / prune / export / migrate）。
     #[command(name = "session")]
     Session(SessionCommand),
     /// 非交互批量执行（CI/脚本场景）。
@@ -68,9 +68,6 @@ enum Command {
     #[cfg(feature = "serve")]
     #[command(name = "serve")]
     Serve(ServeCommand),
-    /// 将历史 JSONL 存储一次性幂等迁移到 SQLite WAL (`state.db`)。
-    #[command(name = "migrate-storage")]
-    MigrateStorage(MigrateStorageCommand),
     /// 30 秒开箱配置向导（探测 API Key / Ollama，默认生成 SQLite 配置与 AGENTS.md 骨架）。
     #[command(name = "init")]
     Init(InitCommand),
@@ -300,10 +297,6 @@ fn main() -> Result<()> {
         }
         Some(Command::Cred(cred_cmd)) => {
             commands::run_cred_command(cred_cmd).context("cred 子命令失败")?;
-            return Ok(());
-        }
-        Some(Command::MigrateStorage(mig_cmd)) => {
-            commands::run_migrate_storage_command(mig_cmd).context("migrate-storage 子命令失败")?;
             return Ok(());
         }
         Some(Command::Init(init_cmd)) => {

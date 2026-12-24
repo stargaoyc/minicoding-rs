@@ -471,15 +471,28 @@ impl LspClientManager {
         }
         match RunningServer::spawn(spec, workdir).await {
             Ok(srv) => {
-                let mut guard = self
-                    .servers
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let entry = guard.entry(key).or_insert_with(|| Arc::clone(&srv));
-                if !entry.is_alive() {
-                    *entry = Arc::clone(&srv);
+                let (selected, evicted) = {
+                    let mut guard = self
+                        .servers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(existing) = guard.get(&key) {
+                        if existing.is_alive() {
+                            // 并发冷启动竞争落败：保留先入表的活跃实例，锁外立即终止多余子进程树防孤儿泄漏
+                            (Arc::clone(existing), Some(srv))
+                        } else {
+                            let old = guard.insert(key, Arc::clone(&srv));
+                            (srv, old)
+                        }
+                    } else {
+                        guard.insert(key, Arc::clone(&srv));
+                        (srv, None)
+                    }
+                };
+                if let Some(unused) = evicted {
+                    unused.kill_sync();
                 }
-                Some(Arc::clone(entry))
+                Some(selected)
             }
             Err(e) => {
                 tracing::debug!(

@@ -200,7 +200,7 @@ fn build_and_start(
     Ok((app, rt_rx))
 }
 
-/// 加载最近会话列表（按 `last_message_at` 倒序，最多 50 条；主后端为 SQLite 时同步合并只读历史 JSONL）。
+/// 加载最近会话列表（按 `last_message_at` 倒序，最多 50 条，直读 SQLite WAL 主库）。
 fn load_sessions() -> Vec<SessionListItem> {
     let backend = minicoding_core::config::load_config()
         .map_or(StorageBundle::default_backend(), |c| c.storage.backend);
@@ -214,18 +214,6 @@ fn load_sessions() -> Vec<SessionListItem> {
             Vec::new()
         }
     };
-    if bundle.is_sqlite()
-        && let Ok(legacy) = StorageBundle::open_legacy_jsonl_readonly()
-        && let Ok(legacy_sessions) = legacy.list_sessions_sync()
-    {
-        let existing: std::collections::HashSet<String> =
-            sessions.iter().map(|s| s.id.clone()).collect();
-        for item in legacy_sessions {
-            if !existing.contains(&item.id) {
-                sessions.push(item);
-            }
-        }
-    }
     sessions.sort_by_key(|s| std::cmp::Reverse(s.last_message_at));
     sessions.truncate(50);
     sessions

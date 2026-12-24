@@ -8,17 +8,39 @@ use minicoding_core::provider::BoxFuture;
 use minicoding_core::tool::{RenderIntent, Tool};
 use tokio::process::Command;
 
+/// 最大允许的 unified diff 补丁大小（4 MiB，防超大补丁引发内存放大，C-07）。
+const MAX_PATCH_BYTES: usize = 4 * 1024 * 1024;
+
 /// Validate all target paths and file modes in a unified diff patch.
 ///
 /// Rejects absolute paths, parent traversal (`..`), Windows drive prefixes,
 /// VCS metadata directories (`.git`/`.hg`/`.svn`), and symlink mode `120000`.
+#[cfg(test)]
+#[cfg(test)]
 fn validate_patch_paths(patch: &str) -> Result<(), ToolError> {
+    extract_and_validate_patch_targets(patch).map(|_| ())
+}
+
+fn extract_and_validate_patch_targets(patch: &str) -> Result<Vec<String>, ToolError> {
+    if patch.len() > MAX_PATCH_BYTES {
+        return Err(ToolError::InvalidInput(format!(
+            "patch exceeds {} MiB limit ({} bytes)",
+            MAX_PATCH_BYTES / (1024 * 1024),
+            patch.len()
+        )));
+    }
     let mut bad: Option<String> = None;
+    let mut targets: Vec<String> = Vec::new();
     'outer: for line in patch.lines() {
         let trimmed = line.trim();
         if matches!(
             trimmed,
-            "new file mode 120000" | "old file mode 120000" | "new mode 120000" | "old mode 120000"
+            "new file mode 120000"
+                | "old file mode 120000"
+                | "deleted file mode 120000"
+                | "new mode 120000"
+                | "old mode 120000"
+                | "mode 120000"
         ) {
             bad = Some(trimmed.to_string());
             break 'outer;
@@ -43,6 +65,11 @@ fn validate_patch_paths(patch: &str) -> Result<(), ToolError> {
                 bad = Some(rest.to_string());
                 break 'outer;
             }
+            for side in [a, b].into_iter().flatten() {
+                if let Some(rel) = normalize_patch_target(side) {
+                    targets.push(rel);
+                }
+            }
             continue;
         } else {
             continue;
@@ -53,13 +80,49 @@ fn validate_patch_paths(patch: &str) -> Result<(), ToolError> {
             bad = Some(raw.to_string());
             break 'outer;
         }
+        if let Some(rel) = normalize_patch_target(raw) {
+            targets.push(rel);
+        }
     }
     match bad {
         Some(p) => Err(ToolError::InvalidInput(format!(
             "patch target rejected: `{p}` (only relative non-VCS files inside workdir are allowed)"
         ))),
-        None => Ok(()),
+        None => Ok(targets),
     }
+}
+
+fn normalize_patch_target(raw: &str) -> Option<String> {
+    if raw == "/dev/null" {
+        return None;
+    }
+    let rel = raw
+        .strip_prefix("a/")
+        .or_else(|| raw.strip_prefix("b/"))
+        .unwrap_or(raw);
+    (!rel.is_empty()).then(|| rel.to_string())
+}
+
+/// 检查补丁目标路径及其所有父级组件在工作区内均不为符号链接，防止通过既有符号链接逃逸工作区（C-03）。
+fn validate_patch_targets_no_symlink_escape(
+    workdir: &camino::Utf8Path,
+    targets: &[String],
+) -> Result<(), ToolError> {
+    let base = workdir.as_std_path();
+    for rel in targets {
+        let mut cursor = base.to_path_buf();
+        for seg in rel.split('/').filter(|s| !s.is_empty() && *s != ".") {
+            cursor.push(seg);
+            if let Ok(meta) = std::fs::symlink_metadata(&cursor)
+                && meta.file_type().is_symlink()
+            {
+                return Err(ToolError::PathEscaped(format!(
+                    "patch target traverses or hits symlink `{rel}`"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn patch_side_target_valid(raw: &str) -> bool {
@@ -131,6 +194,7 @@ impl Tool for GitApply {
         SideEffect::FileWrite
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute(
         &self,
         params: serde_json::Value,
@@ -139,6 +203,8 @@ impl Tool for GitApply {
         let workdir = ctx.workdir.clone();
         let env = ctx.env.clone();
         let timeout = ctx.timeout;
+        let canceller = ctx.canceller.clone();
+        let max_output_bytes = ctx.max_output_bytes.min(256 * 1024);
         let sandbox_driver = ctx.sandbox_driver.clone();
         let sandbox_policy = ctx.sandbox_policy.clone();
         Box::pin(async move {
@@ -147,7 +213,13 @@ impl Tool for GitApply {
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| ToolError::InvalidInput("patch 缺失".into()))?
                 .to_string();
-            validate_patch_paths(&patch)?;
+            let targets = extract_and_validate_patch_targets(&patch)?;
+            let wd_for_check = workdir.clone();
+            tokio::task::spawn_blocking(move || {
+                validate_patch_targets_no_symlink_escape(&wd_for_check, &targets)
+            })
+            .await
+            .map_err(|e| ToolError::Exec(format!("patch target check failed: {e}")))??;
             let mut cmd = Command::new("git");
             cmd.current_dir(workdir.as_std_path());
             cmd.args([
@@ -193,37 +265,63 @@ impl Tool for GitApply {
                 })?;
             }
 
-            // stdin 写入 + 等待退出统一纳入超时窗口（大 patch 写满管道同样可能卡住）
-            let run = async {
-                if let Some(mut stdin) = child.stdin.take() {
+            // 并发写 stdin 与有界读取 stdout/stderr（防大 patch + 大 stderr 引发经典管道死锁与 OOM，C-07），
+            // 同时监听协作取消与超时窗口。
+            let stdin_pipe = child.stdin.take();
+            let stdout_pipe = child.stdout.take();
+            let stderr_pipe = child.stderr.take();
+            let stdin_task = tokio::spawn(async move {
+                if let Some(mut stdin) = stdin_pipe {
                     use tokio::io::AsyncWriteExt;
-                    stdin
-                        .write_all(patch.as_bytes())
-                        .await
-                        .map_err(|e| ToolError::Exec(format!("stdin 写入失败: {e}")))?;
+                    let _ = stdin.write_all(patch.as_bytes()).await;
+                    let _ = stdin.shutdown().await;
                 }
-                child
-                    .wait_with_output()
-                    .await
-                    .map_err(|e| ToolError::Exec(format!("git apply 等待失败: {e}")))
-            };
+            });
+            let stdout_task =
+                tokio::spawn(async move { read_pipe_capped(stdout_pipe, max_output_bytes).await });
+            let stderr_task =
+                tokio::spawn(async move { read_pipe_capped(stderr_pipe, max_output_bytes).await });
 
-            match tokio::time::timeout(timeout, run).await {
-                Err(elapsed) => Ok(ToolResult::err_text(format!(
-                    "git apply 执行超时（超过 {elapsed:?}），子进程已终止"
-                ))),
-                Ok(Err(e)) => Err(e),
-                Ok(Ok(output)) => {
-                    if !output.status.success() {
-                        return Err(ToolError::Exec(format!(
-                            "git apply 失败 (exit {}): {}",
-                            output.status.code().unwrap_or(-1),
-                            String::from_utf8_lossy(&output.stderr)
-                        )));
-                    }
-                    Ok(ToolResult::ok_text("patch 已应用"))
+            let status = tokio::select! {
+                () = canceller.cancelled() => {
+                    let _ = child.start_kill();
+                    stdin_task.abort();
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    return Err(ToolError::Cancelled);
                 }
+                waited = tokio::time::timeout(timeout, child.wait()) => {
+                    match waited {
+                        Err(elapsed) => {
+                            let _ = child.start_kill();
+                            stdin_task.abort();
+                            stdout_task.abort();
+                            stderr_task.abort();
+                            return Ok(ToolResult::err_text(format!(
+                                "git apply 执行超时（超过 {elapsed:?}），子进程已终止"
+                            )));
+                        }
+                        Ok(Err(e)) => {
+                            stdin_task.abort();
+                            stdout_task.abort();
+                            stderr_task.abort();
+                            return Err(ToolError::Exec(format!("git apply 等待失败: {e}")));
+                        }
+                        Ok(Ok(s)) => s,
+                    }
+                }
+            };
+            let _ = stdin_task.await;
+            let _ = stdout_task.await;
+            let stderr_bytes = stderr_task.await.unwrap_or_default();
+            if !status.success() {
+                return Err(ToolError::Exec(format!(
+                    "git apply 失败 (exit {}): {}",
+                    status.code().unwrap_or(-1),
+                    String::from_utf8_lossy(&stderr_bytes)
+                )));
             }
+            Ok(ToolResult::ok_text("patch 已应用"))
         })
     }
 
@@ -231,6 +329,28 @@ impl Tool for GitApply {
     fn render_output(&self, result: &ToolResult) -> RenderIntent {
         RenderIntent::default_for(result)
     }
+}
+
+/// 带字节上限的异步管道读取（达上限后持续消费防 SIGPIPE，不累积 OOM，C-07）。
+async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>, cap: usize) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let Some(mut r) = pipe else {
+        return Vec::new();
+    };
+    let mut buf = Vec::with_capacity(cap.min(16 * 1024));
+    let mut chunk = [0u8; 4096];
+    loop {
+        match r.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = n.min(cap - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+    buf
 }
 
 #[cfg(test)]

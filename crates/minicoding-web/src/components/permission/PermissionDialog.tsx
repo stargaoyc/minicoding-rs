@@ -102,7 +102,7 @@ function PermissionContent({
     (c) => !pending.options?.length || pending.options.includes(c.requires),
   );
 
-  // 键盘流审批：Y/Enter 允许、A 始终允许（仅在 options 开放时生效，严格遵守 C-23）、N/Esc 拒绝
+  // 键盘流审批：Y/Enter 允许、A 始终允许、D 始终拒绝（仅在 options 开放时生效，严格遵守 C-23）、N/Esc 拒绝
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -116,6 +116,9 @@ function PermissionContent({
       } else if (key === "a" && choices.some((c) => c.value === "allow_always")) {
         e.preventDefault();
         onResolve("allow_always");
+      } else if (key === "d" && choices.some((c) => c.value === "deny_always")) {
+        e.preventDefault();
+        onResolve("deny_always");
       }
     };
     window.addEventListener("keydown", onKeyDown);

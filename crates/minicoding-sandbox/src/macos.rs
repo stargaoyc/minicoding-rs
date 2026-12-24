@@ -281,12 +281,19 @@ fn build_profile(policy: &SandboxPolicy) -> std::io::Result<String> {
                 "(allow file-write* (subpath \"{}\"))\n",
                 seatbelt_escape(workdir.as_str())?
             ));
-            // VCS 目录写保护（deny 最后匹配优先，确保 .git 等不可写）
+            // VCS 目录与 C-23 Harness 规则目录写保护（Seatbelt 最后匹配优先，确保 .git/.minicoding/.agents 均不可写）
             let vcs_dirs = vcs_protected_dirs(workdir.as_std_path());
             for vcs in vcs_dirs {
                 p.push_str(&format!(
                     "(deny file-write* (subpath \"{}\"))\n",
                     seatbelt_escape(&vcs.to_string_lossy())?
+                ));
+            }
+            for harness_dir in [".minicoding", ".agents"] {
+                let protected = workdir.as_std_path().join(harness_dir);
+                p.push_str(&format!(
+                    "(deny file-write* (subpath \"{}\"))\n",
+                    seatbelt_escape(&protected.to_string_lossy())?
                 ));
             }
         }
@@ -354,5 +361,7 @@ mod tests {
         assert!(p.contains("(deny file-write*)"));
         assert!(p.contains("(allow file-write* (subpath \"/tmp/test-workdir\"))"));
         assert!(p.contains("(allow file-write* (subpath \"/tmp/test-extra\"))"));
+        assert!(p.contains("(deny file-write* (subpath \"/tmp/test-workdir/.minicoding\"))"));
+        assert!(p.contains("(deny file-write* (subpath \"/tmp/test-workdir/.agents\"))"));
     }
 }

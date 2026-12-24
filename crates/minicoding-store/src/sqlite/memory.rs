@@ -222,20 +222,34 @@ impl SqliteStore {
             .map_err(sqlite_io_err)?;
         }
         tx.commit().map_err(sqlite_io_err)?;
+        *self
+            .memory_corpus_hash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(())
     }
 
-    /// 清空 `state.db::auto_memories` 全部条目。
+    /// 清空 `state.db::auto_memories` 并原子同步清空 `memory_docs` / `memory_fts`（杜绝陈旧 FTS5 残留）。
     ///
     /// # Errors
     /// SQLite 写入失败时返回 `StorageError`。
     pub fn clear_auto_memories(&self) -> Result<(), StorageError> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conn.execute("DELETE FROM auto_memories", [])
+        let tx = conn.transaction().map_err(sqlite_io_err)?;
+        tx.execute("DELETE FROM auto_memories", [])
             .map_err(sqlite_io_err)?;
+        tx.execute("DELETE FROM memory_docs", [])
+            .map_err(sqlite_io_err)?;
+        tx.execute("DELETE FROM memory_fts", [])
+            .map_err(sqlite_io_err)?;
+        tx.commit().map_err(sqlite_io_err)?;
+        *self
+            .memory_corpus_hash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(())
     }
 }

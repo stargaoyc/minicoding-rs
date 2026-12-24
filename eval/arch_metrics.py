@@ -146,8 +146,10 @@ def evaluate_invariants() -> dict[str, dict]:
     # 1. Policy blacklist covers fs.multiedit and git.apply
     builtin = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/builtin.rs"))
     patch_rules = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/patch_rules.rs"))
-    shell_ast_analyzer = strip_test_module(
-        read_text("crates/minicoding-core/src/policy/engine/shell_ast/analyzer.rs")
+    shell_ast_analyzer = (
+        strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/analyzer.rs"))
+        + "\n"
+        + strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/analyzer_allow.rs"))
     )
     record(
         "policy_blacklist_multiedit_and_git_apply",
@@ -603,14 +605,17 @@ def evaluate_invariants() -> dict[str, dict]:
         "StorageBackend and StorageBundle must be wired uniformly across core config, SDK, and Server",
     )
 
-    # 48. Phase 3: CLI exposes `migrate-storage` subcommand for JSONL -> SQLite migration
+    # 48. Phase 3: CLI exposes `session migrate` subcommand for one-shot JSONL -> SQLite migration
     cli_main = strip_test_module(read_text("crates/minicoding-app/src/bin/cli.rs"))
     cli_migrate = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/migrate.rs"))
+    session_cmd_rs_early = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/session_cmd.rs"))
     record(
         "phase3_cli_migrate_storage_subcommand",
-        '#[command(name = "migrate-storage")]' in cli_main
-        and "migrate_jsonl_to_sqlite(" in cli_migrate,
-        "minicoding-app CLI must expose migrate-storage subcommand calling migrate_jsonl_to_sqlite",
+        "Migrate(" in session_cmd_rs_early
+        and "run_migrate_storage_command(" in session_cmd_rs_early
+        and "migrate_jsonl_to_sqlite(" in cli_migrate
+        and '#[command(name = "migrate-storage")]' not in cli_main,
+        "minicoding-app CLI must expose `minicoding session migrate` calling migrate_jsonl_to_sqlite (without duplicate top-level migrate-storage)",
     )
 
     # 49. Phase 3: SDK builder.rs decomposed into session_load.rs and provider_setup.rs (<= 850 LOC)
@@ -1205,7 +1210,11 @@ def evaluate_invariants() -> dict[str, dict]:
     # fallible SSE error mapping, subagent cost rollup into parent SessionCostStats, actionable Hashline errors,
     # profile-aware /context breakdown, and Web persisted Thinking rendering + zero .petal CSS residue
     patch_rules_rs = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/patch_rules.rs"))
-    shell_analyzer_rs = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/analyzer.rs"))
+    shell_analyzer_rs = (
+        strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/analyzer.rs"))
+        + "\n"
+        + strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/analyzer_allow.rs"))
+    )
     stream_runner_rs = strip_test_module(read_text("crates/minicoding-providers/src/common/stream_runner.rs"))
     spawn_rs = strip_test_module(read_text("crates/minicoding-tools/src/task/spawn.rs"))
     fs_mod_txt = strip_test_module(read_text("crates/minicoding-tools/src/fs/mod.rs"))
@@ -1427,8 +1436,8 @@ def evaluate_invariants() -> dict[str, dict]:
         and "shutdown_guard()" in tui_bin_rs
         and "shutdown_guard()" in http_rs
         and "shutdown_all_sync()" in cli_main
-        and "legacy_jsonl:" in session_mgr
-        and "load_messages_with_fallback(" in session_load_rs
+        and "legacy_jsonl" not in session_mgr
+        and "load_messages_from_sqlite(" in session_load_rs
         and "cache_read_tokens" in accumulator_rs
         and "PRAGMA query_only = ON" in eval_metrics_py
         and "_find_bash(" in eval_runner_py
@@ -1453,8 +1462,8 @@ def evaluate_invariants() -> dict[str, dict]:
         and "core.hooksPath=/dev/null" in checkpoint_rs
         and "core.fsmonitor=false" in checkpoint_rs
         and "shutdown_guard()" in acp_rs
-        and "open_legacy_jsonl_readonly(" in session_cmd_rs,
-        "fs.edit/multiedit must preserve CRLF via replace_text_preserving_eol, windows.rs must add GetLengthSid to TokenIntegrityLevel size, checkpoint.rs must disable git hooks/fsmonitor, acp.rs must bind shutdown_guard, and CLI session list must merge legacy JSONL",
+        and "SessionAction::Migrate" in session_cmd_rs,
+        "fs.edit/multiedit must preserve CRLF via replace_text_preserving_eol, windows.rs must add GetLengthSid to TokenIntegrityLevel size, checkpoint.rs must disable git hooks/fsmonitor, acp.rs must bind shutdown_guard, and CLI session subcommand must provide explicit `session migrate`",
     )
 
     # 98. RFC-0006 Flagship Consolidation: Win10/11 AppContainer + SeChangeNotifyPrivilege fix,
@@ -1502,9 +1511,8 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 99. RFC-0007 Wave 1: Win10/11 AppContainer LPAC + HANDLE_LIST + Toolchain RO Policy,
-    # zero-fs2 native std::fs::File locking, toml 1.x, First-Launch auto-init,
-    # and AutoMemory single-source state.db::auto_memories (+ read-only auto.md export)
-    lock_rs = strip_test_module(read_text("crates/minicoding-store/src/lock.rs"))
+    # zero-fs2 storage, toml 1.x, First-Launch auto-init,
+    # and AutoMemory single-source state.db::auto_memories
     store_cargo_txt = read_text("crates/minicoding-store/Cargo.toml")
     auto_mem_rs = strip_test_module(read_text("crates/minicoding-store/src/memory/auto.rs"))
     record(
@@ -1516,7 +1524,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and "assign_process_handle_to_job(" in win_ac_rs
         and "fs2" not in root_cargo_txt
         and "fs2" not in store_cargo_txt
-        and "fs2" not in lock_rs
+        and not (REPO_ROOT / "crates/minicoding-store/src/lock.rs").exists()
         and 'toml = "1' in root_cargo_txt
         and "fn maybe_run_first_launch_init(" in cli_main
         and "CREATE TABLE IF NOT EXISTS auto_memories" in sqlite_mod_rs
@@ -1525,20 +1533,21 @@ def evaluate_invariants() -> dict[str, dict]:
         and "AutoMemory::default_with_bundle(" in sdk_builder
         and "AutoMemory::default_with_bundle(" in server_builder
         and "tokio::fs::canonicalize(" in http_rs,
-        "RFC-0007 Wave 1: AppContainer must enforce HANDLE_LIST + LPAC + LOCALAPPDATA env + safe toolchain RO dirs, fs2 must be replaced by std::fs::File locking, toml must be 1.x, CLI must guide first-launch init, AutoMemory must use state.db::auto_memories, and HTTP create_session must use async canonicalize",
+        "RFC-0007 Wave 1: AppContainer must enforce HANDLE_LIST + LPAC + LOCALAPPDATA env + safe toolchain RO dirs, fs2 & legacy lock.rs must be removed, toml must be 1.x, CLI must guide first-launch init, AutoMemory must use state.db::auto_memories, and HTTP create_session must use async canonicalize",
     )
 
-    # 100. RFC-0007 Wave 2: JSONL downgraded to read-only migration/export (SQLite sole primary writer),
-    # Shadow Git promoted to primary undo & diff engine (FileChangeJournal fallback-only),
+    # 100. RFC-0007 Wave 2: SQLite sole runtime backend (legacy JSONL confined to explicit `session migrate` + `session export`),
+    # Shadow Git sole undo & diff engine,
     # and ablation.py enforces explicit 3-mode (dry-run/mock/real) banners with real-baseline overwrite guard
     ablation_md = read_text("eval/ablation_report.md")
     record(
         "rfc0007_wave2_shadow_git_primary_jsonl_readonly_export_and_eval_honesty",
-        "pub fn open_legacy_jsonl_readonly()" in bundle_rs
-        and "open_legacy_jsonl_readonly()" in session_load_rs
-        and "open_legacy_jsonl_readonly()" in session_mgr
-        and "open_legacy_jsonl_readonly()" in session_cmd_rs
-        and "open_legacy_jsonl_readonly()" in tui_bin_rs
+        "open_legacy_jsonl_readonly" not in bundle_rs
+        and "open_legacy_jsonl_readonly" not in session_load_rs
+        and "open_legacy_jsonl_readonly" not in session_mgr
+        and "open_legacy_jsonl_readonly" not in session_cmd_rs
+        and "open_legacy_jsonl_readonly" not in tui_bin_rs
+        and "SessionAction::Migrate" in session_cmd_rs
         and "SessionAction::Export" in session_cmd_rs
         and "export_session_jsonl(" in session_cmd_rs
         and "self.undo_via_checkpoint_fallback(steps).await" in rt_rs
@@ -1547,7 +1556,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and "def _existing_report_is_real(" in eval_ablation_py
         and "Benchmark Mode:" in eval_ablation_py
         and "Benchmark Mode:" in ablation_md,
-        "RFC-0007 Wave 2: JSONL must be routed to read-only migration/export with CLI session export, Shadow Git must be primary undo/diff engine in Runtime/builders, and ablation.py must enforce explicit 3-mode banners & real-baseline protection",
+        "RFC-0007 Wave 2: hot paths must use SQLite exclusively while keeping `session migrate` & `session export`, Shadow Git must be sole undo/diff engine in Runtime/builders, and ablation.py must enforce explicit 3-mode banners & real-baseline protection",
     )
 
     # 101. RFC-0008: Deferred Tool Loading (tool.search), Session Hygiene (limit/prune/ephemeral),
@@ -1592,7 +1601,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and '"default": "sqlite"' in core_cfg
         and '"default": "sqlite"' in config_schema_json
         and "pub const fn open_readonly(" in legacy_jsonl_rs
-        and "LegacyJsonlReader::open_readonly(" in bundle_rs
+        and "LegacyJsonlReader::open_readonly(" in sqlite_mig
         and ("if !ephemeral {" in sdk_builder or "if !ephemeral &&" in sdk_builder)
         and "fn context_breakdown_for_request(" in ctx_mgr
         and "context_breakdown_for_request(" in rt_rs
@@ -1912,7 +1921,11 @@ def evaluate_invariants() -> dict[str, dict]:
     # cross-language ablation verify_command_for_workspace, and symbol_index_extract split
     rt_stream_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt_stream.rs"))
     rt_checkpoint_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt_checkpoint.rs"))
-    shell_analyzer_rs = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/analyzer.rs"))
+    shell_analyzer_rs = (
+        strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/analyzer.rs"))
+        + "\n"
+        + strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/analyzer_allow.rs"))
+    )
     fs_read_rs = strip_test_module(read_text("crates/minicoding-tools/src/fs/read.rs"))
     memory_read_rs = strip_test_module(read_text("crates/minicoding-tools/src/memory/read.rs"))
     record(
@@ -1921,7 +1934,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and "ToolResult::err_text(result_text)" in shell_run
         and 'trimmed.starts_with("[exit code:")' in rt_stream_rs
         and "has_unsafe_auto_arg" in shell_analyzer_rs
-        and "w.has_dynamic_expansion" in shell_analyzer_rs.split("pub(crate) fn matches_pre_approved", 1)[-1]
+        and "w.has_dynamic_expansion" in shell_analyzer_rs
         and "async fn read_large_file_segment(" in fs_read_rs
         and "async fn ensure_session_loaded(" in checkpoint_rs
         and "pub fn remove_session_index_default(" in checkpoint_rs
@@ -1937,6 +1950,92 @@ def evaluate_invariants() -> dict[str, dict]:
         and (REPO_ROOT / "crates/minicoding-tools/src/symbol_index_extract.rs").exists()
         and (REPO_ROOT / "crates/minicoding-store/src/checkpoint_tests.rs").exists(),
         "Deep audit invariant failed: must set shell.run is_error on nonzero exit + dual verify gate check, harden Auto Mode & matches_pre_approved, stream large fs.read segments, load Shadow Git checkpoints off async worker with ConversationOnly redo & Runtime audit, use Index-First AutoMemoryContributor + memory.read + single-corpus MemoryRetrieval without auto.md dual-write, auto-match cross-language verify in ablation.py, and keep symbol_index_extract/checkpoint_tests split",
+    )
+
+    # 112. Second-Pass Deep Security, Concurrency & Hygiene Audit:
+    # C-quoted patch L0 blacklist + git.apply concurrent stdin/capped pipes/cancel,
+    # catalog_sync per-hop redirect SSRF validation & zero full-DOM clone,
+    # atomic_write failure tmp cleanup + fs.delete symlink-safe unlink,
+    # bwrap RO overlay for .minicoding/.agents, HTTP SSE GET-only + percent-decoded token auth,
+    # AutoMemoryContributor index fallback on empty BM25 hits, and analyzer_allow.rs split
+    tools_util_rs = strip_test_module(read_text("crates/minicoding-tools/src/util.rs"))
+    fs_delete_rs = strip_test_module(read_text("crates/minicoding-tools/src/fs/delete.rs"))
+    record(
+        "second_pass_patch_ssrf_deadlock_atomic_write_bwrap_c23_sse_token_and_analyzer_split",
+        "fn patch_has_quoted_or_escaped_target(" in patch_rules_rs
+        and '"deleted file mode 120000"' in patch_rules_rs
+        and "async fn read_pipe_capped" in git_apply
+        and "canceller.cancelled()" in git_apply
+        and "Policy::custom(" in catalog_sync_rs
+        and "root.clone()" not in catalog_sync_rs
+        and "tokio::fs::remove_file(&tmp).await" in tools_util_rs
+        and "symlink_metadata(&raw_candidate)" in fs_delete_rs
+        and 'for harness_dir in [".minicoding", ".agents"]' in bwrap_rs
+        and "fn percent_decode_query_value(" in http_full_rs
+        and "req.method() != axum::http::Method::GET" in http_full_rs
+        and "no BM25 hits" in auto_contrib_rs
+        and (REPO_ROOT / "crates/minicoding-core/src/policy/engine/shell_ast/analyzer_allow.rs").exists(),
+        "Second-pass audit invariant failed: must block C-quoted/symlink patches at L0, prevent git.apply pipe deadlock with capped reads & cancellation, validate redirects & avoid DOM clone in catalog_sync, clean up failed atomic_write temps, avoid symlink-deref deletion in fs.delete, overlay .minicoding/.agents RO in bwrap, restrict SSE query token to GET with percent-decoding, fall back to topic index on empty BM25 hits, and split analyzer_allow.rs",
+    )
+
+    # 113. Hot-Path SQLite Purity (`minicoding session migrate`), Single-Line OOM Guard,
+    # Async AutoMemory/FTS5 Atomicity, Git Symlink/Bounded-Diff Hardening & ACP v1 Multimodal Closure:
+    # - Remove FileAuditSink (audit.rs), SessionLock (lock.rs) & all hot-path legacy JSONL fallbacks;
+    #   consolidate migration strictly under `minicoding session migrate`;
+    # - Bound single-line reads in fs.read (`read_line_capped`), cancel fs.grep/fs.glob loops,
+    #   move AutoMemory stat/eviction off async workers, atomically clear memory_docs/memory_fts;
+    # - Enforce symlink-escape & 4 MiB patch cap in git.apply, bounded pipe + cancel in git.diff,
+    #   complete IMDSv2 IPv6/0.0.0.0 SSRF guard in catalog_sync;
+    # - Parse ACP v1 image & embedded resource blocks (`into_user_input`) and reply on all non-IO/Shutdown errors.
+    fs_grep_rs = strip_test_module(read_text("crates/minicoding-tools/src/fs/grep.rs"))
+    fs_glob_rs = strip_test_module(read_text("crates/minicoding-tools/src/fs/glob.rs"))
+    acp_wire_rs = strip_test_module(read_text("crates/minicoding-app/src/server/acp_wire.rs"))
+    session_restore_rs = strip_test_module(read_text("crates/minicoding-app/src/server/session_restore.rs"))
+    record(
+        "hotpath_sqlite_only_session_migrate_acp_multimodal_and_git_hardening",
+        not (REPO_ROOT / "crates/minicoding-store/src/audit.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-store/src/lock.rs").exists()
+        and "BackendKind" not in bundle_rs
+        and "impl Storage for LegacyJsonlReader" not in legacy_jsonl_rs
+        and "legacy_jsonl" not in session_restore_rs
+        and "SessionAction::Migrate" in session_cmd_rs
+        and "async fn read_line_capped" in fs_read_rs
+        and "canceller.is_cancelled()" in fs_grep_rs
+        and "canceller.is_cancelled()" in fs_glob_rs
+        and "DELETE FROM memory_fts" in sqlite_mod_rs
+        and "validate_patch_targets_no_symlink_escape(" in git_apply
+        and "MAX_PATCH_BYTES" in git_apply
+        and "read_pipe_capped(" in git_diff_rs
+        and "canceller.cancelled()" in git_diff_rs
+        and "is_aws_imds_v6" in catalog_sync_rs
+        and "fn into_user_input(" in acp_wire_rs
+        and "<embedded_context" in acp_wire_rs
+        and "send_user_input_boxed(" in acp_rs
+        and "AcpError::Session(_) => RpcError::internal" in acp_rs,
+        "Invariant #113 failed: must remove audit.rs/lock.rs/hot-path legacy JSONL fallbacks in favor of `minicoding session migrate`, add read_line_capped/grep-glob cancel/atomic FTS5 clear, enforce git.apply symlink+cap & git.diff bounded pipe+cancel, guard IMDSv2 IPv6 in catalog_sync, and parse ACP v1 image/resource blocks with full error replies",
+    )
+
+    # 114. Fourth-Pass Deep Audit: Review Sensor Git RCE & C-05 Escape, macOS Seatbelt C-23 Protection,
+    # NDJSON O(N) Incremental Scan + Sticky Overflow Latch, Credential TTL Refresh on None,
+    # Lock-Free Concurrent MCP Shutdown, LSP Cold-Race Child Cleanup, & Web PermissionDialog D Shortcut
+    macos_sb_rs = strip_test_module(read_text("crates/minicoding-sandbox/src/macos.rs"))
+    ndjson_rs = strip_test_module(read_text("crates/minicoding-providers/src/common/ndjson.rs"))
+    cred_rs = strip_test_module(read_text("crates/minicoding-providers/src/common/credential.rs"))
+    rmcp_rs = strip_test_module(read_text("crates/minicoding-tools/src/mcp/client/rmcp.rs"))
+    record(
+        "fourth_pass_review_rce_macos_c23_ndjson_cred_mcp_lsp_and_web_d_shortcut",
+        "core.fsmonitor=false" in review_rs
+        and "--no-ext-diff" in review_rs
+        and "&lt;/git_diff&gt;" in review_rs
+        and review_rs.count("LspClientManager::shutdown_guard()") == 1
+        and 'for harness_dir in [".minicoding", ".agents"]' in macos_sb_rs
+        and "scan_offset: usize" in ndjson_rs
+        and "overflowed: bool" in ndjson_rs
+        and "c.fetched_at = Instant::now();" in cred_rs
+        and "futures::future::join_all(futs).await" in rmcp_rs
+        and "unused.kill_sync();" in lsp_mgr_rs
+        and 'key === "d" && choices.some((c) => c.value === "deny_always")' in web_perm_tsx,
+        "Invariant #114 failed: review.rs must disable git hooks/ext-diff, escape </git_diff> & bind single shutdown_guard; macos.rs must deny writes to .minicoding/.agents; ndjson.rs must use scan_offset + sticky overflowed latch; credential.rs must refresh TTL on None; rmcp.rs must drop lock & join_all shutdown; lsp/manager.rs must kill_sync raced spawns; PermissionDialog.tsx must handle D shortcut for deny_always",
     )
 
     return checks

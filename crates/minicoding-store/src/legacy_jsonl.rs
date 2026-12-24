@@ -1,22 +1,13 @@
-//! 历史 JSONL 会话目录的纯只读迁移与兼容读取器（RFC-0010 Wave 1）。
+//! 历史 JSONL 会话目录的最小纯只读迁移读取器（仅供显式 `minicoding session migrate` 一次性导入）。
 //!
-//! 随着 SQLite WAL + FTS5 成为唯一主写存储后端（RFC-0008），本模块取代原
-//! `jsonl.rs` / `event_store.rs` / `snapshot_store.rs` / `index.rs` 四套读写实现，
-//! 收口为单一紧凑、零磁盘写副作用的只读读取器：
-//! - 绝不创建目录、绝不写锁文件或清理临时文件；
-//! - 支撑 `session list` 历史合并、`--resume`/`--replay` 只读回退、`session export` 导出
-//!   与 `migrate-storage` 幂等迁移至 SQLite WAL (`state.db`)；
-//! - 容忍单行损坏（跳过坏行并告警），对高于 [`FORMAT_VERSION`] 的未来格式显式返回
-//!   `StorageError::FormatUnsupported`。
+//! 热路径已彻底移除历史 JSONL 目录回退；本模块仅提供同步只读解析能力（消息 / 事件流 / 快照），
+//! 绝不创建目录、绝不写锁文件或执行写操作，容忍单行损坏并对高于 [`FORMAT_VERSION`] 的未来格式显式返回
+//! `StorageError::FormatUnsupported`。
 
 use camino::Utf8PathBuf;
-use minicoding_core::model::{Message, Role, SessionId};
-use minicoding_core::provider::BoxFuture;
-use minicoding_core::storage::{
-    EventRecord, EventStore, SessionListItem, SessionSnapshot, SnapshotStore, Storage, StorageError,
-};
+use minicoding_core::model::{Message, SessionId};
+use minicoding_core::storage::{EventRecord, SessionSnapshot, StorageError};
 use serde::Deserialize;
-use time::OffsetDateTime;
 
 /// 当前支持的 JSONL 会话文件最高格式版本号。
 const FORMAT_VERSION: u32 = 1;
@@ -32,32 +23,7 @@ struct SessionHeader {
     format_version: u32,
 }
 
-#[derive(Deserialize)]
-struct LegacyIndexFile {
-    #[serde(default)]
-    entries: Vec<LegacyIndexEntry>,
-}
-
-#[derive(Deserialize)]
-struct LegacyIndexEntry {
-    session_id: String,
-    #[serde(default)]
-    summary: Option<String>,
-    message_count: usize,
-    #[serde(with = "time::serde::rfc3339")]
-    created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
-    updated_at: OffsetDateTime,
-}
-
-fn readonly_err() -> StorageError {
-    StorageError::Io(std::io::Error::new(
-        std::io::ErrorKind::ReadOnlyFilesystem,
-        "legacy JSONL storage is read-only; primary writes are persisted in SQLite state.db",
-    ))
-}
-
-/// 历史 JSONL 会话目录只读读取器（同时实现只读侧 `Storage` / `EventStore` / `SnapshotStore`）。
+/// 历史 JSONL 会话目录最小只读读取器（仅供 `migrate_jsonl_to_sqlite` 一次性迁移使用）。
 #[derive(Debug, Clone)]
 pub struct LegacyJsonlReader {
     base_dir: Utf8PathBuf,
@@ -82,10 +48,6 @@ impl LegacyJsonlReader {
         self.base_dir.join(format!("{session}.snapshot.json"))
     }
 
-    fn index_path(&self) -> Utf8PathBuf {
-        self.base_dir.join("index.json")
-    }
-
     /// 同步加载指定历史会话的全部消息（文件不存在返回空 `Vec`）。
     ///
     /// # Errors
@@ -98,72 +60,6 @@ impl LegacyJsonlReader {
             Err(e) => return Err(e.into()),
         };
         parse_session_lines(&content)
-    }
-
-    /// 同步列出历史 JSONL 目录中的会话元数据（优先读 `index.json`，缺失或损坏时只读扫描目录）。
-    ///
-    /// # Errors
-    /// 目录读取 IO 失败时返回 `StorageError`。
-    pub fn list_sessions_sync(&self) -> Result<Vec<SessionListItem>, StorageError> {
-        let index_path = self.index_path();
-        if let Ok(raw) = std::fs::read_to_string(index_path.as_std_path())
-            && !raw.trim().is_empty()
-            && let Ok(parsed) = serde_json::from_str::<LegacyIndexFile>(&raw)
-            && !parsed.entries.is_empty()
-        {
-            return Ok(parsed
-                .entries
-                .into_iter()
-                .map(|e| SessionListItem {
-                    id: e.session_id,
-                    created_at: e.created_at,
-                    message_count: e.message_count,
-                    last_message_at: e.updated_at,
-                    summary: e.summary,
-                })
-                .collect());
-        }
-
-        let entries = match std::fs::read_dir(self.base_dir.as_std_path()) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        };
-        let mut items = Vec::new();
-        for entry in entries.flatten() {
-            let Ok(path) = Utf8PathBuf::from_path_buf(entry.path()) else {
-                continue;
-            };
-            let Some(name) = path.file_name() else {
-                continue;
-            };
-            if name.ends_with(".events.jsonl") {
-                continue;
-            }
-            let Some(sid) = name.strip_suffix(".jsonl") else {
-                continue;
-            };
-            let Ok(msgs) = self.load_messages_sync(&sid.to_string()) else {
-                continue;
-            };
-            if msgs.is_empty() {
-                continue;
-            }
-            let created_at = msgs[0].created_at;
-            let last_message_at = msgs.last().map_or(created_at, |m| m.created_at);
-            let summary = msgs
-                .iter()
-                .find(|m| matches!(m.role, Role::User) && !m.text().is_empty())
-                .map(|m| m.text().chars().take(80).collect());
-            items.push(SessionListItem {
-                id: sid.to_string(),
-                created_at,
-                message_count: msgs.len(),
-                last_message_at,
-                summary,
-            });
-        }
-        Ok(items)
     }
 
     /// 同步加载指定历史会话的全部持久化事件（跳过单个损坏行）。
@@ -269,135 +165,12 @@ fn parse_session_lines(content: &str) -> Result<Vec<Message>, StorageError> {
     Ok(messages)
 }
 
-impl Storage for LegacyJsonlReader {
-    fn append(
-        &self,
-        _session: &SessionId,
-        _msg: &Message,
-    ) -> BoxFuture<'_, Result<(), StorageError>> {
-        Box::pin(async { Err(readonly_err()) })
-    }
-
-    fn load(&self, session: &SessionId) -> BoxFuture<'_, Result<Vec<Message>, StorageError>> {
-        let this = self.clone();
-        let sid = session.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let path = this.session_path(&sid);
-                if !path.as_std_path().is_file() {
-                    return Err(StorageError::NotFound(sid));
-                }
-                this.load_messages_sync(&sid)
-            })
-            .await
-            .map_err(|e| StorageError::Io(std::io::Error::other(e)))?
-        })
-    }
-
-    fn list_sessions(&self) -> BoxFuture<'_, Result<Vec<SessionListItem>, StorageError>> {
-        let this = self.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || this.list_sessions_sync())
-                .await
-                .map_err(|e| StorageError::Io(std::io::Error::other(e)))?
-        })
-    }
-
-    fn delete(&self, _session: &SessionId) -> BoxFuture<'_, Result<(), StorageError>> {
-        Box::pin(async { Err(readonly_err()) })
-    }
-
-    fn update_summary(
-        &self,
-        _session: &SessionId,
-        _summary: &str,
-    ) -> BoxFuture<'_, Result<(), StorageError>> {
-        Box::pin(async { Err(readonly_err()) })
-    }
-}
-
-impl EventStore for LegacyJsonlReader {
-    fn append(
-        &self,
-        _session: &SessionId,
-        _record: EventRecord,
-    ) -> BoxFuture<'_, Result<(), StorageError>> {
-        Box::pin(async { Err(readonly_err()) })
-    }
-
-    fn load(&self, session: &SessionId) -> BoxFuture<'_, Result<Vec<EventRecord>, StorageError>> {
-        let this = self.clone();
-        let sid = session.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || this.load_events_sync(&sid))
-                .await
-                .map_err(|e| StorageError::Io(std::io::Error::other(e)))?
-        })
-    }
-
-    fn load_after(
-        &self,
-        session: &SessionId,
-        after_seq: u64,
-    ) -> BoxFuture<'_, Result<Vec<EventRecord>, StorageError>> {
-        let this = self.clone();
-        let sid = session.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let all = this.load_events_sync(&sid)?;
-                Ok(all.into_iter().filter(|e| e.seq > after_seq).collect())
-            })
-            .await
-            .map_err(|e| StorageError::Io(std::io::Error::other(e)))?
-        })
-    }
-
-    fn next_seq(&self, session: &SessionId) -> BoxFuture<'_, Result<u64, StorageError>> {
-        let this = self.clone();
-        let sid = session.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let all = this.load_events_sync(&sid)?;
-                Ok(all.last().map_or(1, |e| e.seq.saturating_add(1)))
-            })
-            .await
-            .map_err(|e| StorageError::Io(std::io::Error::other(e)))?
-        })
-    }
-
-    fn delete(&self, _session: &SessionId) -> BoxFuture<'_, Result<(), StorageError>> {
-        Box::pin(async { Err(readonly_err()) })
-    }
-}
-
-impl SnapshotStore for LegacyJsonlReader {
-    fn save(&self, _snapshot: SessionSnapshot) -> BoxFuture<'_, Result<(), StorageError>> {
-        Box::pin(async { Err(readonly_err()) })
-    }
-
-    fn load(
-        &self,
-        session: &SessionId,
-    ) -> BoxFuture<'_, Result<Option<SessionSnapshot>, StorageError>> {
-        let this = self.clone();
-        let sid = session.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || this.load_snapshot_sync(&sid))
-                .await
-                .map_err(|e| StorageError::Io(std::io::Error::other(e)))?
-        })
-    }
-
-    fn delete(&self, _session: &SessionId) -> BoxFuture<'_, Result<(), StorageError>> {
-        Box::pin(async { Err(readonly_err()) })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::pedantic)]
     use super::*;
     use minicoding_core::storage::{PersistedEvent, SessionState};
+    use time::OffsetDateTime;
 
     #[test]
     fn open_readonly_has_zero_disk_side_effects() {
@@ -405,7 +178,6 @@ mod tests {
         let missing = Utf8PathBuf::from_path_buf(tmp.path().join("nonexistent")).expect("utf8");
         let reader = LegacyJsonlReader::open_readonly(missing.clone());
         assert!(!missing.exists(), "open_readonly must never mkdir");
-        assert!(reader.list_sessions_sync().expect("list").is_empty());
         assert!(
             reader
                 .load_messages_sync(&"01NONE".to_string())
@@ -431,10 +203,6 @@ mod tests {
             .expect("should tolerate single bad line");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].text(), "hello legacy");
-
-        let metas = reader.list_sessions_sync().expect("list");
-        assert_eq!(metas.len(), 1);
-        assert_eq!(metas[0].id, "01OK");
 
         std::fs::write(
             dir.join("01FUTURE.jsonl"),

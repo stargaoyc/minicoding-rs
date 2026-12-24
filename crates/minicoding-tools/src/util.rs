@@ -85,30 +85,41 @@ pub async fn atomic_write(path: &camino::Utf8PathBuf, content: &[u8]) -> std::io
     // 后缀保证唯一，消除并发写冲突与 metadata/set_permissions TOCTOU 窗口。
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("minicoding.tmp.{}.{n}", std::process::id()));
+    let file_name = path.file_name().unwrap_or("file");
+    let tmp_name = format!("{file_name}.minicoding.tmp.{}.{n}", std::process::id());
+    let tmp = match path.parent() {
+        Some(parent) if !parent.as_str().is_empty() => parent.join(tmp_name),
+        _ => Utf8PathBuf::from(tmp_name),
+    };
     let mut opts = tokio::fs::OpenOptions::new();
-    //  `create(true).truncate(true)` 会跟随已存在文件——pid+计数
-    // 后缀可被恶意仓库预置同名 symlink 使 `open` 写穿。改 `create_new(true)`
-    // （不存在才创建，已存在/symlink 即 AlreadyExists 报错），一次修掉并发写
-    // 与 symlink 两类问题。残余：create_new 后到 rename 间若被替换仍可写穿，
-    // 但窗口极窄（临时文件在 $MINICODING_HOME/工作区临时目录，非持久暴露面）。
+    // `create_new(true)` 不跟随已存在文件或预置同名 symlink，一次消除并发写冲突与 symlink 写穿。
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    opts.mode(0o644); // tokio 原生支持 unix mode
+    opts.mode(0o644);
     let mut file = opts.open(&tmp).await?;
-    file.write_all(content).await?;
-    file.sync_all().await?;
-    drop(file);
-    // 保留已存在目标的权限（覆盖脚本/可执行文件时）
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = tokio::fs::metadata(path.as_std_path()).await {
-            let mode = meta.permissions().mode() & 0o777;
-            let _ = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)).await;
+    let write_res: std::io::Result<()> = async {
+        file.write_all(content).await?;
+        file.sync_all().await?;
+        drop(file);
+        // 保留已存在目标的权限（覆盖脚本/可执行文件时）
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = tokio::fs::symlink_metadata(path.as_std_path()).await
+                && meta.file_type().is_file()
+            {
+                let mode = meta.permissions().mode() & 0o777;
+                let _ =
+                    tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)).await;
+            }
         }
+        tokio::fs::rename(&tmp, path.as_std_path()).await
     }
-    tokio::fs::rename(&tmp, path.as_std_path()).await?;
+    .await;
+    if let Err(e) = write_res {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
     Ok(())
 }
 

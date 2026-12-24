@@ -68,9 +68,33 @@ impl Tool for FsDelete {
         Box::pin(async move {
             let args: DeleteInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
+
+            // 若目标本身是位于 workdir 内的符号链接：直接删除链接条目本身而不跟随解引用误删目标原文件。
+            let raw_candidate = if camino::Utf8Path::new(&args.path).is_absolute() {
+                camino::Utf8PathBuf::from(&args.path)
+            } else {
+                workdir.join(&args.path)
+            };
+            if let Ok(lmeta) = tokio::fs::symlink_metadata(&raw_candidate).await
+                && lmeta.file_type().is_symlink()
+            {
+                let Some(parent) = raw_candidate.parent() else {
+                    return Err(ToolError::PathEscaped(args.path.clone()));
+                };
+                let canon_parent = resolve_path(&workdir, parent.as_str())?;
+                let link_name = raw_candidate
+                    .file_name()
+                    .ok_or_else(|| ToolError::InvalidInput("invalid symlink path".into()))?;
+                let safe_link = canon_parent.join(link_name);
+                tokio::fs::remove_file(&safe_link)
+                    .await
+                    .map_err(ToolError::Io)?;
+                return Ok(ToolResult::ok_text(format!("deleted {}", args.path)));
+            }
+
             let path = resolve_path(&workdir, &args.path)?;
 
-            let meta = tokio::fs::metadata(&path)
+            let meta = tokio::fs::symlink_metadata(&path)
                 .await
                 .map_err(|e| match e.kind() {
                     std::io::ErrorKind::NotFound => ToolError::NotFound(args.path.clone()),

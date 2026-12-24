@@ -232,11 +232,9 @@ pub struct SessionManager {
     disk: Option<DiskSessionStore>,
 }
 
-/// 磁盘会话存储访问（列表合并 + 懒恢复用，复用统一 `StorageBundle` 支持 SQLite 主库与只读 JSONL 历史兼容导入）。
+/// 磁盘会话存储访问（列表合并 + 懒恢复用，唯一必选 SQLite WAL 主库；热路径无历史 JSONL 回退）。
 struct DiskSessionStore {
     bundle: StorageBundle,
-    /// 主后端为 SQLite 时，保留历史 JSONL 目录的只读视图，供升级用户无缝列出并按需导入旧会话。
-    legacy_jsonl: Option<StorageBundle>,
 }
 
 /// 从快照恢复的会话安全上下文（v3 snapshot schema）。
@@ -275,17 +273,9 @@ impl SessionManager {
     pub fn new(default_params: ServerRuntimeParams, permission_timeout: Duration) -> Self {
         let backend = minicoding_core::config::load_config()
             .map_or(StorageBundle::default_backend(), |c| c.storage.backend);
-        let disk = StorageBundle::open_default(backend).ok().map(|bundle| {
-            let legacy_jsonl = if bundle.is_sqlite() {
-                StorageBundle::open_legacy_jsonl_readonly().ok()
-            } else {
-                None
-            };
-            DiskSessionStore {
-                bundle,
-                legacy_jsonl,
-            }
-        });
+        let disk = StorageBundle::open_default(backend)
+            .ok()
+            .map(|bundle| DiskSessionStore { bundle });
         Self {
             sessions: std::sync::Mutex::new(HashMap::new()),
             last_activity: std::sync::Mutex::new(HashMap::new()),
@@ -527,45 +517,21 @@ impl SessionManager {
     pub fn list_sessions(&self) -> Vec<SessionMeta> {
         // 入口机会式清扫空闲会话
         self.evict_idle_sessions();
-        // 磁盘历史会话 meta（主库优先，合并未迁移的只读 JSONL 历史会话）
-        let mut disk_metas = self
+        let disk_metas = self
             .disk
             .as_ref()
             .and_then(|d| d.bundle.list_sessions_sync().ok())
             .unwrap_or_default();
-        if let Some(legacy) = self.disk.as_ref().and_then(|d| d.legacy_jsonl.as_ref())
-            && let Ok(legacy_metas) = legacy.list_sessions_sync()
-        {
-            let existing: std::collections::HashSet<SessionId> =
-                disk_metas.iter().map(|m| m.id.clone()).collect();
-            for m in legacy_metas {
-                if !existing.contains(&m.id) {
-                    disk_metas.push(m);
-                }
-            }
-        }
         self.merge_session_metas(disk_metas)
     }
 
     /// 异步列出所有会话（HTTP handler 专用：避免在 Tokio async worker 线程上同步阻塞 SQLite/磁盘 IO）。
     pub async fn list_sessions_async(&self) -> Vec<SessionMeta> {
         self.evict_idle_sessions();
-        let mut disk_metas = match &self.disk {
+        let disk_metas = match &self.disk {
             Some(d) => d.bundle.storage().list_sessions().await.unwrap_or_default(),
             None => Vec::new(),
         };
-        if let Some(legacy) = self.disk.as_ref().and_then(|d| d.legacy_jsonl.as_ref()) {
-            let legacy_metas = legacy.storage().list_sessions().await.unwrap_or_default();
-            if !legacy_metas.is_empty() {
-                let existing: std::collections::HashSet<SessionId> =
-                    disk_metas.iter().map(|m| m.id.clone()).collect();
-                for m in legacy_metas {
-                    if !existing.contains(&m.id) {
-                        disk_metas.push(m);
-                    }
-                }
-            }
-        }
         self.merge_session_metas(disk_metas)
     }
 

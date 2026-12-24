@@ -91,9 +91,9 @@ impl Tool for GitDiff {
         let workdir = ctx.workdir.clone();
         let env = ctx.env.clone();
         let timeout = ctx.timeout;
-        // git.diff 输出此前不截断——大仓库 diff 可达
-        // MB 级直接入上下文，是唯一不遵守 C-07 的读工具。经 `truncate_output`
-        // 在 UTF-8 字符边界截断到 `ctx.max_output_bytes`。
+        let canceller = ctx.canceller.clone();
+        // git.diff 采用有界流式管道读取（C-07 防数百 MiB 大 diff 先全量入内存 OOM），
+        // 再经 UTF-8 字符边界截断到 `ctx.max_output_bytes`。
         let max_bytes = ctx.max_output_bytes;
         let git_ref = params
             .get("ref")
@@ -132,32 +132,71 @@ impl Tool for GitDiff {
             }
             cmd.env_clear();
             cmd.envs(&env);
-            // diff 在大仓库/慢盘上可能长时间运行，
-            // 此前无超时会永久占用 turn。kill_on_drop 保证超时取消 future 时
-            // 子进程被终止（C-07）。
+            cmd.stdin(std::process::Stdio::null());
+            cmd.stdout(std::process::Stdio::piped());
+            cmd.stderr(std::process::Stdio::piped());
             cmd.kill_on_drop(true);
-            match tokio::time::timeout(timeout, cmd.output()).await {
-                Err(elapsed) => Ok(ToolResult::err_text(format!(
-                    "git diff 执行超时（超过 {elapsed:?}），子进程已终止"
-                ))),
-                Ok(Err(e)) => Err(ToolError::Exec(format!("git diff 执行失败: {e}"))),
-                Ok(Ok(output)) => {
-                    if !output.status.success() {
-                        return Err(ToolError::Exec(format!(
-                            "git diff 失败 (exit {}): {}",
-                            output.status.code().unwrap_or(-1),
-                            String::from_utf8_lossy(&output.stderr)
-                        )));
-                    }
-                    // C-04 脱敏 + C-07 输出字节上限（防止已跟踪敏感文件 diff 泄露密钥）
-                    let text =
-                        minicoding_core::policy::redact(&String::from_utf8_lossy(&output.stdout));
-                    let (text, truncated) = crate::util::truncate_output(text, max_bytes);
-                    let mut result = ToolResult::ok_text(text);
-                    result.metadata.truncated = truncated;
-                    Ok(result)
+
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| ToolError::Exec(format!("git diff 启动失败: {e}")))?;
+            let Some(mut stdout_pipe) = child.stdout.take() else {
+                return Err(ToolError::Exec("git diff stdout 管道丢失".into()));
+            };
+            let Some(mut stderr_pipe) = child.stderr.take() else {
+                return Err(ToolError::Exec("git diff stderr 管道丢失".into()));
+            };
+            // 管道读取硬上限：略大于 max_bytes 以允许脱敏后再精确截断，上限 4 MiB 防 OOM（C-07）。
+            let read_cap = max_bytes
+                .saturating_add(4096)
+                .clamp(64 * 1024, 4 * 1024 * 1024);
+            let out_task =
+                tokio::spawn(async move { read_pipe_capped(&mut stdout_pipe, read_cap).await });
+            let err_task =
+                tokio::spawn(async move { read_pipe_capped(&mut stderr_pipe, 64 * 1024).await });
+
+            let status = tokio::select! {
+                () = canceller.cancelled() => {
+                    let _ = child.start_kill();
+                    out_task.abort();
+                    err_task.abort();
+                    return Err(ToolError::Cancelled);
                 }
+                waited = tokio::time::timeout(timeout, child.wait()) => {
+                    match waited {
+                        Err(elapsed) => {
+                            let _ = child.start_kill();
+                            out_task.abort();
+                            err_task.abort();
+                            return Ok(ToolResult::err_text(format!(
+                                "git diff 执行超时（超过 {elapsed:?}），子进程已终止"
+                            )));
+                        }
+                        Ok(Err(e)) => {
+                            out_task.abort();
+                            err_task.abort();
+                            return Err(ToolError::Exec(format!("git diff 执行失败: {e}")));
+                        }
+                        Ok(Ok(s)) => s,
+                    }
+                }
+            };
+
+            let (stdout_bytes, stream_truncated) = out_task.await.unwrap_or_default();
+            let (stderr_bytes, _) = err_task.await.unwrap_or_default();
+            if !status.success() {
+                return Err(ToolError::Exec(format!(
+                    "git diff 失败 (exit {}): {}",
+                    status.code().unwrap_or(-1),
+                    String::from_utf8_lossy(&stderr_bytes)
+                )));
             }
+            // C-04 脱敏 + C-07 输出字节上限（防止已跟踪敏感文件 diff 泄露密钥）
+            let text = minicoding_core::policy::redact(&String::from_utf8_lossy(&stdout_bytes));
+            let (text, truncated) = crate::util::truncate_output(text, max_bytes);
+            let mut result = ToolResult::ok_text(text);
+            result.metadata.truncated = truncated || stream_truncated;
+            Ok(result)
         })
     }
 
@@ -171,6 +210,34 @@ impl Tool for GitDiff {
             _ => RenderIntent::default_for(result),
         }
     }
+}
+
+/// 有界流式消费管道（超限后继续丢弃直至 EOF 防 SIGPIPE，不再累积内存，C-07）。
+async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(
+    r: &mut R,
+    cap: usize,
+) -> (Vec<u8>, bool) {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match r.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = n.min(cap - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    (buf, truncated)
 }
 
 #[cfg(test)]

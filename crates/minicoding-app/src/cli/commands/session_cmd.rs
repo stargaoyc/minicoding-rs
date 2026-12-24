@@ -1,6 +1,7 @@
-//! `minicoding session list`/`delete` 子命令。
+//! `minicoding session list`/`delete`/`prune`/`export`/`migrate` 子命令。
 //!
-//! `session` 子命令：列出 / 删除 / 清理 / 导出本地持久化会话（SQLite 主库 + 历史只读 JSONL 兼容）。
+//! `session` 子命令：列出 / 删除 / 清理 / 导出本地 SQLite WAL 会话，以及通过
+//! `minicoding session migrate` 一次性幂等迁移历史 JSONL 目录至 `state.db`。
 //! 不构建 `Runtime`，无需 API key——子命令只做存储 IO 与终端渲染。
 //!
 //! ## 输出格式
@@ -45,7 +46,7 @@ pub enum SessionAction {
         #[arg(long)]
         dry_run: bool,
     },
-    /// 将指定会话导出为 JSONL 或 Markdown（JSONL 作为只读迁移导入 + 导出格式保留）。
+    /// 将指定会话导出为 JSONL 或 Markdown。
     Export {
         /// 待导出会话 ID。
         id: String,
@@ -56,6 +57,8 @@ pub enum SessionAction {
         #[arg(long, short = 'o')]
         output: Option<camino::Utf8PathBuf>,
     },
+    /// 将历史 JSONL 会话目录与审计日志一次性幂等迁移至 SQLite WAL (`state.db`)。
+    Migrate(crate::cli::commands::MigrateStorageCommand),
 }
 
 /// `session` 顶层子命令。
@@ -65,11 +68,14 @@ pub struct SessionCommand {
     pub action: SessionAction,
 }
 
-/// 执行 `session` 子命令（按 `config.storage.backend` 自动支持 JSONL 与 SQLite）。
+/// 执行 `session` 子命令（直连唯一必选 SQLite WAL 主库；`migrate` 执行历史 JSONL 一次性导入）。
 ///
 /// # Errors
-/// 存储后端打开失败、列表/删除失败时返回错误。
+/// 存储后端打开失败、列表/删除/迁移失败时返回错误。
 pub fn run_session_command(cmd: &SessionCommand) -> Result<()> {
+    if let SessionAction::Migrate(mig_cmd) = &cmd.action {
+        return crate::cli::commands::run_migrate_storage_command(mig_cmd);
+    }
     let backend = minicoding_core::config::load_config()
         .map_or(StorageBundle::default_backend(), |c| c.storage.backend);
     let bundle = StorageBundle::open_default(backend).context("初始化会话存储后端失败")?;
@@ -80,24 +86,13 @@ pub fn run_session_command(cmd: &SessionCommand) -> Result<()> {
         SessionAction::Export { id, format, output } => {
             export_session(&bundle, id, format, output.as_deref())
         }
+        SessionAction::Migrate(_) => unreachable!(),
     }
 }
 
-/// 列出会话并按最近活动倒序渲染（主后端为 SQLite 时同时合并只读历史 JSONL 会话，保持与 Server/resume 一致）。
+/// 列出会话并按最近活动倒序渲染（直读 SQLite WAL 主库，零旧目录穿透）。
 fn list_sessions(storage: &StorageBundle, limit: usize, all: bool) -> Result<()> {
     let mut metas = storage.list_sessions_sync().context("列出会话失败")?;
-    if storage.is_sqlite()
-        && let Ok(legacy) = StorageBundle::open_legacy_jsonl_readonly()
-        && let Ok(legacy_metas) = legacy.list_sessions_sync()
-    {
-        let existing: std::collections::HashSet<String> =
-            metas.iter().map(|m| m.id.clone()).collect();
-        for m in legacy_metas {
-            if !existing.contains(&m.id) {
-                metas.push(m);
-            }
-        }
-    }
     // 按最近活动倒序（最新在最前），便于用户快速找到近期会话。
     metas.sort_by_key(|m| std::cmp::Reverse(m.last_message_at));
 
@@ -188,7 +183,7 @@ fn delete_session(storage: &StorageBundle, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// 将会话导出为 JSONL 或 Markdown（主库无记录时自动从只读历史 JSONL 目录兜底读取）。
+/// 将 SQLite 主库中的会话导出为 JSONL 或 Markdown。
 fn export_session(
     storage: &StorageBundle,
     id: &str,
@@ -196,18 +191,13 @@ fn export_session(
     output: Option<&camino::Utf8Path>,
 ) -> Result<()> {
     let sid = id.to_string();
-    let mut messages = storage
+    let messages = storage
         .load_messages_sync(&sid)
         .with_context(|| format!("读取会话 {id} 消息失败"))?;
-    if messages.is_empty()
-        && storage.is_sqlite()
-        && let Ok(legacy) = StorageBundle::open_legacy_jsonl_readonly()
-        && let Ok(legacy_msgs) = legacy.load_messages_sync(&sid)
-    {
-        messages = legacy_msgs;
-    }
     if messages.is_empty() {
-        anyhow::bail!("会话 {id} 不存在或无消息可导出");
+        anyhow::bail!(
+            "会话 {id} 不存在或无消息可导出（历史 JSONL 会话请先运行 `minicoding session migrate`）"
+        );
     }
     let rendered = match format.trim().to_ascii_lowercase().as_str() {
         "jsonl" => minicoding_store::export_session_jsonl(&messages),

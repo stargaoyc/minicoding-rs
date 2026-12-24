@@ -33,17 +33,26 @@ fn validate_catalog_url(raw: &str) -> Result<reqwest::Url, LlmError> {
         .unwrap_or(host_raw);
     let restricted = if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>() {
         match ip {
-            std::net::IpAddr::V4(v4) => v4.is_link_local(),
+            std::net::IpAddr::V4(v4) => {
+                v4.is_link_local() || v4.is_unspecified() || v4.octets()[0] == 0
+            }
             std::net::IpAddr::V6(v6) => {
-                v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    v4.is_link_local() || v4.is_unspecified() || v4.octets()[0] == 0
+                } else {
+                    let segs = v6.segments();
+                    let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+                    v6.is_unspecified() || (segs[0] & 0xffc0) == 0xfe80 || is_aws_imds_v6
+                }
             }
         }
     } else {
         let d = host_raw.trim_end_matches('.');
         d.is_empty()
             || d.eq_ignore_ascii_case("metadata.google.internal")
+            || d.eq_ignore_ascii_case("metadata.goog")
             || d.eq_ignore_ascii_case("metadata")
+            || d.eq_ignore_ascii_case("instance-data")
     };
     if restricted {
         return Err(LlmError::Config(format!(
@@ -79,8 +88,14 @@ pub fn parse_models_dev_payload(
         return BTreeMap::new();
     };
 
-    // 1. 若本身已经是 flat `ModelSpec` 映射表，直接反序列化返回
-    if let Ok(flat) = serde_json::from_value::<HashMap<String, ModelSpec>>(root.clone())
+    // 1. 若本身已经是 flat `ModelSpec` 映射表（先 O(1) 探测首项字段，避免对 16 MiB models.dev DOM 做整树 clone）
+    let looks_flat = obj.values().next().is_some_and(|v| {
+        v.get("context_window")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+    });
+    if looks_flat
+        && let Ok(flat) = serde_json::from_str::<HashMap<String, ModelSpec>>(raw)
         && !flat.is_empty()
         && flat.values().any(|s| s.context_window > 0)
     {
@@ -172,7 +187,20 @@ pub async fn fetch_remote_catalog(
     use futures::StreamExt;
 
     let validated = validate_catalog_url(url)?;
-    let client = crate::common::shared_http_client()?;
+    // 逐跳重定向 SSRF 防护：每跳重新校验目标 URL（最多 5 跳），防止 302 跳转至云元数据服务（169.254.169.254）
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many catalog redirects (max 5)");
+            }
+            if let Err(e) = validate_catalog_url(attempt.url().as_str()) {
+                return attempt.error(e.to_string());
+            }
+            attempt.follow()
+        }))
+        .build()
+        .map_err(|e| LlmError::Network(format!("build catalog http client failed: {e}")))?;
     let fetch_fut = async {
         let resp = client
             .get(validated)

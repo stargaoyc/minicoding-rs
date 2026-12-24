@@ -80,17 +80,17 @@ async fn list_sessions_returns_empty() {
     assert!(list.is_empty(), "expected empty: list");
 }
 
-async fn seed_disk_session(dir: &Utf8PathBuf, id: &str, texts: &[&str]) {
-    std::fs::create_dir_all(dir.as_std_path()).expect("mkdir sessions");
-    let lines: Vec<String> = texts
-        .iter()
-        .map(|t| serde_json::to_string(&Message::user_text(*t)).expect("serialize msg"))
-        .collect();
-    std::fs::write(
-        dir.join(format!("{id}.jsonl")),
-        format!("{}\n", lines.join("\n")),
-    )
-    .expect("write legacy jsonl");
+async fn seed_disk_session(home_dir: &Utf8PathBuf, id: &str, texts: &[&str]) {
+    let bundle =
+        StorageBundle::open_sqlite(&home_dir.join("state.db")).expect("open sqlite state.db");
+    let storage = bundle.storage();
+    let sid = id.to_string();
+    for t in texts {
+        storage
+            .append(&sid, &Message::user_text(*t))
+            .await
+            .expect("append sqlite msg");
+    }
 }
 
 #[tokio::test]
@@ -105,12 +105,7 @@ async fn list_sessions_merges_disk_history() {
     let _guard = EnvGuard::set(&dir_str);
 
     let disk_id = "01DISKLIST".to_string();
-    seed_disk_session(
-        &Utf8PathBuf::from(&dir_str).join("sessions"),
-        &disk_id,
-        &["创建计算器项目"],
-    )
-    .await;
+    seed_disk_session(&Utf8PathBuf::from(&dir_str), &disk_id, &["创建计算器项目"]).await;
 
     let mgr = SessionManager::new(test_params(), Duration::from_secs(5));
     let list = mgr.list_sessions();
@@ -121,6 +116,33 @@ async fn list_sessions_merges_disk_history() {
     assert_eq!(meta.message_count, 1);
     assert_eq!(meta.summary.as_deref(), Some("创建计算器项目"));
     assert!(meta.tasks.is_empty());
+}
+
+#[tokio::test]
+async fn unmigrated_legacy_jsonl_is_ignored_in_hot_path() {
+    let _g = ENV_LOCK.lock().await;
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let dir_str = dir
+        .path()
+        .to_str()
+        .expect("tempdir 路径应为 UTF-8")
+        .to_string();
+    let _guard = EnvGuard::set(&dir_str);
+
+    let legacy_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&legacy_dir).expect("mkdir sessions");
+    let msg_line = serde_json::to_string(&Message::user_text("old jsonl")).expect("serialize");
+    std::fs::write(legacy_dir.join("01LEGACY.jsonl"), format!("{msg_line}\n")).expect("write");
+
+    let mgr = SessionManager::new(test_params(), Duration::from_secs(5));
+    assert!(
+        mgr.list_sessions().is_empty(),
+        "未迁移的历史 JSONL 目录不得在热路径自动穿透加载"
+    );
+    assert!(matches!(
+        mgr.get_or_load("01LEGACY").await,
+        Err(SessionManagerError::NotFound(_))
+    ));
 }
 
 #[tokio::test]
@@ -136,7 +158,7 @@ async fn get_or_load_restores_disk_session() {
 
     let disk_id = "01DISKRESTORE".to_string();
     seed_disk_session(
-        &Utf8PathBuf::from(&dir_str).join("sessions"),
+        &Utf8PathBuf::from(&dir_str),
         &disk_id,
         &["第一条消息", "第二条消息"],
     )
@@ -179,8 +201,8 @@ async fn get_or_load_restores_permission_mode_from_snapshot() {
     let _guard = EnvGuard::set(&dir_str);
 
     let disk_id = "01SNAPMODE".to_string();
-    let sessions_dir = Utf8PathBuf::from(&dir_str).join("sessions");
-    seed_disk_session(&sessions_dir, &disk_id, &["快照前消息"]).await;
+    let home = Utf8PathBuf::from(&dir_str);
+    seed_disk_session(&home, &disk_id, &["快照前消息"]).await;
     let state = SessionState {
         id: disk_id.clone(),
         created_at: time::OffsetDateTime::UNIX_EPOCH,
@@ -191,11 +213,12 @@ async fn get_or_load_restores_permission_mode_from_snapshot() {
         sandbox_preset: Some("workspace-write".to_string()),
     };
     let snap = SessionSnapshot::new(1, state);
-    std::fs::write(
-        sessions_dir.join(format!("{disk_id}.snapshot.json")),
-        serde_json::to_string(&snap).expect("serialize snapshot"),
-    )
-    .expect("预写快照应成功");
+    let bundle = StorageBundle::open_sqlite(&home.join("state.db")).expect("open sqlite");
+    bundle
+        .snapshot_store()
+        .save(snap)
+        .await
+        .expect("预写快照应成功");
 
     assert_eq!(test_params().permission_mode, PermissionMode::Default);
     let mgr = SessionManager::new(test_params(), Duration::from_secs(5));

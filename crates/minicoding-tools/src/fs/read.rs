@@ -191,6 +191,55 @@ impl Tool for FsRead {
     }
 }
 
+/// 从异步 `BufRead` 有界读取单行（至多读取 `max_line_bytes + 1` 字节），
+/// 防止无换行符的巨型压缩 JSON / 二进制文件把整文件读入内存引发 OOM（C-07）。
+///
+/// 返回 `Ok(LineRead::Eof)` 表示 EOF，`Ok(LineRead::TooLong)` 表示单行超过上限，
+/// `Ok(LineRead::Line(n))` 表示读入 `n` 字节并写入 `out`。
+enum LineRead {
+    Eof,
+    Line(usize),
+    TooLong,
+}
+
+async fn read_line_capped<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_line_bytes: usize,
+) -> std::io::Result<LineRead> {
+    use tokio::io::AsyncBufReadExt;
+    out.clear();
+    let mut total = 0usize;
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            return Ok(if total == 0 {
+                LineRead::Eof
+            } else {
+                LineRead::Line(total)
+            });
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total.saturating_add(take) > max_line_bytes {
+                reader.consume(take);
+                return Ok(LineRead::TooLong);
+            }
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            total = total.saturating_add(take);
+            return Ok(LineRead::Line(total));
+        }
+        let len = buf.len();
+        if total.saturating_add(len) > max_line_bytes {
+            return Ok(LineRead::TooLong);
+        }
+        out.extend_from_slice(buf);
+        reader.consume(len);
+        total = total.saturating_add(len);
+    }
+}
+
 /// 对超过 `max_read_bytes` 的大文件按行流式读取 `[offset, offset + limit)` 片段，
 /// 严格控制单行与累计读取字节数防 OOM（C-07），并保持 UTF-8 校验与敏感文件 C-04 脱敏一致。
 async fn read_large_file_segment(
@@ -201,8 +250,6 @@ async fn read_large_file_segment(
     max_read_bytes: usize,
     max_output_bytes: usize,
 ) -> Result<ToolResult, ToolError> {
-    use tokio::io::AsyncBufReadExt;
-
     let file = tokio::fs::File::open(path)
         .await
         .map_err(|e| match e.kind() {
@@ -217,17 +264,24 @@ async fn read_large_file_segment(
     let mut scanned_bytes = 0usize;
     // 流式扫描上限：允许向前跳过最多 `max_read_bytes * 8`（下限 16 MiB），防恶意巨型文件长时间空转
     let scan_cap = max_read_bytes.saturating_mul(8).max(16 * 1024 * 1024);
+    // 单行硬上限：防无换行符的巨型压缩文件/二进制文件击穿内存（C-07）
+    let per_line_cap = max_output_bytes.clamp(64 * 1024, 1024 * 1024);
     let sensitive = is_sensitive_path(path);
 
     while selected.len() < limit {
-        raw_line.clear();
-        let n = reader
-            .read_until(b'\n', &mut raw_line)
+        let n = match read_line_capped(&mut reader, &mut raw_line, per_line_cap)
             .await
-            .map_err(ToolError::Io)?;
-        if n == 0 {
-            break;
-        }
+            .map_err(ToolError::Io)?
+        {
+            LineRead::Eof => break,
+            LineRead::TooLong => {
+                return Ok(ToolResult::err_text(format!(
+                    "第 {} 行超过单行安全读取上限（{per_line_cap} 字节，疑似压缩单行或二进制文件）：无法按行读取，请改用 shell 工具切片分析",
+                    line_idx + 1
+                )));
+            }
+            LineRead::Line(n) => n,
+        };
         scanned_bytes = scanned_bytes.saturating_add(n);
         if scanned_bytes > scan_cap && selected.is_empty() {
             return Err(ToolError::Io(std::io::Error::other(format!(
@@ -577,5 +631,34 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("sk-secret-1234567890abcdef"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn large_file_streaming_rejects_unbounded_single_line_without_oom() {
+        let dir = tempdir().unwrap();
+        let workdir = camino::Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
+        // 写入 96 KiB 无换行单行文件（大于 per_line_cap=64 KiB）
+        let huge_single_line = "a".repeat(96 * 1024);
+        tokio::fs::write(
+            workdir.join("minified.json").as_std_path(),
+            &huge_single_line,
+        )
+        .await
+        .unwrap();
+
+        let mut ctx = make_ctx(&workdir);
+        ctx.max_read_bytes = 1024;
+        ctx.max_output_bytes = 32 * 1024;
+        let tool = FsRead::new();
+
+        let res = tool
+            .execute(
+                serde_json::json!({"path": "minified.json", "offset": 0, "limit": 5}),
+                &ctx,
+            )
+            .await
+            .expect("should return bounded error ToolResult instead of OOM");
+        assert!(res.is_error, "oversized single line must report error");
+        assert!(result_text(&res).contains("单行安全读取上限"));
     }
 }

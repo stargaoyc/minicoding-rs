@@ -1,4 +1,4 @@
-//! 会话磁盘懒恢复、事件重放与历史只读 JSONL 按需导入（自 `session_mgr.rs` 拆分）。
+//! 会话磁盘懒恢复与事件重放（单一 SQLite WAL 主库，自 `session_mgr.rs` 拆分；热路径无历史 JSONL 回退）。
 
 use super::{
     DiskSessionStore, OffsetDateTime, RestoredSecurityContext, Session, SessionManager,
@@ -6,75 +6,14 @@ use super::{
 };
 
 impl SessionManager {
-    /// 从磁盘加载 `Session`（snapshot + 事件流重放优先，消息日志回退，支持只读 JSONL 按需导入 SQLite）。
+    /// 从磁盘加载 `Session`（snapshot + 事件流重放优先，消息表回退；仅读 SQLite 主库）。
     pub(super) async fn load_session_from_disk(
         &self,
         disk: &DiskSessionStore,
         session_id: &str,
     ) -> Result<(Session, Option<RestoredSecurityContext>), SessionManagerError> {
-        match self
-            .load_session_from_bundle(&disk.bundle, session_id)
+        self.load_session_from_bundle(&disk.bundle, session_id)
             .await
-        {
-            Ok(loaded) => Ok(loaded),
-            Err(SessionManagerError::NotFound(_)) => {
-                let Some(legacy) = &disk.legacy_jsonl else {
-                    return Err(SessionManagerError::NotFound(session_id.to_string()));
-                };
-                let (session, security) = self.load_session_from_bundle(legacy, session_id).await?;
-                let primary_storage = disk.bundle.storage();
-                if primary_storage
-                    .load(&session.id)
-                    .await
-                    .is_ok_and(|existing| existing.is_empty())
-                {
-                    for msg in &session.messages {
-                        if let Err(e) = primary_storage.append(&session.id, msg).await {
-                            tracing::warn!(
-                                session = %session.id,
-                                error = %e,
-                                "on-demand import of legacy JSONL message into primary storage failed"
-                            );
-                            break;
-                        }
-                    }
-                }
-                let primary_snaps = disk.bundle.snapshot_store();
-                if primary_snaps
-                    .load(&session.id)
-                    .await
-                    .is_ok_and(|existing| existing.is_none())
-                    && let Ok(Some(snap)) = legacy.snapshot_store().load(&session.id).await
-                    && let Err(e) = primary_snaps.save(snap).await
-                {
-                    tracing::warn!(
-                        session = %session.id,
-                        error = %e,
-                        "on-demand import of legacy JSONL snapshot into primary storage failed"
-                    );
-                }
-                let primary_events = disk.bundle.event_store();
-                if primary_events
-                    .load(&session.id)
-                    .await
-                    .is_ok_and(|existing| existing.is_empty())
-                    && let Ok(legacy_events) = legacy.event_store().load(&session.id).await
-                {
-                    for rec in legacy_events {
-                        if let Err(e) = primary_events.append(&session.id, rec).await {
-                            tracing::warn!(
-                                session = %session.id,
-                                error = %e,
-                                "on-demand import of legacy JSONL event into primary storage failed"
-                            );
-                            break;
-                        }
-                    }
-                }
-                Ok((session, security))
-            }
-            Err(e) => Err(e),
-        }
     }
 
     pub(super) async fn load_session_from_bundle(

@@ -45,12 +45,21 @@ pub fn build_bwrap_args(
             out.push(OsString::from("--bind"));
             out.push(OsString::from(workdir.as_str()));
             out.push(OsString::from(workdir.as_str()));
-            // 在可写 workdir 之上将真实存在的 VCS 元数据目录重新覆盖为只读（弥补 Landlock 并集语义限制）。
+            // 在可写 workdir 之上将真实存在的 VCS 元数据目录及 C-23 规则目录（.minicoding / .agents）
+            // 重新覆盖为只读（OS 层纵深防御，弥补 Landlock 并集语义限制）。
             for vcs in vcs_protected_dirs(wd_path) {
                 if vcs.exists() {
                     out.push(OsString::from("--ro-bind"));
                     out.push(vcs.as_os_str().to_os_string());
                     out.push(vcs.as_os_str().to_os_string());
+                }
+            }
+            for harness_dir in [".minicoding", ".agents"] {
+                let p = wd_path.join(harness_dir);
+                if p.exists() {
+                    out.push(OsString::from("--ro-bind"));
+                    out.push(p.as_os_str().to_os_string());
+                    out.push(p.as_os_str().to_os_string());
                 }
             }
         }
@@ -166,7 +175,9 @@ mod tests {
     fn bwrap_args_enforce_unshare_net_and_ro_vcs_overlay() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let git_dir = tmp.path().join(".git");
+        let agents_dir = tmp.path().join(".agents");
         std::fs::create_dir(&git_dir).expect("mkdir .git");
+        std::fs::create_dir(&agents_dir).expect("mkdir .agents");
         let wd = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8");
 
         let policy = SandboxPolicy::WorkspaceWrite {
@@ -197,6 +208,13 @@ mod tests {
                 .windows(3)
                 .any(|w| w[0] == "--ro-bind" && w[1] == git_str),
             "existing .git directory must be overlaid read-only: {rendered:?}"
+        );
+        let agents_str = agents_dir.to_string_lossy().into_owned();
+        assert!(
+            rendered
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == agents_str),
+            "existing .agents directory must be overlaid read-only: {rendered:?}"
         );
     }
 

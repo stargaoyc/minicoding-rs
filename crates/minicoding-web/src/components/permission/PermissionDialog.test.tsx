@@ -86,6 +86,7 @@ describe("PermissionDialog", () => {
       />,
     );
     fireEvent.keyDown(window, { key: "a" });
+    fireEvent.keyDown(window, { key: "d" });
     expect(onResolve).not.toHaveBeenCalled();
 
     fireEvent.keyDown(window, { key: "y" });
@@ -93,5 +94,24 @@ describe("PermissionDialog", () => {
 
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onResolve).toHaveBeenCalledWith("deny");
+  });
+
+  it("在允许 deny_always 时支持 D 键触发始终拒绝", () => {
+    const onResolve = vi.fn();
+    render(
+      <PermissionDialog
+        pending={{
+          id: "perm-t5",
+          sessionId: "sess-test",
+          tool: "shell.run",
+          summary: "curl https://example.com",
+          risk: "high",
+          options: ["allow_once", "allow_always", "deny_once", "deny_always"],
+        }}
+        onResolve={onResolve}
+      />,
+    );
+    fireEvent.keyDown(window, { key: "d" });
+    expect(onResolve).toHaveBeenCalledWith("deny_always");
   });
 });

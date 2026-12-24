@@ -128,7 +128,9 @@ impl CredentialResolver {
                 },
             );
             Ok(Some(key))
-        } else if let Some(c) = cache.get(provider) {
+        } else if let Some(c) = cache.get_mut(provider) {
+            // 刷新 TTL 时间戳，避免 static_key 或返回 None 的 keyring loader 在首个 TTL 过期后每请求重复查源。
+            c.fetched_at = Instant::now();
             Ok(Some(c.key.clone()))
         } else {
             Ok(None)
@@ -193,6 +195,32 @@ mod tests {
         assert_eq!(
             r.resolve("openai").unwrap().as_deref(),
             Some("custom-endpoint-key")
+        );
+    }
+
+    #[test]
+    fn loader_none_refreshes_ttl_to_avoid_per_request_hammering() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let loader: CredentialLoader = Arc::new(move |_| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        });
+        let r = CredentialResolver::new(Duration::from_secs(60), loader);
+        r.seed("openai", "seed-key".into());
+        // 强制老化初始时间戳模拟 TTL 过期
+        if let Some(c) = r.cache.lock().unwrap().get_mut("openai")
+            && let Some(old) = Instant::now().checked_sub(Duration::from_secs(120))
+        {
+            c.fetched_at = old;
+        }
+        assert_eq!(r.resolve("openai").unwrap().as_deref(), Some("seed-key"));
+        assert_eq!(r.resolve("openai").unwrap().as_deref(), Some("seed-key"));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "loader 返回 None 保留旧缓存时应刷新 fetched_at，避免后续每次请求重复触发 loader"
         );
     }
 }

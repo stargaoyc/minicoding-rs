@@ -897,3 +897,30 @@ fn auto_dev_command_blocks_outside_paths_and_config_override_flags() {
         &allowed
     ));
 }
+
+#[test]
+fn git_apply_blacklist_blocks_quoted_vcs_paths_and_deleted_symlink_mode() {
+    let quoted_vcs = serde_json::json!({
+        "patch": "diff --git \"a/.git/config\" \"b/.git/config\"\n--- \"a/.git/config\"\n+++ \"b/.git/config\"\n@@ -1 +1 @@\n-a\n+b\n"
+    });
+    assert!(
+        is_blacklisted("git.apply", &quoted_vcs),
+        "C-quoted .git patch must be denied at L0"
+    );
+
+    let quoted_agents = serde_json::json!({
+        "patch": "--- \"a/AGENTS.md\"\n+++ \"b/AGENTS.md\"\n@@ -1 +1 @@\n-a\n+b\n"
+    });
+    assert!(
+        is_blacklisted("git.apply", &quoted_agents),
+        "C-quoted patch targets must fail-closed at L0"
+    );
+
+    let deleted_symlink = serde_json::json!({
+        "patch": "diff --git a/link b/link\ndeleted file mode 120000\n--- a/link\n+++ /dev/null\n"
+    });
+    assert!(
+        is_blacklisted("git.apply", &deleted_symlink),
+        "deleted file mode 120000 must be denied at L0"
+    );
+}

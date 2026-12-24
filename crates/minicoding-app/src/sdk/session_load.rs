@@ -1,4 +1,4 @@
-//! 会话加载与分叉（自 `builder.rs` 拆分，基于统一 `StorageBundle` 同时支持 JSONL 与 SQLite）。
+//! 会话加载与分叉（自 `builder.rs` 拆分，基于唯一 SQLite WAL `StorageBundle`，热路径无历史 JSONL 回退）。
 
 use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
@@ -22,11 +22,9 @@ pub enum SessionLoadMode {
     Fork(String),
 }
 
-/// 按 [`SessionLoadMode`] 从统一 [`StorageBundle`] 加载或分叉会话。
+/// 按 [`SessionLoadMode`] 从 SQLite WAL [`StorageBundle`] 加载或分叉会话。
 ///
-/// - `Resume`/`Replay`：优先从主库（SQLite）加载；若主库为空且为 SQLite，自动只读回退至历史 JSONL
-///   目录（确保老用户升级到默认 SQLite 后 `--resume`/`--replay`/`--fork-session` 无缝兼容）；
-/// - `Fork`：复制消息到主库的新会话 ID，原会话保持只读。
+/// 历史 JSONL 会话需先显式运行 `minicoding session migrate` 一次性导入 `state.db`。
 ///
 /// # Errors
 /// 会话不存在、重放失败或 fork 写入失败时返回错误。
@@ -43,36 +41,28 @@ pub(crate) fn load_session_by_mode(
         | SessionLoadMode::Fork(id) => id,
     };
 
-    let legacy_jsonl = if bundle.is_sqlite() {
-        StorageBundle::open_legacy_jsonl_readonly().ok()
-    } else {
-        None
-    };
-
     match mode {
         SessionLoadMode::None => Ok(None),
         SessionLoadMode::Resume(_) | SessionLoadMode::Replay { .. } => {
-            for candidate in std::iter::once(bundle).chain(legacy_jsonl.as_ref()) {
-                if let Some(s) = load_session_via_event_sourcing(
-                    candidate,
-                    source_id,
-                    workdir.clone(),
-                    config_hash_val,
-                )? {
-                    tracing::info!(
-                        session = %source_id,
-                        backend = candidate.backend_label(),
-                        messages = s.messages.len(),
-                        "session loaded via event sourcing replay"
-                    );
-                    return Ok(Some(s));
-                }
+            if let Some(s) = load_session_via_event_sourcing(
+                bundle,
+                source_id,
+                workdir.clone(),
+                config_hash_val,
+            )? {
+                tracing::info!(
+                    session = %source_id,
+                    backend = bundle.backend_label(),
+                    messages = s.messages.len(),
+                    "session loaded via event sourcing replay"
+                );
+                return Ok(Some(s));
             }
             tracing::info!(
                 session = %source_id,
                 "no event stream found, falling back to message log"
             );
-            let messages = load_messages_with_fallback(bundle, legacy_jsonl.as_ref(), source_id)?;
+            let messages = load_messages_from_sqlite(bundle, source_id)?;
             let created_at = messages
                 .first()
                 .map_or_else(OffsetDateTime::now_utc, |m| m.created_at);
@@ -85,7 +75,7 @@ pub(crate) fn load_session_by_mode(
             }))
         }
         SessionLoadMode::Fork(_) => {
-            let messages = load_messages_with_fallback(bundle, legacy_jsonl.as_ref(), source_id)?;
+            let messages = load_messages_from_sqlite(bundle, source_id)?;
             let created_at = messages
                 .first()
                 .map_or_else(OffsetDateTime::now_utc, |m| m.created_at);
@@ -145,11 +135,7 @@ fn load_session_via_event_sourcing(
     Ok(Some(session))
 }
 
-fn load_messages_with_fallback(
-    primary: &StorageBundle,
-    legacy: Option<&StorageBundle>,
-    session_id: &str,
-) -> Result<Vec<Message>> {
+fn load_messages_from_sqlite(primary: &StorageBundle, session_id: &str) -> Result<Vec<Message>> {
     let id: SessionId = session_id.to_string();
     let messages = primary
         .load_messages_sync(&id)
@@ -157,13 +143,7 @@ fn load_messages_with_fallback(
     if !messages.is_empty() {
         return Ok(messages);
     }
-    if let Some(legacy_bundle) = legacy {
-        let legacy_msgs = legacy_bundle
-            .load_messages_sync(&id)
-            .with_context(|| format!("读取历史 JSONL 会话 {session_id} 消息失败"))?;
-        if !legacy_msgs.is_empty() {
-            return Ok(legacy_msgs);
-        }
-    }
-    anyhow::bail!("会话 {session_id} 不存在或无消息");
+    anyhow::bail!(
+        "会话 {session_id} 不存在或无消息（历史 JSONL 会话请先运行 `minicoding session migrate`）"
+    );
 }

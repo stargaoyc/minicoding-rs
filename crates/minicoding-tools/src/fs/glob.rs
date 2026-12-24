@@ -71,6 +71,7 @@ impl Tool for FsGlob {
     ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
         let workdir = ctx.workdir.clone();
         let max_output_bytes = ctx.max_output_bytes;
+        let canceller = ctx.canceller.clone();
         Box::pin(async move {
             let args: GlobInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
@@ -93,6 +94,9 @@ impl Tool for FsGlob {
                 let mut approx_bytes = 0usize;
                 let walker = ignore::WalkBuilder::new(&base).build();
                 for entry in walker {
+                    if canceller.is_cancelled() {
+                        return Err(ToolError::Cancelled);
+                    }
                     if approx_bytes > max_output_bytes {
                         break;
                     }

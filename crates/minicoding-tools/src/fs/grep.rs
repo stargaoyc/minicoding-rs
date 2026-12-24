@@ -105,6 +105,7 @@ impl Tool for FsGrep {
         let workdir = ctx.workdir.clone();
         let max_output_bytes = ctx.max_output_bytes;
         let max_read_bytes = ctx.max_read_bytes;
+        let canceller = ctx.canceller.clone();
         Box::pin(async move {
             let args: GrepInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
@@ -139,6 +140,9 @@ impl Tool for FsGrep {
                 let max_file_bytes = u64::try_from(max_read_bytes).unwrap_or(u64::MAX);
                 let walker = ignore::WalkBuilder::new(&base).build();
                 for entry in walker {
+                    if canceller.is_cancelled() {
+                        return Err(ToolError::Cancelled);
+                    }
                     if out.len() > max_output_bytes {
                         break;
                     }

@@ -45,9 +45,9 @@
 | `minicoding-protocol` | L1 | JSON-RPC 2.0 DTO、`EventDto` / `EventKind`、`EventCursor`、`Workspace*` DTO、`ts-rs` TypeScript 导出 | 禁止包含业务逻辑 |
 | `minicoding-sandbox` | L2 | Linux Landlock ABI4 + Bubblewrap (`--unshare-net`) + 可选 `seccomp`；macOS Seatbelt；Windows Job Object + 特权剥离 + `ReadOnly` Low MIC + 原生 AppContainer / LPAC；沙箱拒绝识别与熔断 | 禁止依赖其他 L2 Crate |
 | `minicoding-providers` | L2 | OpenAI Chat、OpenAI Responses (`/v1/responses`)、Anthropic（ThinkingBlock + signature + Prompt Cache 断点）、Ollama、`ProviderTransform`、`RetryProvider`（首帧探测 + 实时 `LlmRetrying` 广播 + 多格式限流头解析）、`FallbackProvider`、`RoleRouter` | 禁止依赖其他 L2 Crate |
-| `minicoding-store` | L2 | 必选 `SqliteStore`（WAL + FTS5 + `AtomicSessionOutbox` + `auto_memories` + Session Tree `parent_id`）、独立 Shadow Git 检查点、统一记忆贡献者、纯参数化 `SKILL.md` 存储、`FileAuditSink`、只读历史 `legacy_jsonl.rs` 导入与导出 | 禁止依赖其他 L2 Crate |
-| `minicoding-tools` | L2 | `fs.*`（Hashline 编辑与错误修复切片）、`shell.*`（零轮询后台任务）、`web.*`（SSRF 校验）、`git.*`、`repo.map`（PageRank）、`repo.symbol`（增量离线符号索引）、Agent LSP Client（自动回退至内置符号索引）、`task.*`、`plan.*`、`worktree`、MCP Client/Server（SHA-256 锁定 + `rmcp`） | 禁止依赖 `minicoding-app` |
-| `minicoding-app` | L3 | 唯一装配根（`sdk::builder` / `sdk::provider_setup` / `server::runtime_builder`）、CLI、TUI、HTTP/SSE Server、ACP、MCP Server、Rust SDK (`Client`) | 禁止双轨装配漂移 |
+| `minicoding-store` | L2 | 必选 `SqliteStore`（WAL + FTS5 + `AtomicSessionOutbox` + `auto_memories` + Session Tree `parent_id`）、独立 Shadow Git 检查点、索引优先记忆贡献者、纯参数化 `SKILL.md` 存储、显式一次性历史 `legacy_jsonl.rs` 迁移读取与便携导出 | 禁止依赖其他 L2 Crate |
+| `minicoding-tools` | L2 | `fs.*`（Hashline 编辑与错误修复切片）、`shell.*`（零轮询后台任务）、`web.*`（SSRF 校验）、`git.*`、`repo.map`（PageRank）、`repo.symbol`（增量离线符号索引）、Agent LSP Client（自动回退至内置符号索引）、`task.*`、`plan.*`、`worktree`、MCP Client（SHA-256 锁定 + `rmcp`） | 禁止依赖 `minicoding-app` |
+| `minicoding-app` | L3 | 唯一装配根（`sdk::builder` / `sdk::provider_setup` / `server::runtime_builder`）、CLI、TUI、HTTP/SSE Server、ACP v1、Rust SDK (`Client`) | 禁止双轨装配漂移 |
 | `minicoding-desktop` | L3+ | Tauri 2.x 桌面壳，以 sidecar 方式拉起 `minicoding serve` 并复用系统钥匙串 | 默认不随 `--all-features` 编译 |
 | `minicoding-web/` | 前端 | React 19 + TypeScript 7 + Vite 8 + Tailwind v4 SPA，提供分组工具步骤卡片、实时重试倒计时、命令面板（`Ctrl/⌘ K`）、红绿 Diff 审批与持久化 Thinking 折叠 | 禁止包含编排或权限短路逻辑 |
 

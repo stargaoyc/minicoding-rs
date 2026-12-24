@@ -52,8 +52,8 @@ $MINICODING_HOME/                    # 默认 ~/.minicoding/（Unix 0700）
 
 ## 3. 历史 JSONL 只读兼容与导出
 
-- `crates/minicoding-store/src/legacy_jsonl.rs` 提供纯只读历史 JSONL 读取器（绝不创建 `sessions/` 目录、拒绝写入）。
-- 运行 `minicoding migrate-storage` 可将旧 `sessions/*.jsonl` 与事件流幂等导入 `state.db`；运行 `minicoding session export <id> --format jsonl|markdown` 可将任意会话导出为便携文件。
+- `crates/minicoding-store/src/legacy_jsonl.rs` 仅提供最小同步只读迁移读取器（绝不创建 `sessions/` 目录、不参与热路径会话读取/列表）。
+- 运行 `minicoding session migrate` 可将旧 `sessions/*.jsonl`、事件流、快照与 `audit.log` 幂等导入 `state.db`；运行 `minicoding session export <id> --format jsonl|markdown` 可将任意会话导出为便携文件。
 
 ---
 

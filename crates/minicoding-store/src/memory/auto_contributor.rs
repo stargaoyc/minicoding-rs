@@ -129,6 +129,7 @@ async fn build_auto_memory_section(
             .trim()
             .to_string();
         let auto_for_search = auto_md.clone();
+        let q_for_search = q.clone();
         let hits = tokio::task::spawn_blocking(move || {
             let corpus = match sqlite_store {
                 Some(store) => super::retrieval::MemoryRetrieval::from_sqlite_and_markdown(
@@ -137,23 +138,31 @@ async fn build_auto_memory_section(
                 ),
                 None => super::retrieval::MemoryRetrieval::from_markdown(&auto_for_search),
             };
-            corpus.search(&q, RETRIEVAL_TOP_K)
+            corpus.search(&q_for_search, RETRIEVAL_TOP_K)
         })
         .await
         .unwrap_or_default();
-        let content = if hits.is_empty() {
-            truncate_chars(&auto_md, max_chars)
+        let (mode_header, content) = if hits.is_empty() {
+            let index_md = memory.load_index().await.unwrap_or_default();
+            (
+                format!(
+                    "[mode: topic index — no BM25 hits for `{q}`; call `memory.read` to inspect entries]"
+                ),
+                truncate_chars(&index_md, max_chars),
+            )
         } else {
-            truncate_chars(&hits.join("\n\n"), max_chars)
+            (
+                format!("[mode: SQLite FTS5 BM25 retrieval top-{RETRIEVAL_TOP_K}]"),
+                truncate_chars(&hits.join("\n\n"), max_chars),
+            )
         };
-        let mut body = String::from(AUTO_MEMORY_DECLARATION);
-        if !hits.is_empty() {
-            body.push_str("\n[mode: SQLite FTS5 BM25 retrieval top-");
-            body.push_str(&RETRIEVAL_TOP_K.to_string());
-            body.push(']');
+        if content.trim().is_empty() {
+            return Ok(PromptSection::empty(
+                "auto_memory",
+                PromptSectionOrder::Extension,
+            ));
         }
-        body.push('\n');
-        body.push_str(&content);
+        let body = format!("{AUTO_MEMORY_DECLARATION}\n{mode_header}\n{content}");
         return Ok(PromptSection::with_boundary(
             "auto_memory",
             body,

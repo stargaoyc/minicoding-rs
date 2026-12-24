@@ -275,8 +275,13 @@ impl AutoMemory {
             });
         }
 
-        // 容量淘汰。
-        evict_until_fit(&mut entries);
+        // 容量淘汰涉及来源文件 `stat`，移入 `spawn_blocking` 避免阻塞 Tokio 异步 worker。
+        let entries = tokio::task::spawn_blocking(move || {
+            evict_until_fit(&mut entries);
+            entries
+        })
+        .await
+        .map_err(|e| MemoryError::Io(std::io::Error::other(e.to_string())))?;
 
         let count = entries.len();
         self.save_entries_locked(&entries).await?;
@@ -302,13 +307,18 @@ impl AutoMemory {
 
     /// 加载渲染后的完整 Markdown 正文（供 `minicoding memory read` 与 `@memory` FTS5 检索使用）。
     ///
-    /// 空条目返回空串。
+    /// 空条目返回空串；渲染中涉及的来源文件 `stat` 在 `spawn_blocking` 中执行，不阻塞异步 worker。
     ///
     /// # Errors
     /// `load_entries` 失败时向上传播 `MemoryError`。
     pub async fn load_rendered(&self) -> Result<String, MemoryError> {
         let entries = self.load_entries().await?;
-        Ok(self.render(&entries))
+        if entries.is_empty() {
+            return Ok(String::new());
+        }
+        tokio::task::spawn_blocking(move || render_entries(&entries))
+            .await
+            .map_err(|e| MemoryError::Io(std::io::Error::other(e.to_string())))
     }
 
     /// 加载极简主题索引指针表（每条一行：`- [category] topic: one-line summary`，供 `AutoMemoryContributor` 默认轻量注入）。
@@ -327,16 +337,23 @@ impl AutoMemory {
     /// # Errors
     /// `load_entries` 失败时向上传播 `MemoryError`。
     pub async fn read_by_topic(&self, topic: &str) -> Result<Option<String>, MemoryError> {
-        let wanted = topic.trim();
+        let wanted = topic.trim().to_string();
         if wanted.is_empty() {
             return Ok(None);
         }
         let entries = self.load_entries().await?;
-        let now = OffsetDateTime::now_utc();
-        Ok(entries
-            .iter()
-            .find(|e| e.topic.eq_ignore_ascii_case(wanted))
-            .map(|e| render_single_entry(e, now)))
+        let Some(matched) = entries
+            .into_iter()
+            .find(|e| e.topic.eq_ignore_ascii_case(&wanted))
+        else {
+            return Ok(None);
+        };
+        let rendered = tokio::task::spawn_blocking(move || {
+            render_single_entry(&matched, OffsetDateTime::now_utc())
+        })
+        .await
+        .map_err(|e| MemoryError::Io(std::io::Error::other(e.to_string())))?;
+        Ok(Some(rendered))
     }
 
     /// 按 SQLite FTS5 BM25 检索匹配记忆全文（供 `memory.read(query=...)` 按需调用）。

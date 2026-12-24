@@ -1,11 +1,11 @@
-//! `minicoding migrate-storage` 子命令：将历史 JSONL 会话、事件流、快照与审计日志
+//! `minicoding session migrate` 子命令：将历史 JSONL 会话、事件流、快照与审计日志
 //! 一次性幂等迁移至单库 SQLite WAL (`state.db`)。
 
 use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
 use clap::Args;
 
-/// `migrate-storage` 子命令参数。
+/// `session migrate` 子命令参数。
 #[derive(Args, Debug)]
 pub struct MigrateStorageCommand {
     /// 源 JSONL 会话目录（默认 `~/.minicoding/sessions`）。

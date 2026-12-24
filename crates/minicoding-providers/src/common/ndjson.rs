@@ -26,7 +26,11 @@ pub struct NdjsonStream {
     /// 乱码。仅在行边界（`\n`）解码——完整行的字节序列已收齐，跨 chunk 字符
     /// 此时必然完整。
     buffer: Vec<u8>,
+    /// 增量换行扫描游标（避免大行分片到达时每次从 0 重扫导致 O(N²) 退化）。
+    scan_offset: usize,
     done: bool,
+    /// 缓冲超限熔断标记（fail-closed：置位后后续 poll 一律终止流，与 `SseStream` 一致）。
+    overflowed: bool,
 }
 
 impl NdjsonStream {
@@ -36,15 +40,25 @@ impl NdjsonStream {
         Self {
             inner,
             buffer: Vec::new(),
+            scan_offset: 0,
             done: false,
+            overflowed: false,
         }
     }
 
     /// 从 buffer 取出一行（以 `\n` 分隔），返回 trim 后的字符串。
     /// 空行返回 `None`（调用方继续拉取）。
     fn take_line(&mut self) -> Option<String> {
-        let pos = self.buffer.iter().position(|&b| b == b'\n')?;
+        let rel = self.buffer[self.scan_offset..]
+            .iter()
+            .position(|&b| b == b'\n');
+        let Some(rel_pos) = rel else {
+            self.scan_offset = self.buffer.len();
+            return None;
+        };
+        let pos = self.scan_offset + rel_pos;
         let line_bytes: Vec<u8> = self.buffer.drain(..=pos).collect();
+        self.scan_offset = 0;
         let line = String::from_utf8_lossy(&line_bytes);
         let trimmed = line.trim().to_string();
         if trimmed.is_empty() {
@@ -59,6 +73,9 @@ impl Stream for NdjsonStream {
     type Item = Result<String, LlmError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.overflowed {
+            return Poll::Ready(None);
+        }
         loop {
             // 1) 优先消费已缓冲的完整行
             if let Some(line) = self.take_line() {
@@ -84,8 +101,10 @@ impl Stream for NdjsonStream {
             // 3) 拉取底层流
             match self.inner.as_mut().poll_next(cx) {
                 Poll::Ready(Some(Ok(bytes))) => {
-                    // 行超限 fail-closed——无换行的无限流不再无限缓冲
-                    if self.buffer.len() + bytes.len() > MAX_LINE_BYTES {
+                    // 行超限 fail-closed 熔断——无换行的无限流立即终止且后续 poll 不再推进
+                    if self.buffer.len().saturating_add(bytes.len()) > MAX_LINE_BYTES {
+                        self.overflowed = true;
+                        self.buffer.clear();
                         return Poll::Ready(Some(Err(LlmError::Parse(format!(
                             "ndjson line exceeds {MAX_LINE_BYTES} bytes without newline"
                         )))));
@@ -223,5 +242,18 @@ mod tests {
     async fn empty_stream_yields_nothing() {
         let stream = NdjsonStream::new(byte_stream(vec![]));
         assert!(collect_ok(stream).await.is_empty(), "stream 应为空");
+    }
+
+    #[tokio::test]
+    async fn overflow_latches_closed_after_error() {
+        let huge = vec![b'x'; MAX_LINE_BYTES + 1];
+        let mut stream =
+            NdjsonStream::new(raw_byte_stream(vec![huge, b"{\"after\":1}\n".to_vec()]));
+        let first = stream.next().await.expect("overflow error");
+        assert!(matches!(first, Err(LlmError::Parse(_))));
+        assert!(
+            stream.next().await.is_none(),
+            "超限熔断后后续 poll 必须立即终止（fail-closed）"
+        );
     }
 }

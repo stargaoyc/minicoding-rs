@@ -90,7 +90,62 @@ pub(crate) fn targets_project_doc(path: &str) -> bool {
     }
 }
 
-/// 提取 unified diff 补丁中的所有目标路径。
+/// 去除 Git unified diff 路径可能携带的外层双引号与 `a/`/`b/` 前缀。
+fn strip_patch_quotes_and_prefix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    let rel = unquoted
+        .strip_prefix("a/")
+        .or_else(|| unquoted.strip_prefix("b/"))
+        .unwrap_or(unquoted);
+    rel.to_string()
+}
+
+/// 切分 `diff --git <a_path> <b_path>` 行的两个路径 token（兼容双引号包裹的含空格路径）。
+fn split_diff_git_pair(rest: &str) -> Vec<String> {
+    let mut parts = Vec::with_capacity(2);
+    let mut chars = rest.trim().chars().peekable();
+    while parts.len() < 2 {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        let Some(&first) = chars.peek() else {
+            break;
+        };
+        let mut token = String::new();
+        if first == '"' {
+            token.push(chars.next().unwrap_or('"'));
+            let mut escaped = false;
+            for c in chars.by_ref() {
+                token.push(c);
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    break;
+                }
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                token.push(c);
+                chars.next();
+            }
+        }
+        if !token.is_empty() {
+            parts.push(token);
+        }
+    }
+    parts
+}
+
+/// 提取 unified diff 补丁中的所有目标路径（自动剥离外层双引号与 `a/`/`b/` 前缀）。
 #[must_use]
 pub(crate) fn extract_patch_targets(patch: &str) -> Vec<String> {
     let mut targets = Vec::new();
@@ -101,20 +156,13 @@ pub(crate) fn extract_patch_targets(patch: &str) -> Vec<String> {
         {
             let raw = rest.trim().split('\t').next().unwrap_or("").trim();
             if !raw.is_empty() && raw != "/dev/null" {
-                let rel = raw
-                    .strip_prefix("a/")
-                    .or_else(|| raw.strip_prefix("b/"))
-                    .unwrap_or(raw);
-                targets.push(rel.to_string());
+                targets.push(strip_patch_quotes_and_prefix(raw));
             }
         } else if let Some(rest) = line.strip_prefix("diff --git ") {
-            for part in rest.split_whitespace().take(2) {
-                let rel = part
-                    .strip_prefix("a/")
-                    .or_else(|| part.strip_prefix("b/"))
-                    .unwrap_or(part);
+            for part in split_diff_git_pair(rest) {
+                let rel = strip_patch_quotes_and_prefix(&part);
                 if !rel.is_empty() {
-                    targets.push(rel.to_string());
+                    targets.push(rel);
                 }
             }
         } else if let Some(rest) = line
@@ -123,16 +171,51 @@ pub(crate) fn extract_patch_targets(patch: &str) -> Vec<String> {
             .or_else(|| line.strip_prefix("copy from "))
             .or_else(|| line.strip_prefix("copy to "))
         {
-            let rel = rest.trim();
+            let rel = strip_patch_quotes_and_prefix(rest);
             if !rel.is_empty() {
-                targets.push(rel.to_string());
+                targets.push(rel);
             }
         }
     }
     targets
 }
 
-/// 判定 `git.apply` 补丁是否命中内置黑名单（修改 VCS 元数据或包含 symlink mode `120000`）。
+/// 检查补丁目标行是否包含 Git C-quoted 双引号或反斜杠转义（如 `"a/\056git/config"`），用于 L0 fail-closed 拦截。
+fn patch_has_quoted_or_escaped_target(patch: &str) -> bool {
+    for line in patch.lines() {
+        let candidate = if let Some(rest) = line
+            .strip_prefix("--- ")
+            .or_else(|| line.strip_prefix("+++ "))
+        {
+            Some(rest.trim().split('\t').next().unwrap_or("").trim())
+        } else if let Some(rest) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("rename to "))
+            .or_else(|| line.strip_prefix("copy from "))
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            Some(rest.trim())
+        } else if let Some(rest) = line.strip_prefix("diff --git ") {
+            if split_diff_git_pair(rest)
+                .iter()
+                .any(|p| p.starts_with('"') || p.contains('\\'))
+            {
+                return true;
+            }
+            None
+        } else {
+            None
+        };
+        if let Some(raw) = candidate
+            && (raw.starts_with('"') || raw.contains('\\'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 判定 `git.apply` 补丁是否命中内置黑名单（修改 VCS 元数据、含 symlink mode `120000` 或 C-quoted/反斜杠转义路径）。
 #[must_use]
 pub(crate) fn patch_hits_blacklist(input: &Value) -> bool {
     let Some(patch) = input.get("patch").and_then(|v| v.as_str()) else {
@@ -141,9 +224,17 @@ pub(crate) fn patch_hits_blacklist(input: &Value) -> bool {
     if patch.lines().any(|l| {
         matches!(
             l.trim(),
-            "new file mode 120000" | "old file mode 120000" | "new mode 120000" | "old mode 120000"
+            "new file mode 120000"
+                | "old file mode 120000"
+                | "deleted file mode 120000"
+                | "new mode 120000"
+                | "old mode 120000"
+                | "mode 120000"
         )
     }) {
+        return true;
+    }
+    if patch_has_quoted_or_escaped_target(patch) {
         return true;
     }
     extract_patch_targets(patch)

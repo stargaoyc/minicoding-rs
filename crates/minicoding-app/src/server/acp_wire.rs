@@ -57,30 +57,138 @@ pub(super) struct PromptParams {
     pub(super) prompt: Option<serde_json::Value>,
 }
 
+/// ACP v1 单个嵌入式资源块最大文本字节数（64 KiB，C-07 防单次上下文撑爆）。
+const MAX_EMBEDDED_RESOURCE_BYTES: usize = 64 * 1024;
+/// ACP v1 单条 prompt 最多允许的图片附件数（与 HTTP `POST /messages` 对齐，C-07）。
+const MAX_ACP_IMAGE_ATTACHMENTS: usize = 4;
+
 impl PromptParams {
-    pub(super) fn extract_text(&self) -> Result<String, AcpError> {
-        if let Some(t) = &self.text {
-            return Ok(t.clone());
+    /// 将 ACP `prompt` / `session/prompt` 载荷解析为完整多模态 [`minicoding_core::model::UserInput`]：
+    /// - `text` 块 → 文本段落；
+    /// - `image` 块（`data` Base64 + `mimeType`/`mime`）→ `Attachment::Image`（受 4 图 / 4 MiB C-07 上限约束）；
+    /// - `resource` / `resource_link`（`embeddedContext`）→ `<embedded_context>` 边界块（C-05/C-07）。
+    pub(super) fn into_user_input(self) -> Result<minicoding_core::model::UserInput, AcpError> {
+        use minicoding_core::model::{Attachment, ContextHint, UserInput};
+
+        if let Some(t) = self.text {
+            return Ok(UserInput::from_text(t));
         }
-        if let Some(p) = &self.prompt {
-            if let Some(s) = p.as_str() {
-                return Ok(s.to_string());
-            }
-            if let Some(arr) = p.as_array() {
-                let mut parts = Vec::new();
-                for block in arr {
-                    if let Some(t) = block.get("text").and_then(serde_json::Value::as_str) {
-                        parts.push(t);
+        let Some(p) = self.prompt else {
+            return Err(AcpError::Protocol(
+                "prompt requires `text` or ACP v1 `prompt` content blocks".to_string(),
+            ));
+        };
+        if let Some(s) = p.as_str() {
+            return Ok(UserInput::from_text(s.to_string()));
+        }
+        let Some(arr) = p.as_array() else {
+            return Err(AcpError::Protocol(
+                "prompt requires `text` or ACP v1 `prompt` content blocks".to_string(),
+            ));
+        };
+
+        let mut text_parts: Vec<String> = Vec::new();
+        let mut attachments: Vec<Attachment> = Vec::new();
+        for block in arr {
+            let kind = block
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("text");
+            match kind {
+                "image" => {
+                    if attachments.len() >= MAX_ACP_IMAGE_ATTACHMENTS {
+                        return Err(AcpError::Protocol(format!(
+                            "prompt exceeds max {MAX_ACP_IMAGE_ATTACHMENTS} image attachments (C-07)"
+                        )));
+                    }
+                    attachments.push(parse_acp_image_block(block)?);
+                }
+                "resource" | "resource_link" => {
+                    if let Some(formatted) = parse_acp_resource_block(block) {
+                        text_parts.push(formatted);
                     }
                 }
-                if !parts.is_empty() {
-                    return Ok(parts.join("\n"));
+                _ => {
+                    if let Some(t) = block.get("text").and_then(serde_json::Value::as_str) {
+                        text_parts.push(t.to_string());
+                    }
                 }
             }
         }
-        Err(AcpError::Protocol(
-            "prompt requires `text` or ACP v1 `prompt` content blocks".to_string(),
+
+        if text_parts.is_empty() && attachments.is_empty() {
+            return Err(AcpError::Protocol(
+                "prompt requires at least one text, image, or embedded resource block".to_string(),
+            ));
+        }
+
+        Ok(UserInput {
+            text: text_parts.join("\n"),
+            attachments,
+            context_hint: ContextHint::default(),
+        })
+    }
+}
+
+fn parse_acp_image_block(
+    block: &serde_json::Value,
+) -> Result<minicoding_core::model::Attachment, AcpError> {
+    use minicoding_core::model::Attachment;
+    use minicoding_core::runtime::MAX_IMAGE_ATTACHMENT_BYTES;
+
+    let max_b64_len = (MAX_IMAGE_ATTACHMENT_BYTES / 3 + 2) * 4;
+    let Some(data_b64) = block.get("data").and_then(serde_json::Value::as_str) else {
+        return Err(AcpError::Protocol(
+            "ACP image block missing base64 `data` field".to_string(),
+        ));
+    };
+    if data_b64.len() > max_b64_len {
+        return Err(AcpError::Protocol(
+            "ACP image attachment exceeds 4 MiB limit (C-07)".to_string(),
+        ));
+    }
+    let mime = block
+        .get("mimeType")
+        .or_else(|| block.get("mime"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("image/png");
+    let att: Attachment = serde_json::from_value(serde_json::json!({
+        "type": "image",
+        "mime": mime,
+        "data": data_b64,
+    }))
+    .map_err(|e| AcpError::Protocol(format!("invalid ACP image block: {e}")))?;
+    if let Attachment::Image { ref data, .. } = att
+        && data.len() > MAX_IMAGE_ATTACHMENT_BYTES
+    {
+        return Err(AcpError::Protocol(
+            "ACP image attachment exceeds 4 MiB limit (C-07)".to_string(),
+        ));
+    }
+    Ok(att)
+}
+
+fn parse_acp_resource_block(block: &serde_json::Value) -> Option<String> {
+    let inner = block.get("resource").unwrap_or(block);
+    let uri = inner
+        .get("uri")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    if let Some(raw_text) = inner.get("text").and_then(serde_json::Value::as_str) {
+        let mut end = raw_text.len().min(MAX_EMBEDDED_RESOURCE_BYTES);
+        while end > 0 && !raw_text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let clipped = &raw_text[..end];
+        let safe_body = minicoding_core::policy::redact(clipped);
+        Some(format!(
+            "<embedded_context uri=\"{uri}\">\n{safe_body}\n</embedded_context>"
         ))
+    } else {
+        inner
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(|name| format!("<embedded_context uri=\"{uri}\" name=\"{name}\" />"))
     }
 }
 

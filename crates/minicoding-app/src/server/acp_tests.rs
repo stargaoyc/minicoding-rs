@@ -161,7 +161,7 @@ async fn acp_v1_session_new_and_set_mode_and_prompt_blocks_work() {
         ]
     }))
     .expect("parse v1 prompt");
-    assert_eq!(p.extract_text().expect("extract"), "line 1\nline 2");
+    assert_eq!(p.into_user_input().expect("extract").text, "line 1\nline 2");
 }
 
 #[tokio::test]
@@ -435,4 +435,98 @@ async fn acp_v1_ndjson_session_load_replays_history_chunks() {
     assert_eq!(lines[1]["params"]["update"]["content"]["text"], "hi editor");
     assert_eq!(lines[2]["id"], 99);
     assert_eq!(lines[2]["result"]["sessionId"], sid);
+}
+
+#[test]
+fn acp_v1_prompt_parses_image_and_embedded_resource_blocks_with_limits() {
+    let params: PromptParams = serde_json::from_value(serde_json::json!({
+        "sessionId": "s1",
+        "prompt": [
+            { "type": "text", "text": "inspect this screenshot" },
+            { "type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo=" },
+            { "type": "resource", "resource": { "uri": "file:///src/main.rs", "text": "fn main() {}" } }
+        ]
+    }))
+    .expect("deserialize prompt params");
+    let input = params.into_user_input().expect("parse multimodal prompt");
+    assert!(input.text.contains("inspect this screenshot"));
+    assert!(
+        input
+            .text
+            .contains("<embedded_context uri=\"file:///src/main.rs\">")
+    );
+    assert!(input.text.contains("fn main() {}"));
+    assert_eq!(input.attachments.len(), 1);
+    match &input.attachments[0] {
+        minicoding_core::model::Attachment::Image { mime, data } => {
+            assert_eq!(mime, "image/png");
+            assert!(!data.is_empty());
+        }
+        other => panic!("expected image attachment, got {other:?}"),
+    }
+
+    // 超过 4 张图片上限必须拒绝（C-07）
+    let too_many: PromptParams = serde_json::from_value(serde_json::json!({
+        "sessionId": "s1",
+        "prompt": [
+            { "type": "image", "mimeType": "image/png", "data": "AA==" },
+            { "type": "image", "mimeType": "image/png", "data": "AA==" },
+            { "type": "image", "mimeType": "image/png", "data": "AA==" },
+            { "type": "image", "mimeType": "image/png", "data": "AA==" },
+            { "type": "image", "mimeType": "image/png", "data": "AA==" }
+        ]
+    }))
+    .expect("deserialize");
+    assert!(too_many.into_user_input().is_err());
+}
+
+#[test]
+fn acp_v1_prompt_parses_image_and_embedded_resource_with_c07_limits() {
+    let p: super::wire::PromptParams = serde_json::from_value(serde_json::json!({
+        "sessionId": "s1",
+        "prompt": [
+            { "type": "text", "text": "check this screenshot and snippet" },
+            { "type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo=" },
+            {
+                "type": "resource",
+                "resource": {
+                    "uri": "file:///repo/src/lib.rs",
+                    "text": "const KEY = \"sk-secret-value-1234567890\";\npub fn ok() {}\n"
+                }
+            }
+        ]
+    }))
+    .expect("deserialize PromptParams");
+
+    let input = p.into_user_input().expect("parse multimodal prompt");
+    assert!(input.text.contains("check this screenshot"));
+    assert!(
+        input
+            .text
+            .contains("<embedded_context uri=\"file:///repo/src/lib.rs\">")
+    );
+    assert!(input.text.contains("pub fn ok()"));
+    assert!(!input.text.contains("sk-secret-value-1234567890"));
+    assert_eq!(input.attachments.len(), 1);
+    match &input.attachments[0] {
+        minicoding_core::model::Attachment::Image { mime, data } => {
+            assert_eq!(mime, "image/png");
+            assert!(!data.is_empty());
+        }
+        other => panic!("expected Image attachment, got {other:?}"),
+    }
+
+    // 超出 4 张图片上限必须 fail-closed 拒绝（C-07）
+    let too_many: super::wire::PromptParams = serde_json::from_value(serde_json::json!({
+        "sessionId": "s1",
+        "prompt": [
+            { "type": "image", "mimeType": "image/png", "data": "AA==" },
+            { "type": "image", "mimeType": "image/png", "data": "AA==" },
+            { "type": "image", "mimeType": "image/png", "data": "AA==" },
+            { "type": "image", "mimeType": "image/png", "data": "AA==" },
+            { "type": "image", "mimeType": "image/png", "data": "AA==" }
+        ]
+    }))
+    .expect("deserialize too_many");
+    assert!(too_many.into_user_input().is_err());
 }
