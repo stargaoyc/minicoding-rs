@@ -37,6 +37,9 @@ use std::sync::Arc;
 /// add 时会执行仓库侧 hook（core.hooksPath），完整环境含 `OPENAI_API_KEY` 等
 /// 凭证，恶意仓库钩子可窃取（C-04 旁路）。统一 `env_clear` + `SAFE_ENV_WHITELIST`
 /// 白名单，与 `git/diff.rs`、`shell/run.rs` 同款防线。
+/// Worktree git 子命令默认超时（60s，防锁死仓库永久挂起）。
+const GIT_WORKTREE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn git_cmd(workdir: &camino::Utf8PathBuf) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(workdir.as_std_path());
@@ -49,13 +52,101 @@ fn git_cmd(workdir: &camino::Utf8PathBuf) -> tokio::process::Command {
     ]);
     cmd.env_clear();
     cmd.envs(minicoding_core::tool::sanitized_env());
+    cmd.kill_on_drop(true);
     cmd
+}
+
+/// 清洗并校验 worktree 分支前缀（仅保留安全 ASCII 字符，阻断 `-` 选项注入与 `../` 目录穿越）。
+fn sanitize_branch_prefix(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "subagent-".to_string()
+    } else {
+        format!("{trimmed}-")
+    }
+}
+
+/// 带超时执行 git 子命令，超时自动终止子进程并报错。
+async fn run_git_with_timeout(
+    cmd: &mut tokio::process::Command,
+    label: &str,
+) -> Result<std::process::Output, RuntimeError> {
+    tokio::time::timeout(GIT_WORKTREE_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| {
+            RuntimeError::Config(format!(
+                "git {label} timed out after {}s",
+                GIT_WORKTREE_TIMEOUT.as_secs()
+            ))
+        })?
+        .map_err(RuntimeError::Io)
 }
 
 /// Worktree 初始化钩子脚本最大字节上限（32 KiB，C-07 防异常脚本）。
 const MAX_SETUP_HOOK_BYTES: u64 = 32 * 1024;
+/// Worktree 初始化钩子 stderr 捕获上限（32 KiB，C-07 防海量日志 OOM）。
+const SETUP_HOOK_STDERR_CAP: usize = 32 * 1024;
 /// Worktree 初始化钩子执行超时（30s）。
 const SETUP_HOOK_TIMEOUT_SECS: u64 = 30;
+
+/// 根据平台与脚本扩展名构造 worktree setup hook 子进程命令。
+fn build_setup_hook_command(script_path: &camino::Utf8Path) -> tokio::process::Command {
+    if cfg!(windows) {
+        if script_path.extension() == Some("cmd") {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", script_path.as_str()]);
+            c
+        } else {
+            let mut c = tokio::process::Command::new("powershell");
+            c.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                script_path.as_str(),
+            ]);
+            c
+        }
+    } else {
+        let mut c = tokio::process::Command::new("sh");
+        c.arg(script_path.as_str());
+        c
+    }
+}
+
+/// 并发有界读取子进程 stderr（达上限后继续排空防阻塞，不累积 OOM）。
+async fn read_stderr_capped(pipe: Option<tokio::process::ChildStderr>, cap: usize) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let Some(mut r) = pipe else {
+        return Vec::new();
+    };
+    let mut buf = Vec::with_capacity(cap.min(4096));
+    let mut chunk = [0u8; 4096];
+    loop {
+        match r.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = n.min(cap - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+    buf
+}
 
 /// Worktree 隔离子 Agent runner（装饰器）。
 ///
@@ -130,70 +221,62 @@ impl WorktreeSubagentRunner {
             );
         }
 
-        let mut cmd = if cfg!(windows) {
-            if script_path.extension() == Some("cmd") {
-                let mut c = tokio::process::Command::new("cmd");
-                c.args(["/C", script_path.as_str()]);
-                c
-            } else {
-                let mut c = tokio::process::Command::new("powershell");
-                c.args([
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                    script_path.as_str(),
-                ]);
-                c
-            }
-        } else {
-            let mut c = tokio::process::Command::new("sh");
-            c.arg(script_path.as_str());
-            c
-        };
+        let mut cmd = build_setup_hook_command(&script_path);
         cmd.current_dir(worktree_path.as_std_path())
             .env_clear()
             .envs(minicoding_core::tool::sanitized_env())
             .env("MINICODING_MAIN_WORKDIR", self.workdir.as_str())
             .env("MINICODING_WORKTREE_DIR", worktree_path.as_str())
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
 
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("worktree setup hook spawn error: {e}"))?;
+        let stderr_pipe = child.stderr.take();
+        // 有界读取 stderr（上限 32 KiB），避免异常脚本输出海量日志导致 OOM（C-07）。
+        let stderr_task = tokio::spawn(read_stderr_capped(stderr_pipe, SETUP_HOOK_STDERR_CAP));
+
         match tokio::time::timeout(
             std::time::Duration::from_secs(SETUP_HOOK_TIMEOUT_SECS),
-            cmd.output(),
+            child.wait(),
         )
         .await
         {
-            Ok(Ok(out)) if out.status.success() => {
+            Ok(Ok(status)) if status.success() => {
+                let _ = stderr_task.await;
                 tracing::info!(script = %script_path, worktree = %worktree_path, "worktree setup hook succeeded");
                 Ok(())
             }
-            Ok(Ok(out)) => Err(format!(
-                "worktree setup hook exited with {:?}: {}",
-                out.status.code(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            )),
-            Ok(Err(e)) => Err(format!("worktree setup hook spawn error: {e}")),
-            Err(_) => Err(format!(
-                "worktree setup hook timed out after {SETUP_HOOK_TIMEOUT_SECS}s"
-            )),
+            Ok(Ok(status)) => {
+                let stderr = stderr_task.await.unwrap_or_default();
+                Err(format!(
+                    "worktree setup hook exited with {:?}: {}",
+                    status.code(),
+                    String::from_utf8_lossy(&stderr).trim()
+                ))
+            }
+            Ok(Err(e)) => {
+                stderr_task.abort();
+                Err(format!("worktree setup hook wait error: {e}"))
+            }
+            Err(_) => {
+                let _ = child.start_kill();
+                stderr_task.abort();
+                Err(format!(
+                    "worktree setup hook timed out after {SETUP_HOOK_TIMEOUT_SECS}s"
+                ))
+            }
         }
     }
 
     /// 检查 `workdir` 是否是 git 仓库。
     async fn is_git_repo(&self) -> bool {
-        let output = git_cmd(&self.workdir)
-            .arg("rev-parse")
-            .arg("--is-inside-work-tree")
-            .current_dir(&self.workdir)
-            .output()
-            .await;
-        matches!(output, Ok(o) if o.status.success())
+        let mut cmd = git_cmd(&self.workdir);
+        cmd.arg("rev-parse").arg("--is-inside-work-tree");
+        matches!(run_git_with_timeout(&mut cmd, "rev-parse").await, Ok(o) if o.status.success())
     }
 
     /// 创建 git worktree。
@@ -211,15 +294,16 @@ impl WorktreeSubagentRunner {
             })?;
         }
 
-        let output = git_cmd(&self.workdir)
-            .arg("worktree")
-            .arg("add")
-            .arg("-b")
-            .arg(branch)
-            .arg(worktree_path.as_str())
-            .current_dir(&self.workdir)
-            .output()
-            .await?;
+        let mut cmd = git_cmd(&self.workdir);
+        cmd.args([
+            "worktree",
+            "add",
+            "-b",
+            branch,
+            "--",
+            worktree_path.as_str(),
+        ]);
+        let output = run_git_with_timeout(&mut cmd, "worktree add").await?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -241,14 +325,15 @@ impl WorktreeSubagentRunner {
         keep_branch: bool,
     ) {
         // 删除 worktree
-        let _ = git_cmd(&self.workdir)
-            .arg("worktree")
-            .arg("remove")
-            .arg("--force")
-            .arg(worktree_path.as_str())
-            .current_dir(&self.workdir)
-            .output()
-            .await;
+        let mut rm_cmd = git_cmd(&self.workdir);
+        rm_cmd.args([
+            "worktree",
+            "remove",
+            "--force",
+            "--",
+            worktree_path.as_str(),
+        ]);
+        let _ = run_git_with_timeout(&mut rm_cmd, "worktree remove").await;
 
         if keep_branch {
             tracing::warn!(
@@ -259,13 +344,9 @@ impl WorktreeSubagentRunner {
         }
 
         // 删除分支
-        let _ = git_cmd(&self.workdir)
-            .arg("branch")
-            .arg("-D")
-            .arg(branch)
-            .current_dir(&self.workdir)
-            .output()
-            .await;
+        let mut br_cmd = git_cmd(&self.workdir);
+        br_cmd.args(["branch", "-D", "--", branch]);
+        let _ = run_git_with_timeout(&mut br_cmd, "branch -D").await;
     }
 
     /// 按 `merge_back` 策略合并改动回主 worktree。
@@ -275,20 +356,14 @@ impl WorktreeSubagentRunner {
             MergeStrategy::CherryPick => {
                 // Apply the full commit range `HEAD..<branch>` so multi-commit subagent work is preserved.
                 let range = format!("HEAD..{branch}");
-                let output = git_cmd(&self.workdir)
-                    .arg("cherry-pick")
-                    .arg(&range)
-                    .current_dir(&self.workdir)
-                    .output()
-                    .await?;
+                let mut cmd = git_cmd(&self.workdir);
+                cmd.args(["cherry-pick", &range]);
+                let output = run_git_with_timeout(&mut cmd, "cherry-pick").await?;
                 if !output.status.success() {
                     let stderr = String::from_utf8_lossy(&output.stderr);
-                    let _ = git_cmd(&self.workdir)
-                        .arg("cherry-pick")
-                        .arg("--abort")
-                        .current_dir(&self.workdir)
-                        .output()
-                        .await;
+                    let mut abort_cmd = git_cmd(&self.workdir);
+                    abort_cmd.args(["cherry-pick", "--abort"]);
+                    let _ = run_git_with_timeout(&mut abort_cmd, "cherry-pick --abort").await;
                     return Err(RuntimeError::Config(format!(
                         "cherry-pick 失败（已 abort）: {stderr}"
                     )));
@@ -296,23 +371,20 @@ impl WorktreeSubagentRunner {
                 Ok(())
             }
             MergeStrategy::MergeCommit => {
-                let output = git_cmd(&self.workdir)
-                    .arg("merge")
-                    .arg("--no-ff")
-                    .arg(branch)
-                    .arg("-m")
-                    .arg(format!("merge subagent branch {branch}"))
-                    .current_dir(&self.workdir)
-                    .output()
-                    .await?;
+                let mut cmd = git_cmd(&self.workdir);
+                cmd.args([
+                    "merge",
+                    "--no-ff",
+                    branch,
+                    "-m",
+                    &format!("merge subagent branch {branch}"),
+                ]);
+                let output = run_git_with_timeout(&mut cmd, "merge").await?;
                 if !output.status.success() {
                     let stderr = String::from_utf8_lossy(&output.stderr);
-                    let _ = git_cmd(&self.workdir)
-                        .arg("merge")
-                        .arg("--abort")
-                        .current_dir(&self.workdir)
-                        .output()
-                        .await;
+                    let mut abort_cmd = git_cmd(&self.workdir);
+                    abort_cmd.args(["merge", "--abort"]);
+                    let _ = run_git_with_timeout(&mut abort_cmd, "merge --abort").await;
                     return Err(RuntimeError::Config(format!(
                         "merge 失败（已 abort）: {stderr}"
                     )));
@@ -336,8 +408,9 @@ impl SubagentRunner for WorktreeSubagentRunner {
                 Isolation::Shared => None,
                 Isolation::Worktree(wt_spec) => {
                     if self.is_git_repo().await {
-                        // 生成分支名（ULID 编码时间戳 + 随机后缀，避免冲突）
-                        let branch = format!("{}{}", wt_spec.branch_prefix, ulid::Ulid::new());
+                        // 生成分支名（先清洗前缀防 `-` 选项注入 / `../` 目录穿越，再拼 ULID 避免冲突）
+                        let safe_prefix = sanitize_branch_prefix(&wt_spec.branch_prefix);
+                        let branch = format!("{safe_prefix}{}", ulid::Ulid::new());
                         let worktree_path = self
                             .workdir
                             .join(".minicoding")

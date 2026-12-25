@@ -356,8 +356,57 @@ fn extract_acp_locations(input: &serde_json::Value) -> Vec<serde_json::Value> {
     locations
 }
 
+/// ACP v1/v2 客户端声明的 Elicitation 交互能力（经 `initialize` 握手协商）。
+///
+/// 严格遵循 2026 ACP 规范：空对象 `elicitation: {}` 表示不支持任何模式（绝不隐式回退为 `form`），
+/// 且需要 `url` 模式的外部/敏感确认绝不降级为 `form`。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AcpClientCapabilities {
+    pub(super) elicitation_form: bool,
+    pub(super) elicitation_url: bool,
+}
+
+/// 从 `initialize` 请求的 `params.clientCapabilities` 解析客户端 Elicitation 能力。
+#[must_use]
+pub(super) fn parse_client_capabilities(params: &serde_json::Value) -> AcpClientCapabilities {
+    let Some(elicit) = params
+        .get("clientCapabilities")
+        .and_then(|c| c.get("elicitation"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return AcpClientCapabilities::default();
+    };
+    let is_enabled = |key: &str| {
+        elicit
+            .get(key)
+            .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
+    };
+    AcpClientCapabilities {
+        elicitation_form: is_enabled("form"),
+        elicitation_url: is_enabled("url"),
+    }
+}
+
+/// `ui.ask` 桥接至 ACP `elicitation/create` (`mode: "form"`) 时使用的标准 JSON Schema。
+#[must_use]
+pub(super) fn ui_ask_form_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "confirm": {
+                "type": "boolean",
+                "title": "Confirm"
+            },
+            "note": {
+                "type": "string",
+                "title": "Optional note"
+            }
+        },
+        "required": ["confirm"]
+    })
+}
+
 /// 标准 ACP v1 `elicitation/create` 响应解析结果（遵循 2026-07-28 稳定规范：未知 action 视为 `Cancel`）。
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ElicitationOutcome {
     Accept(Option<serde_json::Value>),
@@ -369,7 +418,6 @@ pub(super) enum ElicitationOutcome {
 ///
 /// 遵循 ACP v1 规范：显式声明必填 `"mode": "form"`（不依赖 MCP 缺省回退）。
 #[must_use]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn build_acp_elicitation_request(
     req_id: u64,
     session_id: &str,
@@ -391,7 +439,6 @@ pub(super) fn build_acp_elicitation_request(
 
 /// 构造标准 ACP v1 双向 `elicitation/create` URL 模式 JSON-RPC Request（敏感/外部 OAuth 交互专用）。
 #[must_use]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn build_acp_url_elicitation_request(
     req_id: u64,
     session_id: &str,
@@ -415,7 +462,6 @@ pub(super) fn build_acp_url_elicitation_request(
 
 /// 解析客户端对 `elicitation/create` 的 JSON-RPC Response（`accept` / `decline` / `cancel`，未知动作 fail-closed 映射为 `Cancel`）。
 #[must_use]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn parse_acp_elicitation_response(
     response_msg: &serde_json::Value,
 ) -> ElicitationOutcome {
@@ -426,6 +472,33 @@ pub(super) fn parse_acp_elicitation_response(
         Some("accept") => ElicitationOutcome::Accept(result.get("content").cloned()),
         Some("decline") => ElicitationOutcome::Decline,
         _ => ElicitationOutcome::Cancel,
+    }
+}
+
+/// 将 ACP `elicitation/create` 响应映射为 `ui.ask` 消费的 `Decision`（fail-closed）。
+#[must_use]
+pub(super) fn elicitation_outcome_to_decision(outcome: ElicitationOutcome) -> Decision {
+    match outcome {
+        ElicitationOutcome::Accept(Some(content)) => {
+            let confirmed = content
+                .get("confirm")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            if confirmed {
+                Decision::Allow
+            } else {
+                let note = content
+                    .get("note")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("declined in elicitation form");
+                Decision::Deny(note.to_string())
+            }
+        }
+        ElicitationOutcome::Accept(None) => Decision::Allow,
+        ElicitationOutcome::Decline => Decision::Deny("declined by ACP client".to_string()),
+        ElicitationOutcome::Cancel => Decision::Deny("cancelled by ACP client".to_string()),
     }
 }
 

@@ -607,6 +607,11 @@ fn grant_dir_ace_cached(
         )));
     }
 
+    let inheritance = if dir.is_dir() {
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT
+    } else {
+        0
+    };
     let ea = EXPLICIT_ACCESS_W {
         grfAccessPermissions: if writable {
             NTFS_RWX_MASK
@@ -614,7 +619,7 @@ fn grant_dir_ace_cached(
             NTFS_READ_EXEC_MASK
         },
         grfAccessMode: GRANT_ACCESS,
-        grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        grfInheritance: inheritance,
         Trustee: TRUSTEE_W {
             pMultipleTrustee: std::ptr::null_mut(),
             MultipleTrusteeOperation: 0,
@@ -707,41 +712,48 @@ pub fn lpac_opt_in_enabled() -> bool {
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
-/// 探测宿主机上不含凭证的安全工具链只读目录（供 `AppContainer` / LPAC 内运行 `cargo`/`rustc`/`git`）。
+/// 探测宿主机上不含凭证的安全工具链只读路径（供 `AppContainer` / LPAC 内运行 `cargo`/`rustc`/`git`）。
 ///
 /// 安全边界（C-04）：**绝不**授权 `%USERPROFILE%` 根目录、`.ssh`、`.aws`、`.kube` 或 `.cargo` 根目录
 /// （防止读取 `.cargo/credentials.toml`）；仅精确下探到 `.cargo/bin`、`.cargo/registry`、
-/// `.cargo/git` 及 `.rustup/toolchains` 等只读执行子目录。
+/// `.cargo/git` 及 `.rustup/toolchains` / `.rustup/settings.toml` 等只读执行子路径。
 #[must_use]
 pub fn discover_safe_toolchain_ro_dirs() -> Vec<std::path::PathBuf> {
-    let mut dirs = Vec::new();
     let user_profile = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
-
     let cargo_home = std::env::var_os("CARGO_HOME")
         .map(std::path::PathBuf::from)
         .or_else(|| user_profile.as_ref().map(|u| u.join(".cargo")));
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| user_profile.as_ref().map(|u| u.join(".rustup")));
+    collect_safe_toolchain_ro_paths(cargo_home.as_deref(), rustup_home.as_deref())
+}
+
+fn collect_safe_toolchain_ro_paths(
+    cargo_home: Option<&Path>,
+    rustup_home: Option<&Path>,
+) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
     if let Some(cargo_dir) = cargo_home {
         for sub in ["bin", "registry", "git"] {
             let candidate = cargo_dir.join(sub);
             if candidate.is_dir() {
-                dirs.push(candidate);
+                paths.push(candidate);
             }
         }
     }
-
-    let rustup_home = std::env::var_os("RUSTUP_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| user_profile.as_ref().map(|u| u.join(".rustup")));
     if let Some(rustup_dir) = rustup_home {
-        for sub in ["toolchains", "settings.toml"] {
-            let candidate = rustup_dir.join(sub);
-            if candidate.is_dir() {
-                dirs.push(candidate);
-            }
+        let toolchains = rustup_dir.join("toolchains");
+        if toolchains.is_dir() {
+            paths.push(toolchains);
+        }
+        // `settings.toml` 是普通文件而非目录，使用 `is_file()` 确保容器内 rustup 可读默认工具链配置。
+        let settings = rustup_dir.join("settings.toml");
+        if settings.is_file() {
+            paths.push(settings);
         }
     }
-
-    dirs
+    paths
 }
 
 /// 为 Win10/11 `AppContainer` 补齐必需的系统路径环境变量（不引入任何凭证变量，C-04）。
@@ -843,133 +855,5 @@ fn quote_win_arg(arg: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::pedantic)]
-    use super::*;
-    use camino::Utf8PathBuf;
-    use std::io::Read as _;
-    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenIsAppContainer};
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    fn is_process_appcontainer(pid: u32) -> io::Result<bool> {
-        let proc_h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if proc_h.is_null() || proc_h == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        let mut token: HANDLE = std::ptr::null_mut();
-        let ok = unsafe { OpenProcessToken(proc_h, TOKEN_QUERY, &raw mut token) };
-        unsafe {
-            CloseHandle(proc_h);
-        }
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut flag: u32 = 0;
-        let mut ret_len: u32 = 0;
-        let q_ok = unsafe {
-            GetTokenInformation(
-                token,
-                TokenIsAppContainer,
-                (&raw mut flag).cast(),
-                std::mem::size_of::<u32>() as u32,
-                &raw mut ret_len,
-            )
-        };
-        unsafe {
-            CloseHandle(token);
-        }
-        if q_ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(flag != 0)
-    }
-
-    #[test]
-    fn appcontainer_executes_with_kernel_token_isolation_and_scoped_write() {
-        let granted_tmp = tempfile::tempdir().expect("granted tempdir");
-        let denied_tmp = tempfile::tempdir().expect("denied tempdir");
-        let workdir = Utf8PathBuf::from_path_buf(granted_tmp.path().to_path_buf()).expect("utf8");
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let profile = format!("minicoding.ac.test.{}.{nonce}", std::process::id());
-        let policy = SandboxPolicy::WorkspaceWrite {
-            workdir: workdir.clone(),
-            writable: Vec::new(),
-        };
-        let mut env = HashMap::new();
-        for k in ["SYSTEMROOT", "COMSPEC", "PATH"] {
-            if let Ok(v) = std::env::var(k) {
-                env.insert(k.to_string(), v);
-            }
-        }
-        let allowed_file = granted_tmp.path().join("ok.txt");
-        let denied_file = denied_tmp.path().join("blocked.txt");
-        let cmd_str = format!(
-            "echo ac_ok > \"{}\" && (echo no > \"{}\" 2>NUL & echo done)",
-            allowed_file.display(),
-            denied_file.display()
-        );
-        let spec = SandboxedCommandSpec {
-            program: "cmd.exe".to_string(),
-            args: vec!["/C".to_string(), cmd_str],
-            workdir,
-            env,
-        };
-        let mut proc = spawn_in_named_appcontainer(&profile, &policy, &spec)
-            .expect("spawn inside AppContainer should succeed on Win10/11");
-        // 在子进程退出前或退出瞬间尽量校验 AppContainer 令牌标记；同时用文件写边界做决定性内核断言
-        if let Ok(in_ac) = is_process_appcontainer(proc.pid) {
-            assert!(in_ac, "child process must have TokenIsAppContainer == 1");
-        }
-        let mut stdout_str = String::new();
-        if let Some(mut out) = proc.stdout.take() {
-            let _ = out.read_to_string(&mut stdout_str);
-        }
-        let code = proc.handle.wait_exit_code().expect("wait exit code");
-        assert_eq!(code, Some(0), "command should exit 0; stdout={stdout_str}");
-        assert!(
-            allowed_file.exists(),
-            "AppContainer child must be able to write inside granted workdir"
-        );
-        assert!(
-            !denied_file.exists(),
-            "AppContainer child must be denied writing outside granted workdir"
-        );
-        if let Ok(api) = UserenvApi::load() {
-            api.delete_profile(&profile);
-        }
-    }
-
-    #[test]
-    fn prepare_appcontainer_env_fills_localappdata_without_leaking_secrets() {
-        let mut minimal = HashMap::new();
-        minimal.insert("PATH".to_string(), "C:\\Windows\\System32".to_string());
-        let prepared = prepare_appcontainer_env(&minimal);
-        assert!(
-            prepared
-                .keys()
-                .any(|k| k.eq_ignore_ascii_case("LOCALAPPDATA")),
-            "prepare_appcontainer_env must ensure LOCALAPPDATA is present to prevent Win32 Error 203"
-        );
-        assert!(!prepared.contains_key("OPENAI_API_KEY"));
-        assert!(!prepared.contains_key("ANTHROPIC_API_KEY"));
-    }
-
-    #[test]
-    fn discover_safe_toolchain_ro_dirs_never_exposes_cargo_root_or_credentials() {
-        let dirs = discover_safe_toolchain_ro_dirs();
-        for dir in dirs {
-            let name = dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            assert_ne!(name, ".cargo", "must never grant .cargo root dir");
-            assert_ne!(name, ".ssh", "must never grant .ssh");
-            assert!(!name.contains("credential"), "must never grant credentials");
-        }
-    }
-}
+#[path = "windows_appcontainer_tests.rs"]
+mod tests;

@@ -69,6 +69,7 @@ impl Tool for WebSearch {
         let timeout = ctx.timeout;
         let max_output_bytes = ctx.max_output_bytes;
         let max_body = max_output_bytes.max(64 * 1024);
+        let canceller = ctx.canceller.clone();
         Box::pin(async move {
             let query: String = params
                 .get("query")
@@ -81,70 +82,15 @@ impl Tool for WebSearch {
                 .and_then(serde_json::Value::as_u64)
                 .map_or(5, |n| n as usize);
 
-            // Disable automatic redirects; validate and IP-pin every hop (including initial and
-            // redirect targets) via `Client::resolve()` to close DNS-rebinding TOCTOU windows.
-            let mut current = DDG_HTML_ENDPOINT.to_string();
-            let resp = {
-                let mut hops = 0usize;
-                loop {
-                    let validated_ips = super::ssrf::validate_url_resolved(&current).await?;
-                    let (host, port) = super::fetch::host_port_of(&current)?;
-                    let pinned_ip = super::fetch::pin_decision(&host, &validated_ips)?;
-                    let mut builder = reqwest::Client::builder()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .timeout(timeout)
-                        .connect_timeout(std::time::Duration::from_secs(15));
-                    if host.parse::<std::net::IpAddr>().is_err() {
-                        builder =
-                            builder.resolve(&host, std::net::SocketAddr::new(pinned_ip, port));
-                    }
-                    let client = builder
-                        .build()
-                        .map_err(|e| ToolError::Exec(format!("HTTP client 构建失败: {e}")))?;
-
-                    let r = tokio::time::timeout(
-                        timeout,
-                        client
-                            .post(&current)
-                            .form(&[("q", query.as_str())])
-                            .header(
-                                "User-Agent",
-                                concat!("minicoding/", env!("CARGO_PKG_VERSION")),
-                            )
-                            .send(),
-                    )
-                    .await
-                    .map_err(|_| {
+            // 整条重定向 + 读体流水线统一受 `ctx.timeout` 与 `ctx.canceller` 约束，避免慢速滴水响应体绕过超时。
+            let html = tokio::select! {
+                () = canceller.cancelled() => return Err(ToolError::Cancelled),
+                res = tokio::time::timeout(timeout, fetch_ddg_html(&query, timeout, max_body)) => {
+                    res.map_err(|_| {
                         ToolError::Exec(format!("搜索请求超时（>{}s）", timeout.as_secs()))
-                    })?
-                    .map_err(|e| ToolError::Exec(format!("搜索请求失败: {e}")))?;
-                    if !r.status().is_redirection() {
-                        break r;
-                    }
-                    hops += 1;
-                    if hops > MAX_REDIRECTS {
-                        return Err(ToolError::Exec(format!(
-                            "搜索重定向超过 {MAX_REDIRECTS} 跳上限"
-                        )));
-                    }
-                    let Some(next) = r
-                        .headers()
-                        .get(reqwest::header::LOCATION)
-                        .and_then(|v| v.to_str().ok())
-                    else {
-                        return Err(ToolError::Exec("搜索重定向缺少 Location 头".into()));
-                    };
-                    current = super::fetch::join_redirect_url(&current, next)?;
+                    })??
                 }
             };
-
-            if !resp.status().is_success() {
-                return Err(ToolError::Exec(format!("HTTP {}", resp.status())));
-            }
-
-            // 有界读取：逐 chunk 累积到上限即停（DDG HTML 页远小于该上限，
-            // 上限只防御恶意/异常响应撑爆内存；与 web.fetch 共用实现）
-            let (html, _capped) = super::fetch::read_body_capped_with_limit(resp, max_body).await?;
 
             // 2. 解析结果（DDG HTML 结果页的 result__a / result__snippet class）
             let results = parse_ddg_results(&html, max_results);
@@ -189,6 +135,68 @@ struct SearchResult {
     title: String,
     url: String,
     snippet: String,
+}
+
+/// 逐跳校验 SSRF 并钉住解析 IP，向 `DuckDuckGo` HTML 端点发起查询并有界读取响应体。
+async fn fetch_ddg_html(
+    query: &str,
+    timeout: std::time::Duration,
+    max_body: usize,
+) -> Result<String, ToolError> {
+    let mut current = DDG_HTML_ENDPOINT.to_string();
+    let resp = {
+        let mut hops = 0usize;
+        loop {
+            let validated_ips = super::ssrf::validate_url_resolved(&current).await?;
+            let (host, port) = super::fetch::host_port_of(&current)?;
+            let pinned_ip = super::fetch::pin_decision(&host, &validated_ips)?;
+            let mut builder = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(timeout)
+                .connect_timeout(std::time::Duration::from_secs(15));
+            if host.parse::<std::net::IpAddr>().is_err() {
+                builder = builder.resolve(&host, std::net::SocketAddr::new(pinned_ip, port));
+            }
+            let client = builder
+                .build()
+                .map_err(|e| ToolError::Exec(format!("HTTP client 构建失败: {e}")))?;
+
+            let r = client
+                .post(&current)
+                .form(&[("q", query)])
+                .header(
+                    "User-Agent",
+                    concat!("minicoding/", env!("CARGO_PKG_VERSION")),
+                )
+                .send()
+                .await
+                .map_err(|e| ToolError::Exec(format!("搜索请求失败: {e}")))?;
+            if !r.status().is_redirection() {
+                break r;
+            }
+            hops += 1;
+            if hops > MAX_REDIRECTS {
+                return Err(ToolError::Exec(format!(
+                    "搜索重定向超过 {MAX_REDIRECTS} 跳上限"
+                )));
+            }
+            let Some(next) = r
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Err(ToolError::Exec("搜索重定向缺少 Location 头".into()));
+            };
+            current = super::fetch::join_redirect_url(&current, next)?;
+        }
+    };
+
+    if !resp.status().is_success() {
+        return Err(ToolError::Exec(format!("HTTP {}", resp.status())));
+    }
+
+    let (html, _capped) = super::fetch::read_body_capped_with_limit(resp, max_body).await?;
+    Ok(html)
 }
 
 static DDG_TITLE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {

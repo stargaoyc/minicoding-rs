@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 347,
-    "total_rust_loc": 103876,
+    "rust_file_count": 349,
+    "total_rust_loc": 104402,
     "god_files_gt_1000_loc": 0,
     "prod_god_files_gt_1000_loc": 0,
     "prod_god_files_list": [],
-    "large_files_501_1000_loc": 68,
+    "large_files_501_1000_loc": 70,
     "max_file": {
-      "path": "crates/minicoding-sandbox/src/windows_appcontainer.rs",
-      "loc": 975
+      "path": "crates/minicoding-core/tests/agent_loop_guards.rs",
+      "loc": 955
     },
     "ai_diary_comment_lines": 0,
     "top_ai_diary_files": [],
@@ -18,8 +18,8 @@
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 115,
-    "total": 115,
+    "passed": 116,
+    "total": 116,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -481,6 +481,10 @@
       "fifth_pass_pure_acp_v1_ndjson_dead_code_cleanup_and_high_loc_splits": {
         "passed": true,
         "detail": "Invariant #115 failed: must remove dead TransactionEffects, fail-closed required MCP startup in mcp_setup.rs, retire legacy Content-Length/newConversation/resolvePermission in ACP, and maintain all 6 high-LOC module splits"
+      },
+      "sixth_pass_ndjson_appcontainer_worktree_web_cancel_utf8_and_acp_elicitation_wiring": {
+        "passed": true,
+        "detail": "Invariant #116 failed: must reset scan_offset in ndjson/sse, fix rustup settings.toml & split windows tests, skip thinking cache_control in anthropic, sanitize worktree branch_prefix + timeout, wire cancel/timeout in web tools, preserve UTF-8 in shell.background, log detached steer errors, and wire ui.ask -> ACP elicitation/create with zero dead_code"
       }
     }
   }

@@ -262,7 +262,13 @@ impl SessionActor {
                         let _ = reply.send(Err(e));
                         return true;
                     }
-                    let (detached_tx, _detached_rx) = oneshot::channel();
+                    let (detached_tx, detached_rx) = oneshot::channel();
+                    let sid = self.runtime.session().id.clone();
+                    tokio::spawn(async move {
+                        if let Ok(Err(e)) = detached_rx.await {
+                            tracing::warn!(session = %sid, error = %e, "detached idle steer turn failed");
+                        }
+                    });
                     self.start_turn(input, detached_tx);
                 }
                 let _ = reply.send(Ok(()));

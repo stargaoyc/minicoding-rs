@@ -2066,6 +2066,40 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #115 failed: must remove dead TransactionEffects, fail-closed required MCP startup in mcp_setup.rs, retire legacy Content-Length/newConversation/resolvePermission in ACP, and maintain all 6 high-LOC module splits",
     )
 
+    # 116. Sixth-Pass Regression & Deep Audit Closure + ACP v1/v2 `ui.ask -> elicitation/create`:
+    # - Fix NdjsonStream/SseStream EOF scan_offset reset + blank-line loop + SSE overflow buffer clear;
+    # - Fix Windows AppContainer rustup settings.toml (`is_file()`) & split windows/windows_appcontainer tests;
+    # - Guard Anthropic cache_control against thinking/redacted_thinking blocks;
+    # - Harden worktree.rs (branch_prefix sanitization, bounded setup hook stderr, git kill_on_drop + timeout);
+    # - Wire cancellation & full-pipeline timeout in web.fetch / web.search;
+    # - Preserve multi-byte UTF-8 across 4 KiB chunks in shell.background & log detached Steer errors in actor.rs;
+    # - Wire ACP initialize clientCapabilities negotiation & `ui.ask` -> `elicitation/create` (form/url, zero dead_code).
+    sse_common_rs = strip_test_module(read_text("crates/minicoding-providers/src/common/sse.rs"))
+    web_fetch_rs = strip_test_module(read_text("crates/minicoding-tools/src/web/fetch.rs"))
+    web_search_rs = strip_test_module(read_text("crates/minicoding-tools/src/web/search.rs"))
+    actor_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/actor.rs"))
+    record(
+        "sixth_pass_ndjson_appcontainer_worktree_web_cancel_utf8_and_acp_elicitation_wiring",
+        "self.scan_offset = 0;" in ndjson_rs
+        and "self.scan_offset.min(self.buffer.len())" in ndjson_rs
+        and "self.buffer.clear();" in sse_common_rs
+        and "settings.is_file()" in win_ac_rs
+        and (REPO_ROOT / "crates/minicoding-sandbox/src/windows_appcontainer_tests.rs").exists()
+        and (REPO_ROOT / "crates/minicoding-sandbox/src/windows_tests.rs").exists()
+        and '"redacted_thinking"' in anthropic_rs
+        and "fn sanitize_branch_prefix(" in worktree_rs
+        and "async fn run_git_with_timeout(" in worktree_rs
+        and "canceller.cancelled()" in web_fetch_rs
+        and "canceller.cancelled()" in web_search_rs
+        and "pending_utf8" in shell_bg
+        and "detached idle steer turn failed" in actor_rs
+        and "pub(super) fn parse_client_capabilities(" in acp_wire_rs
+        and "allow(dead_code)" not in acp_wire_rs
+        and "build_acp_elicitation_request(" in acp_rs
+        and "build_acp_url_elicitation_request(" in acp_rs,
+        "Invariant #116 failed: must reset scan_offset in ndjson/sse, fix rustup settings.toml & split windows tests, skip thinking cache_control in anthropic, sanitize worktree branch_prefix + timeout, wire cancel/timeout in web tools, preserve UTF-8 in shell.background, log detached steer errors, and wire ui.ask -> ACP elicitation/create with zero dead_code",
+    )
+
     return checks
 
 

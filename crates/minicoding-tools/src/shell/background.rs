@@ -330,27 +330,76 @@ fn evict_oldest(shells: &mut HashMap<String, ShellEntry>) {
     }
 }
 
-/// 持续读取 `AsyncRead` 到共享缓冲区，超过 `cap` 字节后追加一次性截断标记，
-/// 并继续排空管道至 EOF 以避免长驻子进程因管道写端阻塞或 SIGPIPE 异常退出。
+/// 持续读取 `AsyncRead` 到共享缓冲区，跨 chunk 保留末尾不完整 UTF-8 字节序列（避免中文/Emoji 跨 4 KiB 边界产生 U+FFFD 乱码），
+/// 超过 `cap` 字节后追加一次性截断标记，并继续排空管道至 EOF 以避免长驻子进程因管道写端阻塞或 SIGPIPE 异常退出。
 async fn read_capped_to_buffer<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     buf: Arc<Mutex<String>>,
     cap: usize,
 ) {
     let mut chunk = [0u8; 4096];
+    let mut pending_utf8: Vec<u8> = Vec::with_capacity(4);
     let mut total = 0usize;
     let mut marked = false;
     loop {
         match reader.read(&mut chunk).await {
-            Ok(0) | Err(_) => break, // EOF 或读错误（管道关闭等）→ 停止
+            Ok(0) | Err(_) => {
+                if !pending_utf8.is_empty() && !marked {
+                    let tail = String::from_utf8_lossy(&pending_utf8);
+                    buf.lock().await.push_str(&tail);
+                    pending_utf8.clear();
+                }
+                break;
+            }
             Ok(n) => {
-                total += n;
-                if total <= cap {
-                    // SAFETY: 从进程 stdout/stderr 读取的字节流按 UTF-8 解码；
-                    // 非完整 UTF-8 边界可能产生 replacement char，可接受（输出展示用）。
-                    let text = String::from_utf8_lossy(&chunk[..n]);
-                    buf.lock().await.push_str(&text);
-                } else if !marked {
+                if marked {
+                    continue;
+                }
+                let remain = cap.saturating_sub(total);
+                let take = n.min(remain);
+                if take > 0 {
+                    total = total.saturating_add(take);
+                    let mut combined = Vec::with_capacity(pending_utf8.len() + take);
+                    combined.extend_from_slice(&pending_utf8);
+                    combined.extend_from_slice(&chunk[..take]);
+                    pending_utf8.clear();
+
+                    let mut decoded = String::new();
+                    let mut slice = combined.as_slice();
+                    loop {
+                        match std::str::from_utf8(slice) {
+                            Ok(valid) => {
+                                decoded.push_str(valid);
+                                break;
+                            }
+                            Err(e) => {
+                                let valid_up_to = e.valid_up_to();
+                                if valid_up_to > 0
+                                    && let Ok(prefix) = std::str::from_utf8(&slice[..valid_up_to])
+                                {
+                                    decoded.push_str(prefix);
+                                }
+                                if let Some(err_len) = e.error_len() {
+                                    decoded.push('\u{FFFD}');
+                                    slice = &slice[valid_up_to + err_len..];
+                                } else {
+                                    // 末尾是不完整的多字节 UTF-8 前缀，暂存待下一个 chunk 拼接
+                                    pending_utf8.extend_from_slice(&slice[valid_up_to..]);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !decoded.is_empty() {
+                        buf.lock().await.push_str(&decoded);
+                    }
+                }
+                if take < n {
+                    if !pending_utf8.is_empty() {
+                        let tail = String::from_utf8_lossy(&pending_utf8);
+                        buf.lock().await.push_str(&tail);
+                        pending_utf8.clear();
+                    }
                     marked = true;
                     buf.lock()
                         .await
@@ -683,6 +732,21 @@ mod tests {
         let store: Arc<dyn BackgroundShellStore> = Arc::new(InMemoryBackgroundShellStore::new());
         let tool = ShellBackground::new(store);
         assert_eq!(tool.side_effect(), SideEffect::Command);
+    }
+
+    #[tokio::test]
+    async fn read_capped_to_buffer_preserves_multibyte_utf8_across_4kib_boundary() {
+        // 4095 字节 ASCII + 3 字节中文 "中"（跨越 4096 字节 chunk 边界）
+        let mut payload = vec![b'a'; 4095];
+        payload.extend_from_slice("中文测试".as_bytes());
+        let buf = Arc::new(Mutex::new(String::new()));
+        read_capped_to_buffer(std::io::Cursor::new(payload), Arc::clone(&buf), 8192).await;
+        let out = buf.lock().await.clone();
+        assert!(
+            !out.contains('\u{FFFD}'),
+            "跨 4 KiB 边界的多字节 UTF-8 字符不得损坏为 U+FFFD"
+        );
+        assert!(out.ends_with("中文测试"));
     }
 
     #[test]

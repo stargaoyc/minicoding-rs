@@ -28,8 +28,10 @@ use handlers::{
     handle_load_session, handle_new_session, handle_set_mode,
 };
 use wire::{
-    CancelParams, PromptParams, build_acp_permission_request, build_acp_v1_session_update,
-    next_agent_request_id, parse_acp_permission_outcome, read_ndjson_message, write_ndjson_line,
+    AcpClientCapabilities, CancelParams, PromptParams, build_acp_elicitation_request,
+    build_acp_permission_request, build_acp_url_elicitation_request, build_acp_v1_session_update,
+    elicitation_outcome_to_decision, next_agent_request_id, parse_acp_elicitation_response,
+    parse_acp_permission_outcome, read_ndjson_message, ui_ask_form_schema, write_ndjson_line,
 };
 
 /// ACP 适配器错误。
@@ -57,6 +59,15 @@ pub enum AcpError {
 
 /// 共享 stdout writer（`Mutex` 保护，避免 event forwarder 与 main loop 交叉写）。
 pub(super) type SharedStdout = Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>>;
+/// 绑定到当前 ACP 连接的客户端能力快照（经 `initialize` 协商更新）。
+type SharedClientCaps = Arc<std::sync::Mutex<AcpClientCapabilities>>;
+
+/// Agent → Client 在途双向请求类型（权限审批或 `ui.ask` Elicitation）。
+#[derive(Debug, Clone)]
+enum PendingAcpRequest {
+    Permission { session_id: String, perm_id: String },
+    Elicitation { session_id: String, perm_id: String },
+}
 
 /// 启动标准 ACP v1 NDJSON stdio server：从 stdin 逐行读 JSON-RPC 消息，向 stdout 写出响应/通知。
 ///
@@ -68,6 +79,8 @@ pub async fn serve_acp(mgr: Arc<SessionManager>) -> Result<(), AcpError> {
 
     let stdout: Box<dyn AsyncWrite + Send + Unpin> = Box::new(tokio::io::stdout());
     let stdout: SharedStdout = Arc::new(Mutex::new(stdout));
+    let client_caps: SharedClientCaps =
+        Arc::new(std::sync::Mutex::new(AcpClientCapabilities::default()));
     let turn_gate: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
 
     let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel::<serde_json::Value>(16);
@@ -105,8 +118,15 @@ pub async fn serve_acp(mgr: Arc<SessionManager>) -> Result<(), AcpError> {
     });
 
     while let Some(msg) = msg_rx.recv().await {
-        if let Err(e) =
-            dispatch_message(mgr.clone(), &stdout, &mut msg_rx, turn_gate.clone(), &msg).await
+        if let Err(e) = dispatch_message_with_caps(
+            mgr.clone(),
+            &stdout,
+            &client_caps,
+            &mut msg_rx,
+            turn_gate.clone(),
+            &msg,
+        )
+        .await
         {
             if matches!(e, AcpError::Shutdown) {
                 tracing::info!("ACP client requested shutdown, exiting main loop");
@@ -155,10 +175,24 @@ pub(super) async fn write_ok_response(
     write_jsonrpc(stdout, &resp).await
 }
 
-/// 分派标准 ACP v1 JSON-RPC 消息（Request 或 Notification）。
+/// 分派标准 ACP v1 JSON-RPC 消息（默认能力快照，供单测复用）。
+#[cfg(test)]
 async fn dispatch_message(
     mgr: Arc<SessionManager>,
     stdout: &SharedStdout,
+    msg_rx: &mut tokio::sync::mpsc::Receiver<serde_json::Value>,
+    turn_gate: Arc<Mutex<()>>,
+    msg: &serde_json::Value,
+) -> Result<(), AcpError> {
+    let caps = Arc::new(std::sync::Mutex::new(AcpClientCapabilities::default()));
+    dispatch_message_with_caps(mgr, stdout, &caps, msg_rx, turn_gate, msg).await
+}
+
+/// 分派标准 ACP v1 JSON-RPC 消息（携带连接级 `client_caps` 协商状态）。
+async fn dispatch_message_with_caps(
+    mgr: Arc<SessionManager>,
+    stdout: &SharedStdout,
+    client_caps: &SharedClientCaps,
     msg_rx: &mut tokio::sync::mpsc::Receiver<serde_json::Value>,
     turn_gate: Arc<Mutex<()>>,
     msg: &serde_json::Value,
@@ -178,6 +212,7 @@ async fn dispatch_message(
         if let Err(e) = dispatch_request(
             mgr.clone(),
             stdout,
+            client_caps,
             msg_rx,
             turn_gate.clone(),
             method,
@@ -225,9 +260,11 @@ fn parse_id(id: Option<&serde_json::Value>) -> Result<Id, AcpError> {
 }
 
 /// 分派标准 ACP v1 JSON-RPC Request（有 id，需响应）。
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_request(
     mgr: Arc<SessionManager>,
     stdout: &SharedStdout,
+    client_caps: &SharedClientCaps,
     msg_rx: &mut tokio::sync::mpsc::Receiver<serde_json::Value>,
     turn_gate: Arc<Mutex<()>>,
     method: &str,
@@ -235,7 +272,7 @@ async fn dispatch_request(
     params: serde_json::Value,
 ) -> Result<(), AcpError> {
     match method {
-        "initialize" => handle_initialize(stdout, id).await,
+        "initialize" => handle_initialize(stdout, id, &params, client_caps).await,
         "session/new" => handle_new_session(mgr, stdout, id, params).await,
         "session/load" => handle_load_session(mgr, stdout, id, params).await,
         "session/list" => handle_list_sessions(mgr, stdout, id).await,
@@ -243,7 +280,10 @@ async fn dispatch_request(
         "session/delete" => handle_delete_session(mgr, stdout, id, params).await,
         "session/prompt" => {
             let _gate = turn_gate.lock().await;
-            handle_prompt(mgr, stdout, msg_rx, id, params).await
+            let caps = *client_caps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            handle_prompt(mgr, stdout, caps, msg_rx, id, params).await
         }
         "session/set_mode" => handle_set_mode(mgr, stdout, id, params).await,
         "shutdown" => {
@@ -281,11 +321,12 @@ async fn dispatch_notification(mgr: &Arc<SessionManager>, method: &str, params: 
     }
 }
 
-/// 标准 ACP v1 `session/prompt`：后台 task 执行 turn，主循环转发 `session/update` 与双向 `session/request_permission`。
+/// 标准 ACP v1 `session/prompt`：后台 task 执行 turn，主循环转发 `session/update`、双向 `session/request_permission` 与 `elicitation/create`。
 #[allow(clippy::too_many_lines)]
 async fn handle_prompt(
     mgr: Arc<SessionManager>,
     stdout: &SharedStdout,
+    client_caps: AcpClientCapabilities,
     msg_rx: &mut tokio::sync::mpsc::Receiver<serde_json::Value>,
     id: Id,
     params: serde_json::Value,
@@ -310,7 +351,7 @@ async fn handle_prompt(
         SessionManager::send_user_input_boxed(mgr_clone, sid_clone, user_input).await
     });
 
-    let mut pending_acp_perms: HashMap<u64, (String, String)> = HashMap::new();
+    let mut pending_acp_reqs: HashMap<u64, PendingAcpRequest> = HashMap::new();
     loop {
         tokio::select! {
             biased;
@@ -323,11 +364,12 @@ async fn handle_prompt(
                 for (seq, kind) in tail {
                     forward_event_as_update(
                         stdout,
+                        client_caps,
                         &session_id,
                         seq,
                         &kind,
                         &session.pending_permissions,
-                        &mut pending_acp_perms,
+                        &mut pending_acp_reqs,
                     )
                     .await?;
                 }
@@ -361,11 +403,12 @@ async fn handle_prompt(
                     Ok((seq, kind)) => {
                         forward_event_as_update(
                             stdout,
+                            client_caps,
                             &session_id,
                             seq,
                             &kind,
                             &session.pending_permissions,
-                            &mut pending_acp_perms,
+                            &mut pending_acp_reqs,
                         )
                         .await?;
                     }
@@ -392,7 +435,7 @@ async fn handle_prompt(
             }
             next_msg = msg_rx.recv() => {
                 if let Some(m) = next_msg {
-                    handle_turn_message(mgr.clone(), stdout, &mut pending_acp_perms, m).await?;
+                    handle_turn_message(mgr.clone(), stdout, &mut pending_acp_reqs, m).await?;
                 } else {
                     tracing::info!(session_id = %session_id, "ACP stdin EOF during turn");
                     let _ = mgr.cancel(&session_id).await;
@@ -404,20 +447,33 @@ async fn handle_prompt(
     Ok(())
 }
 
-/// turn 期间收到的消息处理：双向 `session/request_permission` 响应与 `session/cancel` 通知。
+/// turn 期间收到的消息处理：双向 `session/request_permission` / `elicitation/create` 响应与 `session/cancel` 通知。
 async fn handle_turn_message(
     mgr: Arc<SessionManager>,
     stdout: &SharedStdout,
-    pending_acp_perms: &mut HashMap<u64, (String, String)>,
+    pending_acp_reqs: &mut HashMap<u64, PendingAcpRequest>,
     m: serde_json::Value,
 ) -> Result<(), AcpError> {
     if m.get("method").is_none()
         && let Some(resp_id) = m.get("id").and_then(serde_json::Value::as_u64)
-        && let Some((sid, pid)) = pending_acp_perms.remove(&resp_id)
+        && let Some(pending) = pending_acp_reqs.remove(&resp_id)
     {
-        let decision = parse_acp_permission_outcome(&m);
+        let (sid, pid, decision) = match pending {
+            PendingAcpRequest::Permission {
+                session_id,
+                perm_id,
+            } => (session_id, perm_id, parse_acp_permission_outcome(&m)),
+            PendingAcpRequest::Elicitation {
+                session_id,
+                perm_id,
+            } => (
+                session_id,
+                perm_id,
+                elicitation_outcome_to_decision(parse_acp_elicitation_response(&m)),
+            ),
+        };
         if let Err(e) = mgr.resolve_permission(&sid, &pid, decision).await {
-            tracing::warn!(session = %sid, permission_id = %pid, error = %e, "ACP permission response resolve failed");
+            tracing::warn!(session = %sid, permission_id = %pid, error = %e, "ACP bidirectional response resolve failed");
         }
         return Ok(());
     }
@@ -453,14 +509,16 @@ async fn handle_turn_message(
     Ok(())
 }
 
-/// 将内部 `EventKind` 转发为标准 ACP v1 `session/update` 通知或双向 `session/request_permission` 请求。
+/// 将内部 `EventKind` 转发为标准 ACP v1 `session/update` 通知、双向 `elicitation/create`（`ui.ask`）
+/// 或双向 `session/request_permission` 请求。
 async fn forward_event_as_update(
     stdout: &SharedStdout,
+    client_caps: AcpClientCapabilities,
     session_id: &str,
     seq: u64,
     kind: &EventKind,
     pending_permissions: &PendingPermissions,
-    pending_acp_perms: &mut HashMap<u64, (String, String)>,
+    pending_acp_reqs: &mut HashMap<u64, PendingAcpRequest>,
 ) -> Result<(), AcpError> {
     if let EventKind::PermissionRequested {
         id: perm_id,
@@ -469,15 +527,53 @@ async fn forward_event_as_update(
         ..
     } = kind
     {
-        let options: Vec<PromptOption> = {
+        let (options, preview): (Vec<PromptOption>, Option<String>) = {
             let guard = pending_permissions.lock().await;
             guard.get(perm_id).map_or_else(
-                || vec![PromptOption::AllowOnce, PromptOption::DenyOnce],
-                |p| p.options.clone(),
+                || (vec![PromptOption::AllowOnce, PromptOption::DenyOnce], None),
+                |p| (p.options.clone(), p.preview.clone()),
             )
         };
         let req_id = next_agent_request_id();
-        pending_acp_perms.insert(req_id, (session_id.to_string(), perm_id.clone()));
+        if tool == "ui.ask" {
+            let external_url = preview
+                .as_deref()
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+            if let Some(url) = external_url {
+                // ACP 规范：URL 模式绝不可降级为 form；仅当客户端显式声明 elicitation.url 时发送 URL elicitation
+                if client_caps.elicitation_url {
+                    pending_acp_reqs.insert(
+                        req_id,
+                        PendingAcpRequest::Elicitation {
+                            session_id: session_id.to_string(),
+                            perm_id: perm_id.clone(),
+                        },
+                    );
+                    let req = build_acp_url_elicitation_request(
+                        req_id, session_id, perm_id, summary, url,
+                    );
+                    return write_jsonrpc(stdout, &req).await;
+                }
+            } else if client_caps.elicitation_form {
+                pending_acp_reqs.insert(
+                    req_id,
+                    PendingAcpRequest::Elicitation {
+                        session_id: session_id.to_string(),
+                        perm_id: perm_id.clone(),
+                    },
+                );
+                let schema = ui_ask_form_schema();
+                let req = build_acp_elicitation_request(req_id, session_id, summary, &schema);
+                return write_jsonrpc(stdout, &req).await;
+            }
+        }
+        pending_acp_reqs.insert(
+            req_id,
+            PendingAcpRequest::Permission {
+                session_id: session_id.to_string(),
+                perm_id: perm_id.clone(),
+            },
+        );
         let req =
             build_acp_permission_request(req_id, session_id, perm_id, tool, summary, &options);
         return write_jsonrpc(stdout, &req).await;

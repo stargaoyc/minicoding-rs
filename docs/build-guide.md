@@ -96,7 +96,7 @@ cargo check -p minicoding-desktop --features desktop
 ## 5. 架构不变量与 Eval 门禁
 
 ```bash
-# 刷新代码卫生与 115 项架构/安全不变量快照，并运行 119 项 pytest 门禁
+# 刷新代码卫生与 116 项架构/安全不变量快照，并运行 120 项 pytest 门禁
 python eval/arch_metrics.py --output eval/arch_metrics_report.json
 python -m pytest -v eval/test_arch_invariants.py
 ruff check eval/

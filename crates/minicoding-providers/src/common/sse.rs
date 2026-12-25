@@ -134,6 +134,7 @@ impl Stream for SseStream {
             if self.done {
                 if !self.buffer.is_empty() {
                     let event_bytes = std::mem::take(&mut self.buffer);
+                    self.scan_offset = 0;
                     let event = String::from_utf8_lossy(&event_bytes).into_owned();
                     return Poll::Ready(Self::extract_data(&event).map(Ok));
                 }
@@ -143,14 +144,16 @@ impl Stream for SseStream {
             // 3) 拉取底层流：字节直接追加到 buffer，不在 chunk 边界解码 UTF-8
             match self.inner.as_mut().poll_next(cx) {
                 Poll::Ready(Some(Ok(bytes))) => {
-                    self.buffer.extend_from_slice(&bytes);
-                    if self.buffer.len() > MAX_BUFFER_BYTES {
-                        // fail-closed：超限即报错终止，不尝试继续解析
+                    if self.buffer.len().saturating_add(bytes.len()) > MAX_BUFFER_BYTES {
+                        // fail-closed：超限即释放缓冲并报错终止，不保留 16 MiB 内存直至 drop
                         self.overflowed = true;
+                        self.buffer.clear();
+                        self.scan_offset = 0;
                         return Poll::Ready(Some(Err(LlmError::Parse(format!(
                             "SSE 事件缓冲超过 {MAX_BUFFER_BYTES} 字节仍无事件边界，判定为异常流并终止"
                         )))));
                     }
+                    self.buffer.extend_from_slice(&bytes);
                 }
                 Poll::Ready(Some(Err(e))) => {
                     return Poll::Ready(Some(Err(LlmError::Network(e.to_string()))));

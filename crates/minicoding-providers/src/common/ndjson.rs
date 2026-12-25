@@ -46,25 +46,24 @@ impl NdjsonStream {
         }
     }
 
-    /// 从 buffer 取出一行（以 `\n` 分隔），返回 trim 后的字符串。
-    /// 空行返回 `None`（调用方继续拉取）。
+    /// 从 buffer 取出下一条非空行（以 `\n` 分隔），返回 trim 后的字符串。
+    /// 连续空行在内部循环跳过，避免空行提前返回 `None` 导致后续已缓冲行延迟或 EOF 时被合并。
     fn take_line(&mut self) -> Option<String> {
-        let rel = self.buffer[self.scan_offset..]
-            .iter()
-            .position(|&b| b == b'\n');
-        let Some(rel_pos) = rel else {
-            self.scan_offset = self.buffer.len();
-            return None;
-        };
-        let pos = self.scan_offset + rel_pos;
-        let line_bytes: Vec<u8> = self.buffer.drain(..=pos).collect();
-        self.scan_offset = 0;
-        let line = String::from_utf8_lossy(&line_bytes);
-        let trimmed = line.trim().to_string();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
+        loop {
+            let start = self.scan_offset.min(self.buffer.len());
+            let rel = self.buffer[start..].iter().position(|&b| b == b'\n');
+            let Some(rel_pos) = rel else {
+                self.scan_offset = self.buffer.len();
+                return None;
+            };
+            let pos = start + rel_pos;
+            let line_bytes: Vec<u8> = self.buffer.drain(..=pos).collect();
+            self.scan_offset = 0;
+            let line = String::from_utf8_lossy(&line_bytes);
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
         }
     }
 }
@@ -88,6 +87,7 @@ impl Stream for NdjsonStream {
                     // 末尾残留行：正常情况是完整 JSON 行（无 `\n` 结尾）；若恰好
                     // 截断在多字节字符中间则 lossy 兜底（消费方 JSON 解析会报错）。
                     let line_bytes = std::mem::take(&mut self.buffer);
+                    self.scan_offset = 0;
                     let line = String::from_utf8_lossy(&line_bytes);
                     let trimmed = line.trim().to_string();
                     if trimmed.is_empty() {
@@ -105,6 +105,7 @@ impl Stream for NdjsonStream {
                     if self.buffer.len().saturating_add(bytes.len()) > MAX_LINE_BYTES {
                         self.overflowed = true;
                         self.buffer.clear();
+                        self.scan_offset = 0;
                         return Poll::Ready(Some(Err(LlmError::Parse(format!(
                             "ndjson line exceeds {MAX_LINE_BYTES} bytes without newline"
                         )))));
@@ -255,5 +256,11 @@ mod tests {
             stream.next().await.is_none(),
             "超限熔断后后续 poll 必须立即终止（fail-closed）"
         );
+    }
+
+    #[tokio::test]
+    async fn blank_lines_before_buffered_and_trailing_lines_do_not_merge_or_panic() {
+        let stream = NdjsonStream::new(byte_stream(vec!["\n\n{\"a\":1}\n\n{\"b\":2}"]));
+        assert_eq!(collect_ok(stream).await, vec!["{\"a\":1}", "{\"b\":2}"]);
     }
 }

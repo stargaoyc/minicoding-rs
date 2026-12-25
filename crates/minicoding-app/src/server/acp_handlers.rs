@@ -3,15 +3,28 @@
 //! 覆盖方法：`initialize`、`session/new`、`session/load`、`session/list`、
 //! `session/close`、`session/delete`、`session/set_mode`。
 
-use super::wire::{NewSessionParams, SetModeParams};
-use super::{AcpError, SharedStdout, write_error_response, write_jsonrpc, write_ok_response};
+use super::wire::{NewSessionParams, SetModeParams, parse_client_capabilities};
+use super::{
+    AcpError, SharedClientCaps, SharedStdout, write_error_response, write_jsonrpc,
+    write_ok_response,
+};
 use crate::server::runtime_builder::ServerRuntimeParams;
 use crate::server::session_mgr::SessionManager;
 use minicoding_protocol::jsonrpc::{Error as RpcError, Id, Version};
 use std::sync::Arc;
 
-/// 标准 ACP v1 `initialize`：返回 `protocolVersion`、`agentInfo` 与 `agentCapabilities`。
-pub(super) async fn handle_initialize(stdout: &SharedStdout, id: Id) -> Result<(), AcpError> {
+/// 标准 ACP v1 `initialize`：协商并保存客户端 `clientCapabilities`（含 `elicitation.form`/`url`），
+/// 返回 `protocolVersion`、`agentInfo` 与 `agentCapabilities`。
+pub(super) async fn handle_initialize(
+    stdout: &SharedStdout,
+    id: Id,
+    params: &serde_json::Value,
+    client_caps: &SharedClientCaps,
+) -> Result<(), AcpError> {
+    let parsed_caps = parse_client_capabilities(params);
+    *client_caps
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = parsed_caps;
     write_ok_response(
         stdout,
         id,

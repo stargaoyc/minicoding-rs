@@ -125,25 +125,17 @@ impl AnthropicProvider {
         // 全价重算。在最后一条消息的 content 尾块打第三个断点（上限 4 个内），
         // 下一轮该前缀命中缓存。注意：最后一条 assistant 消息（含 tool_use）
         // 的断点对"追加 tool_result"的增量模式同样有效。
-        if let Some(last) = messages.last_mut() {
-            let has_blocks = last
-                .get("content")
-                .is_some_and(|c| c.as_array().is_some_and(|a| !a.is_empty()));
-            if has_blocks
-                && let Some(arr) = last.get_mut("content").and_then(|c| c.as_array_mut())
-                && let Some(last_block) = arr.last_mut()
-            {
-                //   最后一块是 `tool_result` 时**不放**断点——其内容
-                // 每轮随工具输出变化，断点永不命中缓存（浪费一个断点位）。
-                // 只对文本/工具调用等稳定前缀打断点。
-                let is_tool_result = last_block
-                    .get("type")
+        if let Some(last) = messages.last_mut()
+            && let Some(arr) = last.get_mut("content").and_then(|c| c.as_array_mut())
+            && let Some(target_block) = arr.iter_mut().rev().find(|b| {
+                // Anthropic API 禁止在 `thinking` / `redacted_thinking` 块上设置 `cache_control`（会返回 HTTP 400）；
+                // 同时跳过易变的 `tool_result` 块，避免浪费缓存断点位。
+                !b.get("type")
                     .and_then(Value::as_str)
-                    .is_some_and(|t| t == "tool_result");
-                if !is_tool_result {
-                    last_block["cache_control"] = json!({ "type": "ephemeral" });
-                }
-            }
+                    .is_some_and(|t| matches!(t, "tool_result" | "thinking" | "redacted_thinking"))
+            })
+        {
+            target_block["cache_control"] = json!({ "type": "ephemeral" });
         }
 
         // 空 model 回退到 provider 自身配置的默认模型

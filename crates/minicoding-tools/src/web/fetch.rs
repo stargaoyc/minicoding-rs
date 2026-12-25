@@ -58,6 +58,7 @@ impl Tool for WebFetch {
     ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
         let max_bytes = ctx.max_output_bytes;
         let timeout = ctx.timeout;
+        let canceller = ctx.canceller.clone();
         Box::pin(async move {
             let url: String = params
                 .get("url")
@@ -66,14 +67,17 @@ impl Tool for WebFetch {
                 .to_string();
 
             // Full fetch pipeline (per-hop SSRF validation + IP pinning + redirects + body read)
-            // runs inside `ctx.timeout`.
-            match tokio::time::timeout(timeout, fetch_and_convert_with_ssrf(&url, max_bytes, true))
-                .await
-            {
-                Ok(result) => result,
-                Err(elapsed) => Ok(ToolResult::err_text(format!(
-                    "web.fetch 执行超时（超过 {elapsed:?}）"
-                ))),
+            // runs inside `ctx.timeout` and responds immediately to `ctx.canceller`.
+            tokio::select! {
+                () = canceller.cancelled() => Err(ToolError::Cancelled),
+                res = tokio::time::timeout(timeout, fetch_and_convert_with_ssrf(&url, max_bytes, true)) => {
+                    match res {
+                        Ok(result) => result,
+                        Err(elapsed) => Ok(ToolResult::err_text(format!(
+                            "web.fetch 执行超时（超过 {elapsed:?}）"
+                        ))),
+                    }
+                }
             }
         })
     }

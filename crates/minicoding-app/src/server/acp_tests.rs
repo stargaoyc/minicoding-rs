@@ -78,8 +78,20 @@ async fn write_ndjson_line_emits_single_newline_terminated_json() {
 #[tokio::test]
 async fn handle_initialize_returns_standard_acp_v1_capabilities() {
     let (stdout, mut rx) = capture_stdout().await;
-    handle_initialize(&stdout, Id::Number(1)).await.unwrap();
+    let caps = Arc::new(std::sync::Mutex::new(AcpClientCapabilities::default()));
+    let init_params = serde_json::json!({
+        "clientCapabilities": {
+            "elicitation": { "form": {}, "url": {} }
+        }
+    });
+    handle_initialize(&stdout, Id::Number(1), &init_params, &caps)
+        .await
+        .unwrap();
     drop(stdout);
+
+    let negotiated = *caps.lock().unwrap();
+    assert!(negotiated.elicitation_form);
+    assert!(negotiated.elicitation_url);
 
     let captured = drain_reader(&mut rx).await;
     let raw = String::from_utf8_lossy(&captured);
@@ -470,4 +482,154 @@ fn acp_v1_prompt_parses_image_and_embedded_resource_with_c07_limits() {
     }))
     .expect("deserialize too_many");
     assert!(too_many.into_user_input().is_err());
+}
+
+#[tokio::test]
+async fn ui_ask_bridges_to_acp_elicitation_form_and_url_with_strict_capability_gating() {
+    use crate::server::prompter::PendingPermissionEntry;
+    use minicoding_core::policy::{Decision, PromptOption, Risk};
+
+    // 1. 空 elicitation: {} 绝不隐式启用 form/url（遵循 ACP 规范）
+    let empty_caps = super::wire::parse_client_capabilities(&serde_json::json!({
+        "clientCapabilities": { "elicitation": {} }
+    }));
+    assert!(!empty_caps.elicitation_form);
+    assert!(!empty_caps.elicitation_url);
+
+    // 2. 支持 form 时，ui.ask 路由为 `elicitation/create` (mode: "form")
+    let (stdout, mut rx) = capture_stdout().await;
+    let pending: PendingPermissions = Arc::new(Mutex::new(HashMap::new()));
+    let (tx, _perm_rx) = tokio::sync::oneshot::channel::<Decision>();
+    pending.lock().await.insert(
+        "ask-1".to_string(),
+        PendingPermissionEntry {
+            id: "ask-1".to_string(),
+            tool: "ui.ask".to_string(),
+            summary: "Deploy to staging?".to_string(),
+            risk: Risk::Low,
+            options: vec![PromptOption::AllowOnce, PromptOption::DenyOnce],
+            preview: None,
+            tx,
+        },
+    );
+    let mut in_flight: HashMap<u64, PendingAcpRequest> = HashMap::new();
+    forward_event_as_update(
+        &stdout,
+        AcpClientCapabilities {
+            elicitation_form: true,
+            elicitation_url: false,
+        },
+        "sess-elicit",
+        1,
+        &EventKind::PermissionRequested {
+            id: "ask-1".to_string(),
+            tool: "ui.ask".to_string(),
+            summary: "Deploy to staging?".to_string(),
+            risk: Risk::Low,
+        },
+        &pending,
+        &mut in_flight,
+    )
+    .await
+    .expect("forward form elicitation");
+    drop(stdout);
+    let raw = String::from_utf8_lossy(&drain_reader(&mut rx).await).into_owned();
+    let msg: serde_json::Value = serde_json::from_str(raw.trim()).expect("valid ndjson");
+    assert_eq!(msg["method"], "elicitation/create");
+    assert_eq!(msg["params"]["mode"], "form");
+    assert_eq!(msg["params"]["message"], "Deploy to staging?");
+    assert_eq!(in_flight.len(), 1);
+
+    // 3. URL 交互当客户端仅声明 form 未声明 url 时，绝不降级为 form（安全回退至 session/request_permission）
+    let (stdout2, mut rx2) = capture_stdout().await;
+    let (tx2, _perm_rx2) = tokio::sync::oneshot::channel::<Decision>();
+    pending.lock().await.insert(
+        "ask-url".to_string(),
+        PendingPermissionEntry {
+            id: "ask-url".to_string(),
+            tool: "ui.ask".to_string(),
+            summary: "Authorize GitHub OAuth".to_string(),
+            risk: Risk::Low,
+            options: vec![PromptOption::AllowOnce, PromptOption::DenyOnce],
+            preview: Some("https://github.com/login/oauth/authorize".to_string()),
+            tx: tx2,
+        },
+    );
+    let mut in_flight2: HashMap<u64, PendingAcpRequest> = HashMap::new();
+    forward_event_as_update(
+        &stdout2,
+        AcpClientCapabilities {
+            elicitation_form: true,
+            elicitation_url: false,
+        },
+        "sess-elicit",
+        2,
+        &EventKind::PermissionRequested {
+            id: "ask-url".to_string(),
+            tool: "ui.ask".to_string(),
+            summary: "Authorize GitHub OAuth".to_string(),
+            risk: Risk::Low,
+        },
+        &pending,
+        &mut in_flight2,
+    )
+    .await
+    .expect("no downgrade to form");
+    drop(stdout2);
+    let raw2 = String::from_utf8_lossy(&drain_reader(&mut rx2).await).into_owned();
+    let msg2: serde_json::Value = serde_json::from_str(raw2.trim()).expect("valid ndjson");
+    assert_eq!(
+        msg2["method"], "session/request_permission",
+        "URL elicitation must never downgrade to form when client lacks elicitation.url"
+    );
+
+    // 4. 客户端支持 elicitation.url 时正确发送 mode: "url"
+    let (stdout3, mut rx3) = capture_stdout().await;
+    let mut in_flight3: HashMap<u64, PendingAcpRequest> = HashMap::new();
+    forward_event_as_update(
+        &stdout3,
+        AcpClientCapabilities {
+            elicitation_form: true,
+            elicitation_url: true,
+        },
+        "sess-elicit",
+        3,
+        &EventKind::PermissionRequested {
+            id: "ask-url".to_string(),
+            tool: "ui.ask".to_string(),
+            summary: "Authorize GitHub OAuth".to_string(),
+            risk: Risk::Low,
+        },
+        &pending,
+        &mut in_flight3,
+    )
+    .await
+    .expect("forward url elicitation");
+    drop(stdout3);
+    let raw3 = String::from_utf8_lossy(&drain_reader(&mut rx3).await).into_owned();
+    let msg3: serde_json::Value = serde_json::from_str(raw3.trim()).expect("valid ndjson");
+    assert_eq!(msg3["method"], "elicitation/create");
+    assert_eq!(msg3["params"]["mode"], "url");
+    assert_eq!(
+        msg3["params"]["url"],
+        "https://github.com/login/oauth/authorize"
+    );
+
+    // 5. Elicitation 响应映射校验（confirm=true -> Allow, confirm=false -> Deny(note), decline/cancel -> Deny）
+    assert_eq!(
+        super::wire::elicitation_outcome_to_decision(super::wire::ElicitationOutcome::Accept(
+            Some(serde_json::json!({ "confirm": true }))
+        )),
+        Decision::Allow
+    );
+    assert_eq!(
+        super::wire::elicitation_outcome_to_decision(super::wire::ElicitationOutcome::Accept(
+            Some(serde_json::json!({ "confirm": false, "note": "wait for QA" }))
+        )),
+        Decision::Deny("wait for QA".to_string())
+    );
+    assert!(matches!(
+        super::wire::elicitation_outcome_to_decision(super::wire::ElicitationOutcome::Cancel),
+        Decision::Deny(_)
+    ));
 }

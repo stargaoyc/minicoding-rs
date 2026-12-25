@@ -30,6 +30,10 @@ impl UiAsk {
                     "question": {
                         "type": "string",
                         "description": "要问用户的问题（应自包含上下文，用户看不到对话历史）。"
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "可选外部确认/授权链接（仅限 http/https；ACP 客户端支持 elicitation.url 时以安全 URL 模式弹出）。"
                     }
                 },
                 "required": ["question"]
@@ -79,6 +83,20 @@ impl Tool for UiAsk {
                 return Box::pin(async { Err(ToolError::InvalidInput("question 缺失".into())) });
             }
         };
+        let url_preview = match params.get("url").and_then(|v| v.as_str()).map(str::trim) {
+            Some(u) if !u.is_empty() => {
+                if u.starts_with("https://") || u.starts_with("http://") {
+                    Some(u.to_string())
+                } else {
+                    return Box::pin(async {
+                        Err(ToolError::InvalidInput(
+                            "ui.ask url must start with http:// or https://".into(),
+                        ))
+                    });
+                }
+            }
+            _ => None,
+        };
         let Some(prompter) = ctx.prompter.clone() else {
             return Box::pin(async {
                 Ok(ToolResult::err_text(
@@ -97,7 +115,7 @@ impl Tool for UiAsk {
                 summary: question,
                 risk: minicoding_core::policy::Risk::Low,
                 options: vec![PromptOption::AllowOnce, PromptOption::DenyOnce],
-                preview: None,
+                preview: url_preview,
             };
 
             Self::emit(
