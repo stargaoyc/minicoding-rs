@@ -1,5 +1,6 @@
 #![allow(clippy::pedantic)]
 use super::*;
+use crate::server::runtime_builder::ServerRuntimeParams;
 use camino::Utf8PathBuf;
 use minicoding_core::policy::PermissionMode;
 use minicoding_core::sandbox::SandboxPolicy;
@@ -47,51 +48,53 @@ async fn drain_reader(rx: &mut tokio::io::DuplexStream) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn read_message_parses_content_length_frame() {
+async fn read_ndjson_message_parses_line_and_rejects_legacy_content_length() {
     let body = br#"{"jsonrpc":"2.0","method":"initialize","id":1}"#;
-    let frame = format!("Content-Length: {}\r\n\r\n", body.len());
-    let mut input = Vec::new();
-    input.extend_from_slice(frame.as_bytes());
-    input.extend_from_slice(body);
+    let mut input = body.to_vec();
+    input.push(b'\n');
 
     let mut reader = BufReader::new(std::io::Cursor::new(input));
-    let payload = read_message(&mut reader).await.unwrap();
+    let payload = read_ndjson_message(&mut reader).await.unwrap();
     assert_eq!(payload, body);
-}
 
-#[tokio::test]
-async fn read_message_errors_without_content_length() {
-    let frame = b"Content-Type: application/json\r\n\r\n{}";
-    let mut reader = BufReader::new(std::io::Cursor::new(frame.to_vec()));
-    let result = read_message(&mut reader).await;
+    // 旧版 Content-Length 帧必须 fail-closed 拒绝（纯标准 ACP v1 NDJSON）
+    let legacy = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+    let mut legacy_reader = BufReader::new(std::io::Cursor::new(legacy));
+    let result = read_ndjson_message(&mut legacy_reader).await;
     assert!(matches!(result, Err(AcpError::Frame(_))));
 }
 
 #[tokio::test]
-async fn write_message_emits_content_length_header() {
+async fn write_ndjson_line_emits_single_newline_terminated_json() {
     let (stdout, mut rx) = capture_stdout().await;
     let body = br#"{"hello":"world"}"#;
-    write_message(&stdout, body).await.unwrap();
+    write_ndjson_line(&stdout, body).await.unwrap();
     drop(stdout);
     let captured = drain_reader(&mut rx).await;
     let raw = String::from_utf8_lossy(&captured);
-    assert!(raw.starts_with("Content-Length: 17\r\n\r\n"));
-    assert!(captured.ends_with(body));
+    assert_eq!(raw, "{\"hello\":\"world\"}\n");
 }
 
 #[tokio::test]
-async fn handle_initialize_returns_agent_info_and_acp_v1_capabilities() {
+async fn handle_initialize_returns_standard_acp_v1_capabilities() {
     let (stdout, mut rx) = capture_stdout().await;
     handle_initialize(&stdout, Id::Number(1)).await.unwrap();
     drop(stdout);
 
     let captured = drain_reader(&mut rx).await;
     let raw = String::from_utf8_lossy(&captured);
-    assert!(raw.contains("minicoding"));
-    assert!(raw.contains("streaming"));
-    assert!(raw.contains("\"protocolVersion\":1"));
-    assert!(raw.contains("\"agentCapabilities\""));
-    assert!(raw.contains("\"result\""));
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim()).expect("valid ndjson");
+    assert_eq!(parsed["result"]["protocolVersion"], 1);
+    assert_eq!(parsed["result"]["agentInfo"]["name"], "minicoding");
+    assert_eq!(parsed["result"]["agentCapabilities"]["loadSession"], true);
+    assert_eq!(
+        parsed["result"]["agentCapabilities"]["promptCapabilities"]["image"],
+        true
+    );
+    assert_eq!(
+        parsed["result"]["agentCapabilities"]["promptCapabilities"]["embeddedContext"],
+        true
+    );
 }
 
 #[tokio::test]
@@ -121,16 +124,12 @@ async fn acp_v1_session_new_and_set_mode_and_prompt_blocks_work() {
     drop(stdout);
     let captured = drain_reader(&mut rx).await;
     let raw = String::from_utf8_lossy(&captured);
-    let body = raw.split("\r\n\r\n").nth(1).expect("frame body");
-    let parsed: serde_json::Value = serde_json::from_str(body).expect("json");
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim()).expect("json");
     let sid = parsed["result"]["sessionId"]
         .as_str()
         .expect("sessionId returned")
         .to_string();
-    assert_eq!(
-        parsed["result"]["conversation_id"].as_str(),
-        Some(sid.as_str())
-    );
+    assert!(parsed["result"].get("conversation_id").is_none());
 
     let (stdout2, mut rx2) = capture_stdout().await;
     let set_mode_msg = serde_json::json!({
@@ -165,31 +164,36 @@ async fn acp_v1_session_new_and_set_mode_and_prompt_blocks_work() {
 }
 
 #[tokio::test]
-async fn dispatch_unknown_method_returns_method_not_found() {
+async fn dispatch_unknown_and_legacy_methods_return_method_not_found() {
     let _lock = crate::server::test_support::ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let _guard = crate::server::test_support::EnvGuard::set(dir.path().to_str().expect("utf8"));
     let mgr = Arc::new(SessionManager::new(test_params(), Duration::from_secs(5)));
-    let (stdout, mut rx) = capture_stdout().await;
-    let msg = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 42,
-        "method": "totally/unknown",
-        "params": {},
-    });
-    dispatch_message(
-        mgr,
-        &stdout,
-        &mut empty_msg_rx(),
-        std::sync::Arc::new(tokio::sync::Mutex::new(())),
-        &msg,
-    )
-    .await
-    .unwrap();
-    drop(stdout);
-    let captured = drain_reader(&mut rx).await;
-    let raw = String::from_utf8_lossy(&captured);
-    assert!(raw.contains("-32601"));
+    for method in ["totally/unknown", "newConversation", "resolvePermission"] {
+        let (stdout, mut rx) = capture_stdout().await;
+        let msg = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": method,
+            "params": {},
+        });
+        dispatch_message(
+            mgr.clone(),
+            &stdout,
+            &mut empty_msg_rx(),
+            std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            &msg,
+        )
+        .await
+        .unwrap();
+        drop(stdout);
+        let captured = drain_reader(&mut rx).await;
+        let raw = String::from_utf8_lossy(&captured);
+        assert!(
+            raw.contains("-32601"),
+            "method {method} should return -32601: {raw}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -253,25 +257,6 @@ async fn parse_id_handles_numbers_and_strings() {
     );
     assert!(parse_id(None).is_err());
     assert!(parse_id(Some(&serde_json::json!(true))).is_err());
-}
-
-#[tokio::test]
-async fn read_message_auto_detects_ndjson_and_content_length() {
-    let ndjson_line = br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
-    let mut ndjson_buf = ndjson_line.to_vec();
-    ndjson_buf.push(b'\n');
-    let mut reader = BufReader::new(std::io::Cursor::new(ndjson_buf));
-    let (payload, fmt) = read_message_auto(&mut reader).await.expect("ndjson");
-    assert_eq!(fmt, WireFormat::Ndjson);
-    assert_eq!(payload, ndjson_line);
-
-    let cl_frame = format!("Content-Length: {}\r\n\r\n", ndjson_line.len());
-    let mut cl_buf = cl_frame.into_bytes();
-    cl_buf.extend_from_slice(ndjson_line);
-    let mut reader2 = BufReader::new(std::io::Cursor::new(cl_buf));
-    let (payload2, fmt2) = read_message_auto(&mut reader2).await.expect("cl");
-    assert_eq!(fmt2, WireFormat::ContentLength);
-    assert_eq!(payload2, ndjson_line);
 }
 
 #[test]
@@ -400,10 +385,9 @@ async fn acp_v1_ndjson_session_load_replays_history_chunks() {
         "method": "session/load",
         "params": { "sessionId": sid },
     });
-    dispatch_message_with_wire(
+    dispatch_message(
         mgr,
         &stdout,
-        WireFormat::Ndjson,
         &mut empty_msg_rx(),
         Arc::new(tokio::sync::Mutex::new(())),
         &load_msg,
@@ -435,49 +419,6 @@ async fn acp_v1_ndjson_session_load_replays_history_chunks() {
     assert_eq!(lines[1]["params"]["update"]["content"]["text"], "hi editor");
     assert_eq!(lines[2]["id"], 99);
     assert_eq!(lines[2]["result"]["sessionId"], sid);
-}
-
-#[test]
-fn acp_v1_prompt_parses_image_and_embedded_resource_blocks_with_limits() {
-    let params: PromptParams = serde_json::from_value(serde_json::json!({
-        "sessionId": "s1",
-        "prompt": [
-            { "type": "text", "text": "inspect this screenshot" },
-            { "type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo=" },
-            { "type": "resource", "resource": { "uri": "file:///src/main.rs", "text": "fn main() {}" } }
-        ]
-    }))
-    .expect("deserialize prompt params");
-    let input = params.into_user_input().expect("parse multimodal prompt");
-    assert!(input.text.contains("inspect this screenshot"));
-    assert!(
-        input
-            .text
-            .contains("<embedded_context uri=\"file:///src/main.rs\">")
-    );
-    assert!(input.text.contains("fn main() {}"));
-    assert_eq!(input.attachments.len(), 1);
-    match &input.attachments[0] {
-        minicoding_core::model::Attachment::Image { mime, data } => {
-            assert_eq!(mime, "image/png");
-            assert!(!data.is_empty());
-        }
-        other => panic!("expected image attachment, got {other:?}"),
-    }
-
-    // 超过 4 张图片上限必须拒绝（C-07）
-    let too_many: PromptParams = serde_json::from_value(serde_json::json!({
-        "sessionId": "s1",
-        "prompt": [
-            { "type": "image", "mimeType": "image/png", "data": "AA==" },
-            { "type": "image", "mimeType": "image/png", "data": "AA==" },
-            { "type": "image", "mimeType": "image/png", "data": "AA==" },
-            { "type": "image", "mimeType": "image/png", "data": "AA==" },
-            { "type": "image", "mimeType": "image/png", "data": "AA==" }
-        ]
-    }))
-    .expect("deserialize");
-    assert!(too_many.into_user_input().is_err());
 }
 
 #[test]

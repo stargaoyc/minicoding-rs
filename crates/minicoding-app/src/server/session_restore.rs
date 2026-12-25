@@ -1,11 +1,147 @@
-//! 会话磁盘懒恢复与事件重放（单一 SQLite WAL 主库，自 `session_mgr.rs` 拆分；热路径无历史 JSONL 回退）。
+//! 会话空闲驱逐、列表合并、磁盘懒恢复与事件重放（单一 SQLite WAL 主库，自 `session_mgr.rs` 拆分；热路径无历史 JSONL 回退）。
 
 use super::{
-    DiskSessionStore, OffsetDateTime, RestoredSecurityContext, Session, SessionManager,
-    SessionManagerError, StorageBundle, parse_permission_mode, replay_session_state,
+    DiskSessionStore, HashMap, OffsetDateTime, RestoredSecurityContext, Session, SessionId,
+    SessionManager, SessionManagerError, SessionMeta, StorageBundle, parse_permission_mode,
+    replay_session_state,
 };
 
 impl SessionManager {
+    /// 驱逐空闲超过 `MAX_IDLE`（6 小时）的会话：
+    /// 释放常驻后台 task 与上下文内存，持久化记录保留在 SQLite 主库（下次访问由 `get_or_load` 懒恢复）。
+    /// 运行中（`turn_lock` 被占用）或存在活跃 SSE 订阅者的会话跳过。
+    pub(super) fn evict_idle_sessions(&self) {
+        const MAX_IDLE: std::time::Duration = std::time::Duration::from_secs(21_600);
+        let candidates: Vec<SessionId> = {
+            let guard = self
+                .last_activity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .iter()
+                .filter(|(_, t)| t.elapsed() > MAX_IDLE)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let mut evicted = 0usize;
+        for id in &candidates {
+            let (busy, has_subscriber) = {
+                let sessions = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let s = sessions.get(id);
+                (
+                    s.is_some_and(|s| s.turn_lock.try_lock().is_err()),
+                    s.is_some_and(|s| {
+                        s.sse_subscribers.load(std::sync::atomic::Ordering::Relaxed) > 0
+                    }),
+                )
+            };
+            if busy || has_subscriber {
+                continue;
+            }
+            if self.delete(id) {
+                evicted += 1;
+            }
+            self.last_activity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(id);
+        }
+        if evicted > 0 {
+            tracing::info!(
+                evicted,
+                max_idle_secs = MAX_IDLE.as_secs(),
+                "idle sessions evicted"
+            );
+        }
+    }
+
+    /// 刷新会话活跃时刻。
+    pub(super) fn touch_activity(&self, session_id: &str) {
+        self.last_activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.to_string(), std::time::Instant::now());
+    }
+
+    /// 列出所有会话（内存活跃 + 磁盘历史合并，计数/摘要以 SQLite 主库为准）。
+    ///
+    /// # Panics
+    /// 内部 `sessions` Mutex poisoned 时 panic。
+    pub fn list_sessions(&self) -> Vec<SessionMeta> {
+        self.evict_idle_sessions();
+        let disk_metas = self
+            .disk
+            .as_ref()
+            .and_then(|d| d.bundle.list_sessions_sync().ok())
+            .unwrap_or_default();
+        self.merge_session_metas(disk_metas)
+    }
+
+    /// 异步列出所有会话（HTTP handler / ACP `session/list` 专用：避免在 Tokio async worker 线程上同步阻塞 SQLite）。
+    pub async fn list_sessions_async(&self) -> Vec<SessionMeta> {
+        self.evict_idle_sessions();
+        let disk_metas = match &self.disk {
+            Some(d) => d.bundle.storage().list_sessions().await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        self.merge_session_metas(disk_metas)
+    }
+
+    /// 以 O(N + M) `HashMap` 合并内存活跃会话与磁盘历史会话元数据。
+    fn merge_session_metas(
+        &self,
+        disk_metas: Vec<minicoding_core::storage::SessionListItem>,
+    ) -> Vec<SessionMeta> {
+        let mut disk_map: HashMap<SessionId, minicoding_core::storage::SessionListItem> =
+            disk_metas.into_iter().map(|m| (m.id.clone(), m)).collect();
+
+        let mut metas = Vec::new();
+        let guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for session in guard.values() {
+            let runtime = &session.runtime;
+            let session_model = runtime.session();
+            let disk = disk_map.remove(&session_model.id);
+            metas.push(SessionMeta {
+                id: session_model.id.clone(),
+                created_at: session_model.created_at,
+                message_count: disk.as_ref().map_or(0, |m| m.message_count),
+                last_message_at: disk
+                    .as_ref()
+                    .map_or(session_model.created_at, |m| m.last_message_at),
+                summary: disk.and_then(|m| m.summary),
+                tasks: session
+                    .task_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+            });
+        }
+        drop(guard);
+
+        for (_, m) in disk_map {
+            metas.push(SessionMeta {
+                id: m.id,
+                created_at: m.created_at,
+                message_count: m.message_count,
+                last_message_at: m.last_message_at,
+                summary: m.summary,
+                tasks: Vec::new(),
+            });
+        }
+
+        metas.sort_by_key(|m| std::cmp::Reverse(m.last_message_at));
+        metas
+    }
+
     /// 从磁盘加载 `Session`（snapshot + 事件流重放优先，消息表回退；仅读 SQLite 主库）。
     pub(super) async fn load_session_from_disk(
         &self,

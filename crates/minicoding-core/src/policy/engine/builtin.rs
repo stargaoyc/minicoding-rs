@@ -366,3 +366,7 @@ mod tests;
 #[cfg(test)]
 #[path = "builtin_shell_tests.rs"]
 mod shell_tests;
+
+#[cfg(test)]
+#[path = "builtin_shell_adv_tests.rs"]
+mod shell_adv_tests;

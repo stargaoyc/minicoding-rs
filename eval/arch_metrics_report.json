@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 342,
-    "total_rust_loc": 104323,
+    "rust_file_count": 347,
+    "total_rust_loc": 103876,
     "god_files_gt_1000_loc": 0,
     "prod_god_files_gt_1000_loc": 0,
     "prod_god_files_list": [],
-    "large_files_501_1000_loc": 70,
+    "large_files_501_1000_loc": 68,
     "max_file": {
       "path": "crates/minicoding-sandbox/src/windows_appcontainer.rs",
       "loc": 975
@@ -18,8 +18,8 @@
     "emoji_occurrences": 12
   },
   "invariants": {
-    "passed": 114,
-    "total": 114,
+    "passed": 115,
+    "total": 115,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -184,7 +184,7 @@
       },
       "mcp_env_expansion_blocks_host_secrets": {
         "passed": true,
-        "detail": "RmcpClient must block project-scoped sensitive host env expansion and validate HTTP MCP URLs"
+        "detail": "RmcpClient + mcp/client/security.rs must block project-scoped sensitive host env expansion and validate HTTP MCP URLs"
       },
       "mcp_server_enforces_l0_policy_deny": {
         "passed": true,
@@ -320,7 +320,7 @@
       },
       "sqlite_atomic_outbox_and_verification_gate": {
         "passed": true,
-        "detail": "SqliteStore must provide atomic message+event outbox & session-tree migration, and Runtime must run sandboxed Verification Gate guarded by Shell AST"
+        "detail": "SqliteStore must provide atomic message+event outbox & session-tree migration (without dead TransactionEffects), and Runtime must run sandboxed Verification Gate guarded by Shell AST"
       },
       "provider_transform_fallback_and_toml_recipes": {
         "passed": true,
@@ -372,7 +372,7 @@
       },
       "windows_job_memory_limit_smart_init_ablation_and_hygiene": {
         "passed": true,
-        "detail": "Windows sandbox must enforce Job memory cap, doctor must probe WSL/Docker, init must detect stack, ablation.py must exist, and builtin.rs must be <500 LOC (found 368)"
+        "detail": "Windows sandbox must enforce Job memory cap, doctor must probe WSL/Docker, init must detect stack, ablation.py must exist, and builtin.rs must be <500 LOC (found 372)"
       },
       "v2_3_deep_security_and_telemetry_closure": {
         "passed": true,
@@ -436,7 +436,7 @@
       },
       "rfc0010_legacy_jsonl_consolidation_god_file_split_sse_sync_and_unwrap_hygiene": {
         "passed": true,
-        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (619 LOC) and sqlite/mod.rs (679 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 0: [])"
+        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (619 LOC) and sqlite/mod.rs (678 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 0: [])"
       },
       "production_hardening_retry_countdown_symbol_index_micro_compact_and_unified_memory": {
         "passed": true,
@@ -477,6 +477,10 @@
       "fourth_pass_review_rce_macos_c23_ndjson_cred_mcp_lsp_and_web_d_shortcut": {
         "passed": true,
         "detail": "Invariant #114 failed: review.rs must disable git hooks/ext-diff, escape </git_diff> & bind single shutdown_guard; macos.rs must deny writes to .minicoding/.agents; ndjson.rs must use scan_offset + sticky overflowed latch; credential.rs must refresh TTL on None; rmcp.rs must drop lock & join_all shutdown; lsp/manager.rs must kill_sync raced spawns; PermissionDialog.tsx must handle D shortcut for deny_always"
+      },
+      "fifth_pass_pure_acp_v1_ndjson_dead_code_cleanup_and_high_loc_splits": {
+        "passed": true,
+        "detail": "Invariant #115 failed: must remove dead TransactionEffects, fail-closed required MCP startup in mcp_setup.rs, retire legacy Content-Length/newConversation/resolvePermission in ACP, and maintain all 6 high-LOC module splits"
       }
     }
   }

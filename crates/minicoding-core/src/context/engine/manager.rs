@@ -33,99 +33,12 @@ use super::compress::{
     StateKeep, SummarizeConfig, compress_pipeline_with_options, extract_read_files,
     inject_post_compact,
 };
+use manager_helpers::{collect_active_files_from_messages, compress_level};
 
 ///  低估检测常量——连续 3 次实际用量超本地估算 20% 触发压缩阈值收紧。
 const UNDERESTIMATE_TRIGGER: usize = 3;
 ///  低估判定的整数百分比阈值（实际 ≥ 估算 × 120% 视为低估）。
 const UNDERESTIMATE_RATIO_PCT: usize = 120;
-
-/// 从近期工具调用与用户消息中提取最多 64 个去重的工作区相对文件路径（供路径作用域规则按需激活）。
-fn collect_active_files_from_messages(messages: &[Message]) -> Vec<String> {
-    use std::collections::HashSet;
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for msg in messages.iter().rev() {
-        if out.len() >= 64 {
-            break;
-        }
-        for tc in &msg.tool_calls {
-            extract_paths_from_tool_input(&tc.input, &mut seen, &mut out);
-        }
-        for block in &msg.content {
-            if let minicoding_core::model::ContentBlock::ToolUse(tc) = block {
-                extract_paths_from_tool_input(&tc.input, &mut seen, &mut out);
-            }
-        }
-        if msg.role == minicoding_core::model::Role::User {
-            for token in msg.text().split_whitespace() {
-                if (token.contains('/') || token.contains('\\'))
-                    && token.contains('.')
-                    && token.len() <= 160
-                {
-                    push_active_path(token, &mut seen, &mut out);
-                }
-            }
-        }
-    }
-    out
-}
-
-fn extract_paths_from_tool_input(
-    input: &serde_json::Value,
-    seen: &mut std::collections::HashSet<String>,
-    out: &mut Vec<String>,
-) {
-    for key in ["path", "file"] {
-        if let Some(p) = input.get(key).and_then(serde_json::Value::as_str) {
-            push_active_path(p, seen, out);
-        }
-    }
-    if let Some(arr) = input
-        .get("focus_files")
-        .and_then(serde_json::Value::as_array)
-    {
-        for item in arr.iter().filter_map(serde_json::Value::as_str) {
-            push_active_path(item, seen, out);
-        }
-    }
-}
-
-fn push_active_path(
-    raw: &str,
-    seen: &mut std::collections::HashSet<String>,
-    out: &mut Vec<String>,
-) {
-    if out.len() >= 64 {
-        return;
-    }
-    let norm = raw
-        .trim()
-        .trim_matches(|c| matches!(c, '`' | '"' | '\'' | ',' | ';' | '(' | ')'))
-        .replace('\\', "/");
-    let cleaned = norm.trim_start_matches("./");
-    if !cleaned.is_empty()
-        && !cleaned.starts_with('/')
-        && !cleaned.contains("://")
-        && !cleaned.contains("..")
-        && (cleaned.contains('/') || cleaned.contains('.'))
-        && seen.insert(cleaned.to_string())
-    {
-        out.push(cleaned.to_string());
-    }
-}
-
-/// 根据压缩结果计算压缩级别（0-3，用于 metrics 维度）。
-///
-/// 级别语义：`0`=无操作；`1`=L1 前缀观测遮罩；`2`=L2 连续前缀结构化交接；`3`=L3 按 token 硬截断。
-fn compress_level(result: &CompressResult) -> u8 {
-    if result.truncated_count > 0 {
-        3
-    } else if result.summarized_count > 0 {
-        2
-    } else {
-        u8::from(result.masked_count > 0 || result.clipped_count > 0)
-    }
-}
 
 /// 完整上下文管理器（M3 ）。
 ///

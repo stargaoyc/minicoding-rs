@@ -8,7 +8,6 @@ mod migrate;
 mod traits;
 
 pub use migrate::{MigrationReport, migrate_jsonl_to_sqlite};
-pub use traits::TransactionEffects;
 
 use camino::Utf8Path;
 use minicoding_core::model::{Message, Role, SessionId};
@@ -451,9 +450,9 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// 原子事务 Outbox（`Database.effect` 模式）：在单事务内同时持久化消息（含会话树 `parent_id` 与
+    /// 原子事务 Outbox：在单事务内同时持久化消息（含会话树 `parent_id` 与
     /// `checkpoint_tree_sha`）、更新 `sessions` 计数并追加事件流，仅在 `tx.commit()` 成功后返回，
-    /// 由调用方通过 [`TransactionEffects::flush`] 统一向外发射事件，杜绝事务回滚/崩溃导致的撕裂。
+    /// 随后由 `Runtime` 向内存事件总线广播，杜绝事务回滚/崩溃导致的撕裂。
     ///
     /// # Errors
     /// 序列化失败、事件序号不单调或数据库事务失败时返回 `StorageError`。

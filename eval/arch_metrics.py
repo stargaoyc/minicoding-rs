@@ -526,12 +526,13 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 41. MCP stdio/http transport blocks project-scoped host secret expansion and SSRF targets
+    mcp_security = strip_test_module(read_text("crates/minicoding-tools/src/mcp/client/security.rs"))
     record(
         "mcp_env_expansion_blocks_host_secrets",
-        "fn is_sensitive_host_env_var(" in mcp_rmcp
+        "fn is_sensitive_host_env_var(" in mcp_security
         and "build_command_for_scope(" in mcp_rmcp
-        and "validate_mcp_http_url(" in mcp_rmcp,
-        "RmcpClient must block project-scoped sensitive host env expansion and validate HTTP MCP URLs",
+        and "validate_mcp_http_url(" in mcp_security,
+        "RmcpClient + mcp/client/security.rs must block project-scoped sensitive host env expansion and validate HTTP MCP URLs",
     )
 
     # 42. Reverse `--as-mcp-server` tool exposure removed (ACP v1 + MCP client retained)
@@ -592,7 +593,7 @@ def evaluate_invariants() -> dict[str, dict]:
     )
 
     # 47. Phase 3: StorageBackend config + StorageBundle wired across SDK, Server, and CLI
-    core_cfg = strip_test_module(read_text("crates/minicoding-core/src/config.rs"))
+    core_cfg = strip_test_module(read_text("crates/minicoding-core/src/config.rs")) + "\n" + strip_test_module(read_text("crates/minicoding-core/src/config_schema.rs"))
     bundle_rs = strip_test_module(read_text("crates/minicoding-store/src/bundle.rs"))
     sdk_builder = strip_test_module(read_text("crates/minicoding-app/src/sdk/builder.rs"))
     record(
@@ -977,17 +978,17 @@ def evaluate_invariants() -> dict[str, dict]:
         "minicoding-tools must provide bounded stdio LSP client + post-edit diagnostics middleware + pure-Rust PageRank repo.map wired in SDK & Server",
     )
 
-    # 75. RFC-0003 Stage 6: SQLite Atomic Outbox (TransactionEffects + Session Tree columns) & Sandboxed Verification Gate
+    # 75. RFC-0003 Stage 6: SQLite Atomic Outbox (Session Tree columns, dead TransactionEffects removed) & Sandboxed Verification Gate
     record(
         "sqlite_atomic_outbox_and_verification_gate",
         "pub fn append_message_and_event_atomic(" in sqlite_mod
-        and "pub struct TransactionEffects" in sqlite_mod
+        and "TransactionEffects" not in sqlite_mod
         and "fn ensure_session_tree_columns(" in sqlite_mod
         and "checkpoint_tree_sha" in sqlite_mod
         and "pub struct VerifyConfig" in core_cfg
         and "async fn run_verification_gate(" in rt_rs
         and "shell_hits_blacklist(" in rt_rs.split("async fn run_verification_gate(", 1)[-1],
-        "SqliteStore must provide atomic message+event outbox & session-tree migration, and Runtime must run sandboxed Verification Gate guarded by Shell AST",
+        "SqliteStore must provide atomic message+event outbox & session-tree migration (without dead TransactionEffects), and Runtime must run sandboxed Verification Gate guarded by Shell AST",
     )
 
     # 76. RFC-0003 Stage 6: ProviderTransform + RoleRouter/FallbackProvider + Parameterized SKILL.md via `exec --skill` + pre-commit aligned
@@ -1248,11 +1249,12 @@ def evaluate_invariants() -> dict[str, dict]:
     spill_rs = strip_test_module(read_text("crates/minicoding-core/src/tool/spill.rs"))
     proj_rules_rs = strip_test_module(read_text("crates/minicoding-core/src/policy/project_rules.rs"))
     perm_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/permission.rs"))
+    http_guard_rs = strip_test_module(read_text("crates/minicoding-app/src/server/http_guard.rs"))
     record(
         "zero_trust_encoded_pipe_dns_rebinding_silent_success_and_project_rules",
         "DECODER_BINARIES" in shell_analyzer_rs
         and "saw_decoder" in shell_analyzer_rs
-        and "is_allowed_host_header" in http_rs
+        and "is_allowed_host_header" in http_guard_rs
         and '".husky"' in patch_rules_rs
         and '".gitmodules"' in patch_rules_rs
         and "fn supports_remote_compaction(&self) -> bool" in retry_rs
@@ -1633,7 +1635,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and "pub struct ScanMcpInjection" in hooks_builtin_rs
         and "ScanMcpInjection::new()" in hooks_registry_rs
         and "pub sha256: Option<String>" in mcp_trait_rs
-        and "fn verify_stdio_binary_sha256(" in mcp_rmcp
+        and "fn verify_stdio_binary_sha256(" in mcp_security
         and "pub struct ProgressContributor" in progress_contrib_rs
         and not (REPO_ROOT / "crates/minicoding-core/src/tool/progress.rs").exists()
         and "fn sync_tasks_to_progress(" in task_mod_rs
@@ -1759,7 +1761,7 @@ def evaluate_invariants() -> dict[str, dict]:
     # dead weight.rs/clip.rs/user_rules.rs removed, SessionSummarizerImpl delegating to core fallback,
     # shell/run.rs single redaction source, 3-tier Web permission modes + Full Access switch,
     # ScopedRules `.agents/rules` + priority, parallel symbol_index, cargo-binstall & god-file reduction
-    acp_rs = strip_test_module(read_text("crates/minicoding-app/src/server/acp.rs"))
+    acp_rs = strip_test_module(read_text("crates/minicoding-app/src/server/acp.rs")) + "\n" + strip_test_module(read_text("crates/minicoding-app/src/server/acp_handlers.rs"))
     models_cmd_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/models.rs"))
     catalog_sync_rs = strip_test_module(read_text("crates/minicoding-providers/src/catalog_sync.rs"))
     dist_ws_toml = read_text("dist-workspace.toml")
@@ -1804,7 +1806,8 @@ def evaluate_invariants() -> dict[str, dict]:
         "rfc0011_agents_c23_acp_ndjson_bidirectional_subagent_clamping_and_zero_god_files",
         all_god_count == 0
         and '".agents"' in patch_rules_rs
-        and "WireFormat::Ndjson" in acp_wire_rs
+        and "fn read_ndjson_message" in acp_wire_rs
+        and "ContentLength" not in acp_wire_rs
         and "session/request_permission" in acp_wire_rs
         and "elicitation/create" in acp_wire_rs
         and "extract_acp_locations(" in acp_wire_rs
@@ -1971,8 +1974,8 @@ def evaluate_invariants() -> dict[str, dict]:
         and "tokio::fs::remove_file(&tmp).await" in tools_util_rs
         and "symlink_metadata(&raw_candidate)" in fs_delete_rs
         and 'for harness_dir in [".minicoding", ".agents"]' in bwrap_rs
-        and "fn percent_decode_query_value(" in http_full_rs
-        and "req.method() != axum::http::Method::GET" in http_full_rs
+        and "fn percent_decode_query_value(" in http_guard_rs
+        and "req.method() != axum::http::Method::GET" in http_guard_rs
         and "no BM25 hits" in auto_contrib_rs
         and (REPO_ROOT / "crates/minicoding-core/src/policy/engine/shell_ast/analyzer_allow.rs").exists(),
         "Second-pass audit invariant failed: must block C-quoted/symlink patches at L0, prevent git.apply pipe deadlock with capped reads & cancellation, validate redirects & avoid DOM clone in catalog_sync, clean up failed atomic_write temps, avoid symlink-deref deletion in fs.delete, overlay .minicoding/.agents RO in bwrap, restrict SSE query token to GET with percent-decoding, fall back to topic index on empty BM25 hits, and split analyzer_allow.rs",
@@ -2036,6 +2039,31 @@ def evaluate_invariants() -> dict[str, dict]:
         and "unused.kill_sync();" in lsp_mgr_rs
         and 'key === "d" && choices.some((c) => c.value === "deny_always")' in web_perm_tsx,
         "Invariant #114 failed: review.rs must disable git hooks/ext-diff, escape </git_diff> & bind single shutdown_guard; macos.rs must deny writes to .minicoding/.agents; ndjson.rs must use scan_offset + sticky overflowed latch; credential.rs must refresh TTL on None; rmcp.rs must drop lock & join_all shutdown; lsp/manager.rs must kill_sync raced spawns; PermissionDialog.tsx must handle D shortcut for deny_always",
+    )
+
+    # 115. Fifth-Pass Pure ACP v1 NDJSON, Dead Code Removal & High-LOC File Decomposition:
+    # - Remove unused TransactionEffects from minicoding-store;
+    # - Enforce fail-closed error propagation for required=true MCP servers in mcp_setup.rs;
+    # - Retire legacy Content-Length & newConversation/resolvePermission dual-track in ACP (pure ACP v1 NDJSON);
+    # - Decompose 6 approaching-1000-LOC files (acp_handlers.rs, http_guard.rs, config_schema.rs,
+    #   mcp/client/security.rs, manager_helpers.rs, builtin_shell_adv_tests.rs, session_restore.rs).
+    mcp_setup_rs = strip_test_module(read_text("crates/minicoding-app/src/sdk/mcp_setup.rs"))
+    store_lib_rs = strip_test_module(read_text("crates/minicoding-store/src/lib.rs"))
+    record(
+        "fifth_pass_pure_acp_v1_ndjson_dead_code_cleanup_and_high_loc_splits",
+        "TransactionEffects" not in store_lib_rs
+        and "TransactionEffects" not in sqlite_mod
+        and 'Err(anyhow::anyhow!("required MCP server failed to start' in mcp_setup_rs
+        and "ContentLength" not in acp_wire_rs
+        and '"newConversation"' not in acp_rs
+        and '"resolvePermission"' not in acp_rs
+        and (REPO_ROOT / "crates/minicoding-app/src/server/acp_handlers.rs").exists()
+        and (REPO_ROOT / "crates/minicoding-app/src/server/http_guard.rs").exists()
+        and (REPO_ROOT / "crates/minicoding-core/src/config_schema.rs").exists()
+        and (REPO_ROOT / "crates/minicoding-tools/src/mcp/client/security.rs").exists()
+        and (REPO_ROOT / "crates/minicoding-core/src/context/engine/manager_helpers.rs").exists()
+        and (REPO_ROOT / "crates/minicoding-core/src/policy/engine/builtin_shell_adv_tests.rs").exists(),
+        "Invariant #115 failed: must remove dead TransactionEffects, fail-closed required MCP startup in mcp_setup.rs, retire legacy Content-Length/newConversation/resolvePermission in ACP, and maintain all 6 high-LOC module splits",
     )
 
     return checks

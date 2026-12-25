@@ -24,7 +24,7 @@ use tracing::warn;
 /// 加载配置 → 批准 → 启动 → 注册 MCP 工具到 `rt`（best-effort，见模块文档）。
 ///
 /// # Errors
-/// 仅透传 `register_dynamic_tool` 的错误（理论不失败）；MCP 自身故障均降级为 warn。
+/// 仅在 `required = true` 的 MCP server 启动失败或动态注册失败时返回错误（非 required 失败在内部已 warn 跳过）。
 #[allow(clippy::too_many_lines)]
 pub async fn attach_mcp_tools(
     rt: &mut Runtime,
@@ -74,8 +74,8 @@ pub async fn attach_mcp_tools(
 
     let client: Arc<dyn McpClient> = Arc::new(RmcpClient::new());
     if let Err(e) = client.start(&approved).await {
-        warn!(error = %e, "mcp: server 启动失败（required 未满足），跳过工具注册");
-        return Ok(());
+        warn!(error = %e, "mcp: required server 启动失败，fail-closed 中止 MCP 挂载");
+        return Err(anyhow::anyhow!("required MCP server failed to start: {e}"));
     }
 
     // 健康监督：持有 Weak 引用并监听会话根取消令牌，会话退出或工具释放时自动退出，不泄漏后台任务与子进程。

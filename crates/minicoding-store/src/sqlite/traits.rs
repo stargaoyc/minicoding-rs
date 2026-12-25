@@ -23,45 +23,6 @@ impl minicoding_core::storage::AtomicSessionOutbox for SqliteStore {
     }
 }
 
-/// 事务提交后副作用分发器（OpenCode `Database.effect` 模式）：
-/// 收集事务期间产生的内存事件，仅在持久化提交成功后经 [`Self::flush`] 统一发射；
-/// 若事务失败或提前 drop，所有待发副作用自动丢弃。
-#[derive(Default)]
-pub struct TransactionEffects {
-    callbacks: Vec<Box<dyn FnOnce() + Send>>,
-}
-
-impl std::fmt::Debug for TransactionEffects {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TransactionEffects")
-            .field("pending", &self.callbacks.len())
-            .finish()
-    }
-}
-
-impl TransactionEffects {
-    /// 创建空副作用收集器。
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 登记一条仅在事务提交成功后执行的副作用回调。
-    pub fn on_commit<F>(&mut self, f: F)
-    where
-        F: FnOnce() + Send + 'static,
-    {
-        self.callbacks.push(Box::new(f));
-    }
-
-    /// 事务提交成功后按序触发所有已登记副作用。
-    pub fn flush(self) {
-        for cb in self.callbacks {
-            cb();
-        }
-    }
-}
-
 impl Storage for SqliteStore {
     fn append(
         &self,
