@@ -275,6 +275,7 @@ async fn parse_id_handles_numbers_and_strings() {
 fn acp_v1_tool_call_includes_locations_and_bidirectional_permission_and_elicitation() {
     use minicoding_core::policy::{Decision, PromptOption};
 
+    let wd = camino::Utf8Path::new("/repo");
     let update = build_acp_v1_session_update(
         "sess-1",
         7,
@@ -283,15 +284,34 @@ fn acp_v1_tool_call_includes_locations_and_bidirectional_permission_and_elicitat
             tool: "fs.edit".to_string(),
             input: serde_json::json!({ "path": "src/main.rs", "line": 42 }),
         },
+        Some(wd),
     )
     .expect("session/update");
     assert_eq!(update["params"]["update"]["sessionUpdate"], "tool_call");
     assert_eq!(update["params"]["update"]["kind"], "edit");
     assert_eq!(
         update["params"]["update"]["locations"][0]["path"],
-        "src/main.rs"
+        wd.join("src/main.rs").as_str()
     );
     assert_eq!(update["params"]["update"]["locations"][0]["line"], 42);
+
+    // ACP 1.0: 0-based `fs.read` offset must map to 1-based line (`offset: 0 -> line: 1`)
+    let read_update = build_acp_v1_session_update(
+        "sess-1",
+        8,
+        &EventKind::ToolCallStarted {
+            call_id: "c-2".to_string(),
+            tool: "fs.read".to_string(),
+            input: serde_json::json!({ "path": "src/lib.rs", "offset": 0 }),
+        },
+        Some(wd),
+    )
+    .expect("session/update");
+    assert_eq!(
+        read_update["params"]["update"]["locations"][0]["path"],
+        wd.join("src/lib.rs").as_str()
+    );
+    assert_eq!(read_update["params"]["update"]["locations"][0]["line"], 1);
 
     let perm_req = build_acp_permission_request(
         10001,
@@ -520,12 +540,14 @@ async fn ui_ask_bridges_to_acp_elicitation_form_and_url_with_strict_capability_g
             elicitation_url: false,
         },
         "sess-elicit",
+        None,
         1,
         &EventKind::PermissionRequested {
             id: "ask-1".to_string(),
             tool: "ui.ask".to_string(),
             summary: "Deploy to staging?".to_string(),
             risk: Risk::Low,
+            options: vec![PromptOption::AllowOnce, PromptOption::DenyOnce],
         },
         &pending,
         &mut in_flight,
@@ -563,12 +585,14 @@ async fn ui_ask_bridges_to_acp_elicitation_form_and_url_with_strict_capability_g
             elicitation_url: false,
         },
         "sess-elicit",
+        None,
         2,
         &EventKind::PermissionRequested {
             id: "ask-url".to_string(),
             tool: "ui.ask".to_string(),
             summary: "Authorize GitHub OAuth".to_string(),
             risk: Risk::Low,
+            options: vec![PromptOption::AllowOnce, PromptOption::DenyOnce],
         },
         &pending,
         &mut in_flight2,
@@ -593,12 +617,14 @@ async fn ui_ask_bridges_to_acp_elicitation_form_and_url_with_strict_capability_g
             elicitation_url: true,
         },
         "sess-elicit",
+        None,
         3,
         &EventKind::PermissionRequested {
             id: "ask-url".to_string(),
             tool: "ui.ask".to_string(),
             summary: "Authorize GitHub OAuth".to_string(),
             risk: Risk::Low,
+            options: vec![PromptOption::AllowOnce, PromptOption::DenyOnce],
         },
         &pending,
         &mut in_flight3,

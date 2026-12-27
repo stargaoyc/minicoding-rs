@@ -11,11 +11,51 @@ use minicoding_core::mcp::{McpScope, McpServerConfig};
 use minicoding_core::paths;
 use serde::Deserialize;
 
+/// 单个 `mcp.json` 配置文件最大允许字节数（256 KiB，C-07 防恶意仓库超大配置文件 OOM）。
+const MAX_MCP_CONFIG_BYTES: u64 = 256 * 1024;
+
+/// 安全读取 `mcp.json`：拒绝文件或其 `.minicoding` 父目录为符号链接（C-03），并强制 256 KiB 体积上限（C-07）。
+fn read_mcp_config_safe(
+    path: &camino::Utf8Path,
+) -> Result<Option<String>, minicoding_core::model::McpError> {
+    let std_path = path.as_std_path();
+    if let Some(parent) = std_path.parent()
+        && let Ok(pmeta) = std::fs::symlink_metadata(parent)
+        && pmeta.file_type().is_symlink()
+    {
+        return Err(minicoding_core::model::McpError::Config(format!(
+            "拒绝读取符号链接目录下的 MCP 配置: {path}"
+        )));
+    }
+    let meta = match std::fs::symlink_metadata(std_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(minicoding_core::model::McpError::Config(format!(
+                "读取 {path} 元数据失败: {e}"
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(minicoding_core::model::McpError::Config(format!(
+            "拒绝读取符号链接或非常规文件 MCP 配置: {path}"
+        )));
+    }
+    if meta.len() > MAX_MCP_CONFIG_BYTES {
+        return Err(minicoding_core::model::McpError::Config(format!(
+            "MCP 配置 {path} 超过 {MAX_MCP_CONFIG_BYTES} 字节安全上限（{} 字节）",
+            meta.len()
+        )));
+    }
+    let text = std::fs::read_to_string(std_path)
+        .map_err(|e| minicoding_core::model::McpError::Config(format!("读取 {path} 失败: {e}")))?;
+    Ok(Some(text))
+}
+
 /// 加载所有作用域的 MCP server 配置（user + local + project）。
 ///
 /// # Errors
-/// 配置文件存在但读取/解析失败时返回 IO/反序列化错误字符串（包装为
-/// `McpError::Config`）；文件不存在视为空配置。
+/// 配置文件存在但读取/解析失败、为符号链接或超限时返回 `McpError::Config`；文件不存在视为空配置。
 pub fn load_all_configs(
     project_root: &camino::Utf8PathBuf,
 ) -> Result<Vec<McpServerConfig>, minicoding_core::model::McpError> {
@@ -24,10 +64,7 @@ pub fn load_all_configs(
     // user/local：~/.minicoding/mcp.json
     if let Ok(user_mcp_path) = paths::minicoding_home() {
         let user_mcp_file = user_mcp_path.join("mcp.json");
-        if user_mcp_file.exists() {
-            let text = std::fs::read_to_string(&user_mcp_file).map_err(|e| {
-                minicoding_core::model::McpError::Config(format!("读取 {user_mcp_file} 失败: {e}"))
-            })?;
+        if let Some(text) = read_mcp_config_safe(&user_mcp_file)? {
             let file: UserMcpFile = serde_json::from_str(&text).map_err(|e| {
                 minicoding_core::model::McpError::Config(format!("解析 {user_mcp_file} 失败: {e}"))
             })?;
@@ -44,10 +81,7 @@ pub fn load_all_configs(
 
     // project：.minicoding/mcp.json
     let project_mcp_file = project_root.join(".minicoding").join("mcp.json");
-    if project_mcp_file.exists() {
-        let text = std::fs::read_to_string(&project_mcp_file).map_err(|e| {
-            minicoding_core::model::McpError::Config(format!("读取 {project_mcp_file} 失败: {e}"))
-        })?;
+    if let Some(text) = read_mcp_config_safe(&project_mcp_file)? {
         let file: ProjectMcpFile = serde_json::from_str(&text).map_err(|e| {
             minicoding_core::model::McpError::Config(format!("解析 {project_mcp_file} 失败: {e}"))
         })?;

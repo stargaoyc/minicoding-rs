@@ -195,16 +195,33 @@ impl Runtime {
                     let mut effective_call = call.clone();
                     let policy_deny = match policy.check(&tool_name, &call.input, &perm_ctx).await {
                         Ok(crate::policy::Verdict::Allow) => None,
-                        Ok(crate::policy::Verdict::Deny(reason)) => Some(reason),
+                        Ok(crate::policy::Verdict::Deny(reason)) => {
+                            Some(format!("[policy:L0] {reason}"))
+                        }
                         Ok(crate::policy::Verdict::Ask(prompt)) => {
-                            match prompter.prompt(prompt).await {
+                            let pid = prompt.id.clone();
+                            events.emit(Event::PermissionRequested {
+                                id: pid.clone(),
+                                tool: prompt.tool.clone(),
+                                summary: prompt.summary.clone(),
+                                risk: prompt.risk,
+                                options: prompt.options.clone(),
+                            });
+                            let decision = prompter.prompt(prompt).await;
+                            events.emit(Event::PermissionResolved {
+                                id: pid,
+                                decision: decision.clone(),
+                            });
+                            match decision {
                                 crate::policy::Decision::Allow
                                 | crate::policy::Decision::AllowAlways => None,
                                 crate::policy::Decision::Deny(reason)
-                                | crate::policy::Decision::DenyAlways(reason) => Some(reason),
+                                | crate::policy::Decision::DenyAlways(reason) => {
+                                    Some(format!("[user_denied] {reason}"))
+                                }
                             }
                         }
-                        Err(e) => Some(format!("permission error: {e}")),
+                        Err(e) => Some(format!("[policy:error] permission error: {e}")),
                     };
 
                     let hook_deny = if policy_deny.is_none()
@@ -246,15 +263,19 @@ impl Runtime {
                                 .check(&tool_name, &effective_call.input, &perm_ctx)
                                 .await
                             {
-                                Ok(crate::policy::Verdict::Deny(reason)) => {
-                                    Some(format!("modified readonly input denied: {reason}"))
-                                }
-                                Err(e) => Some(format!("permission error: {e}")),
+                                Ok(crate::policy::Verdict::Deny(reason)) => Some(format!(
+                                    "[policy:L0] modified readonly input denied: {reason}"
+                                )),
+                                Err(e) => Some(format!("[policy:error] permission error: {e}")),
                                 _ if matches!(out.decision, crate::hooks::HookDecision::Deny) => {
-                                    Some(
-                                        out.reason
-                                            .unwrap_or_else(|| "blocked by hook".to_string()),
-                                    )
+                                    let tag = out.source_hook.as_deref().map_or_else(
+                                        || "[hook]".to_string(),
+                                        |n| format!("[hook:{n}]"),
+                                    );
+                                    let reason = out
+                                        .reason
+                                        .unwrap_or_else(|| "blocked by hook".to_string());
+                                    Some(format!("{tag} {reason}"))
                                 }
                                 Ok(crate::policy::Verdict::Ask(prompt))
                                     if !matches!(
@@ -262,19 +283,39 @@ impl Runtime {
                                         crate::hooks::HookDecision::Allow
                                     ) =>
                                 {
-                                    match prompter.prompt(prompt).await {
+                                    let pid = prompt.id.clone();
+                                    events.emit(Event::PermissionRequested {
+                                        id: pid.clone(),
+                                        tool: prompt.tool.clone(),
+                                        summary: prompt.summary.clone(),
+                                        risk: prompt.risk,
+                                        options: prompt.options.clone(),
+                                    });
+                                    let decision = prompter.prompt(prompt).await;
+                                    events.emit(Event::PermissionResolved {
+                                        id: pid,
+                                        decision: decision.clone(),
+                                    });
+                                    match decision {
                                         crate::policy::Decision::Allow
                                         | crate::policy::Decision::AllowAlways => None,
                                         crate::policy::Decision::Deny(reason)
                                         | crate::policy::Decision::DenyAlways(reason) => {
-                                            Some(reason)
+                                            Some(format!("[user_denied] {reason}"))
                                         }
                                     }
                                 }
                                 _ => None,
                             }
                         } else if matches!(out.decision, crate::hooks::HookDecision::Deny) {
-                            Some(out.reason.unwrap_or_else(|| "blocked by hook".to_string()))
+                            let tag = out.source_hook.as_deref().map_or_else(
+                                || "[hook]".to_string(),
+                                |n| format!("[hook:{n}]"),
+                            );
+                            let reason = out
+                                .reason
+                                .unwrap_or_else(|| "blocked by hook".to_string());
+                            Some(format!("{tag} {reason}"))
                         } else {
                             None
                         }

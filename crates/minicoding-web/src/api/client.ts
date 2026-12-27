@@ -185,12 +185,16 @@ export function getSession(sessionId: string): Promise<{
   tasks: import("./generated").Task[];
   /**  ：当前是否有 turn 在运行（SSE 断线/刷新后恢复 isStreaming 用）。 */
   turn_running: boolean;
+  model?: string;
+  permission_mode?: PermissionMode;
 }> {
   return http<{
     session_id: string;
     messages: Message[];
     tasks: import("./generated").Task[];
     turn_running: boolean;
+    model?: string;
+    permission_mode?: PermissionMode;
   }>(`/sessions/${sessionId}`);
 }
 
@@ -497,6 +501,17 @@ export async function redoRewindSession(sessionId: string): Promise<RewindRespon
 /** `GET /sessions/{id}/cost` — 获取会话累计 token、缓存命中率与实时估算美元花费。 */
 export async function getSessionCost(sessionId: string): Promise<SessionCostResponse> {
   return http<SessionCostResponse>(`/sessions/${encodeURIComponent(sessionId)}/cost`);
+}
+
+/** `POST /sessions/{id}/model` — 会话内热切换模型（窗口缩小时自动预压缩）。 */
+export async function setSessionModel(
+  sessionId: string,
+  model: string,
+): Promise<{ ok: boolean; model: string }> {
+  return http<{ ok: boolean; model: string }>(`/sessions/${encodeURIComponent(sessionId)}/model`, {
+    method: "POST",
+    body: JSON.stringify({ model }),
+  });
 }
 
 // Re-export types for convenience

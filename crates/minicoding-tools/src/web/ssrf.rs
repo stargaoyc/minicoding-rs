@@ -122,6 +122,7 @@ fn is_blocked_ip(ip: &IpAddr) -> bool {
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
+                || v4.is_multicast()
                 || v4.octets()[0] == 0
                 || (v4.octets()[0] & 0xf0) == 0xf0
                 || (v4.octets()[0] == 192 && v4.octets()[1] == 0 && v4.octets()[2] == 0)
@@ -133,14 +134,44 @@ fn is_blocked_ip(ip: &IpAddr) -> bool {
         IpAddr::V6(v6) => {
             v6.is_loopback()
                 || v6.is_unspecified()
+                || v6.is_multicast()
                 || is_ipv6_ula(v6)
                 || is_ipv6_link_local(v6)
+                || is_ipv6_site_local(v6)
                 || is_ipv4_mapped(v6)
+                || is_ipv4_compatible(v6)
                 || is_nat64(v6)
                 || is_6to4(v6)
+                || is_teredo(v6)
                 || is_local_use_nat64(v6)
+                || is_ipv6_special_reserved(v6)
         }
     }
+}
+
+/// 废弃的 IPv4-compatible IPv6（`::/96`，如 `::127.0.0.1`、`::169.254.169.254`）检测。
+fn is_ipv4_compatible(addr: &std::net::Ipv6Addr) -> bool {
+    let segs = addr.segments();
+    segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1)
+}
+
+/// Teredo 隧道地址（`2001:0000::/32`，RFC 4380，末尾 32 位嵌 XOR 混淆 IPv4）检测。
+fn is_teredo(addr: &std::net::Ipv6Addr) -> bool {
+    let segs = addr.segments();
+    segs[0] == 0x2001 && segs[1] == 0x0000
+}
+
+/// 废弃的 IPv6 Site-Local（`fec0::/10`）检测。
+fn is_ipv6_site_local(addr: &std::net::Ipv6Addr) -> bool {
+    (addr.segments()[0] & 0xFFC0) == 0xFEC0
+}
+
+/// IPv6 文档段（`2001:db8::/32`）、丢弃段（`100::/64`）与基准段（`2001:2::/48`）检测。
+fn is_ipv6_special_reserved(addr: &std::net::Ipv6Addr) -> bool {
+    let s = addr.segments();
+    (s[0] == 0x2001 && s[1] == 0x0db8)
+        || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+        || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0)
 }
 
 /// local-use NAT64 前缀（`64:ff9b:1::/96`，RFC 8215）检测。
@@ -220,6 +251,12 @@ mod tests {
         assert!(validate_ip(&"2606:4700::1".parse().unwrap()).is_ok());
         assert!(validate_ip(&"10.0.0.1".parse().unwrap()).is_err());
         assert!(validate_ip(&"127.0.0.1".parse().unwrap()).is_err());
+        assert!(validate_ip(&"224.0.0.1".parse().unwrap()).is_err());
+        assert!(validate_ip(&"ff02::1".parse().unwrap()).is_err());
+        assert!(validate_ip(&"::169.254.169.254".parse().unwrap()).is_err());
+        assert!(validate_ip(&"2001:0:4136:e378:8000:63bf:3fff:fdd2".parse().unwrap()).is_err());
+        assert!(validate_ip(&"2001:db8::1".parse().unwrap()).is_err());
+        assert!(validate_ip(&"fec0::1".parse().unwrap()).is_err());
         // IPv4-mapped IPv6 元数据地址同样拒绝（pinning 复用入口）
         assert!(
             validate_ip(&"::ffff:169.254.169.254".parse().unwrap()).is_err(),

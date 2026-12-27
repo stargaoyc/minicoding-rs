@@ -236,8 +236,10 @@ fn apply_spawn_overrides(
         spec.model = Some(m.clone());
     }
     if let Some(iters) = args.max_iters {
-        if iters == 0 {
-            return Err(ToolError::InvalidInput("max_iters must be > 0".to_string()));
+        if iters == 0 || iters > 100 {
+            return Err(ToolError::InvalidInput(
+                "max_iters must be within 1..=100".to_string(),
+            ));
         }
         spec.max_iters = iters;
     }
@@ -306,6 +308,7 @@ impl Tool for TaskSpawn {
         let runner = self.runner.clone();
         let plan_controller = self.plan_controller.clone();
         let cost_tracker = ctx.cost_tracker.clone();
+        let canceller = ctx.canceller.clone();
         let workdir = ctx.workdir.clone();
         // 子代理摘要截断上限（async 块外捕获，闭包 move）
         let max_out = ctx.max_output_bytes;
@@ -347,11 +350,13 @@ impl Tool for TaskSpawn {
                 otel.name = "subagent",
             );
 
-            let result = runner
-                .spawn(spec, args.prompt)
-                .instrument(span)
-                .await
-                .map_err(|e| ToolError::Exec(format!("subagent spawn failed: {e}")))?;
+            // 监听父 turn 取消信号：取消时立即 drop `runner.spawn` future，触发子代理 RAII 级联中止。
+            let result = tokio::select! {
+                () = canceller.cancelled() => return Err(ToolError::Cancelled),
+                res = runner.spawn(spec, args.prompt).instrument(span) => {
+                    res.map_err(|e| ToolError::Exec(format!("subagent spawn failed: {e}")))?
+                }
+            };
 
             // 子 Agent 成本冒泡汇总至父会话 `SessionCostStats`（使父级 `/cost` 与 `max_budget_usd` 护栏覆盖子代理开销）
             if let Some(tracker) = cost_tracker {

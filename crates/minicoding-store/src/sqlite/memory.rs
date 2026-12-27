@@ -46,6 +46,9 @@ impl SqliteStore {
 
     /// 仅当语料指纹变化时单事务替换 `memory_docs` 与 `memory_fts`（未变更直接返回 `Ok(false)`，零 SQLite 写放大）。
     ///
+    /// 锁序严格保持 `conn -> memory_corpus_hash`（与 `upsert_memory_doc` / `replace_auto_memories` / `clear_auto_memories` 一致），
+    /// 消除并发写入期间用陈旧指纹覆盖 `None` 导致的 FTS5 永久失步竞态。
+    ///
     /// # Errors
     /// 数据库事务写入失败时返回 `StorageError`。
     pub fn replace_memory_corpus_if_changed(
@@ -53,15 +56,20 @@ impl SqliteStore {
         fingerprint: [u8; 32],
         docs: &[(String, String, String, String)],
     ) -> Result<bool, StorageError> {
-        if *self
-            .memory_corpus_hash
+        let mut conn = self
+            .conn
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            == Some(fingerprint)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         {
-            return Ok(false);
+            let hash_guard = self
+                .memory_corpus_hash
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *hash_guard == Some(fingerprint) {
+                return Ok(false);
+            }
         }
-        self.replace_memory_corpus(docs)?;
+        replace_memory_corpus_on_conn(&mut conn, docs)?;
         *self
             .memory_corpus_hash
             .lock()
@@ -81,27 +89,11 @@ impl SqliteStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tx = conn.transaction().map_err(sqlite_io_err)?;
-        tx.execute("DELETE FROM memory_docs", [])
-            .map_err(sqlite_io_err)?;
-        tx.execute("DELETE FROM memory_fts", [])
-            .map_err(sqlite_io_err)?;
-        for (doc_id, category, topic, raw_content) in docs {
-            let indexed_topic = space_cjk_for_fts(topic);
-            let indexed_content = space_cjk_for_fts(raw_content);
-            tx.execute(
-                "INSERT INTO memory_docs (doc_id, category, topic, raw_content) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![doc_id, category, topic, raw_content],
-            )
-            .map_err(sqlite_io_err)?;
-            tx.execute(
-                "INSERT INTO memory_fts (doc_id, category, topic, content) VALUES (?1, ?2, ?3, ?4)",
-                params![doc_id, category, indexed_topic, indexed_content],
-            )
-            .map_err(sqlite_io_err)?;
-        }
-        tx.commit().map_err(sqlite_io_err)?;
+        replace_memory_corpus_on_conn(&mut conn, docs)?;
+        *self
+            .memory_corpus_hash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(())
     }
 
@@ -119,8 +111,8 @@ impl SqliteStore {
             return Ok(Vec::new());
         }
         let lim = i64::try_from(limit).unwrap_or(i64::MAX);
-        let conn = self
-            .conn
+        let rconn = self.read_conn();
+        let conn = rconn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn
@@ -156,8 +148,8 @@ impl SqliteStore {
     /// # Errors
     /// SQLite 查询失败时返回 `StorageError`。
     pub fn load_auto_memories(&self) -> Result<Vec<crate::memory::auto::AutoEntry>, StorageError> {
-        let conn = self
-            .conn
+        let rconn = self.read_conn();
+        let conn = rconn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn
@@ -252,6 +244,35 @@ impl SqliteStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(())
     }
+}
+
+/// 在已持锁的 SQLite 连接上执行单事务语料全量替换。
+fn replace_memory_corpus_on_conn(
+    conn: &mut rusqlite::Connection,
+    docs: &[(String, String, String, String)],
+) -> Result<(), StorageError> {
+    let tx = conn.transaction().map_err(sqlite_io_err)?;
+    tx.execute("DELETE FROM memory_docs", [])
+        .map_err(sqlite_io_err)?;
+    tx.execute("DELETE FROM memory_fts", [])
+        .map_err(sqlite_io_err)?;
+    for (doc_id, category, topic, raw_content) in docs {
+        let indexed_topic = space_cjk_for_fts(topic);
+        let indexed_content = space_cjk_for_fts(raw_content);
+        tx.execute(
+            "INSERT INTO memory_docs (doc_id, category, topic, raw_content) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![doc_id, category, topic, raw_content],
+        )
+        .map_err(sqlite_io_err)?;
+        tx.execute(
+            "INSERT INTO memory_fts (doc_id, category, topic, content) VALUES (?1, ?2, ?3, ?4)",
+            params![doc_id, category, indexed_topic, indexed_content],
+        )
+        .map_err(sqlite_io_err)?;
+    }
+    tx.commit().map_err(sqlite_io_err)?;
+    Ok(())
 }
 
 /// 将任意用户输入安全转为 FTS5 词项查询（防特殊符号语法错误，并对 CJK 逐字拆分避免整句漏检）。

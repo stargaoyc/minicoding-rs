@@ -13,9 +13,13 @@ use camino::Utf8Path;
 use minicoding_core::model::{Message, Role, SessionId};
 use minicoding_core::provider::BoxFuture;
 use minicoding_core::storage::{EventRecord, SessionListItem, SessionSnapshot, StorageError};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use time::OffsetDateTime;
+
+/// WAL 模式下独立只读连接池大小（消除并发 FTS5/历史导出阻塞主写连接）。
+const SQLITE_READ_POOL_SIZE: usize = 3;
 
 const SCHEMA_SQL: &str = r"
 PRAGMA journal_mode = WAL;
@@ -106,12 +110,17 @@ pub struct MemoryHit {
     pub score: f64,
 }
 
-/// 基于单库 SQLite WAL 的统一存储实现。
+/// 基于单库 SQLite WAL 的统一存储实现（单写连接 + 独立只读连接池读写分离）。
 ///
-/// 所有数据库访问通过 `tokio::task::spawn_blocking` 执行，避免阻塞异步 worker 线程。
+/// 所有数据库访问通过 `tokio::task::spawn_blocking` 执行，避免阻塞异步 worker 线程；
+/// 磁盘库额外维护 3 条 `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` 只读连接，
+/// 彻底消除长读查询（FTS5 检索 / 会话导出）阻塞并发消息写入。
 #[derive(Clone)]
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
+    /// 磁盘 WAL 库专用只读连接池（`:memory:` 内存库为空，自动回退复用 `conn`）。
+    read_pool: Arc<[Arc<Mutex<Connection>>]>,
+    read_rr: Arc<AtomicUsize>,
     /// 最近一次同步到 `memory_fts` 的语料 SHA-256 指纹，未变更时跳过全量写事务（O(1) 零盘写）。
     memory_corpus_hash: Arc<Mutex<Option<[u8; 32]>>>,
 }
@@ -149,8 +158,27 @@ impl SqliteStore {
                 }
             }
         }
+        let mut readers = Vec::with_capacity(SQLITE_READ_POOL_SIZE);
+        for _ in 0..SQLITE_READ_POOL_SIZE {
+            match Connection::open_with_flags(
+                path.as_std_path(),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                Ok(rconn) => {
+                    if rconn
+                        .execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")
+                        .is_ok()
+                    {
+                        readers.push(Arc::new(Mutex::new(rconn)));
+                    }
+                }
+                Err(_) => break,
+            }
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            read_pool: Arc::from(readers),
+            read_rr: Arc::new(AtomicUsize::new(0)),
             memory_corpus_hash: Arc::new(Mutex::new(None)),
         })
     }
@@ -165,6 +193,8 @@ impl SqliteStore {
         ensure_session_tree_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            read_pool: Arc::from(Vec::new()),
+            read_rr: Arc::new(AtomicUsize::new(0)),
             memory_corpus_hash: Arc::new(Mutex::new(None)),
         })
     }
@@ -173,13 +203,29 @@ impl SqliteStore {
         &self.conn
     }
 
+    /// 获取一条只读连接（磁盘 WAL 库按原子轮询分派自 `read_pool`，`:memory:` 库回退复用写连接）。
+    pub(crate) fn read_conn(&self) -> Arc<Mutex<Connection>> {
+        if self.read_pool.is_empty() {
+            Arc::clone(&self.conn)
+        } else {
+            let idx = self.read_rr.fetch_add(1, Ordering::Relaxed) % self.read_pool.len();
+            Arc::clone(&self.read_pool[idx])
+        }
+    }
+
+    /// 返回当前激活的只读连接池容量（磁盘库默认 3，内存库为 0）。
+    #[must_use]
+    pub fn read_pool_size(&self) -> usize {
+        self.read_pool.len()
+    }
+
     /// 同步加载指定会话全部消息（供 CLI 启动期恢复与 fork 使用）。
     ///
     /// # Errors
     /// SQLite 查询或 JSON 反序列化失败时返回 `StorageError`。
     pub fn load_messages_sync(&self, session: &SessionId) -> Result<Vec<Message>, StorageError> {
-        let guard = self
-            .conn
+        let rconn = self.read_conn();
+        let guard = rconn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = guard
@@ -203,8 +249,8 @@ impl SqliteStore {
     /// # Errors
     /// SQLite 查询失败时返回 `StorageError`。
     pub fn list_sessions_sync(&self) -> Result<Vec<SessionListItem>, StorageError> {
-        let guard = self
-            .conn
+        let rconn = self.read_conn();
+        let guard = rconn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = guard
@@ -243,8 +289,8 @@ impl SqliteStore {
     /// # Errors
     /// SQLite 查询或反序列化失败时返回 `StorageError`。
     pub fn load_events_sync(&self, session: &SessionId) -> Result<Vec<EventRecord>, StorageError> {
-        let guard = self
-            .conn
+        let rconn = self.read_conn();
+        let guard = rconn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = guard
@@ -271,8 +317,8 @@ impl SqliteStore {
         &self,
         session: &SessionId,
     ) -> Result<Option<SessionSnapshot>, StorageError> {
-        let guard = self
-            .conn
+        let rconn = self.read_conn();
+        let guard = rconn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let raw: Option<String> = guard

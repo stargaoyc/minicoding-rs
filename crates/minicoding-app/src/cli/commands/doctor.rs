@@ -214,8 +214,12 @@ fn current_platform() -> &'static str {
 
 #[cfg(all(feature = "sandbox", target_os = "windows"))]
 fn probe_command_exists(program: &str) -> bool {
+    use std::os::windows::process::CommandExt;
     std::process::Command::new(program)
         .arg("--version")
+        .env_clear()
+        .envs(minicoding_core::tool::sanitized_env())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

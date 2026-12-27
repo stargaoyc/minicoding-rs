@@ -924,3 +924,29 @@ fn git_apply_blacklist_blocks_quoted_vcs_paths_and_deleted_symlink_mode() {
         "deleted file mode 120000 must be denied at L0"
     );
 }
+
+#[tokio::test]
+async fn plan_exit_requires_explicit_user_ask_without_allow_always() {
+    let policy = BuiltinPolicy::new();
+    let input = serde_json::json!({
+        "plan_path": ".minicoding/plan.md",
+        "target_mode": "auto",
+        "allowed_prompts": [{"tool": "shell.run", "prompt": "cargo test"}]
+    });
+    let verdict = policy
+        .check(
+            "plan.exit",
+            &input,
+            &ctx_with_mode(SideEffect::None, PermissionMode::Plan),
+        )
+        .await
+        .unwrap();
+    match verdict {
+        Verdict::Ask(prompt) => {
+            assert!(!prompt.options.contains(&PromptOption::AllowAlways));
+            assert!(prompt.summary.contains("auto"));
+            assert!(prompt.summary.contains("cargo test"));
+        }
+        other => panic!("plan.exit must require explicit Ask, got {other:?}"),
+    }
+}

@@ -112,6 +112,7 @@ impl Runtime {
             tool: prompt.tool.clone(),
             summary: prompt.summary.clone(),
             risk: prompt.risk,
+            options: prompt.options.clone(),
         });
         let decision = self.prompter.prompt(prompt.clone()).await;
         let event = Event::PermissionResolved {
@@ -276,8 +277,9 @@ impl Runtime {
             );
             metrics::record_error("sandbox_advisory");
             let mut result = ToolResult::err_text(format!(
-                "sandbox denied ({reason}) [advisory]: {error_text}\n\
+                "[sandbox:{platform}] sandbox denied ({reason}) [advisory]: {error_text}\n\
                  提示：该错误疑似沙箱拒绝但未经内核级确认，未计入熔断计数",
+                platform = m.signature.platform,
                 reason = m.signature.reason
             ));
             result.metadata.sandbox_denied = Some(crate::model::SandboxDenyInfo {
@@ -305,7 +307,8 @@ impl Runtime {
                 metrics::record_error("sandbox");
                 ToolResult {
                     content: crate::model::ToolContent::Text(format!(
-                        "{summary}\n原始错误：{error_text}"
+                        "[sandbox:{platform}] {summary}\n原始错误：{error_text}",
+                        platform = m.signature.platform
                     )),
                     is_error: true,
                     metadata: crate::model::ToolResultMeta {
@@ -327,7 +330,8 @@ impl Runtime {
                 metrics::record_error("sandbox");
                 ToolResult {
                     content: crate::model::ToolContent::Text(format!(
-                        "沙箱拒绝（{reason}）：{error_text}\n\n{reminder}",
+                        "[sandbox:{platform}] 沙箱拒绝（{reason}）：{error_text}\n\n{reminder}",
+                        platform = m.signature.platform,
                         reason = m.signature.reason
                     )),
                     is_error: true,
@@ -343,8 +347,9 @@ impl Runtime {
             BreakerState::Closed => {
                 metrics::record_error("sandbox");
                 let mut result = ToolResult::err_text(format!(
-                    "sandbox denied ({reason}): {error_text}\n\
+                    "[sandbox:{platform}] sandbox denied ({reason}): {error_text}\n\
                      提示：可切换更宽松的沙箱预设（如 --sandbox workspace-write）重试",
+                    platform = m.signature.platform,
                     reason = m.signature.reason
                 ));
                 result.metadata.sandbox_denied = Some(crate::model::SandboxDenyInfo {

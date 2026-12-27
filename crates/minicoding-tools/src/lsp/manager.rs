@@ -113,16 +113,29 @@ fn normalize_uri_key(uri: &str) -> String {
     decoded_colon
 }
 
+/// 归一化 URI 到 `(monotonic_generation, diagnostics)` 的共享诊断缓存表。
+type DiagnosticsMap = Arc<Mutex<HashMap<String, (u64, Vec<LspDiagnostic>)>>>;
+
 struct RunningServer {
     stdin: Arc<Mutex<ChildStdin>>,
     pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>>,
-    diagnostics: Arc<Mutex<HashMap<String, Vec<LspDiagnostic>>>>,
+    /// 按归一化 URI 缓存 `(monotonic_generation, diagnostics)`，用于精准等待目标文件自身更新，避免其他文件诊断引发虚假唤醒。
+    diagnostics: DiagnosticsMap,
     diag_notify: Arc<Notify>,
     alive: Arc<AtomicBool>,
     doc_versions: Mutex<HashMap<String, i32>>,
     next_id: AtomicI64,
     child_pid: Option<u32>,
     child: Mutex<Child>,
+}
+
+/// 单次 LSP 文档同步最大允许字节数（2 MiB，防巨型生成文件 OOM 或阻塞语言服务器 stdin，C-07）。
+const MAX_LSP_SYNC_DOC_BYTES: u64 = 2 * 1024 * 1024;
+
+/// 文档同步结果：区分正常同步、超大/非普通文件跳过（服务器仍健康）与 LSP 传输故障。
+enum SyncDocOutcome {
+    Synced(String),
+    Skipped,
 }
 
 impl RunningServer {
@@ -202,8 +215,7 @@ impl RunningServer {
 
         let pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let diagnostics: Arc<Mutex<HashMap<String, Vec<LspDiagnostic>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let diagnostics: DiagnosticsMap = Arc::new(Mutex::new(HashMap::new()));
         let diag_notify = Arc::new(Notify::new());
         let alive = Arc::new(AtomicBool::new(true));
 
@@ -247,7 +259,11 @@ impl RunningServer {
                     && let Some(uri) = params.get("uri").and_then(Value::as_str)
                 {
                     let parsed = parse_diagnostics(params.get("diagnostics"));
-                    diag_bg.lock().await.insert(normalize_uri_key(uri), parsed);
+                    let key = normalize_uri_key(uri);
+                    let mut guard = diag_bg.lock().await;
+                    let next_gen = guard.get(&key).map_or(1, |(g, _)| g.saturating_add(1));
+                    guard.insert(key, (next_gen, parsed));
+                    drop(guard);
                     notify_bg.notify_waiters();
                 }
             }
@@ -334,9 +350,21 @@ impl RunningServer {
         }
     }
 
-    async fn sync_document(&self, path: &Utf8Path, language_id: &str) -> std::io::Result<String> {
+    async fn sync_document(
+        &self,
+        path: &Utf8Path,
+        language_id: &str,
+    ) -> std::io::Result<SyncDocOutcome> {
+        let Ok(meta) = tokio::fs::symlink_metadata(path.as_std_path()).await else {
+            return Ok(SyncDocOutcome::Skipped);
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_LSP_SYNC_DOC_BYTES {
+            return Ok(SyncDocOutcome::Skipped);
+        }
+        let Ok(text) = tokio::fs::read_to_string(path.as_std_path()).await else {
+            return Ok(SyncDocOutcome::Skipped);
+        };
         let uri = path_to_file_uri(path);
-        let text = tokio::fs::read_to_string(path.as_std_path()).await?;
         let mut versions = self.doc_versions.lock().await;
         if let Some(ver) = versions.get_mut(&uri) {
             *ver += 1;
@@ -366,7 +394,7 @@ impl RunningServer {
             )
             .await?;
         }
-        Ok(uri)
+        Ok(SyncDocOutcome::Synced(uri))
     }
 }
 
@@ -518,22 +546,51 @@ impl LspClientManager {
         let Some(server) = self.get_or_spawn(workdir, &spec).await else {
             return Vec::new();
         };
-        // 先注册通知等待再同步文档，避免诊断在 sync 与等待之间抢先到达而盲等完整超时窗口。
-        let notified = server.diag_notify.notified();
-        let Ok(uri) = server.sync_document(path, spec.language_id).await else {
-            server.alive.store(false, Ordering::Release);
-            return Vec::new();
+        // 同步注册 `Notify` waiter 并记录目标 URI 当前诊断代次后再发送文档变更，
+        // 避免：① 信号抢先到达导致盲等；② 其他无关文件的 `publishDiagnostics` 虚假唤醒导致读取旧诊断。
+        let target_key = normalize_uri_key(&path_to_file_uri(path));
+        let prev_gen = server
+            .diagnostics
+            .lock()
+            .await
+            .get(&target_key)
+            .map_or(0, |(g, _)| *g);
+        let uri = match server.sync_document(path, spec.language_id).await {
+            Ok(SyncDocOutcome::Synced(u)) => u,
+            Ok(SyncDocOutcome::Skipped) => return Vec::new(),
+            Err(_) => {
+                server.alive.store(false, Ordering::Release);
+                return Vec::new();
+            }
         };
+        let uri_key = normalize_uri_key(&uri);
         if !wait.is_zero() {
-            let _ = tokio::time::timeout(wait.min(Duration::from_millis(500)), notified).await;
+            let deadline = tokio::time::Instant::now() + wait.min(Duration::from_millis(500));
+            loop {
+                let notified = server.diag_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let ready = !server.is_alive()
+                    || server
+                        .diagnostics
+                        .lock()
+                        .await
+                        .get(&uri_key)
+                        .is_some_and(|(g, _)| *g > prev_gen);
+                if ready {
+                    break;
+                }
+                if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                    break;
+                }
+            }
         }
         server
             .diagnostics
             .lock()
             .await
-            .get(&normalize_uri_key(&uri))
-            .cloned()
-            .unwrap_or_default()
+            .get(&uri_key)
+            .map_or_default(|(_, d)| d.clone())
     }
 
     /// 查询给定位置的定义跳转（`textDocument/definition`）。
@@ -546,7 +603,11 @@ impl LspClientManager {
     ) -> Option<Value> {
         let spec = server_spec_for_path(path)?;
         let server = self.get_or_spawn(workdir, &spec).await?;
-        let uri = server.sync_document(path, spec.language_id).await.ok()?;
+        let SyncDocOutcome::Synced(uri) =
+            server.sync_document(path, spec.language_id).await.ok()?
+        else {
+            return None;
+        };
         let resp = server
             .request(
                 "textDocument/definition",
@@ -574,7 +635,11 @@ impl LspClientManager {
     ) -> Option<Value> {
         let spec = server_spec_for_path(path)?;
         let server = self.get_or_spawn(workdir, &spec).await?;
-        let uri = server.sync_document(path, spec.language_id).await.ok()?;
+        let SyncDocOutcome::Synced(uri) =
+            server.sync_document(path, spec.language_id).await.ok()?
+        else {
+            return None;
+        };
         let resp = server
             .request(
                 "textDocument/references",
@@ -597,7 +662,11 @@ impl LspClientManager {
     pub async fn document_symbols(&self, workdir: &Utf8Path, path: &Utf8Path) -> Option<Value> {
         let spec = server_spec_for_path(path)?;
         let server = self.get_or_spawn(workdir, &spec).await?;
-        let uri = server.sync_document(path, spec.language_id).await.ok()?;
+        let SyncDocOutcome::Synced(uri) =
+            server.sync_document(path, spec.language_id).await.ok()?
+        else {
+            return None;
+        };
         let resp = server
             .request(
                 "textDocument/documentSymbol",

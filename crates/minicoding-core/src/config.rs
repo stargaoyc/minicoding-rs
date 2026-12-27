@@ -80,8 +80,8 @@ pub struct ProviderConfig {
     pub default: String,
     /// 自定义 provider 显示名（用于日志/metrics/UI，不影响协议分派）。
     ///
-    /// 未设置（`None`）时回退到 `default`（如 `"openai"`/`"anthropic"`/`"ollama"`）。
-    /// 设置后允许用户为 `OpenAI` 兼容 API（`DeepSeek`/`Moonshot`/`vLLM` 等）指定可读名称，
+    /// 未设置（`None`）时回退到 `default`（`"openai"` 或 `"openai-responses"`）。
+    /// 设置后允许用户为 `OpenAI` 兼容网关（`DeepSeek`/`OpenRouter`/`Ollama`/`vLLM` 等）指定可读名称，
     /// 如 `name = "deepseek"` → 日志显示 `provider=deepseek` 而非 `provider=openai`。
     pub name: Option<String>,
     pub api_base: String,
@@ -117,7 +117,7 @@ pub struct ProviderConfig {
 /// 仅 `model` 必填；`kind`/`api_base`/`api_key` 缺省时继承主 `[provider]` 配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FallbackProviderConfig {
-    /// 可选协议类型（`openai` / `openai-responses` / `anthropic` / `ollama`；`None` 继承主 provider）。
+    /// 可选协议类型（`openai` / `openai-responses`；`None` 继承主 provider）。
     pub kind: Option<String>,
     /// 可选自定义显示名（用于日志/指标区分）。
     pub name: Option<String>,
@@ -137,7 +137,7 @@ pub type RoleProviderConfig = FallbackProviderConfig;
 /// 仅 `model` 必填；`api_base`/`api_key` 为 `None` 时继承主 `[provider]` 配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SmallProviderConfig {
-    /// 小模型名称（如 `gpt-4o-mini`）。
+    /// 小模型名称（由用户按所用 `OpenAI` 兼容网关配置）。
     pub model: String,
     /// API base URL（`None` → 继承主 provider）。
     pub api_base: Option<String>,
@@ -152,7 +152,7 @@ impl Default for ProviderConfig {
             name: None,
             api_base: "https://api.openai.com/v1".into(),
             api_key: String::new(),
-            model: "gpt-4o-mini".into(),
+            model: String::new(),
             timeout_sec: 120,
             max_retries: 3,
             small: None,

@@ -9,11 +9,12 @@
 //! `Command::pre_exec` 在**子进程** fork 后 exec 前调用 `sandbox_init`。
 //! 父进程不被约束，子进程 exec 后 Seatbelt 约束持久保持（内核级跨 exec）。
 //!
-//! ## 临时文件生命周期
+//! ## 内存直传零临时文件
 //!
-//! Profile 写入 tempfile 随机名 `.sb`，`pre_exec` 内
-//! `sandbox_init` 成功读取后立即删除（profile 已加载进内核，文件不再需要）。
-//! 若 `sandbox_init` 失败也删除临时文件并返回错误。
+//! `apply()` 在**父进程**生成 Seatbelt Scheme profile 并构造 `CString`，然后通过
+//! `Command::pre_exec` 在**子进程** fork 后 exec 前以 `flags = 0` 直接调用 `sandbox_init`
+//! 加载内存中的 profile 字符串——彻底消除临时 `.sb` 文件在 `sandbox_init` 生效后因写拒绝
+//! 导致的泄漏与 `/tmp` 磁盘 I/O，同时保持 `pre_exec` 成功路径零堆分配。
 //!
 //! ## 限制
 //!
@@ -26,8 +27,8 @@ use minicoding_core::sandbox::{SandboxDriver, SandboxError, SandboxPolicy, Spawn
 use std::ffi::CString;
 use std::os::unix::process::CommandExt;
 
-/// `SANDBOX_NAMED_EXTERNAL`：从文件路径加载 profile（见 `<sandbox.h>`）。
-const SANDBOX_NAMED_EXTERNAL: u64 = 0x2;
+/// 内存直传 Seatbelt profile 标志（0 = `profile` 参数为内联 Scheme 源码字符串，见 `<sandbox.h>`）。
+const SANDBOX_INLINE_PROFILE: u64 = 0;
 
 unsafe extern "C" {
     /// 初始化沙箱（deprecated but functional，见 `<sandbox.h>`）。
@@ -122,53 +123,18 @@ fn apply_seatbelt(
         tracing::error!(error = %e, "seatbelt profile 构建失败");
         e
     })?;
+    // 在父进程预先构造 NUL 结尾 CString：消除 pre_exec 内堆分配与临时 `.sb` 文件泄漏
+    // （旧版在 sandbox_init 启用写拒绝后再删临时文件会因 EPERM 持续泄漏 `.sb` 文件）。
+    let profile_c = CString::new(profile)
+        .map_err(|e| SandboxError::Io(std::io::Error::other(e.to_string())))?;
 
-    // tempfile 随机名 + 0600——消除 `/tmp` 可预测名的符号链接竞争窗口。
-    // NamedTempFile 不 drop（disable_cleanup 等价：保留路径），由 pre_exec 内
-    // sandbox_init 成功后删除；失败路径随 TempPath drop 清理。
-    // 残留窗口（如实记录）：keep() 之后若 Command
-    // 在 fork 前（而非 exec 阶段）失败，父进程侧无清理钩子会残留一个 .sb 文件
-    // ——std 无"spawn 完成回调"，彻底闭环需调用方协作；exec 阶段失败
-    // （program-not-found 等）发生在 pre_exec 之后，子进程仍会正常删除。
-    let tmp_file = tempfile::Builder::new()
-        .prefix("minicoding-seatbelt")
-        .suffix(".sb")
-        .tempfile()
-        .map_err(|e| SandboxError::Io(std::io::Error::other(e.to_string())))?;
-    // 写入 profile 后保留路径（into_temp_path().keep() → io::Result<PathBuf>）
-    use std::io::Write as _;
-    write!(tmp_file.as_file(), "{profile}")
-        .map_err(|e| SandboxError::Io(std::io::Error::other(e.to_string())))?;
-    tmp_file
-        .as_file()
-        .sync_all()
-        .map_err(|e| SandboxError::Io(std::io::Error::other(e.to_string())))?;
-    let tmp_path_buf = tmp_file
-        .into_temp_path()
-        .keep()
-        .map_err(|e| SandboxError::Io(e.into()))?;
-    let tmp_path = tmp_path_buf.to_string_lossy().into_owned();
-
-    // pre_exec 闭包：子进程内调 sandbox_init，成功后删除临时文件。
-    let profile_path = tmp_path;
     unsafe {
         cmd.pre_exec(move || {
-            let path_c = match CString::new(profile_path.as_str()) {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = std::fs::remove_file(&profile_path);
-                    return Err(std::io::Error::other(e.to_string()));
-                }
-            };
             let mut errbuf: *mut std::os::raw::c_char = std::ptr::null_mut();
 
-            // SAFETY: sandbox_init 读取 profile 文件路径，加载 Seatbelt 规则到内核。
-            // errbuf 由 sandbox 分配，失败时需 sandbox_free_error 释放。
-            // pre_exec 在 fork 后单线程上下文，无并发风险。
-            let rc = sandbox_init(path_c.as_ptr(), SANDBOX_NAMED_EXTERNAL, &mut errbuf);
-
-            // 临时文件已读取完毕（无论成功失败），删除。
-            let _ = std::fs::remove_file(&profile_path);
+            // SAFETY: profile_c 为父进程预构造的合法 NUL 结尾 Seatbelt Scheme 字符串；
+            // flags = 0 表示内存直传 profile；pre_exec 运行于 fork 后单线程上下文。
+            let rc = sandbox_init(profile_c.as_ptr(), SANDBOX_INLINE_PROFILE, &mut errbuf);
 
             if rc != 0 {
                 let msg = if errbuf.is_null() {

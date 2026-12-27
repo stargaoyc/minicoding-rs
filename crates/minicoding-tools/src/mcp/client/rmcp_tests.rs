@@ -295,7 +295,28 @@ fn mcp_http_url_blocks_metadata_and_non_http_schemes() {
     assert!(validate_mcp_http_url("srv", "https://api.example.com/mcp").is_ok());
     assert!(validate_mcp_http_url("srv", "http://169.254.169.254/latest/meta-data/").is_err());
     assert!(validate_mcp_http_url("srv", "http://[::ffff:169.254.169.254]/").is_err());
+    // IPv6 隧道封装（NAT64 / 6to4 / IPv4-compatible / Teredo）与多播地址必须拦截
+    assert!(validate_mcp_http_url("srv", "http://[64:ff9b::169.254.169.254]/").is_err());
+    assert!(validate_mcp_http_url("srv", "http://[2002:a9fe:a9fe::1]/").is_err());
+    assert!(validate_mcp_http_url("srv", "http://[::169.254.169.254]/").is_err());
+    assert!(validate_mcp_http_url("srv", "http://[2001::0102:0304:0506:5601:5601]/").is_err());
+    assert!(validate_mcp_http_url("srv", "http://224.0.0.1/").is_err());
+    assert!(validate_mcp_http_url("srv", "http://[ff02::1]/").is_err());
     assert!(validate_mcp_http_url("srv", "file:///etc/passwd").is_err());
+    // 敏感宿主环境变量扩展拦截覆盖 MINICODING_* / DATABASE_URL / REDIS_URL / *_CREDENTIAL(S)
+    for var in [
+        "MINICODING_AUTH_TOKEN",
+        "MINICODING_CUSTOM_KEY",
+        "DATABASE_URL",
+        "REDIS_URL",
+        "CLOUD_CREDENTIAL",
+        "APP_CREDENTIALS",
+    ] {
+        assert!(
+            is_sensitive_host_env_var(var),
+            "must classify `{var}` as sensitive host env var"
+        );
+    }
 }
 
 #[test]

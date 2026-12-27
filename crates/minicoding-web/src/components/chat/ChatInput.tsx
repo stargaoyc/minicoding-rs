@@ -27,6 +27,10 @@ interface ChatInputProps {
   onSend: (text: string, attachments?: Attachment[]) => void;
   /** 轮中实时纠偏回调（`POST /sessions/{id}/steer`）：运行中按 Enter 直接注入纠偏而非阻塞。 */
   onSteer?: (text: string) => void;
+  /** 输入框斜杠命令分派（`/compact`、`/rewind`、`/undo`、`/mode ...`、`/model ...`、`/diff` 等）。 */
+  onSlashCommand?: (command: string) => void;
+  /** 当前工作区根目录文件/目录列表（供 `@` 路径自动补全使用）。 */
+  workspaceFiles?: string[];
   onCancel?: () => void;
   /** 回合运行中（跨多步工具调用始终为 true，右侧固定显示红色停止按钮）。 */
   isStreaming: boolean;
@@ -37,6 +41,26 @@ interface ChatInputProps {
   /** 输入框硬禁用（会话不可用等场景）。 */
   disabled?: boolean;
 }
+
+interface CompletionItem {
+  insert: string;
+  label: string;
+  desc: string;
+  executeImmediately?: boolean;
+}
+
+const SLASH_SUGGESTIONS: CompletionItem[] = [
+  { insert: "/compact", label: "/compact", desc: "压缩当前上下文（V2 Compaction）", executeImmediately: true },
+  { insert: "/undo", label: "/undo", desc: "检查点：仅还原最近一步代码改动（保留对话）", executeImmediately: true },
+  { insert: "/rewind", label: "/rewind", desc: "检查点：还原代码并回退对话到上一检查点", executeImmediately: true },
+  { insert: "/redo-rewind", label: "/redo-rewind", desc: "撤销最近一次检查点回溯", executeImmediately: true },
+  { insert: "/mode auto", label: "/mode auto", desc: "切换「智能自动」模式（自动编辑+安全测试）", executeImmediately: true },
+  { insert: "/mode plan", label: "/mode plan", desc: "切换「规划（只读）」模式", executeImmediately: true },
+  { insert: "/mode default", label: "/mode default", desc: "切换「严格审批」模式", executeImmediately: true },
+  { insert: "/model ", label: "/model <name>", desc: "在当前会话热切换模型" },
+  { insert: "/diff", label: "/diff", desc: "查看 Shadow Git 工作区改动", executeImmediately: true },
+  { insert: "/trace", label: "/trace", desc: "打开/关闭运行流程时间线", executeImmediately: true },
+];
 
 /** 输入框最大高度（与 `max-h-32` 一致，超出滚动）。 */
 const MAX_HEIGHT = 128;
@@ -75,6 +99,8 @@ function pushInputHistory(history: string[], text: string): void {
 export function ChatInput({
   onSend,
   onSteer,
+  onSlashCommand,
+  workspaceFiles = [],
   onCancel,
   isStreaming,
   isCancelling = false,
@@ -83,6 +109,8 @@ export function ChatInput({
 }: ChatInputProps) {
   const [text, setText] = useState("");
   const [images, setImages] = useState<PendingImage[]>([]);
+  const [menuIndex, setMenuIndex] = useState(0);
+  const [menuDismissed, setMenuDismissed] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // 历史浏览游标：null = 正在编辑新内容；否则指向 inputHistory 下标
@@ -108,6 +136,62 @@ export function ChatInput({
   }, [blockedHint]);
 
   const canSend = (text.trim().length > 0 || images.length > 0) && !sendDisabled && !disabled;
+
+  // 计算 `/` 斜杠命令或 `@file` 路径自动补全候选项
+  const activeMenu: { kind: "slash" | "at"; tokenStart: number; items: CompletionItem[] } | null = (() => {
+    if (menuDismissed || disabled || isStreaming) return null;
+    if (text.startsWith("/") && !text.includes("\n")) {
+      const q = text.trim().toLowerCase();
+      const matched = SLASH_SUGGESTIONS.filter(
+        (s) => s.label.toLowerCase().includes(q) || s.desc.toLowerCase().includes(q),
+      );
+      if (matched.length > 0) {
+        return { kind: "slash", tokenStart: 0, items: matched.slice(0, 8) };
+      }
+      return null;
+    }
+    const atMatch = /(?:^|\s)@([^\s]*)$/.exec(text);
+    if (atMatch && workspaceFiles.length > 0) {
+      const prefix = atMatch[1].toLowerCase();
+      const tokenStart = text.lastIndexOf("@");
+      const matched: CompletionItem[] = workspaceFiles
+        .filter((f) => !prefix || f.toLowerCase().includes(prefix))
+        .slice(0, 8)
+        .map((f) => ({
+          insert: `@${f} `,
+          label: `@${f}`,
+          desc: f.endsWith("/") ? "目录" : "工作区文件",
+        }));
+      if (matched.length > 0) {
+        return { kind: "at", tokenStart, items: matched };
+      }
+    }
+    return null;
+  })();
+
+  const applyCompletion = (item: CompletionItem) => {
+    if (!activeMenu) return;
+    if (activeMenu.kind === "slash") {
+      if (item.executeImmediately && onSlashCommand) {
+        setText("");
+        setMenuIndex(0);
+        const el = textareaRef.current;
+        if (el) el.style.height = "auto";
+        onSlashCommand(item.insert);
+        return;
+      }
+      setText(item.insert);
+      setMenuIndex(0);
+      setMenuDismissed(true);
+      textareaRef.current?.focus();
+      return;
+    }
+    const nextText = `${text.slice(0, activeMenu.tokenStart)}${item.insert}`;
+    setText(nextText);
+    setMenuIndex(0);
+    setMenuDismissed(false);
+    textareaRef.current?.focus();
+  };
 
   const appendImageFiles = async (files: FileList | File[]) => {
     const incoming = Array.from(files);
@@ -156,6 +240,15 @@ export function ChatInput({
     if (disabled) {
       return;
     }
+    if (trimmed.startsWith("/") && images.length === 0 && onSlashCommand && !sendDisabled) {
+      setText("");
+      setHistIndex(null);
+      setMenuDismissed(false);
+      const el = textareaRef.current;
+      if (el) el.style.height = "auto";
+      onSlashCommand(trimmed);
+      return;
+    }
     if (sendDisabled) {
       if (onSteer && trimmed) {
         onSteer(trimmed);
@@ -187,9 +280,11 @@ export function ChatInput({
 
   const handleChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
     setText(e.target.value);
-    // 手动编辑时退出历史浏览模式
+    // 手动编辑时退出历史浏览模式并恢复补全菜单
     setHistIndex(null);
     setBlockedHint(null);
+    setMenuDismissed(false);
+    setMenuIndex(0);
     // 自适应高度：先复位再取 scrollHeight，受 MAX_HEIGHT 上限约束
     const el = e.target;
     el.style.height = "auto";
@@ -197,6 +292,29 @@ export function ChatInput({
   };
 
   const handleKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (activeMenu && activeMenu.items.length > 0) {
+      const clamped = Math.min(menuIndex, activeMenu.items.length - 1);
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setMenuIndex((clamped + 1) % activeMenu.items.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setMenuIndex((clamped - 1 + activeMenu.items.length) % activeMenu.items.length);
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing)) {
+        e.preventDefault();
+        applyCompletion(activeMenu.items[clamped]);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setMenuDismissed(true);
+        return;
+      }
+    }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       handleSend();
@@ -235,7 +353,37 @@ export function ChatInput({
 
   return (
     <div className="border-t border-[var(--color-border)] bg-[var(--color-bg)]/85 px-4 py-3 backdrop-blur-sm">
-      <div className="mx-auto max-w-3xl">
+      <div className="relative mx-auto max-w-3xl">
+        {activeMenu && activeMenu.items.length > 0 && (
+          <div className="mb-2 overflow-hidden rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)] p-1 shadow-lg">
+            <div className="px-2 py-1 text-[10px] uppercase tracking-wider text-[var(--color-text-muted)]">
+              {activeMenu.kind === "slash" ? "斜杠命令（↑↓ 选择 · Tab/Enter 执行）" : "工作区文件引用（@）"}
+            </div>
+            {activeMenu.items.map((item, idx) => {
+              const selected = idx === Math.min(menuIndex, activeMenu.items.length - 1);
+              return (
+                <button
+                  key={item.label}
+                  type="button"
+                  onMouseEnter={() => setMenuIndex(idx)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applyCompletion(item);
+                  }}
+                  className={cn(
+                    "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors",
+                    selected
+                      ? "bg-[var(--color-accent)]/15 text-[var(--color-text)]"
+                      : "text-[var(--color-text-muted)] hover:bg-[var(--color-surface-2)]",
+                  )}
+                >
+                  <span className="font-mono font-medium text-[var(--color-text)]">{item.label}</span>
+                  <span className="truncate text-[11px] text-[var(--color-text-muted)]">{item.desc}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
         {blockedHint && (
           <div className="mb-2 flex items-center gap-1.5 rounded-lg border border-[var(--color-risk-medium)]/35 bg-[var(--color-risk-medium)]/10 px-2.5 py-1.5 text-xs text-[var(--color-risk-medium)]">
             <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
@@ -302,7 +450,7 @@ export function ChatInput({
                 ? onSteer
                   ? "运行中… 输入补充要求按 Enter 实时纠偏，或点右侧停止（Esc）"
                   : "正在运行… 可点击右侧停止按钮随时中止"
-                : "描述你的开发任务，Enter 发送，Shift+Enter 换行，Ctrl+V 粘贴截图…"
+                : "输入任务，`/` 快捷命令，`@` 引用工作区文件，Shift+Enter 换行，Ctrl+V 粘贴截图…"
             }
             rows={1}
             disabled={disabled}

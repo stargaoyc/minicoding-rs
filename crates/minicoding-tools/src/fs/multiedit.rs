@@ -132,6 +132,11 @@ impl Tool for FsMultiEdit {
 
             let edit_count = args.edits.len();
             let summary = if let Some(ref checksum) = args.checksum {
+                if let Some(msg) =
+                    crate::fs::sensitive_redacted_hashline_guard(&args.path, &path, &content)
+                {
+                    return Ok(ToolResult::err_text(msg));
+                }
                 let mut h_edits = Vec::with_capacity(edit_count);
                 for (i, e) in args.edits.into_iter().enumerate() {
                     let start_line = e.start_line.ok_or_else(|| {
@@ -166,7 +171,7 @@ impl Tool for FsMultiEdit {
                     Err(e) => {
                         let hint_line = h_edits.first().map(|ed| ed.start_line);
                         let actionable = crate::fs::format_hashline_error_redacted(
-                            &path, &content, &e, hint_line,
+                            &args.path, &path, &content, &e, hint_line,
                         );
                         return Ok(ToolResult::err_text(actionable));
                     }

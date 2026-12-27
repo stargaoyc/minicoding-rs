@@ -85,15 +85,26 @@ impl Tool for UiAsk {
         };
         let url_preview = match params.get("url").and_then(|v| v.as_str()).map(str::trim) {
             Some(u) if !u.is_empty() => {
-                if u.starts_with("https://") || u.starts_with("http://") {
-                    Some(u.to_string())
-                } else {
+                let after_scheme = u
+                    .strip_prefix("https://")
+                    .or_else(|| u.strip_prefix("http://"));
+                let Some(rest) = after_scheme else {
                     return Box::pin(async {
                         Err(ToolError::InvalidInput(
                             "ui.ask url must start with http:// or https://".into(),
                         ))
                     });
+                };
+                let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+                if authority.is_empty() || authority.contains('@') {
+                    return Box::pin(async {
+                        Err(ToolError::InvalidInput(
+                            "ui.ask url must contain a valid host without embedded credentials"
+                                .into(),
+                        ))
+                    });
                 }
+                Some(u.to_string())
             }
             _ => None,
         };
@@ -125,6 +136,7 @@ impl Tool for UiAsk {
                     tool: prompt.tool.clone(),
                     summary: prompt.summary.clone(),
                     risk: prompt.risk,
+                    options: prompt.options.clone(),
                 },
             );
             let decision = prompter.prompt(prompt.clone()).await;

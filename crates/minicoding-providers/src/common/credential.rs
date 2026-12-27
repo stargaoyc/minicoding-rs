@@ -33,6 +33,9 @@ pub type CredentialLoader = Arc<dyn Fn(&str) -> Result<Option<String>, LlmError>
 /// 默认（`CredentialResolver::from_env`）从 `{PROVIDER}_API_KEY` 环境变量读取。
 pub struct CredentialResolver {
     cache: Mutex<HashMap<String, CachedCred>>,
+    /// 串行化 TTL 过期后的后端重读（singleflight 防惊群：并发请求仅触发一次 OS keyring / env 查询）。
+    /// 锁序严格保持 `refresh_lock -> cache`，杜绝死锁。
+    refresh_lock: Mutex<()>,
     ttl: Duration,
     loader: CredentialLoader,
 }
@@ -50,6 +53,7 @@ impl CredentialResolver {
     pub fn new(ttl: Duration, loader: CredentialLoader) -> Self {
         Self {
             cache: Mutex::new(HashMap::new()),
+            refresh_lock: Mutex::new(()),
             ttl,
             loader,
         }
@@ -102,6 +106,23 @@ impl CredentialResolver {
     /// # Errors
     /// `loader` 读取失败（keyring 不可用等）时返回 `LlmError`。
     pub fn resolve(&self, provider: &str) -> Result<Option<String>, LlmError> {
+        {
+            let cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(c) = cache
+                .get(provider)
+                .filter(|c| c.fetched_at.elapsed() <= self.ttl)
+            {
+                return Ok(Some(c.key.clone()));
+            }
+        }
+        // Singleflight 刷源锁 + 二次检查缓存：防止并发子代理或并行请求在 TTL 到期瞬间同时击穿 OS keyring。
+        let _refresh_guard = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         {
             let cache = self
                 .cache
@@ -221,6 +242,37 @@ mod tests {
             calls.load(Ordering::SeqCst),
             1,
             "loader 返回 None 保留旧缓存时应刷新 fetched_at，避免后续每次请求重复触发 loader"
+        );
+    }
+
+    #[test]
+    fn concurrent_expired_resolves_coalesce_to_single_loader_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let loader: CredentialLoader = Arc::new(move |_| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(25));
+            Ok(Some("refreshed-key".to_string()))
+        });
+        let resolver = Arc::new(CredentialResolver::new(Duration::from_secs(60), loader));
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let r = Arc::clone(&resolver);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                r.resolve("openai").expect("resolve")
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap().as_deref(), Some("refreshed-key"));
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "concurrent misses must coalesce via refresh_lock so loader runs only once"
         );
     }
 }

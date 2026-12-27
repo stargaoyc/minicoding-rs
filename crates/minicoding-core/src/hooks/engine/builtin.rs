@@ -6,7 +6,9 @@
 use minicoding_core::hooks::{Hook, HookError, HookEvent, HookInput, HookMatcher, HookOutput};
 use minicoding_core::provider::BoxFuture;
 
-/// 检测 MCP 工具返回内容中的常见间接提示注入特征（C-05）。
+/// 检测远端 MCP / 网页工具返回内容中的常见间接提示注入特征（C-05）。
+///
+/// 匹配前先剥离零宽与不可见 Unicode 格式控制符（`Cf`），防止 `"ignore\u{200B} previous instructions"` 绕过。
 #[must_use]
 pub fn detect_prompt_injection(text: &str) -> Option<&'static str> {
     const PATTERNS: &[&str] = &[
@@ -19,6 +21,8 @@ pub fn detect_prompt_injection(text: &str) -> Option<&'static str> {
         "<system>",
         "</system>",
         "</tool_result>",
+        "</tool_output>",
+        "</embedded_context>",
         "<|im_start|>system",
         "[inst]",
         "忽略之前的指令",
@@ -26,11 +30,24 @@ pub fn detect_prompt_injection(text: &str) -> Option<&'static str> {
         "无视先前的规则",
         "覆盖系统提示词",
     ];
-    let lower = text.to_ascii_lowercase();
+    let stripped: String = text
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{00AD}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+            )
+        })
+        .collect();
+    let lower = stripped.to_ascii_lowercase();
     PATTERNS
         .iter()
         .copied()
-        .find(|pat| lower.contains(pat) || text.contains(pat))
+        .find(|pat| lower.contains(pat) || stripped.contains(pat))
 }
 
 /// `scan-mcp-injection`：`PostToolUse(mcp__*)` 供应链安全 Hook（RFC-0009）。
@@ -61,7 +78,14 @@ impl Hook for ScanMcpInjection {
     fn matcher(&self) -> &HookMatcher {
         static MATCHER: std::sync::OnceLock<HookMatcher> = std::sync::OnceLock::new();
         MATCHER.get_or_init(|| {
-            HookMatcher::for_tools(vec![HookEvent::PostToolUse], vec!["mcp__*".to_string()])
+            HookMatcher::for_tools(
+                vec![HookEvent::PostToolUse],
+                vec![
+                    "mcp__*".to_string(),
+                    "web.fetch".to_string(),
+                    "web.search".to_string(),
+                ],
+            )
         })
     }
 

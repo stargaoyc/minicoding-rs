@@ -110,9 +110,19 @@ pub async fn spawn_sidecar_standalone() -> Result<SessionInfo> {
 
     let stdout = child.stdout.take().context("sidecar stdout 不可用")?;
     let stderr = child.stderr.take();
+    // 立即并发排空 stderr，避免 sidecar 启动期向 stderr 输出超过 4 KiB 管道缓冲区时阻塞写端，
+    // 导致 stdout 永远来不及打印监听端口而触发虚假 10s 超时死锁。
+    let stderr_task = stderr.map(|err_pipe| {
+        tokio::spawn(async move {
+            let mut err_reader = BufReader::new(err_pipe).lines();
+            while let Ok(Some(line)) = err_reader.next_line().await {
+                log::warn!("sidecar stderr: {}", redact_token_line(&line));
+            }
+        })
+    });
     let mut reader = BufReader::new(stdout).lines();
 
-    let port = tokio::time::timeout(SIDECAR_TIMEOUT, async {
+    let port = match tokio::time::timeout(SIDECAR_TIMEOUT, async {
         while let Ok(Some(line)) = reader.next_line().await {
             log::info!("sidecar stdout: {}", redact_token_line(&line));
             if let Some(p) = parse_port(&line) {
@@ -122,7 +132,17 @@ pub async fn spawn_sidecar_standalone() -> Result<SessionInfo> {
         anyhow::bail!("sidecar 未输出端口信息")
     })
     .await
-    .context("sidecar 启动超时")??;
+    .context("sidecar 启动超时")
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) | Err(e) => {
+            let _ = child.start_kill();
+            if let Some(task) = stderr_task {
+                task.abort();
+            }
+            return Err(e);
+        }
+    };
 
     // 托管子进程句柄，防止函数返回时触发 kill_on_drop 立即杀死刚启动的 sidecar；
     // 若此前已有旧 standalone sidecar，先终止旧实例避免孤儿进程。
@@ -134,20 +154,12 @@ pub async fn spawn_sidecar_standalone() -> Result<SessionInfo> {
             let _ = old.start_kill();
         }
     }
-    // 后台持续排空 stdout/stderr 管道，避免管道关闭触发 BrokenPipe 或缓冲区写满阻塞 sidecar。
+    // 后台持续排空 stdout 管道，避免管道关闭触发 BrokenPipe 或缓冲区写满阻塞 sidecar。
     tokio::spawn(async move {
         while let Ok(Some(line)) = reader.next_line().await {
             log::info!("sidecar: {}", redact_token_line(&line));
         }
     });
-    if let Some(stderr) = stderr {
-        tokio::spawn(async move {
-            let mut err_reader = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = err_reader.next_line().await {
-                log::warn!("sidecar stderr: {}", redact_token_line(&line));
-            }
-        });
-    }
 
     log::info!("sidecar 已启动: port={port}, pid={pid}");
     Ok(SessionInfo { port, pid, token })
@@ -334,8 +346,10 @@ pub async fn spawn_sidecar(app: &tauri::AppHandle) -> Result<SessionInfo> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(old) = guard.take() {
+            let old_pid = old.pid();
             log::info!("检测到旧 sidecar 进程，正在终止...");
             let _ = old.kill();
+            force_kill_by_pid(old_pid);
         }
         *guard = Some(child);
     }
@@ -352,7 +366,7 @@ pub async fn spawn_sidecar(app: &tauri::AppHandle) -> Result<SessionInfo> {
                 }
                 CommandEvent::Stderr(line_bytes) => {
                     let line = String::from_utf8_lossy(&line_bytes);
-                    log::warn!("sidecar stderr: {}", line.trim());
+                    log::warn!("sidecar stderr: {}", redact_token_line(line.trim()));
                 }
                 _ => {}
             }
@@ -375,7 +389,8 @@ pub async fn spawn_sidecar(app: &tauri::AppHandle) -> Result<SessionInfo> {
                     log::info!("sidecar: {}", redact_token_line(line.trim()));
                 }
                 CommandEvent::Stderr(line_bytes) => {
-                    log::warn!("sidecar: {}", String::from_utf8_lossy(&line_bytes).trim());
+                    let line = String::from_utf8_lossy(&line_bytes);
+                    log::warn!("sidecar: {}", redact_token_line(line.trim()));
                 }
                 _ => {}
             }

@@ -84,17 +84,26 @@ impl OpenAiProvider {
         model: impl Into<String>,
     ) -> Result<Self, LlmError> {
         let model_str = model.into();
+        let api_base_str = api_base.into();
         let tokenizer = TiktokenTokenizer::new_for_model(&model_str).map_err(LlmError::Parse)?;
         let client = crate::common::shared_http_client()?;
         let key = api_key.into();
         let resolver = if key.is_empty() {
-            crate::common::CredentialResolver::from_env()
+            if crate::common::is_loopback_api_base(&api_base_str) {
+                // 本机环回 OpenAI 兼容服务（Ollama / vLLM / LM Studio）免鉴权，绝不泄漏宿主 OPENAI_API_KEY（C-04）。
+                crate::common::CredentialResolver::new(
+                    crate::common::credential::DEFAULT_TTL,
+                    Arc::new(|_| Ok(None)),
+                )
+            } else {
+                crate::common::CredentialResolver::from_env()
+            }
         } else {
             crate::common::CredentialResolver::static_key(PROVIDER_ID, key)
         };
         Ok(Self {
             display_name,
-            api_base: api_base.into(),
+            api_base: api_base_str,
             resolver: Arc::new(resolver),
             model: model_str,
             client,
@@ -208,20 +217,22 @@ impl OpenAiProvider {
         body
     }
 
-    /// 构造鉴权 headers（每次请求经 resolver 重解析凭证，换 key 零重启）。
+    /// 构造鉴权 headers（每次请求经 resolver 重解析凭证，换 key 零重启；本机环回端点允许无密钥访问）。
     fn auth_headers(&self) -> Result<HeaderMap, LlmError> {
-        let key = self
-            .resolver
-            .resolve(PROVIDER_ID)?
-            .ok_or(LlmError::NotConfigured)?;
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let bearer = format!("Bearer {key}");
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&bearer)
-                .map_err(|e| LlmError::Network(format!("invalid api key: {e}")))?,
-        );
+        match self.resolver.resolve(PROVIDER_ID)? {
+            Some(key) if !key.is_empty() => {
+                let bearer = format!("Bearer {key}");
+                headers.insert(
+                    AUTHORIZATION,
+                    HeaderValue::from_str(&bearer)
+                        .map_err(|e| LlmError::Network(format!("invalid api key: {e}")))?,
+                );
+            }
+            _ if crate::common::is_loopback_api_base(&self.api_base) => {}
+            _ => return Err(LlmError::NotConfigured),
+        }
         Ok(headers)
     }
 }
@@ -291,14 +302,16 @@ impl LlmProvider for OpenAiProvider {
                 })
                 .await?;
 
-            // SSE data payload：先滤 `[DONE]` 哨兵（OpenAI 特有），其余交共享管道解析
+            // SSE data payload：先滤 `[DONE]` 哨兵（OpenAI 特有），流内 `{"error": ...}` 映射为结构化 `LlmError`
             let sse = crate::common::sse::from_response(resp);
             let filtered = sse.filter(|ev| {
                 let keep = !matches!(ev, Ok(data) if data == "[DONE]");
                 std::future::ready(keep)
             });
-            let delta_stream =
-                crate::common::stream_runner::lines_to_deltas(Box::pin(filtered), parse_chunk);
+            let delta_stream = crate::common::stream_runner::lines_to_deltas_fallible(
+                Box::pin(filtered),
+                parse_chunk_fallible,
+            );
 
             Ok(Box::pin(delta_stream) as BoxStream<'static, _>)
         })
@@ -477,6 +490,49 @@ fn retry_after_ms(headers: &HeaderMap) -> Option<u64> {
     crate::common::parse_retry_after_ms(headers)
 }
 
+/// 可报错分块解析器：兼容 `OpenRouter` / Azure / `DeepSeek` / vLLM 等兼容网关在 HTTP 200 SSE 流内
+/// 返回 `{"error": {"message": "...", "code": "..."}}`，防止错误被静默吞掉导致空成功回复。
+fn parse_chunk_fallible(chunk: &Value) -> Vec<Result<Delta, LlmError>> {
+    if let Some(err_val) = chunk.get("error")
+        && !err_val.is_null()
+    {
+        let code = err_val
+            .get("code")
+            .or_else(|| err_val.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let msg = err_val
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| err_val.as_str())
+            .unwrap_or("upstream stream error")
+            .to_string();
+        let lower_code = code.to_ascii_lowercase();
+        let lower_msg = msg.to_ascii_lowercase();
+        let mapped = if lower_code.contains("context_length")
+            || lower_msg.contains("context_length")
+            || lower_msg.contains("maximum context length")
+        {
+            LlmError::ContextLength(msg)
+        } else if lower_code.contains("rate_limit") || lower_msg.contains("rate limit") {
+            LlmError::RateLimited {
+                retry_after_ms: None,
+            }
+        } else {
+            LlmError::Server {
+                status: 500,
+                body: if code.is_empty() {
+                    msg
+                } else {
+                    format!("{code}: {msg}")
+                },
+            }
+        };
+        return vec![Err(mapped)];
+    }
+    parse_chunk(chunk).into_iter().map(Ok).collect()
+}
+
 /// 解析 `OpenAI` chunk JSON，转换为零到多个 [`Delta`]。
 ///
 /// 单个 chunk 可能同时包含 `delta.content` 与 `delta.tool_calls`（多个分片），统一展开为
@@ -568,13 +624,11 @@ fn parse_chunk(chunk: &Value) -> Vec<Delta> {
 /// 语义不同，不可合并为单一判定（曾尝试合并，回归测试拦截）。
 fn uses_max_completion_tokens(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
-    //   扩充推理系前缀（o1/o3/o4/gpt-5/o5 + deepseek-r 系），
-    // 降低 OpenAI 兼容推理模型漏网致 400 的概率。残余风险：无 API 探测
-    // 前仅靠前缀启发式，未知推理模型仍可能直发 temperature/top_p 被上游
-    // 拒绝——fail-fast 方向（400 可），不静默吞。
+    // 剥离兼容网关命名空间前缀（如 `openai/o3-mini`、`deepseek/deepseek-r1`），与 transform.rs 口径一致。
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
     ["o1", "o3", "o4", "o5", "gpt-5", "deepseek-r"]
         .iter()
-        .any(|prefix| lower.starts_with(prefix))
+        .any(|prefix| base.starts_with(prefix))
 }
 
 /// 按模型前缀估算上下文窗口。

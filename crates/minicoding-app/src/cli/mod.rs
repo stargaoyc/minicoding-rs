@@ -9,5 +9,4 @@
 pub mod builder;
 pub mod commands;
 pub mod cred;
-pub mod otel_init;
 pub mod session;

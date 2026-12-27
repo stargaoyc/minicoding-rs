@@ -376,6 +376,7 @@ impl SessionActor {
 
     async fn drain_on_shutdown(&mut self) {
         self.runtime.cancel();
+        self.runtime.root_cancel_token.cancel();
         for (_, queued_reply) in self.follow_up_queue.drain(..) {
             let _ = queued_reply.send(Err(RuntimeError::Interrupted));
         }

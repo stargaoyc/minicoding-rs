@@ -36,7 +36,8 @@ use minicoding_app::cli::commands::{
     CredCommand, DoctorCommand, ExecCommand, InitCommand, ModelsCommand, ReviewCommand,
     SessionCommand,
 };
-use minicoding_app::cli::{commands, otel_init, session};
+use minicoding_app::cli::{commands, session};
+use minicoding_app::telemetry::{self, TelemetryMode};
 use minicoding_core::model::{TurnOutcome, UserInput};
 use minicoding_core::policy::PermissionMode;
 use minicoding_core::runtime::Event;
@@ -267,59 +268,77 @@ async fn init_event_stream_and_history(
     true
 }
 
+fn main() -> std::process::ExitCode {
+    match run_cli() {
+        Ok(code) => std::process::ExitCode::from(code),
+        Err(e) => {
+            eprintln!("错误: {e:?}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn exit_code_u8(code: i32) -> u8 {
+    u8::try_from(code).unwrap_or(1)
+}
+
 #[allow(clippy::too_many_lines)]
-fn main() -> Result<()> {
+fn run_cli() -> Result<u8> {
     let cli = Cli::parse();
 
-    // 初始化日志/trace（OTLP 导出 + 降级 fmt）
-    // `OTEL_EXPORTER_OTLP_ENDPOINT` 配置且 `otel` feature 启用时安装 OTLP layer；
-    // 否则降级为纯本地 fmt 日志。guard drop 时 flush OTLP exporter。
-    let _otel_guard = otel_init::init_tracing(cli.verbose);
+    // 统一遥测初始化（CLI 写 stderr；Serve 写 stderr + 按天轮转 server.log）。
+    // 经 `fn main() -> ExitCode` 正常返回，确保 `_otel_guard` / `_lsp_guard` 等 RAII 守卫按逆序完整 Drop。
+    let telemetry_mode = match &cli.command {
+        #[cfg(feature = "serve")]
+        Some(Command::Serve(_)) => TelemetryMode::Server,
+        _ => TelemetryMode::Cli,
+    };
+    let _otel_guard = telemetry::init_tracing(telemetry_mode, cli.verbose);
 
     // 顶层子命令分派：session/doctor/mcp 不构建 Runtime；exec 构建 Runtime 但非交互。
     match &cli.command {
         Some(Command::Session(sess_cmd)) => {
             commands::run_session_command(sess_cmd).context("session 子命令失败")?;
-            return Ok(());
+            return Ok(0);
         }
         Some(Command::Exec(exec_cmd)) => {
             let code = commands::exec::run_exec_command(exec_cmd).context("exec 子命令失败")?;
-            std::process::exit(code);
+            return Ok(exit_code_u8(code));
         }
         Some(Command::Doctor(doctor_cmd)) => {
             commands::doctor::run_doctor_command(doctor_cmd);
-            return Ok(());
+            return Ok(0);
         }
         #[cfg(feature = "mcp")]
         Some(Command::Mcp(mcp_cmd)) => {
             commands::mcp::run_mcp_command(mcp_cmd, &cli.workdir).context("mcp 子命令失败")?;
-            return Ok(());
+            return Ok(0);
         }
         Some(Command::Cred(cred_cmd)) => {
             commands::run_cred_command(cred_cmd).context("cred 子命令失败")?;
-            return Ok(());
+            return Ok(0);
         }
         Some(Command::Init(init_cmd)) => {
             commands::run_init_command(init_cmd).context("init 子命令失败")?;
-            return Ok(());
+            return Ok(0);
         }
         Some(Command::Review(review_cmd)) => {
             let code = commands::run_review_command(review_cmd).context("review 子命令失败")?;
-            std::process::exit(code);
+            return Ok(exit_code_u8(code));
         }
         Some(Command::Memory(mem_cmd)) => {
             commands::run_memory_command(mem_cmd).context("memory 子命令失败")?;
-            return Ok(());
+            return Ok(0);
         }
         Some(Command::Models(models_cmd)) => {
             commands::run_models_command(models_cmd).context("models 子命令失败")?;
-            return Ok(());
+            return Ok(0);
         }
         #[cfg(feature = "serve")]
         Some(Command::Serve(serve_cmd)) => {
             let runtime = tokio::runtime::Runtime::new()?;
             runtime.block_on(commands::serve::run_serve_command(serve_cmd))?;
-            return Ok(());
+            return Ok(0);
         }
         None => {}
     }
@@ -335,6 +354,9 @@ fn main() -> Result<()> {
     if interactive && !has_preloaded_session {
         maybe_run_first_launch_init(&cli)?;
     }
+
+    #[cfg(feature = "lsp-client")]
+    let _lsp_guard = minicoding_tools::LspClientManager::shutdown_guard();
 
     // 构建 Runtime（默认沙箱策略 WorkspaceWrite，由 builder 内部注入）
     #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
@@ -374,7 +396,8 @@ fn main() -> Result<()> {
                 )
                 .await
                 {
-                    eprintln!("MCP 工具注册失败: {e}");
+                    eprintln!("MCP 工具注册失败（required server 未满足，fail-closed 中止）: {e}");
+                    return 1;
                 }
             }
             // Event Sourcing：初始化事件流 + 恢复会话历史（共用前置步骤，
@@ -384,24 +407,43 @@ fn main() -> Result<()> {
                 return 1;
             }
             apply_restored_security_context(&rt, &mode).await;
-            session::run_interactive_session(&rt).await
+            let code = session::run_interactive_session(&rt).await;
+            rt.root_cancel_token().cancel();
+            tokio::task::yield_now().await;
+            code
         })
     } else {
         let Some(prompt) = cli.prompt else {
             anyhow::bail!("单次模式缺少 prompt 参数");
         };
         runtime.block_on(async {
+            // 单次模式同样接入 MCP 工具（NonInteractivePrompter 遵守 C-24，不阻塞非交互终端）。
+            #[cfg(feature = "mcp")]
+            {
+                let prompter = minicoding_core::policy::NonInteractivePrompter;
+                if let Err(e) = minicoding_app::sdk::mcp_setup::attach_mcp_tools(
+                    &mut rt,
+                    &camino::Utf8PathBuf::from(&cli.workdir),
+                    std::sync::Arc::new(prompter),
+                )
+                .await
+                {
+                    eprintln!("MCP 工具注册失败（required server 未满足，fail-closed 中止）: {e}");
+                    return 1;
+                }
+            }
             if !init_event_stream_and_history(&rt, has_preloaded_session).await {
                 return 1;
             }
             apply_restored_security_context(&rt, &mode).await;
-            run_single_turn(&rt, prompt).await
+            let code = run_single_turn(&rt, prompt).await;
+            rt.root_cancel_token().cancel();
+            tokio::task::yield_now().await;
+            code
         })
     };
 
-    #[cfg(feature = "lsp-client")]
-    minicoding_tools::LspClientManager::shared().shutdown_all_sync();
-    std::process::exit(exit_code);
+    Ok(exit_code_u8(exit_code))
 }
 
 /// 检测是否处于“首次零配置交互启动”场景，若是则自动拉起 30 秒 `init` 向导。
@@ -413,7 +455,7 @@ fn maybe_run_first_launch_init(cli: &Cli) -> Result<()> {
     if cli.api_key.is_some() || cli.provider.is_some() || cli.api_base.is_some() {
         return Ok(());
     }
-    let has_env_key = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY"]
+    let has_env_key = ["OPENAI_API_KEY", "DEEPSEEK_API_KEY"]
         .iter()
         .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
     if has_env_key {
@@ -443,8 +485,7 @@ async fn run_single_turn(rt: &minicoding_core::runtime::Runtime, prompt: String)
     // 订阅事件总线（在 turn 之前订阅，避免错过早期事件）
     let mut rx = rt.events().subscribe();
 
-    // 后台消费 Token 事件，实时打印到 stdout。
-    // 注意：`StdoutLock` 不是 `Send`，不能跨 await 持有，故每次写入时重新获取锁。
+    // 后台消费 Token/工具状态事件：正文实时打印到 stdout（保持管道纯净），工具与重试进度打印到 stderr。
     let render_task = tokio::spawn(async move {
         use std::io::Write;
         loop {
@@ -454,6 +495,16 @@ async fn run_single_turn(rt: &minicoding_core::runtime::Runtime, prompt: String)
                     let mut lock = stdout.lock();
                     let _ = write!(lock, "{text}");
                     let _ = lock.flush();
+                }
+                Ok(Event::ToolCallStarted { tool, .. }) => {
+                    eprintln!("\n[工具调用: {tool}]");
+                }
+                Ok(Event::ToolCallFinished { result, .. }) => {
+                    if result.is_error {
+                        eprintln!("[工具失败]");
+                    } else {
+                        eprintln!("[工具完成]");
+                    }
                 }
                 Ok(Event::LlmRetrying {
                     attempt,
@@ -466,11 +517,20 @@ async fn run_single_turn(rt: &minicoding_core::runtime::Runtime, prompt: String)
                         "\n[限流/重试] {secs}s 后进行第 {attempt}/{max_retries} 次自动重试（{reason}）"
                     );
                 }
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    // 非 Token 事件或落后跳过
+                Ok(Event::TurnEnd { .. })
+                | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    break;
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
             }
+        }
+    });
+
+    // 优雅捕获 Ctrl-C 触发协作取消（与交互模式对齐，确保悬空工具回填与 RAII 守卫完整收尾）。
+    let cancel_token = rt.cancel_token();
+    let ctrl_c_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            cancel_token.cancel();
         }
     });
 
@@ -478,8 +538,8 @@ async fn run_single_turn(rt: &minicoding_core::runtime::Runtime, prompt: String)
     let user_input = UserInput::from_text(prompt);
     let result = rt.run_turn(user_input).await;
 
-    // turn 结束后关闭渲染任务（EventBus drop 或不再有事件）
-    render_task.abort();
+    ctrl_c_task.abort();
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(200), render_task).await;
 
     match result {
         Ok(TurnOutcome::Finished(msg)) => {

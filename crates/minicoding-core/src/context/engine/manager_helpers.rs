@@ -6,41 +6,70 @@ use super::{
     Mutex, Ordering, SummarizeConfig, TokenBudget, Tokenizer, Utf8PathBuf,
 };
 
-/// 从近期工具调用与用户消息中提取最多 64 个去重的工作区相对文件路径（供路径作用域规则按需激活）。
-pub(super) fn collect_active_files_from_messages(messages: &[Message]) -> Vec<String> {
-    use std::collections::HashSet;
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for msg in messages.iter().rev() {
-        if out.len() >= 64 {
-            break;
+/// 增量提取 `active_files` 状态（避免每推理步全量重扫历史消息）。
+#[derive(Default)]
+pub(super) struct ActiveFilesScanState {
+    scanned_len: usize,
+    files: std::collections::VecDeque<String>,
+    seen: std::collections::HashSet<String>,
+}
+
+impl ActiveFilesScanState {
+    pub(super) fn reset(&mut self) {
+        self.scanned_len = 0;
+        self.files.clear();
+        self.seen.clear();
+    }
+
+    /// 增量扫描新增消息并返回 `(最新优先路径列表, 指纹哈希)`；消息数缩水（压缩/restore）时自动重建。
+    pub(super) fn update_and_snapshot(&mut self, messages: &[Message]) -> (Vec<String>, u64) {
+        use std::hash::{Hash, Hasher};
+        if messages.len() < self.scanned_len {
+            self.reset();
         }
-        for tc in &msg.tool_calls {
-            extract_paths_from_tool_input(&tc.input, &mut seen, &mut out);
+        for msg in &messages[self.scanned_len..] {
+            extract_paths_from_message_incremental(msg, &mut self.seen, &mut self.files);
         }
-        for block in &msg.content {
-            if let minicoding_core::model::ContentBlock::ToolUse(tc) = block {
-                extract_paths_from_tool_input(&tc.input, &mut seen, &mut out);
-            }
+        self.scanned_len = messages.len();
+        let out: Vec<String> = self.files.iter().rev().cloned().collect();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        out.len().hash(&mut h);
+        for p in &out {
+            p.hash(&mut h);
         }
-        if msg.role == minicoding_core::model::Role::User {
-            for token in msg.text().split_whitespace() {
-                if (token.contains('/') || token.contains('\\'))
-                    && token.contains('.')
-                    && token.len() <= 160
-                {
-                    push_active_path(token, &mut seen, &mut out);
-                }
+        (out, h.finish())
+    }
+}
+
+fn extract_paths_from_message_incremental(
+    msg: &Message,
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut std::collections::VecDeque<String>,
+) {
+    for tc in &msg.tool_calls {
+        extract_paths_from_tool_input(&tc.input, seen, out);
+    }
+    for block in &msg.content {
+        if let minicoding_core::model::ContentBlock::ToolUse(tc) = block {
+            extract_paths_from_tool_input(&tc.input, seen, out);
+        }
+    }
+    if msg.role == minicoding_core::model::Role::User {
+        for token in msg.text().split_whitespace() {
+            if (token.contains('/') || token.contains('\\'))
+                && token.contains('.')
+                && token.len() <= 160
+            {
+                push_active_path(token, seen, out);
             }
         }
     }
-    out
 }
 
 fn extract_paths_from_tool_input(
     input: &serde_json::Value,
     seen: &mut std::collections::HashSet<String>,
-    out: &mut Vec<String>,
+    out: &mut std::collections::VecDeque<String>,
 ) {
     for key in ["path", "file"] {
         if let Some(p) = input.get(key).and_then(serde_json::Value::as_str) {
@@ -60,11 +89,8 @@ fn extract_paths_from_tool_input(
 fn push_active_path(
     raw: &str,
     seen: &mut std::collections::HashSet<String>,
-    out: &mut Vec<String>,
+    out: &mut std::collections::VecDeque<String>,
 ) {
-    if out.len() >= 64 {
-        return;
-    }
     let norm = raw
         .trim()
         .trim_matches(|c| matches!(c, '`' | '"' | '\'' | ',' | ';' | '(' | ')'))
@@ -77,7 +103,12 @@ fn push_active_path(
         && (cleaned.contains('/') || cleaned.contains('.'))
         && seen.insert(cleaned.to_string())
     {
-        out.push(cleaned.to_string());
+        if out.len() >= 64
+            && let Some(oldest) = out.pop_front()
+        {
+            seen.remove(&oldest);
+        }
+        out.push_back(cleaned.to_string());
     }
 }
 

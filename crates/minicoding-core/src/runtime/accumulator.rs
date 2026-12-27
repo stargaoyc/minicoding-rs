@@ -70,8 +70,8 @@ impl DeltaAccumulator {
     pub fn finalize(self) -> Message {
         let tool_calls: Vec<ToolCall> = self
             .tool_calls
-            .into_values()
-            .map(|acc| {
+            .into_iter()
+            .map(|(index, acc)| {
                 // 坏 args JSON 不静默吞掉：Null 会导致
                 // dispatch 报 InvalidInput，但排障时需要知道根因是 provider 输出了
                 // 畸形增量参数。
@@ -81,10 +81,16 @@ impl DeltaAccumulator {
                     match serde_json::from_str(&acc.args) {
                         Ok(v) => v,
                         Err(e) => {
+                            // C-04 / C-07：对畸形参数先脱敏再截断 256 字符后记告警，防止密钥明文或超大载荷灌入日志。
+                            let safe_preview: String = crate::policy::redact(&acc.args)
+                                .chars()
+                                .take(256)
+                                .collect();
                             tracing::warn!(
                                 tool = ?acc.name,
                                 call_id = ?acc.id,
-                                args = %acc.args,
+                                args_len = acc.args.len(),
+                                args_preview = %safe_preview,
                                 error = %e,
                                 "malformed tool_call args JSON from provider; dispatching with null input"
                             );
@@ -92,8 +98,13 @@ impl DeltaAccumulator {
                         }
                     }
                 };
+                // 兼容网关漏发或发空 `tool_calls[].id` 时合成唯一非空 call_id，防止并行调用碰撞。
+                let id = acc
+                    .id
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("call-{index}-{}", ulid::Ulid::new()));
                 ToolCall {
-                    id: acc.id.unwrap_or_default(),
+                    id,
                     name: acc.name.unwrap_or_default(),
                     input,
                 }
@@ -203,5 +214,27 @@ mod tests {
             ContentBlock::Thinking { thinking, signature: Some(sig) }
                 if thinking == "step 1 step 2" && sig == "sig_abc"
         ));
+    }
+
+    #[test]
+    fn synthesizes_unique_non_empty_id_when_provider_omits_tool_call_id() {
+        let mut acc = DeltaAccumulator::new();
+        acc.push(Delta::ToolCall(ToolCallDelta {
+            index: 0,
+            id: None,
+            name: Some("fs.read".into()),
+            args_chunk: Some("{\"path\":\"a.rs\"}".into()),
+        }));
+        acc.push(Delta::ToolCall(ToolCallDelta {
+            index: 1,
+            id: Some("   ".into()),
+            name: Some("fs.read".into()),
+            args_chunk: Some("{\"path\":\"b.rs\"}".into()),
+        }));
+        let msg = acc.finalize();
+        assert_eq!(msg.tool_calls.len(), 2);
+        assert_ne!(msg.tool_calls[0].id, "");
+        assert_ne!(msg.tool_calls[1].id, "");
+        assert_ne!(msg.tool_calls[0].id, msg.tool_calls[1].id);
     }
 }

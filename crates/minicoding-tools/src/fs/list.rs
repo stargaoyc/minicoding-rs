@@ -71,26 +71,37 @@ impl Tool for FsList {
     ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
         let workdir = ctx.workdir.clone();
         let max_output_bytes = ctx.max_output_bytes;
+        let canceller = ctx.canceller.clone();
         Box::pin(async move {
             let args: ListInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
             let path = resolve_path(&workdir, &args.path)?;
 
-            let entries: Vec<Value> = if args.recursive.unwrap_or(false) {
+            let (entries, hit_cap): (Vec<Value>, bool) = if args.recursive.unwrap_or(false) {
                 let p = path.clone();
-                tokio::task::spawn_blocking(move || list_recursive(&p, max_output_bytes))
-                    .await
-                    .map_err(|e| ToolError::Exec(format!("fs.list task join failed: {e}")))??
+                tokio::task::spawn_blocking(move || {
+                    list_recursive(&p, max_output_bytes, &canceller)
+                })
+                .await
+                .map_err(|e| ToolError::Exec(format!("fs.list task join failed: {e}")))??
             } else {
-                list_flat(&path, max_output_bytes).await?
+                list_flat(&path, max_output_bytes, &canceller).await?
             };
 
             let out = serde_json::to_string_pretty(&entries)
                 .map_err(|e| ToolError::Exec(e.to_string()))?;
-            let (text, truncated) = truncate_output(out, max_output_bytes);
+            let (text, text_truncated) = if hit_cap {
+                // 先在预留提示长度的预算内截断 JSON，再附加目录截断指引，避免 `truncate_output` 反向切掉提示文本。
+                let body_budget = max_output_bytes.saturating_sub(DIR_TRUNC_NOTICE.len());
+                let (mut body, was_cut) = truncate_output(out, body_budget);
+                body.push_str(DIR_TRUNC_NOTICE);
+                (body, was_cut)
+            } else {
+                truncate_output(out, max_output_bytes)
+            };
             let bytes = text.len();
             let mut result = ToolResult::ok_text(text);
-            result.metadata.truncated = truncated;
+            result.metadata.truncated = hit_cap || text_truncated;
             result.metadata.bytes = bytes;
             Ok(result)
         })
@@ -129,14 +140,22 @@ impl Tool for FsList {
     }
 }
 
+/// 巨型目录提前截断提示（预留长度后再截断 JSON 正文，确保指引永不被吞）。
+const DIR_TRUNC_NOTICE: &str = "\n...[directory listing truncated: large directory exceeded output budget — narrow with a subdirectory `path` or use `fs.glob`]";
+
 /// 预估单条 JSON 条目序列化后的近似字节数（用于提前截断，防止巨型目录 OOM）。
 fn approx_entry_bytes(name_len: usize) -> usize {
     name_len.saturating_add(64)
 }
 
-async fn list_flat(path: &Utf8PathBuf, max_output_bytes: usize) -> Result<Vec<Value>, ToolError> {
+async fn list_flat(
+    path: &Utf8PathBuf,
+    max_output_bytes: usize,
+    canceller: &minicoding_core::tool::CancellationToken,
+) -> Result<(Vec<Value>, bool), ToolError> {
     let mut entries = Vec::new();
     let mut approx_bytes = 2usize;
+    let mut hit_cap = false;
     let mut reader = tokio::fs::read_dir(path)
         .await
         .map_err(|e| match e.kind() {
@@ -144,7 +163,11 @@ async fn list_flat(path: &Utf8PathBuf, max_output_bytes: usize) -> Result<Vec<Va
             _ => ToolError::Io(e),
         })?;
     while let Some(entry) = reader.next_entry().await? {
+        if canceller.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
         if approx_bytes > max_output_bytes {
+            hit_cap = true;
             break;
         }
         let name = entry.file_name().to_string_lossy().to_string();
@@ -165,18 +188,29 @@ async fn list_flat(path: &Utf8PathBuf, max_output_bytes: usize) -> Result<Vec<Va
             .unwrap_or("")
             .cmp(b["name"].as_str().unwrap_or(""))
     });
-    Ok(entries)
+    Ok((entries, hit_cap))
 }
 
-fn list_recursive(path: &Utf8PathBuf, max_output_bytes: usize) -> Result<Vec<Value>, ToolError> {
+fn list_recursive(
+    path: &Utf8PathBuf,
+    max_output_bytes: usize,
+    canceller: &minicoding_core::tool::CancellationToken,
+) -> Result<(Vec<Value>, bool), ToolError> {
     let mut entries = Vec::new();
     let mut approx_bytes = 2usize;
+    let mut hit_cap = false;
     let walker = ignore::WalkBuilder::new(path).build();
     for entry in walker {
+        if canceller.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
         if approx_bytes > max_output_bytes {
+            hit_cap = true;
             break;
         }
-        let entry = entry.map_err(|e| ToolError::Io(std::io::Error::other(e.to_string())))?;
+        let Ok(entry) = entry else {
+            continue;
+        };
         // 跳过根目录本身
         if entry.depth() == 0 {
             continue;
@@ -202,7 +236,7 @@ fn list_recursive(path: &Utf8PathBuf, max_output_bytes: usize) -> Result<Vec<Val
             .unwrap_or("")
             .cmp(b["name"].as_str().unwrap_or(""))
     });
-    Ok(entries)
+    Ok((entries, hit_cap))
 }
 
 fn entry_type_of(metadata: &std::fs::Metadata) -> &'static str {
@@ -415,5 +449,24 @@ mod tests {
             RenderIntent::Text { .. } => {}
             other => panic!("expected Text fallback, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn list_flat_marks_truncated_and_emits_notice_when_hitting_budget() {
+        let (tmp, workdir) = make_workdir();
+        for i in 0..20 {
+            std::fs::write(tmp.path().join(format!("file_{i:02}.txt")), "x").expect("write");
+        }
+        let mut ctx = ToolContext::new(workdir, "test".to_string());
+        ctx.max_output_bytes = 256;
+        let tool = FsList::new();
+        let res = tool
+            .execute(json!({"path": "."}), &ctx)
+            .await
+            .expect("list ok");
+        assert!(
+            res.metadata.truncated,
+            "hitting early cap must set metadata.truncated = true"
+        );
     }
 }

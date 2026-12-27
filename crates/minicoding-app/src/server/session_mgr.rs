@@ -90,6 +90,8 @@ pub struct ServerSession {
     pub sse_subscribers: std::sync::atomic::AtomicUsize,
     /// 会话已删除标志：置位后已排队的 turn 不再执行。
     closed: std::sync::atomic::AtomicBool,
+    /// 首轮自动短标题是否已触发（避免每轮重复调用摘要模型）。
+    title_generated: std::sync::atomic::AtomicBool,
     /// 会话关闭信号：取消后台任务（TaskUpdated 镜像与 sequencer），打破强引用环。
     shutdown: CancellationToken,
 }
@@ -110,6 +112,7 @@ impl ServerSession {
             task_state: StdMutex::new(Vec::new()),
             sse_subscribers: std::sync::atomic::AtomicUsize::new(0),
             closed: std::sync::atomic::AtomicBool::new(false),
+            title_generated: std::sync::atomic::AtomicBool::new(false),
             shutdown: CancellationToken::new(),
         }
     }
@@ -118,6 +121,12 @@ impl ServerSession {
     #[must_use]
     pub fn session_id(&self) -> &SessionId {
         &self.runtime.session().id
+    }
+
+    /// 返回会话关闭取消令牌（供 SSE 订阅任务在会话删除或服务端停机时立即退出，释放 `Arc<ServerSession>`）。
+    #[must_use]
+    pub(crate) fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
     }
 
     /// 分配 seq 并广播事件；仅将非瞬态状态事件写入 1024 槽 `EventCursor` 历史环。
@@ -567,6 +576,7 @@ impl SessionManager {
                 .closed
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             session.actor.shutdown();
+            session.runtime.root_cancel_token().cancel();
             session.shutdown.cancel();
         }
         let removed = guard.remove(session_id).is_some();
@@ -580,6 +590,31 @@ impl SessionManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(session_id);
         removed
+    }
+
+    /// 优雅关闭全部活跃内存会话（HTTP Server 收到 Ctrl-C / SIGTERM 停机时调用，回收所有 Actor 与 MCP/SSE 任务）。
+    pub fn shutdown_all(&self) {
+        let drained: Vec<Arc<ServerSession>> = {
+            let mut guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let list = guard.drain().map(|(_, s)| s).collect();
+            metrics::set_active_sessions(0);
+            list
+        };
+        for session in drained {
+            session
+                .closed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            session.actor.shutdown();
+            session.runtime.root_cancel_token().cancel();
+            session.shutdown.cancel();
+        }
+        self.last_activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// 彻底删除会话（内存活跃句柄 + SQLite 主库 O(1) 主键删除），防止 Web 侧栏删除后轮询“复活”。
@@ -632,36 +667,6 @@ impl SessionManager {
         let session = self.get_or_load(session_id).await?;
         self.resolve_in_loaded(&session, permission_id, decision)
             .await
-    }
-
-    /// 仅在**已加载**会话中解析权限（不触发磁盘懒恢复）。
-    ///
-    ///  NDJSON/ACP 的 `ResolvePermission` 无 `session_id` 字段，需遍历
-    /// 全部会话——逐会话 `get_or_load` 会为每个磁盘会话触发完整事件流重放
-    /// （N 次放大）。本方法只查内存会话表，未加载的会话不可能有 pending
-    /// permission（pending 是运行期状态，磁盘恢复的会话无活跃权限请求）。
-    pub async fn resolve_permission_loaded_only(
-        &self,
-        permission_id: &str,
-        decision: Decision,
-    ) -> bool {
-        let sessions: Vec<Arc<ServerSession>> = self
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect();
-        for session in sessions {
-            if self
-                .resolve_in_loaded(&session, permission_id, decision.clone())
-                .await
-                .is_ok()
-            {
-                return true;
-            }
-        }
-        false
     }
 
     /// 在指定（已加载）会话中解析 pending permission。
@@ -735,7 +740,27 @@ impl SessionManager {
         let result = actor.submit_turn(user_input).await;
 
         match result {
-            Ok(outcome) => Ok(outcome),
+            Ok(outcome) => {
+                // 首轮正常结束后后台异步生成简洁语义标题（best-effort，不阻塞响应，每个会话至多触发一次）。
+                if matches!(outcome, TurnOutcome::Finished(_))
+                    && !session
+                        .title_generated
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let actor_bg = actor.clone();
+                    let sid_bg = session_id.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = actor_bg.summarize().await {
+                            tracing::debug!(
+                                session = %sid_bg,
+                                error = %e,
+                                "auto session title skipped (best-effort)"
+                            );
+                        }
+                    });
+                }
+                Ok(outcome)
+            }
             Err(e) => Err(SessionManagerError::BuildFailed(e.to_string())),
         }
     }

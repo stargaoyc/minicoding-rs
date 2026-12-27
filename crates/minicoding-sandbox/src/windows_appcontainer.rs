@@ -378,9 +378,14 @@ fn spawn_in_named_appcontainer(
         }
     }
 
-    // 2. 构造标准管道（stdin 立即关闭写端实现 EOF；仅子进程端标记可继承）。
-    let (stdin_read, stdin_write_eof) = create_pipe_pair(false)?;
-    drop(stdin_write_eof);
+    // 2. 构造标准管道（仅子进程端标记可继承；`pipe_stdin == false` 时立即关闭写端实现 EOF）。
+    let (stdin_read, stdin_write) = create_pipe_pair(false)?;
+    let stdin_write_opt = if spec.pipe_stdin {
+        Some(stdin_write)
+    } else {
+        drop(stdin_write);
+        None
+    };
     let (stdout_read, stdout_write) = create_pipe_pair(true)?;
     let (stderr_read, stderr_write) = create_pipe_pair(true)?;
 
@@ -551,12 +556,14 @@ fn spawn_in_named_appcontainer(
         return Err(SandboxError::Io(err));
     }
 
-    // SAFETY: stdout_read / stderr_read 为有效的独占 OS 管道读端句柄。
+    // SAFETY: stdin_write_opt / stdout_read / stderr_read 为有效的独占 OS 管道句柄。
+    let stdin_file = stdin_write_opt.map(|w| unsafe { File::from_raw_handle(w.into_raw().cast()) });
     let stdout_file = unsafe { File::from_raw_handle(stdout_read.into_raw().cast()) };
     let stderr_file = unsafe { File::from_raw_handle(stderr_read.into_raw().cast()) };
 
     Ok(SandboxedProcess {
         pid,
+        stdin: stdin_file,
         stdout: Some(stdout_file),
         stderr: Some(stderr_file),
         handle: Box::new(AppContainerChildHandle {

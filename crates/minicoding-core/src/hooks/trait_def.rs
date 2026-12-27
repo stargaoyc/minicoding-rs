@@ -409,6 +409,8 @@ pub struct DispatchResult {
     pub decision: HookDecision,
     /// 决策原因（`Deny`/`Allow` 时有值）。
     pub reason: Option<String>,
+    /// 产生最终阻断/挂起决策的 Hook 名称（供故障归因前缀 `[hook:<name>]` 使用）。
+    pub source_hook: Option<String>,
     /// 改写后的工具入参（仅 `PreToolUse`，最后一个产生 `modify_input` 的 Hook 胜出）。
     pub modify_input: Option<serde_json::Value>,
     /// 注入上下文列表（多个 Hook 的 `inject_context` 收集后由调用方拼接，

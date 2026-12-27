@@ -32,9 +32,6 @@ use rustyline::history::DefaultHistory;
 use rustyline::{Context as RlContext, Editor, Helper};
 use tokio::sync::broadcast::error::RecvError;
 
-/// REPL 提示符。
-const PROMPT: &str = "minicoding> ";
-
 /// 渲染任务等待 `TurnEnd` 的超时。
 ///
 /// `run_turn` 在 `Finished`/`Interrupted`/`Failed`/超时路径均 emit `TurnEnd`
@@ -53,6 +50,71 @@ const RED: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Red)));
 const GREEN: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Green)));
 /// 黄色样式（Plan 模式 / 提醒）。
 const YELLOW: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow)));
+
+/// 启动时打印模式说明与操作提示。
+fn print_welcome_banner(mode: PermissionMode) {
+    let mode_tag = match mode {
+        PermissionMode::Plan => "plan（只读规划）",
+        PermissionMode::Auto => "auto（工作区自动编辑+安全测试）",
+        PermissionMode::Default => "default（逐次审批；可用 `/mode auto` 减少弹窗）",
+        PermissionMode::BypassPermissions => "bypass（容器全自动）",
+    };
+    anstream::eprintln!(
+        "{DIM}minicoding 交互会话 · 模式: {mode_tag} · 支持 `\\` 续行或 ``` 多行输入 · `@文件` 补全 · `/help` 查看命令{DIM:#}"
+    );
+}
+
+/// 计算上下文占用百分比（安全除零并钳位至 `0..=100`）。
+fn context_usage_pct(b: &minicoding_core::context::ContextBreakdown) -> usize {
+    b.used_tokens()
+        .saturating_mul(100)
+        .checked_div(b.context_window)
+        .map_or(0, |v| v.min(100))
+}
+
+/// 构造动态 REPL 提示符（含当前模式与上下文水位百分比）。
+async fn build_dynamic_prompt(rt: &Runtime) -> String {
+    let snap = rt.plan_controller().snapshot().await;
+    let mode_short = match snap.mode {
+        PermissionMode::Plan => "plan",
+        PermissionMode::Auto => "auto",
+        PermissionMode::Default => "default",
+        PermissionMode::BypassPermissions => "bypass",
+    };
+    let b = rt.context_breakdown().await;
+    let pct = context_usage_pct(&b);
+    format!("minicoding [{mode_short} {pct}%]> ")
+}
+
+/// 规范化多行输入：将末尾续行符 `\` + 换行还原为普通换行，保留真实多行内容。
+fn normalize_multiline_input(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut out = String::with_capacity(normalized.len());
+    for (idx, line) in normalized.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if let Some(stripped) = line.strip_suffix('\\') {
+            out.push_str(stripped);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// 判断输入是否尚不完整（支持末尾 `\` 续行与未闭合的三反引号 ```` ``` ```` 代码块，方便粘贴报错栈与多行代码）。
+fn is_incomplete_multiline(input: &str) -> bool {
+    let trimmed_end = input.trim_end_matches('\r');
+    if trimmed_end.ends_with('\\') && !trimmed_end.ends_with("\\\\") {
+        return true;
+    }
+    let fence_count = input
+        .lines()
+        .filter(|l| l.trim_start().starts_with("```"))
+        .count();
+    fence_count % 2 == 1
+}
 
 /// 运行交互 REPL 会话。
 ///
@@ -87,15 +149,14 @@ async fn run_interactive_inner(rt: &Runtime) -> i32 {
         let _ = rl.add_history_entry(entry);
     }
 
-    // 启动时若处于 Plan 模式（`--plan`），打印提示。
+    // 启动时展示当前模式与快捷指引（帮助新用户了解 Plan / Auto / Default 三档区别）。
     let snap = rt.plan_controller().snapshot().await;
     if snap.mode == PermissionMode::Plan {
         anstream::eprintln!(
             "{YELLOW}Plan 模式已激活：副作用工具被硬门拒绝，调 plan.exit 后进入执行阶段{YELLOW:#}"
         );
     }
-
-    anstream::eprintln!("{DIM}minicoding 交互会话（help 查看命令，/quit 或 Ctrl-D 退出）{DIM:#}");
+    print_welcome_banner(snap.mode);
 
     // 会话累计 token：run_one_turn 返回 assistant metadata.tokens
     let mut session_tokens: usize = 0;
@@ -103,7 +164,8 @@ async fn run_interactive_inner(rt: &Runtime) -> i32 {
     let mut consecutive_ctrlc: u8 = 0;
 
     loop {
-        let line = match rl.readline(PROMPT) {
+        let prompt_str = build_dynamic_prompt(rt).await;
+        let line = match rl.readline(&prompt_str) {
             Ok(line) => line,
             Err(ReadlineError::Eof) => break,
             Err(ReadlineError::Interrupted) => {
@@ -138,6 +200,14 @@ async fn run_interactive_inner(rt: &Runtime) -> i32 {
             }
             if name == "plan" {
                 handle_plan_command(rt, cmd.split_whitespace().nth(1)).await;
+                continue;
+            }
+            if name == "mode" {
+                handle_mode_command(rt, cmd.split_whitespace().nth(1)).await;
+                continue;
+            }
+            if name == "auto" {
+                handle_mode_command(rt, Some("auto")).await;
                 continue;
             }
             match slash::parse(trimmed) {
@@ -194,10 +264,17 @@ async fn run_interactive_inner(rt: &Runtime) -> i32 {
                 }
                 Some(SlashCommand::Steer(msg)) => {
                     if msg.is_empty() {
-                        anstream::eprintln!("{DIM}用法: /steer <补充纠偏指令>{DIM:#}");
+                        anstream::eprintln!(
+                            "{DIM}用法: /steer <补充纠偏指令>（Web/TUI 支持运行中实时注入；CLI 直接作为本轮补充指令发送）{DIM:#}"
+                        );
                     } else {
-                        rt.push_steering(UserInput::from_text(msg));
-                        anstream::eprintln!("{GREEN}已加入轮中纠偏队列（下一推理步注入）{GREEN:#}");
+                        anstream::eprintln!(
+                            "{DIM}[提示] CLI REPL 仅在回合间隙接收输入，已直接作为本轮补充指令发送（实时轮中纠偏请使用 Web/TUI）{DIM:#}"
+                        );
+                        let expanded = expand_at_refs(&msg, &rt.workdir().await);
+                        let used = run_one_turn(rt, expanded).await;
+                        session_tokens += used;
+                        turn_count += 1;
                     }
                 }
                 Some(SlashCommand::Rewind { steps }) => {
@@ -247,8 +324,9 @@ async fn run_interactive_inner(rt: &Runtime) -> i32 {
                 terminal::INPUT_HISTORY_LIMIT,
             );
         }
-        // @文件引用注入：正文保留原 token 供模型理解指代，文件内容以 <file_ref> 边界附于消息尾部
-        let expanded = expand_at_refs(&line, &rt.workdir().await);
+        // 规范化多行输入并展开 @文件引用注入：正文保留原 token，文件内容以 <file_ref> 边界附于尾部
+        let normalized_line = normalize_multiline_input(&line);
+        let expanded = expand_at_refs(&normalized_line, &rt.workdir().await);
         let used = run_one_turn(rt, expanded).await;
         session_tokens += used;
         turn_count += 1;
@@ -305,6 +383,38 @@ async fn handle_plan_command(rt: &Runtime, sub: Option<&str>) {
     }
 }
 
+/// 处理 `/mode [auto|default|plan]`：允许用户一键在三主档间切换，平衡安全与审批效率。
+async fn handle_mode_command(rt: &Runtime, sub: Option<&str>) {
+    let controller = rt.plan_controller();
+    let current = controller.snapshot().await.mode;
+    match sub.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("status") => {
+            anstream::eprintln!(
+                "{DIM}当前权限模式：{current:?}（可选：/mode auto | /mode default | /mode plan）{DIM:#}"
+            );
+        }
+        Some("auto") => {
+            controller.set_mode(PermissionMode::Auto).await;
+            anstream::eprintln!(
+                "{GREEN}已切换到 Auto 模式：工作区编辑与安全本地测试自动放行（L0 黑名单、受保护文件与 OS 沙箱持续生效）{GREEN:#}"
+            );
+        }
+        Some("default") => {
+            controller.set_mode(PermissionMode::Default).await;
+            anstream::eprintln!(
+                "{GREEN}已切换到 Default 模式：所有写入与命令均需逐次审批{GREEN:#}"
+            );
+        }
+        Some("plan") => {
+            controller.set_mode(PermissionMode::Plan).await;
+            anstream::eprintln!("{YELLOW}已切换到 Plan 模式：严格只读规划{YELLOW:#}");
+        }
+        Some(other) => {
+            anstream::eprintln!("{RED}未知权限模式: {other}（可选：auto | default | plan）{RED:#}");
+        }
+    }
+}
+
 /// 处理 `/undo` 命令（统一走 `Runtime::undo_workspace`，自动涵盖内存账本与 Shadow Git 回退 + C-28 审计）。
 async fn handle_undo_command(rt: &Runtime, steps: usize) {
     match rt.undo_workspace(steps).await {
@@ -336,26 +446,35 @@ async fn run_one_turn(rt: &Runtime, line: String) -> usize {
     let mut rx = rt.events().subscribe();
 
     // 渲染任务：消费事件流直到 `TurnEnd` 或通道关闭。
-    // stdout 写 token（增量 flush），stderr 写工具 / 权限摘要。
+    // stdout 经 StreamingMarkdownRenderer 渲染标题/加粗/代码块语法着色；stderr 写工具/权限摘要。
     let render_task = tokio::spawn(async move {
+        let mut md = super::markdown::StreamingMarkdownRenderer::new();
+        let mut in_reasoning = false;
         loop {
             match rx.recv().await {
                 Ok(Event::Token(text)) => {
                     let stdout = std::io::stdout();
                     let mut lock = stdout.lock();
-                    let _ = write!(lock, "{text}");
-                    let _ = lock.flush();
+                    if in_reasoning {
+                        let _ = writeln!(lock);
+                        in_reasoning = false;
+                    }
+                    md.push(&text, &mut lock);
                 }
-                // reasoning 增量以暗色渲染——此前
-                // CLI 丢弃 ReasoningDelta，思考过程仅 Web/SDK 可见（四形态
-                // 能力矩阵漂移）。
+                // reasoning 增量以暗色渲染，并在切换回正文 Token 时自动换行分隔。
                 Ok(Event::ReasoningDelta(text)) => {
                     let stdout = std::io::stdout();
                     let mut lock = stdout.lock();
+                    md.flush(&mut lock);
+                    in_reasoning = true;
                     let _ = write!(lock, "{DIM}{text}{DIM:#}");
                     let _ = lock.flush();
                 }
                 Ok(Event::ToolCallStarted { tool, .. }) => {
+                    let stdout = std::io::stdout();
+                    let mut lock = stdout.lock();
+                    md.flush(&mut lock);
+                    drop(lock);
                     anstream::eprintln!();
                     anstream::eprintln!("{DIM}[工具调用: {tool}]{DIM:#}");
                 }
@@ -384,7 +503,12 @@ async fn run_one_turn(rt: &Runtime, line: String) -> usize {
                         "\n{YELLOW}[限流/重试] {secs}s 后进行第 {attempt}/{max_retries} 次自动重试（{reason}）{YELLOW:#}"
                     );
                 }
-                Ok(Event::TurnEnd { .. }) | Err(RecvError::Closed) => break,
+                Ok(Event::TurnEnd { .. }) | Err(RecvError::Closed) => {
+                    let stdout = std::io::stdout();
+                    let mut lock = stdout.lock();
+                    md.flush(&mut lock);
+                    break;
+                }
                 Ok(_) | Err(RecvError::Lagged(_)) => {}
             }
         }
@@ -407,15 +531,29 @@ async fn run_one_turn(rt: &Runtime, line: String) -> usize {
     // 等待渲染任务刷完：正常路径由 TurnEnd 退出；Failed 路径不 emit TurnEnd，靠超时兜底。
     let _ = tokio::time::timeout(RENDER_FLUSH_TIMEOUT, render_task).await;
 
+    render_turn_outcome(rt, result).await
+}
+
+/// 渲染单轮结束后的紧凑状态摘要（tokens / 上下文占用 / Prompt Cache 命中率 / 累计费用）。
+async fn render_turn_outcome(
+    rt: &Runtime,
+    result: Result<TurnOutcome, minicoding_core::model::RuntimeError>,
+) -> usize {
     match result {
         Ok(TurnOutcome::Finished(msg) | TurnOutcome::Interrupted(msg)) => {
             if !msg.text().is_empty() {
                 println!();
             }
-            // token 计量：metadata.tokens 为 provider Usage.output_tokens
             let used = msg.metadata.tokens.unwrap_or(0);
-            if used > 0 {
-                anstream::eprintln!("{DIM}tokens(+{used}){DIM:#}");
+            let cost = rt.cost_stats();
+            let b = rt.context_breakdown().await;
+            let ctx_pct = context_usage_pct(&b);
+            if used > 0 || cost.llm_calls > 0 {
+                anstream::eprintln!(
+                    "{DIM}tokens(+{used}) · ctx {ctx_pct}% · cache {:.0}% · ${:.4}{DIM:#}",
+                    cost.cache_hit_ratio_pct(),
+                    cost.total_cost_usd
+                );
             }
             used
         }
@@ -542,12 +680,22 @@ impl Completer for AtFileHelper {
     }
 }
 
-// rustyline 需要空实现的其他 trait
 impl rustyline::hint::Hinter for AtFileHelper {
     type Hint = String;
 }
 impl rustyline::highlight::Highlighter for AtFileHelper {}
-impl rustyline::validate::Validator for AtFileHelper {}
+impl rustyline::validate::Validator for AtFileHelper {
+    fn validate(
+        &self,
+        ctx: &mut rustyline::validate::ValidationContext<'_>,
+    ) -> rustyline::Result<rustyline::validate::ValidationResult> {
+        if is_incomplete_multiline(ctx.input()) {
+            Ok(rustyline::validate::ValidationResult::Incomplete)
+        } else {
+            Ok(rustyline::validate::ValidationResult::Valid(None))
+        }
+    }
+}
 impl Helper for AtFileHelper {}
 
 /// 展开用户输入中的 `@相对路径` 引用（遗留：对标 CC @file）。

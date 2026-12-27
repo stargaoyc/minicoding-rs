@@ -14,6 +14,7 @@ import {
 } from "../api/tauri";
 import { setApiBase, setApiToken } from "../api/client";
 import { loadWebSettings, saveWebSettings, type WebProviderSettings } from "./webSettings";
+import { isLoopbackApiBase } from "../components/setup/constants";
 
 /**
  * 桌面端启动阶段（M9，见 AGENTS.md §8.1、design.md §26.5）。
@@ -27,11 +28,11 @@ export type DesktopPhase = "loading" | "needs-config" | "ready" | "error";
 
 /** SetupDialog 表单提交时的 provider 输入（API key 单独走 keyring，C-04）。 */
 export interface ProviderInput {
-  /** Provider 标识：`openai` / `anthropic` / `ollama`。 */
+  /** Provider 协议标识：`openai` / `openai-responses`。 */
   default: string;
   /** API base URL。 */
   api_base: string;
-  /** 模型名（如 `gpt-4o`）。 */
+  /** 模型名。 */
   model: string;
   /** API key（明文，仅用于写入 keyring，不落 config.toml）。 */
   apiKey: string;
@@ -71,13 +72,13 @@ interface DesktopState {
   clearRestartRequired: () => void;
 }
 
-/** 默认 provider 配置（与 Rust `ProviderConfig::default` 对齐）。 */
+/** 默认 provider 配置（与 Rust `ProviderConfig::default` 对齐，不硬编码过时模型名）。 */
 const DEFAULT_PROVIDER: ProviderConfig = {
   default: "openai",
   name: null,
   api_base: "https://api.openai.com/v1",
   api_key: "",
-  model: "gpt-4o",
+  model: "",
   timeout_sec: 120,
   max_retries: 3,
   small: null,
@@ -86,17 +87,11 @@ const DEFAULT_PROVIDER: ProviderConfig = {
 /**
  * 判定是否需要首次配置。
  *
- * 满足以下任一条件即视为"需要配置"：
- * - `config.toml` 不存在（provider 字段为默认 `openai` + 默认 api_base）
- * - OS keyring 中无 API key
- *
- * 注意：用户主动配置过 `ollama`（无需 API key）时，`loadApiKey` 返回 `null`，
- * 此处不强制要求 key，仅当 provider 仍为默认且 key 缺失时才弹窗。
+ * 本机环回 OpenAI 兼容端点（如 Ollama `http://localhost:11434/v1` / vLLM / LM Studio）免 API Key；
+ * 其他远端端点需在 OS keyring 中配置 API Key。
  */
 function isProviderUnconfigured(provider: ProviderConfig, apiKey: string | null): boolean {
-  // ollama 本地无需 API key，直接视为已配置
-  if (provider.default === "ollama") return false;
-  // 非 ollama provider 必须有 API key
+  if (isLoopbackApiBase(provider.api_base)) return false;
   return apiKey === null || apiKey.length === 0;
 }
 

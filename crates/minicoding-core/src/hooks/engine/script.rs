@@ -265,9 +265,9 @@ async fn run_script_hook(
     let wait_status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
+            stdin_task.abort();
             stdout_task.abort();
             stderr_task.abort();
-            let _ = stdin_task.await;
             return Err(HookError::Internal(format!(
                 "hook `{name}` wait failed: {e}"
             )));
@@ -278,9 +278,9 @@ async fn run_script_hook(
                 kill_process_group(pid, name);
             }
             let _ = child.start_kill();
+            stdin_task.abort();
             stdout_task.abort();
             stderr_task.abort();
-            let _ = stdin_task.await;
             return Err(HookError::Timeout {
                 name: name.to_string(),
                 timeout_sec: u32::try_from(timeout.as_secs()).unwrap_or(u32::MAX),
@@ -288,7 +288,14 @@ async fn run_script_hook(
         }
     };
 
-    let _ = stdin_task.await;
+    // 子进程已退出但孙进程可能仍持有 stdin 管道读端：限时 1s 回收，超时强制 abort 防挂起。
+    let mut stdin_task = stdin_task;
+    if tokio::time::timeout(Duration::from_secs(1), &mut stdin_task)
+        .await
+        .is_err()
+    {
+        stdin_task.abort();
+    }
 
     let (stdout_bytes, stdout_truncated) =
         match tokio::time::timeout(Duration::from_secs(2), stdout_task).await {

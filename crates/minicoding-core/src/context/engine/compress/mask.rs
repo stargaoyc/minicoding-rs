@@ -45,6 +45,21 @@ impl Default for MaskConfig {
 /// 应在 L1 遮罩中优先清理以防模型基于陈旧快照产生幻觉或编辑冲突。
 #[must_use]
 pub fn detect_stale_read_call_ids(messages: &[Message]) -> HashMap<String, String> {
+    // 先收集执行失败的 ToolResult call_id：失败的写/编辑/删/补丁操作并未改写磁盘，
+    // 绝不可将此前的有效 `fs.read` 误判为过时观测而提前抹除。
+    let failed_call_ids: HashSet<&str> = messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult {
+                call_id,
+                is_error: true,
+                ..
+            } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+
     let mut read_calls: Vec<(usize, String, String)> = Vec::new();
     let mut last_write_idx: HashMap<String, usize> = HashMap::new();
 
@@ -63,6 +78,9 @@ pub fn detect_stale_read_call_ids(messages: &[Message]) -> HashMap<String, Strin
                     }
                 }
                 "fs.write" | "fs.edit" | "fs.multiedit" | "fs.delete" => {
+                    if failed_call_ids.contains(call.id.as_str()) {
+                        continue;
+                    }
                     if let Some(p) = call.input.get("path").and_then(serde_json::Value::as_str) {
                         let norm = normalize_track_path(p);
                         if !norm.is_empty() {
@@ -71,6 +89,9 @@ pub fn detect_stale_read_call_ids(messages: &[Message]) -> HashMap<String, Strin
                     }
                 }
                 "git.apply" => {
+                    if failed_call_ids.contains(call.id.as_str()) {
+                        continue;
+                    }
                     if let Some(patch) = call.input.get("patch").and_then(serde_json::Value::as_str)
                     {
                         for p in extract_patch_paths(patch) {
@@ -251,7 +272,7 @@ fn mask_tool_content(
     match content {
         ToolContent::Text(text) => {
             let char_len = text.chars().count();
-            if char_len <= config.min_mask_chars || text.starts_with("[observation masked:") {
+            if char_len <= config.min_mask_chars || text.starts_with("[observation masked") {
                 return false;
             }
             let stub = build_mask_stub(call_id, text, is_error, config);
@@ -532,5 +553,32 @@ mod tests {
         } else {
             panic!("expected fresh content intact");
         }
+    }
+
+    #[test]
+    fn failed_edit_does_not_mark_prior_read_as_stale() {
+        let mut asst_read = Message::assistant_text("reading src/lib.rs");
+        asst_read.tool_calls.push(minicoding_core::model::ToolCall {
+            id: "call_read_1".into(),
+            name: "fs.read".into(),
+            input: serde_json::json!({ "path": "src/lib.rs" }),
+        });
+        let read_res = make_tool_msg("call_read_1", &"valid content\n".repeat(40), false);
+
+        let mut asst_edit_fail = Message::assistant_text("editing src/lib.rs");
+        asst_edit_fail
+            .tool_calls
+            .push(minicoding_core::model::ToolCall {
+                id: "call_edit_fail".into(),
+                name: "fs.edit".into(),
+                input: serde_json::json!({ "path": "src/lib.rs" }),
+            });
+        let edit_fail_res = make_tool_msg("call_edit_fail", "old_string not found", true);
+
+        let msgs = vec![asst_read, read_res, asst_edit_fail, edit_fail_res];
+        assert!(
+            detect_stale_read_call_ids(&msgs).is_empty(),
+            "failed fs.edit must not invalidate prior fs.read"
+        );
     }
 }

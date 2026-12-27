@@ -61,34 +61,11 @@ pub(crate) async fn send_and_check(
     Ok(resp)
 }
 
-/// 将行流（SSE data payload / NDJSON 行）逐行解析为 [`Delta`] 流。
-///
-/// 单行 JSON 解析失败产出 `LlmError::Parse`，不中断整个流（与原实现一致：
-/// provider 各自的 `flat_map` 语义）。
-///
-/// `parse` 为 `FnMut` 闭包（Ollama 的 `index` 需跨 NDJSON 行累计，
-/// 纯 `fn` 无法携带状态；OpenAI/Anthropic 传 `fn` 指针同样满足 `FnMut`）。
-pub(crate) fn lines_to_deltas(
-    lines: BoxStream<'static, Result<String, LlmError>>,
-    mut parse: impl FnMut(&serde_json::Value) -> Vec<Delta> + Send + 'static,
-) -> BoxStream<'static, Result<Delta, LlmError>> {
-    Box::pin(lines.flat_map(move |ev| {
-        let items: Vec<Result<Delta, LlmError>> = match ev {
-            Ok(data) => match serde_json::from_str::<serde_json::Value>(&data) {
-                Ok(json) => parse(&json).into_iter().map(Ok).collect(),
-                Err(e) => vec![Err(LlmError::Parse(e.to_string()))],
-            },
-            Err(e) => vec![Err(e)],
-        };
-        futures::stream::iter(items)
-    }))
-}
-
 /// 将行流（SSE data payload / NDJSON 行）逐行解析为可报错的 [`Delta`] 流。
 ///
-/// 相比 [`lines_to_deltas`]，允许 `parse` 将流内结构化错误事件（如 `OpenAI` Responses API
-/// `response.failed` / `error` 或 Anthropic `overloaded_error`）直接映射为 `Err(LlmError)`，
-/// 供 `RetryProvider`、`FallbackProvider` 与 `force_compress` 感知并恢复。
+/// 允许 `parse` 将流内结构化错误事件（如 `OpenAI` / `OpenRouter` / Responses API
+/// `response.failed` / `error`、Anthropic `overloaded_error` 或 Ollama `{"error": ...}`）
+/// 直接映射为 `Err(LlmError)`，供 `RetryProvider`、`FallbackProvider` 与 `force_compress` 感知并恢复。
 pub(crate) fn lines_to_deltas_fallible(
     lines: BoxStream<'static, Result<String, LlmError>>,
     mut parse: impl FnMut(&serde_json::Value) -> Vec<Result<Delta, LlmError>> + Send + 'static,

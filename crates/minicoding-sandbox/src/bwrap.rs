@@ -6,7 +6,7 @@
 //! - 通过 `--unshare-net --die-with-parent --ro-bind / /` 隔离网络与根文件系统，仅对
 //!   `WorkspaceWrite` 放行 `workdir`/`writable`，并将存在的 `.git`/`.hg`/`.svn` 覆盖为只读。
 
-use crate::hardening::vcs_protected_dirs;
+use crate::hardening::{credential_dir_deny_paths, vcs_protected_dirs};
 use minicoding_core::sandbox::SandboxPolicy;
 use std::ffi::OsString;
 use std::path::Path;
@@ -38,6 +38,30 @@ pub fn build_bwrap_args(
         OsString::from("--tmpfs"),
         OsString::from("/tmp"),
     ];
+
+    // C-04 宿主机凭证遮蔽：在 `--ro-bind / /` 之上用空 `--tmpfs`（目录）或 `--ro-bind /dev/null`（文件）
+    // 遮蔽 `~/.ssh`/`~/.aws`/`~/.kube`/`~/.cargo/credentials.toml`/`~/.minicoding/credentials` 等活凭证，
+    // 补齐 Bubblewrap 与 Landlock/Seatbelt 的读隔离一致性（跳过包含 workdir 的路径）。
+    let workdir_opt = match policy {
+        SandboxPolicy::WorkspaceWrite { workdir, .. } => Some(Path::new(workdir.as_str())),
+        _ => None,
+    };
+    for cred in credential_dir_deny_paths() {
+        if workdir_opt.is_some_and(|wd| wd.starts_with(&cred)) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&cred) else {
+            continue;
+        };
+        if meta.file_type().is_dir() {
+            out.push(OsString::from("--tmpfs"));
+            out.push(cred.into_os_string());
+        } else if meta.file_type().is_file() {
+            out.push(OsString::from("--ro-bind"));
+            out.push(OsString::from("/dev/null"));
+            out.push(cred.into_os_string());
+        }
+    }
 
     if let SandboxPolicy::WorkspaceWrite { workdir, writable } = policy {
         let wd_path = Path::new(workdir.as_str());

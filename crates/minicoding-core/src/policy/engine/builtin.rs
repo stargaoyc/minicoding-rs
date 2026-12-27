@@ -1,26 +1,5 @@
-//! 内置权限策略（`BuiltinPolicy`）。
-//!
-//! 实现 `core::policy::PermissionPolicy`，按副作用类别产出 `Verdict`：
-//! - 只读（`None`）：`Allow`；
-//! - 文件写入（`FileWrite`）：校验路径落在 `workdir` 内后 `Ask`（中风险），
-//!   越界直接 `Deny`（C-03）；
-//! - 命令（`Command`）/网络（`Network`）：`Ask`（高风险）。
-//!
-//! 黑名单最高优先级（C-02）：对项目约束文件 `AGENTS.md`/`CLAUDE.md` 的
-//! 破坏性删除操作硬 `Deny`，任何用户配置与 `Hook` 都无法覆盖（C-23）。
-//! 对项目约束文件的写入/编辑 `Ask` 且不提供 `AllowAlways` 选项（C-23）。
-//!
-//! Plan 模式硬门（C-25，`design.md` §16.1）：`PermissionMode::Plan` 下所有
-//! `side_effect != None` 工具直接 `Deny("plan mode: read-only")`。这是 L0
-//! 扩展（黑名单之后的最高优先级），不可被 L1 用户策略/Hook 覆盖。声明了
-//! `readOnlyHint` 的 MCP 工具 `side_effect == None` 不受影响（C-25 留通道）。
-//!
-//! 预批准缓存（`design.md` §16.4）：`plan.exit` 缓存的 `allowed_prompts` 命中
-//! 时直接 `Allow`，跳过 `Ask` 与 prompter（用户在批准 plan 时已一次性授权）。
-//!
-//! 决策逻辑本身是同步的，`check` 仅用薄 async 包装包裹已计算的 owned
-//! `Verdict`，避免在 `BoxFuture` 中跨越 await 捕获引用入参（与 core 中
-//! `LlmProvider::chat_stream` 取 owned 入参的 `BoxFuture` 惯例一致）。
+//! 内置权限策略（`BuiltinPolicy`）：副作用分级、L0 不可覆盖黑名单（C-02/C-23）、
+//! Plan 模式硬门（C-25）、`plan.exit` 审批确认、`memory.write` 指令检测（C-27）与预批准缓存。
 
 use super::patch_rules::{
     extract_patch_targets, in_harness_config_dir, in_vcs_metadata, patch_hits_blacklist,
@@ -103,6 +82,11 @@ fn compute_verdict(tool: &str, input: &Value, ctx: &PermissionContext) -> Verdic
     // memory.write 特殊路由（C-23/C-27）：统一记忆池指令检测。
     if tool == "memory.write" {
         return check_memory_write(tool, input);
+    }
+    // plan.exit 特殊路由（C-25）：退出 Plan 模式切换至 Default/Auto 并缓存 allowed_prompts 属权限升级，
+    // 必须走人工确认（Ask，禁止 AllowAlways），防止提示词注入在 Plan 模式下静默提权并预批准任意 shell 命令。
+    if tool == "plan.exit" {
+        return check_plan_exit(tool, input);
     }
     match ctx.side_effect {
         SideEffect::None => check_file_read(input, ctx),
@@ -187,6 +171,47 @@ fn check_memory_write(tool: &str, input: &Value) -> Verdict {
             full_options(),
         )),
     }
+}
+
+/// `plan.exit` 权限路由（C-25）：强制人工确认退出 Plan 模式与预批准命令列表（禁止 `AllowAlways`）。
+fn check_plan_exit(tool: &str, input: &Value) -> Verdict {
+    let plan_path = input
+        .get("plan_path")
+        .and_then(Value::as_str)
+        .unwrap_or("(未指定)");
+    let target_mode = input
+        .get("target_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    let pre_approved: Vec<String> = input
+        .get("allowed_prompts")
+        .and_then(Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(|i| {
+                    Some(format!(
+                        "{}:{}",
+                        i.get("tool")?.as_str()?,
+                        i.get("prompt")?.as_str()?
+                    ))
+                })
+                .take(8)
+                .collect()
+        });
+    let summary = if pre_approved.is_empty() {
+        format!("退出 Plan 模式 → `{target_mode}`（计划文件：{plan_path}）")
+    } else {
+        format!(
+            "退出 Plan 模式 → `{target_mode}`（计划文件：{plan_path}，预批准：{}）",
+            pre_approved.join(", ")
+        )
+    };
+    Verdict::Ask(make_prompt(
+        tool,
+        summary,
+        Risk::Medium,
+        project_doc_options(),
+    ))
 }
 
 /// 判定是否命中内置黑名单（C-02/C-23）。
@@ -292,33 +317,28 @@ fn check_file_write(tool: &str, input: &Value, ctx: &PermissionContext) -> Verdi
     }
 }
 
-/// 从工具输入 JSON 中提取 `path` 字段。
 fn extract_path(input: &Value) -> Option<&str> {
     input.get("path")?.as_str()
 }
 
-/// 构造命令执行风险摘要。
 fn command_summary(input: &Value) -> String {
-    let cmd = input
+    match input
         .get("command")
         .or_else(|| input.get("cmd"))
-        .and_then(|v| v.as_str());
-    match cmd {
+        .and_then(Value::as_str)
+    {
         Some(c) => format!("执行命令 {c}"),
         None => "执行命令".to_string(),
     }
 }
 
-/// 构造网络访问风险摘要。
 fn network_summary(input: &Value) -> String {
-    let url = input.get("url").and_then(|v| v.as_str());
-    match url {
+    match input.get("url").and_then(Value::as_str) {
         Some(u) => format!("访问网络 {u}"),
         None => "访问网络".to_string(),
     }
 }
 
-/// 常规询问选项（含 `AllowAlways`）。
 fn full_options() -> Vec<PromptOption> {
     vec![
         PromptOption::AllowOnce,
@@ -328,7 +348,6 @@ fn full_options() -> Vec<PromptOption> {
     ]
 }
 
-/// 项目约束文件询问选项（C-23：不含 `AllowAlways`）。
 fn project_doc_options() -> Vec<PromptOption> {
     vec![
         PromptOption::AllowOnce,
@@ -337,12 +356,10 @@ fn project_doc_options() -> Vec<PromptOption> {
     ]
 }
 
-/// 生成下一个唯一权限请求 id。
 fn next_prompt_id() -> String {
     format!("prompt-{}", PROMPT_ID.fetch_add(1, Ordering::Relaxed))
 }
 
-/// 组装 [`PermissionPrompt`]。
 fn make_prompt(
     tool: &str,
     summary: String,

@@ -74,11 +74,12 @@ pub async fn attach_mcp_tools(
 
     let client: Arc<dyn McpClient> = Arc::new(RmcpClient::new());
     if let Err(e) = client.start(&approved).await {
-        warn!(error = %e, "mcp: required server 启动失败，fail-closed 中止 MCP 挂载");
+        warn!(error = %e, "mcp: required server 启动失败，清理已启动子进程并 fail-closed 中止");
+        let _ = client.shutdown().await;
         return Err(anyhow::anyhow!("required MCP server failed to start: {e}"));
     }
 
-    // 健康监督：持有 Weak 引用并监听会话根取消令牌，会话退出或工具释放时自动退出，不泄漏后台任务与子进程。
+    // 健康监督：持有 Weak 引用并监听会话根取消令牌；收到取消时优雅关闭 MCP 连接并释放子进程。
     {
         let weak_client = Arc::downgrade(&client);
         let shutdown = rt.root_cancel_token();
@@ -87,7 +88,12 @@ pub async fn attach_mcp_tools(
             tick.tick().await;
             loop {
                 tokio::select! {
-                    () = shutdown.cancelled() => break,
+                    () = shutdown.cancelled() => {
+                        if let Some(supervisor_client) = weak_client.upgrade() {
+                            let _ = supervisor_client.shutdown().await;
+                        }
+                        break;
+                    }
                     _ = tick.tick() => {
                         let Some(supervisor_client) = weak_client.upgrade() else {
                             break;

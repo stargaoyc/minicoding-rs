@@ -121,38 +121,46 @@ impl PermissionPrompter for InteractivePrompter {
                 }
             }
             let hint = minicoding_core::util::terminal::permission_shortcuts_hint(&req.options);
-            if allow_always_offered && deny_always_offered {
-                eprintln!("[permission] {hint}");
-                match tokio::task::spawn_blocking(move || read_ynad(true)).await {
-                    Ok(Some(
-                        d @ (Decision::Allow | Decision::AllowAlways | Decision::DenyAlways(_)),
-                    )) => d,
-                    _ => Decision::Deny("denied by user".to_string()),
+            eprintln!("[permission] {hint}（Ctrl-C 取消）");
+            // 监听 Ctrl-C：审批等待期间按 Ctrl-C 立即返回 Deny("interrupted by Ctrl-C")，不再卡死在 stdin read_line。
+            let read_fut = async move {
+                if allow_always_offered || deny_always_offered {
+                    match tokio::task::spawn_blocking(move || {
+                        read_ynad(allow_always_offered, deny_always_offered)
+                    })
+                    .await
+                    {
+                        Ok(Some(
+                            d @ (Decision::Allow | Decision::AllowAlways | Decision::DenyAlways(_)),
+                        )) => d,
+                        _ => Decision::Deny("denied by user".to_string()),
+                    }
+                } else {
+                    match tokio::task::spawn_blocking(read_yes_no).await {
+                        Ok(true) => Decision::Allow,
+                        Ok(false) => Decision::Deny("denied by user".to_string()),
+                        Err(_) => Decision::Deny("prompter task failed".to_string()),
+                    }
                 }
-            } else if allow_always_offered {
-                eprintln!("[permission] {hint}");
-                match tokio::task::spawn_blocking(move || read_ynad(false)).await {
-                    Ok(Some(d @ (Decision::Allow | Decision::AllowAlways))) => d,
-                    _ => Decision::Deny("denied by user".to_string()),
-                }
-            } else {
-                eprintln!("[permission] {hint} [y/N]");
-                match tokio::task::spawn_blocking(read_yes_no).await {
-                    Ok(true) => Decision::Allow,
-                    Ok(false) => Decision::Deny("denied by user".to_string()),
-                    Err(_) => Decision::Deny("prompter task failed".to_string()),
+            };
+            tokio::select! {
+                decision = read_fut => decision,
+                sig = tokio::signal::ctrl_c() => {
+                    if sig.is_ok() {
+                        eprintln!("\n[permission] 已通过 Ctrl-C 取消本次权限确认");
+                        Decision::Deny("interrupted by Ctrl-C".to_string())
+                    } else {
+                        Decision::Deny("denied by user".to_string())
+                    }
                 }
             }
         })
     }
 }
 
-/// 读取一行并解析 y/a/n/N：`Some(Allow)`=y、
-/// `Some(AllowAlways)`=a、大写 `N`=持久化 [`Decision::DenyAlways`]（仅当本
-/// prompt 实际提供 `DenyAlways` 选项时——与提示文案"[N]始终拒绝"兑现一致；
-/// 此前永不返回 DenyAlways，承诺与行为背离）、其余（n/空/无法解析）=
-/// 一次性 [`Decision::Deny`]。
-fn read_ynad(deny_always_offered: bool) -> Option<Decision> {
+/// 读取一行并解析 `y`/`a`/`n`/`N`：仅在实际开放对应选项时才返回 `AllowAlways` / `DenyAlways`
+/// （确保 C-23 受保护文件与 `plan.exit` 等仅含 `DenyAlways` 的 prompt 能正确兑现大写 `N`）。
+fn read_ynad(allow_always_offered: bool, deny_always_offered: bool) -> Option<Decision> {
     use std::io::BufRead;
     let mut line = String::new();
     let stdin = std::io::stdin();
@@ -162,7 +170,7 @@ fn read_ynad(deny_always_offered: bool) -> Option<Decision> {
     let trimmed = line.trim();
     match trimmed.to_ascii_lowercase().as_str() {
         "y" | "yes" => Some(Decision::Allow),
-        "a" => Some(Decision::AllowAlways),
+        "a" if allow_always_offered => Some(Decision::AllowAlways),
         _ if trimmed == "N" && deny_always_offered => {
             Some(Decision::DenyAlways("denied always by user".to_string()))
         }

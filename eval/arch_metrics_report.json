@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 349,
-    "total_rust_loc": 104402,
+    "rust_file_count": 342,
+    "total_rust_loc": 104098,
     "god_files_gt_1000_loc": 0,
     "prod_god_files_gt_1000_loc": 0,
     "prod_god_files_list": [],
@@ -15,11 +15,11 @@
     "top_ai_diary_files": [],
     "non_test_unwrap_expect_calls": 0,
     "top_unwrap_expect_files": [],
-    "emoji_occurrences": 12
+    "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 116,
-    "total": 116,
+    "passed": 129,
+    "total": 129,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -80,7 +80,7 @@
       },
       "anthropic_merges_same_role_and_is_error": {
         "passed": true,
-        "detail": "Anthropic provider must coalesce consecutive user/tool_result messages and pass is_error"
+        "detail": "Workspace must stay consolidated on pure OpenAI protocols (OpenAiProvider + OpenAiResponsesProvider) with legacy anthropic/ollama/ndjson removed"
       },
       "credential_resolver_static_key_isolated": {
         "passed": true,
@@ -356,7 +356,7 @@
       },
       "anthropic_thinking_block_and_openai_responses_api": {
         "passed": true,
-        "detail": "ContentBlock::Thinking + signature persistence must unblock Anthropic thinking+tools, and OpenAiResponsesProvider must implement /v1/responses with remote compaction"
+        "detail": "ContentBlock::Thinking + signature persistence must stay intact, and OpenAiResponsesProvider must implement /v1/responses with remote compaction"
       },
       "role_router_config_and_tool_profile_wired": {
         "passed": true,
@@ -372,7 +372,7 @@
       },
       "windows_job_memory_limit_smart_init_ablation_and_hygiene": {
         "passed": true,
-        "detail": "Windows sandbox must enforce Job memory cap, doctor must probe WSL/Docker, init must detect stack, ablation.py must exist, and builtin.rs must be <500 LOC (found 372)"
+        "detail": "Windows sandbox must enforce Job memory cap, doctor must probe WSL/Docker, init must detect stack, ablation.py must exist, and builtin.rs must be <500 LOC (found 389)"
       },
       "v2_3_deep_security_and_telemetry_closure": {
         "passed": true,
@@ -436,7 +436,7 @@
       },
       "rfc0010_legacy_jsonl_consolidation_god_file_split_sse_sync_and_unwrap_hygiene": {
         "passed": true,
-        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (619 LOC) and sqlite/mod.rs (678 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 0: [])"
+        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (624 LOC) and sqlite/mod.rs (724 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 0: [])"
       },
       "production_hardening_retry_countdown_symbol_index_micro_compact_and_unified_memory": {
         "passed": true,
@@ -476,7 +476,7 @@
       },
       "fourth_pass_review_rce_macos_c23_ndjson_cred_mcp_lsp_and_web_d_shortcut": {
         "passed": true,
-        "detail": "Invariant #114 failed: review.rs must disable git hooks/ext-diff, escape </git_diff> & bind single shutdown_guard; macos.rs must deny writes to .minicoding/.agents; ndjson.rs must use scan_offset + sticky overflowed latch; credential.rs must refresh TTL on None; rmcp.rs must drop lock & join_all shutdown; lsp/manager.rs must kill_sync raced spawns; PermissionDialog.tsx must handle D shortcut for deny_always"
+        "detail": "Invariant #114 failed: review.rs must disable git hooks/ext-diff, escape </git_diff> & bind single shutdown_guard; macos.rs must deny writes to .minicoding/.agents; credential.rs must refresh TTL on None; rmcp.rs must drop lock & join_all shutdown; lsp/manager.rs must kill_sync raced spawns; PermissionDialog.tsx must handle D shortcut for deny_always"
       },
       "fifth_pass_pure_acp_v1_ndjson_dead_code_cleanup_and_high_loc_splits": {
         "passed": true,
@@ -484,7 +484,59 @@
       },
       "sixth_pass_ndjson_appcontainer_worktree_web_cancel_utf8_and_acp_elicitation_wiring": {
         "passed": true,
-        "detail": "Invariant #116 failed: must reset scan_offset in ndjson/sse, fix rustup settings.toml & split windows tests, skip thinking cache_control in anthropic, sanitize worktree branch_prefix + timeout, wire cancel/timeout in web tools, preserve UTF-8 in shell.background, log detached steer errors, and wire ui.ask -> ACP elicitation/create with zero dead_code"
+        "detail": "Invariant #116 failed: must clear SSE overflow buffer, fix rustup settings.toml & split windows tests, sanitize worktree branch_prefix + timeout, wire cancel/timeout in web tools, preserve UTF-8 in shell.background, log detached steer errors, and wire ui.ask -> ACP elicitation/create with zero dead_code"
+      },
+      "seventh_eighth_pass_stream_errors_injection_ssrf_hashline_harness_and_persist_hardening": {
+        "passed": true,
+        "detail": "Invariant #117 failed: must harden ScanMcpInjection/wrap_tool_output, OpenAI/Ollama in-stream error handling, ProjectPermissions allow scoping, workspace_read UTF-8 truncation, LSP diagnostics redaction/escape, harness symlink redaction & tag escape, DeltaAccumulator call_id synthesis, Hashline trailing-newline handling, SSRF multicast/Teredo/IPv4-compat IPv6, PolicyPersist mutex, and Desktop unique tmp/cred cleanup"
+      },
+      "eighth_ninth_pass_subagent_hooks_bounded_utf8_prompt_escape_streaming_spill_and_chronology": {
+        "passed": true,
+        "detail": "Invariant #118 failed: must redact malformed args in accumulator, inherit hooks/sandbox_fail_closed in subagents, skip failed edits in stale-read mask, stream spill.read, aggregate multi-session eval metrics, escape prompt boundary tags in PromptPipeline, use read_file_bounded_utf8 across prompt/subagent readers, move spawn_sandboxed to spawn_blocking, cancel repo.map, strip namespace prefixes in tokenizer, and keep pinned chronology in hard_truncate"
+      },
+      "tenth_pass_mcp_fail_closed_cli_shell_utf8_repomap_focus_web_race_and_eval_anticheat": {
+        "passed": true,
+        "detail": "Invariant #119 failed: must fail-closed on required MCP error in exec.rs/cli.rs, trim UTF-8 & kill on wait error in shell/run.rs, prioritize focus_files in symbol_index/repo_map, bound compact focus in control_api.rs, trim tilde check in path_sandbox.rs, guard session-switch pending permission race in useChat.ts, and restore immutable fixture tests in eval/runner.py"
+      },
+      "eleventh_pass_dead_code_ssrf_url_dedup_zero_clone_spill_and_fs_read_hardening": {
+        "passed": true,
+        "detail": "Invariant #120 failed: must remove dead lines_to_deltas, effective_context_window & policy/engine/ssrf.rs (+ unused url dep in core), deduplicate escape_closing_tag_ci across core/providers/tools/review, use zero-clone extend_prefix_to_group_boundary_by, fix fs.read symlink redaction & lines Vec alloc, bound single-line streaming in spill.rs, drain review stderr, and clear redo_messages_stack on every new turn"
+      },
+      "twelfth_pass_sensitive_hashline_guard_zero_copy_symbol_index_lsp_notify_and_checkpoint_sync": {
+        "passed": true,
+        "detail": "Invariant #121 failed: must guard redacted sensitive Hashline edits, use Arc zero-copy snapshots in symbol_index/repo_map, enable LSP Notify waiter + cap sync_document, bound models.json/checkpoint reads + check symlink ancestors, normalize Windows exe/path + cmd /c in shell_ast/analyzer.rs, hold conn lock across memory_corpus_hash update in sqlite/memory.rs, and check cancellation inside fs.grep line loops"
+      },
+      "thirteenth_pass_bwrap_cred_mask_macos_inline_seatbelt_skill_symlink_dir_and_persist_norm": {
+        "passed": true,
+        "detail": "Invariant #122 failed: must mask host credentials in bwrap.rs via credential_dir_deny_paths, use inline SANDBOX_INLINE_PROFILE in macos.rs without tempfile leaks, reject symlink skill roots/dirs in skills/mod.rs, and normalize path specificity + guard mutate symlinks in persist.rs"
+      },
+      "fourteenth_pass_permission_mode_audit_skill_cache_invalidation_and_init_symlink_guard": {
+        "passed": true,
+        "detail": "Invariant #123 failed: plan_handle.rs must audit PermissionModeChanged to AuditSink, DiskSkillStore::list_skills must validate per-skill SKILL.md mtime & root deletion, and init.rs must refuse symlink writes via ensure_not_symlink"
+      },
+      "fifteenth_pass_appcontainer_git_apply_cred_singleflight_host_parser_skill_escape_and_cli_cred": {
+        "passed": true,
+        "detail": "Invariant #124 failed: must add pipe_stdin/stdin to SandboxedProcess & wire git.apply to spawn_sandboxed, add CredentialResolver refresh_lock singleflight, report fs.list early truncation, strictly parse Host headers in http_guard.rs, escape </skill_output> & offload skill I/O to spawn_blocking, and harden cli/cred.rs & sdk/cred.rs with atomic 0600 writes and symlink/size checks"
+      },
+      "sixteenth_pass_failure_attribution_unified_repo_map_acp_locations_and_mcp_readonly_inflight": {
+        "passed": true,
+        "detail": "Invariant #125 failed: must attribute denials with layered prefixes ([policy:L0]/[project_rules]/[policy:persist]/[hook:<name>]/[sandbox:<platform>]), unify repo.symbol into repo.map without duplicate RepoSymbolTool, resolve ACP locations to absolute paths + 1-based line, block IPv6 tunnel SSRF & restrict MCP inflight merge to ReadOnly, preserve fs.list truncation notice, and use CI </hook> escape"
+      },
+      "seventeenth_pass_unified_telemetry_exitcode_mcp_shutdown_and_sidecar_hardening": {
+        "passed": true,
+        "detail": "Invariant #126 failed: must consolidate cli/server otel_init into telemetry.rs (stderr writer), replace std::process::exit with ExitCode in cli/tui + attach MCP in CLI one-shot, shut down MCP on start error & supervisor cancel, drain/redact sidecar stderr + force-kill replaced sidecar, remove dead resolve_permission_loaded_only + cancel root_cancel_token on delete, and use saturating_add in bounded_io.rs"
+      },
+      "eighteenth_pass_mcp_config_approval_http_graceful_shutdown_and_actor_root_cancel": {
+        "passed": true,
+        "detail": "Invariant #127 failed: must guard mcp/config.rs & mcp/approval.rs against symlinks/oversize/fixed-tmp races, wire graceful shutdown + shutdown_all in http.rs/session_mgr.rs, cancel root_cancel_token in actor drain_on_shutdown, and sanitize doctor.rs Windows probe"
+      },
+      "nineteenth_pass_plan_exit_ask_cascade_cancel_session_ssrf_bg_appcontainer_and_migrate_guard": {
+        "passed": true,
+        "detail": "Invariant #128 failed: must require Ask on plan.exit + emit readonly PermissionRequested + validate allowed_prompts, cascade-cancel subagents & worktrees + honor max_iters/model, validate POST /sessions api_base against SSRF & remote override, wire spawn_sandboxed into shell.background, and guard sqlite/migrate.rs against symlinks & oversized audit logs"
+      },
+      "twentieth_pass_pure_openai_arc_token_sqlite_read_pool_prompt_cache_and_lazy_checkpoint": {
+        "passed": true,
+        "detail": "Invariant #129 failed: must consolidate onto pure OpenAI protocols with keyless loopback & zero hardcoded default models, use Arc<str> for Token/ReasoningDelta, add SQLite WAL read_pool/read_conn, add incremental active_files + system_prompt_cache in ContextManagerImpl, and defer Shadow Git checkpoint capture to ensure_turn_checkpoint before first mutating tool"
       }
     }
   }

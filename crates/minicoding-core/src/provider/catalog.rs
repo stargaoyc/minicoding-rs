@@ -117,10 +117,17 @@ struct LocalOverridesCache {
 static LOCAL_OVERRIDES: LazyLock<RwLock<Option<LocalOverridesCache>>> =
     LazyLock::new(|| RwLock::new(None));
 
+/// 本地 `~/.minicoding/models.json` 最大允许体积（8 MiB，C-07 防异常巨文件 OOM）。
+const MAX_MODELS_JSON_BYTES: usize = 8 * 1024 * 1024;
+
 fn stat_models_json() -> Option<(PathBuf, u128, u64)> {
     let home = crate::paths::minicoding_home().ok()?;
     let path = home.join("models.json").into_std_path_buf();
-    let meta = std::fs::metadata(&path).ok()?;
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_MODELS_JSON_BYTES as u64
+    {
+        return None;
+    }
     let mtime_ns = meta
         .modified()
         .ok()
@@ -130,7 +137,7 @@ fn stat_models_json() -> Option<(PathBuf, u128, u64)> {
 }
 
 fn read_local_overrides_from_disk(path: &std::path::Path) -> HashMap<String, ModelSpec> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    let Ok(raw) = crate::util::read_file_bounded_utf8(path, MAX_MODELS_JSON_BYTES) else {
         return HashMap::new();
     };
     match serde_json::from_str::<HashMap<String, ModelSpec>>(&raw) {
@@ -392,10 +399,24 @@ static WARNED_UNKNOWN_MODELS: std::sync::LazyLock<
 /// 解析模型上下文窗口：优先 `MINICODING_CONTEXT_WINDOW` → 动态模型目录 → `fallback`。
 #[must_use]
 pub fn resolve_context_window(model: &str, fallback: usize) -> usize {
+    resolve_context_window_with_override(model, None, fallback)
+}
+
+/// 解析模型上下文窗口（支持显式运行期覆盖，如 `OLLAMA_NUM_CTX`）：
+/// 优先级 `MINICODING_CONTEXT_WINDOW` > `explicit_override` > 动态模型目录 > `fallback`。
+#[must_use]
+pub fn resolve_context_window_with_override(
+    model: &str,
+    explicit_override: Option<usize>,
+    fallback: usize,
+) -> usize {
     if let Ok(env_val) = std::env::var("MINICODING_CONTEXT_WINDOW")
         && let Ok(n) = env_val.trim().parse::<usize>()
         && n > 0
     {
+        return n;
+    }
+    if let Some(n) = explicit_override.filter(|&n| n > 0) {
         return n;
     }
     if let Some(spec) = lookup_model(model) {

@@ -149,8 +149,18 @@ impl ShadowGitCheckpointStore {
     }
 }
 
+/// 单会话检查点索引文件最大允许字节数（2 MiB，防异常大文件 OOM，C-07）。
+const MAX_CHECKPOINT_INDEX_BYTES: u64 = 2 * 1024 * 1024;
+
 fn load_persisted_state(path: &Utf8Path) -> SessionCheckpointState {
-    let Ok(raw) = std::fs::read_to_string(path.as_std_path()) else {
+    let std_path = path.as_std_path();
+    let Ok(meta) = std::fs::symlink_metadata(std_path) else {
+        return SessionCheckpointState::default();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CHECKPOINT_INDEX_BYTES {
+        return SessionCheckpointState::default();
+    }
+    let Ok(raw) = std::fs::read_to_string(std_path) else {
         return SessionCheckpointState::default();
     };
     serde_json::from_str(&raw).unwrap_or_default()
@@ -307,7 +317,21 @@ fn list_tree_files(repo_dir: &Utf8Path, tree_sha: &str) -> Result<HashSet<String
     Ok(files)
 }
 
-/// 安全移除检查点之后新增的孤儿文件（绝不触碰 `.git`、符号链接或越界路径），并清理空父目录。
+/// 检查 `workdir` 到 `rel_path` 之间是否存在任何符号链接祖先目录（防借中间目录符号链接删除工作区外文件，C-03）。
+fn has_symlink_ancestor(workdir: &Path, rel_path: &Path) -> bool {
+    let mut cur = workdir.to_path_buf();
+    for comp in rel_path.components() {
+        cur.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 安全移除检查点之后新增的孤儿文件（绝不触碰 `.git`、符号链接、含符号链接祖先的路径或越界路径），并清理空父目录。
 fn remove_orphan_files(
     workdir: &Utf8Path,
     current_files: &HashSet<String>,
@@ -324,6 +348,7 @@ fn remove_orphan_files(
                 matches!(c, std::path::Component::ParentDir)
                     || matches!(c, std::path::Component::Normal(s) if matches!(s.to_str(), Some(".git" | ".hg" | ".svn")))
             })
+            || has_symlink_ancestor(workdir_std, rel_path)
         {
             continue;
         }
@@ -480,7 +505,7 @@ impl CheckpointStore for ShadowGitCheckpointStore {
             .await
             .map_err(|e| JournalError::Io(std::io::Error::other(e.to_string())))??;
 
-            let maybe_save = {
+            let (maybe_rec, snapshot_to_save, pruned) = {
                 let mut guard = sessions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -490,7 +515,14 @@ impl CheckpointStore for ShadowGitCheckpointStore {
                     .last()
                     .is_some_and(|prev| prev.tree_sha == tree_sha)
                 {
-                    None
+                    // 新回合即使未改动工作区（Tree SHA 去重），也必须同步清空陈旧 `redo_stack`，
+                    // 防止 `ConversationOnly` 回溯占位与 `Runtime.redo_messages_stack` 失步。
+                    if entry.redo_stack.is_empty() {
+                        (None, None, false)
+                    } else {
+                        entry.redo_stack.clear();
+                        (None, Some(entry.clone()), false)
+                    }
                 } else {
                     let rec = CheckpointRecord {
                         id: ulid::Ulid::new().to_string(),
@@ -510,23 +542,22 @@ impl CheckpointStore for ShadowGitCheckpointStore {
                     } else {
                         false
                     };
-                    Some((rec, entry.clone(), pruned))
+                    (Some(rec), Some(entry.clone()), pruned)
                 }
             };
-            let Some((rec, snapshot_to_save, pruned)) = maybe_save else {
-                return Ok(None);
-            };
-            let _ = tokio::task::spawn_blocking(move || {
-                save_persisted_state(&index_path, &snapshot_to_save);
-                if pruned {
-                    let _ = sanitized_git_command()
-                        .env("GIT_DIR", repo_dir.as_std_path())
-                        .args(["gc", "--auto", "--quiet"])
-                        .output();
-                }
-            })
-            .await;
-            Ok(Some(rec))
+            if let Some(snapshot_to_save) = snapshot_to_save {
+                let _ = tokio::task::spawn_blocking(move || {
+                    save_persisted_state(&index_path, &snapshot_to_save);
+                    if pruned {
+                        let _ = sanitized_git_command()
+                            .env("GIT_DIR", repo_dir.as_std_path())
+                            .args(["gc", "--auto", "--quiet"])
+                            .output();
+                    }
+                })
+                .await;
+            }
+            Ok(maybe_rec)
         })
     }
 

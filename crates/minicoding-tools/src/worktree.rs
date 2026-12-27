@@ -162,6 +162,62 @@ pub struct WorktreeSubagentRunner {
     allow_setup_hook: bool,
 }
 
+/// 清理 git worktree 与分支（供正常收尾与取消守卫共享）。
+async fn cleanup_worktree_dirs(
+    workdir: &camino::Utf8PathBuf,
+    worktree_path: &camino::Utf8PathBuf,
+    branch: &str,
+    keep_branch: bool,
+) {
+    let mut rm_cmd = git_cmd(workdir);
+    rm_cmd.args([
+        "worktree",
+        "remove",
+        "--force",
+        "--",
+        worktree_path.as_str(),
+    ]);
+    let _ = run_git_with_timeout(&mut rm_cmd, "worktree remove").await;
+
+    if keep_branch {
+        tracing::warn!(
+            branch = %branch,
+            "merge 失败：保留分支（含未合并提交），跳过 branch -D"
+        );
+        return;
+    }
+
+    let mut br_cmd = git_cmd(workdir);
+    br_cmd.args(["branch", "-D", "--", branch]);
+    let _ = run_git_with_timeout(&mut br_cmd, "branch -D").await;
+}
+
+/// 取消安全守卫：若父 turn 取消导致 `WorktreeSubagentRunner::spawn` Future 在内层执行期间提前 Drop，
+/// 后台自动回收临时 worktree 与分支，防止孤儿目录和分支永久泄漏。
+struct WorktreeCancelGuard {
+    workdir: camino::Utf8PathBuf,
+    worktree_path: camino::Utf8PathBuf,
+    branch: String,
+    armed: bool,
+}
+
+impl Drop for WorktreeCancelGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let workdir = self.workdir.clone();
+        let worktree_path = self.worktree_path.clone();
+        let branch = self.branch.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                cleanup_worktree_dirs(&workdir, &worktree_path, &branch, false).await;
+                tracing::info!(branch = %branch, "worktree 取消守卫已异步清理孤儿目录与分支");
+            });
+        }
+    }
+}
+
 impl WorktreeSubagentRunner {
     /// 创建 worktree runner（默认关闭仓库 setup hook，遵守 fail-closed 安全基线）。
     ///
@@ -324,29 +380,7 @@ impl WorktreeSubagentRunner {
         branch: &str,
         keep_branch: bool,
     ) {
-        // 删除 worktree
-        let mut rm_cmd = git_cmd(&self.workdir);
-        rm_cmd.args([
-            "worktree",
-            "remove",
-            "--force",
-            "--",
-            worktree_path.as_str(),
-        ]);
-        let _ = run_git_with_timeout(&mut rm_cmd, "worktree remove").await;
-
-        if keep_branch {
-            tracing::warn!(
-                branch = %branch,
-                "merge 失败：保留分支（含未合并提交），跳过 branch -D"
-            );
-            return;
-        }
-
-        // 删除分支
-        let mut br_cmd = git_cmd(&self.workdir);
-        br_cmd.args(["branch", "-D", "--", branch]);
-        let _ = run_git_with_timeout(&mut br_cmd, "branch -D").await;
+        cleanup_worktree_dirs(&self.workdir, worktree_path, branch, keep_branch).await;
     }
 
     /// 按 `merge_back` 策略合并改动回主 worktree。
@@ -449,8 +483,24 @@ impl SubagentRunner for WorktreeSubagentRunner {
                 }
             };
 
+            // 挂载取消安全守卫：内层执行期间若父 turn 取消（Future Drop），自动回收 worktree + 分支。
+            let mut cancel_guard = worktree_info
+                .as_ref()
+                .filter(|(_, _, wt_spec)| wt_spec.auto_cleanup)
+                .map(|(wt_path, branch, _)| WorktreeCancelGuard {
+                    workdir: self.workdir.clone(),
+                    worktree_path: wt_path.clone(),
+                    branch: branch.clone(),
+                    armed: true,
+                });
+
             // 委托内部 runner 执行
             let mut result = self.inner.spawn(spec, input).await;
+
+            // 正常返回后解除取消守卫，交由下方合并与清理逻辑精准处理 `keep_branch`。
+            if let Some(guard) = cancel_guard.as_mut() {
+                guard.armed = false;
+            }
 
             // 处理 worktree 合并与清理
             if let Some((worktree_path, branch, wt_spec)) = worktree_info {

@@ -33,7 +33,7 @@ use super::compress::{
     StateKeep, SummarizeConfig, compress_pipeline_with_options, extract_read_files,
     inject_post_compact,
 };
-use manager_helpers::{collect_active_files_from_messages, compress_level};
+use manager_helpers::{ActiveFilesScanState, compress_level};
 
 ///  低估检测常量——连续 3 次实际用量超本地估算 20% 触发压缩阈值收紧。
 const UNDERESTIMATE_TRIGGER: usize = 3;
@@ -74,6 +74,12 @@ pub struct ContextManagerImpl {
     tools_token_cache: std::sync::Mutex<Option<(u64, usize)>>,
     /// 稳定 system prompt token 计数指纹缓存。
     system_token_cache: std::sync::Mutex<Option<(u64, usize)>>,
+    /// 增量 `active_files` 扫描游标（O(Δ) 替代每步全量扫描历史消息）。
+    active_files_scan: std::sync::Mutex<ActiveFilesScanState>,
+    /// 动态 system prompt 构建产物缓存（同 `(gen, workdir, user_query, active_files, tools)` 命中直接复用 `Arc<str>`）。
+    system_prompt_cache: std::sync::Mutex<Option<(u64, Arc<str>)>>,
+    /// 动态 system prompt 缓存失效代际号（工作区切换/压缩/restore/记忆与规则变更时递增）。
+    prompt_cache_gen: AtomicU64,
     /// 上一次执行 L1 软消息数微压缩时的消息计数（滞回间隔 ≥24 条，保护 Prompt Cache）。
     last_micro_compact_msg_count: AtomicUsize,
     hook_registry: Option<Arc<dyn HookRegistry>>,
@@ -113,6 +119,9 @@ impl ContextManagerImpl {
             fixed_overhead: AtomicUsize::new(0),
             tools_token_cache: std::sync::Mutex::new(None),
             system_token_cache: std::sync::Mutex::new(None),
+            active_files_scan: std::sync::Mutex::new(ActiveFilesScanState::default()),
+            system_prompt_cache: std::sync::Mutex::new(None),
+            prompt_cache_gen: AtomicU64::new(0),
             last_micro_compact_msg_count: AtomicUsize::new(0),
             hook_registry: None,
         }
@@ -130,7 +139,7 @@ impl ContextManagerImpl {
         self
     }
 
-    /// 构建基础 system prompt（pipeline 启用时动态构建，否则回退静态字段）。
+    /// 构建基础 system prompt（pipeline 启用时带指纹缓存动态构建，否则回退静态字段）。
     ///
     /// # Errors
     /// pipeline `build` 失败时返回 `RuntimeError::Prompt`。
@@ -139,34 +148,84 @@ impl ContextManagerImpl {
         enabled_tools: &[minicoding_core::model::ToolSchema],
         deferred_tools: &[String],
     ) -> Result<String, RuntimeError> {
+        use std::hash::{Hash, Hasher};
+
+        let Some(pipeline) = &self.pipeline else {
+            return Ok(self.system_prompt.clone());
+        };
+        let workdir_opt = self
+            .prompt_ctx_template
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|t| t.workdir.clone());
+        let Some(workdir) = workdir_opt else {
+            return Ok(self.system_prompt.clone());
+        };
+
+        // 增量更新 active_files（O(Δ)）并提取最新用户输入，同时计算 system prompt 缓存指纹。
+        let (latest_user_id, latest_user_query, active_files, active_files_hash) = {
+            let guard = self.messages.read().await;
+            let (uid, query) = guard
+                .iter()
+                .rev()
+                .find(|m| m.role == minicoding_core::model::Role::User)
+                .map_or((None, None), |m| {
+                    let t = m.text();
+                    (Some(m.id.clone()), (!t.trim().is_empty()).then_some(t))
+                });
+            let (files, files_hash) = self
+                .active_files_scan
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .update_and_snapshot(&guard);
+            (uid, query, files, files_hash)
+        };
+
+        let cache_gen = self.prompt_cache_gen.load(Ordering::SeqCst);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        cache_gen.hash(&mut hasher);
+        workdir.as_str().hash(&mut hasher);
+        latest_user_id.hash(&mut hasher);
+        latest_user_query.hash(&mut hasher);
+        active_files_hash.hash(&mut hasher);
+        enabled_tools.len().hash(&mut hasher);
+        for t in enabled_tools {
+            t.name.hash(&mut hasher);
+            t.description.len().hash(&mut hasher);
+        }
+        deferred_tools.hash(&mut hasher);
+        let fingerprint = hasher.finish();
+
+        if let Some((cached_fp, cached_prompt)) = self
+            .system_prompt_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            && *cached_fp == fingerprint
+        {
+            return Ok(cached_prompt.to_string());
+        }
+
         let template_opt = self
             .prompt_ctx_template
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        match (&self.pipeline, template_opt) {
-            (Some(pipeline), Some(mut ctx)) => {
-                ctx.enabled_tools = enabled_tools.to_vec();
-                ctx.deferred_tools = deferred_tools.to_vec();
-                // 自动从会话历史提取最新用户输入（供 `@memory` 检索）与近期触及的工作区文件路径（供路径作用域规则 `.minicoding/rules/*.md` 按需匹配）。
-                let (latest_user_query, active_files) = {
-                    let guard = self.messages.read().await;
-                    let query = guard
-                        .iter()
-                        .rev()
-                        .find(|m| m.role == minicoding_core::model::Role::User)
-                        .map(minicoding_core::model::Message::text)
-                        .filter(|t| !t.trim().is_empty());
-                    let files = collect_active_files_from_messages(&guard);
-                    (query, files)
-                };
-                ctx.user_query = latest_user_query;
-                ctx.active_files = active_files;
-                let built = pipeline.build(&ctx).await?;
-                Ok(built.text)
-            }
-            _ => Ok(self.system_prompt.clone()),
-        }
+        let Some(mut ctx) = template_opt else {
+            return Ok(self.system_prompt.clone());
+        };
+        ctx.enabled_tools = enabled_tools.to_vec();
+        ctx.deferred_tools = deferred_tools.to_vec();
+        ctx.user_query = latest_user_query;
+        ctx.active_files = active_files;
+        let built = pipeline.build(&ctx).await?;
+        let shared: Arc<str> = Arc::from(built.text.as_str());
+        *self
+            .system_prompt_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((fingerprint, shared));
+        Ok(built.text)
     }
 
     /// 压缩管道入口（含熔断/降级链）。
@@ -262,6 +321,11 @@ impl ContextManagerImpl {
             let tokens = self.tokenizer.count_messages(&guard);
             self.token_cache.store(tokens, Ordering::SeqCst);
             self.count.store(guard.len(), Ordering::SeqCst);
+            self.active_files_scan
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reset();
+            self.prompt_cache_gen.fetch_add(1, Ordering::SeqCst);
             (outcome, tokens, tokens_before)
         };
 
@@ -432,6 +496,15 @@ impl ContextManager for ContextManagerImpl {
         {
             template.workdir = workdir.to_owned();
         }
+        self.invalidate_system_prompt_cache();
+    }
+
+    fn invalidate_system_prompt_cache(&self) {
+        self.prompt_cache_gen.fetch_add(1, Ordering::SeqCst);
+        *self
+            .system_prompt_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// 校准：`actual` 反映刚发送请求的真实 prompt 规模，直接覆盖缓存
@@ -747,6 +820,11 @@ impl ContextManager for ContextManagerImpl {
             // append_seq 推算）产生天文序号，审计日志的 CompressedRange 与
             // 事件流 seq 失准。锚点与消息数对齐（0-based：下一条 append 得 0）。
             self.append_seq.store(0, Ordering::SeqCst);
+            self.active_files_scan
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reset();
+            self.invalidate_system_prompt_cache();
         })
     }
 

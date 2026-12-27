@@ -239,15 +239,10 @@ fn load_parsed_rules_cached(
     }
     let mut freshly_parsed: Vec<(String, CachedRuleEntry)> = Vec::with_capacity(to_parse.len());
     for (rel_name, abs_path, mtime_ns, len) in to_parse {
-        let Ok(raw_bytes) = std::fs::read(&abs_path) else {
+        let Ok(raw_text) = crate::util::read_file_bounded_utf8(&abs_path, MAX_SINGLE_RULE_BYTES)
+        else {
             continue;
         };
-        let sliced = if raw_bytes.len() > MAX_SINGLE_RULE_BYTES {
-            &raw_bytes[..MAX_SINGLE_RULE_BYTES]
-        } else {
-            &raw_bytes
-        };
-        let raw_text = String::from_utf8_lossy(sliced);
         let parsed = parse_rule_markdown(&rel_name, &raw_text);
         result.push(parsed.clone());
         freshly_parsed.push((

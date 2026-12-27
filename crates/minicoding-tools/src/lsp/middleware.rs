@@ -81,8 +81,13 @@ impl ToolMiddleware for LspDiagnosticsMiddleware {
                 return Ok(result);
             }
             let summary = format_diagnostics(&errors_and_warnings, MAX_INLINE_DIAGS);
-            let block =
-                format!("\n\n<lsp_diagnostics path=\"{path_str}\">\n{summary}</lsp_diagnostics>");
+            // C-04 / C-05：诊断文本经脱敏并大小写不敏感转义闭合边界标签，防止宏展开泄漏凭证或伪造闭合标签。
+            let redacted = minicoding_core::policy::redact(&summary);
+            let safe_summary =
+                minicoding_core::util::escape_closing_tag_ci(&redacted, "</lsp_diagnostics>");
+            let block = format!(
+                "\n\n<lsp_diagnostics path=\"{path_str}\">\n{safe_summary}</lsp_diagnostics>"
+            );
             if let ToolContent::Text(ref mut text) = result.content {
                 text.push_str(&block);
             }

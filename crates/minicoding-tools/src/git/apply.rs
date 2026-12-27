@@ -16,7 +16,6 @@ const MAX_PATCH_BYTES: usize = 4 * 1024 * 1024;
 /// Rejects absolute paths, parent traversal (`..`), Windows drive prefixes,
 /// VCS metadata directories (`.git`/`.hg`/`.svn`), and symlink mode `120000`.
 #[cfg(test)]
-#[cfg(test)]
 fn validate_patch_paths(patch: &str) -> Result<(), ToolError> {
     extract_and_validate_patch_targets(patch).map(|_| ())
 }
@@ -220,6 +219,48 @@ impl Tool for GitApply {
             })
             .await
             .map_err(|e| ToolError::Exec(format!("patch target check failed: {e}")))??;
+
+            // 若当前 OS 沙箱驱动支持原生隔离启动（如 Win10/11 AppContainer `CreateProcessW`），
+            // 直接经带 `pipe_stdin = true` 的原生沙箱执行 `git apply`，使 Windows 同样享 Tier 2 强隔离。
+            if let (Some(driver), Some(policy)) = (sandbox_driver.as_ref(), sandbox_policy.as_ref())
+            {
+                if canceller.is_cancelled() {
+                    return Err(ToolError::Cancelled);
+                }
+                let spec = minicoding_core::sandbox::SandboxedCommandSpec {
+                    program: "git".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        "core.fsmonitor=false".to_string(),
+                        "-c".to_string(),
+                        "core.hooksPath=/dev/null".to_string(),
+                        "apply".to_string(),
+                        "--whitespace=nowarn".to_string(),
+                    ],
+                    workdir: workdir.clone(),
+                    env: env.clone(),
+                    pipe_stdin: true,
+                };
+                let driver_bg = std::sync::Arc::clone(driver);
+                let policy_bg = policy.clone();
+                let maybe_proc = tokio::task::spawn_blocking(move || {
+                    driver_bg.spawn_sandboxed(&policy_bg, &spec)
+                })
+                .await
+                .map_err(|e| ToolError::Exec(format!("sandbox spawn join failed: {e}")))?
+                .map_err(|e| ToolError::Exec(format!("sandbox spawn failed: {e}")))?;
+                if let Some(proc) = maybe_proc {
+                    return apply_patch_in_sandboxed_process(
+                        proc,
+                        patch,
+                        timeout,
+                        max_output_bytes,
+                        canceller,
+                    )
+                    .await;
+                }
+            }
+
             let mut cmd = Command::new("git");
             cmd.current_dir(workdir.as_std_path());
             cmd.args([
@@ -315,10 +356,11 @@ impl Tool for GitApply {
             let _ = stdout_task.await;
             let stderr_bytes = stderr_task.await.unwrap_or_default();
             if !status.success() {
+                let safe_stderr =
+                    minicoding_core::policy::redact(&String::from_utf8_lossy(&stderr_bytes));
                 return Err(ToolError::Exec(format!(
-                    "git apply 失败 (exit {}): {}",
+                    "git apply 失败 (exit {}): {safe_stderr}",
                     status.code().unwrap_or(-1),
-                    String::from_utf8_lossy(&stderr_bytes)
                 )));
             }
             Ok(ToolResult::ok_text("patch 已应用"))
@@ -329,6 +371,109 @@ impl Tool for GitApply {
     fn render_output(&self, result: &ToolResult) -> RenderIntent {
         RenderIntent::default_for(result)
     }
+}
+
+/// 通过驱动原生沙箱进程（如 Win10/11 `AppContainer`）喂入补丁并有界读取 stderr/stdout，支持超时与协作取消。
+async fn apply_patch_in_sandboxed_process(
+    mut proc: minicoding_core::sandbox::SandboxedProcess,
+    patch: String,
+    timeout: std::time::Duration,
+    max_output_bytes: usize,
+    canceller: minicoding_core::tool::CancellationToken,
+) -> Result<ToolResult, ToolError> {
+    let stdin_file = proc.stdin.take();
+    let stdout_file = proc.stdout.take();
+    let stderr_file = proc.stderr.take();
+    let handle = std::sync::Arc::new(proc.handle);
+
+    let stdin_task = tokio::task::spawn_blocking(move || {
+        if let Some(mut f) = stdin_file {
+            use std::io::Write as _;
+            let _ = f.write_all(patch.as_bytes());
+        }
+    });
+    let stdout_task =
+        tokio::task::spawn_blocking(move || read_std_pipe_capped(stdout_file, max_output_bytes));
+    let stderr_task =
+        tokio::task::spawn_blocking(move || read_std_pipe_capped(stderr_file, max_output_bytes));
+    let wait_handle = std::sync::Arc::clone(&handle);
+    let mut wait_task = tokio::task::spawn_blocking(move || wait_handle.wait_exit_code());
+
+    let exit_code = tokio::select! {
+        () = canceller.cancelled() => {
+            let _ = handle.kill();
+            stdin_task.abort();
+            stdout_task.abort();
+            stderr_task.abort();
+            wait_task.abort();
+            return Err(ToolError::Cancelled);
+        }
+        waited = tokio::time::timeout(timeout, &mut wait_task) => {
+            match waited {
+                Ok(Ok(Ok(code))) => code,
+                Ok(Ok(Err(e))) => {
+                    let _ = handle.kill();
+                    stdin_task.abort();
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    return Err(ToolError::Exec(format!("git apply 沙箱等待失败: {e}")));
+                }
+                Ok(Err(e)) => {
+                    let _ = handle.kill();
+                    stdin_task.abort();
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    return Err(ToolError::Exec(format!("git apply 等待任务异常: {e}")));
+                }
+                Err(elapsed) => {
+                    let _ = handle.kill();
+                    stdin_task.abort();
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    return Ok(ToolResult::err_text(format!(
+                        "git apply 执行超时（超过 {elapsed:?}），子进程已终止"
+                    )));
+                }
+            }
+        }
+    };
+
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), stdin_task).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), stdout_task).await;
+    let stderr_bytes = tokio::time::timeout(std::time::Duration::from_secs(2), stderr_task)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    if exit_code != Some(0) {
+        let safe_stderr = minicoding_core::policy::redact(&String::from_utf8_lossy(&stderr_bytes));
+        return Err(ToolError::Exec(format!(
+            "git apply 失败 (exit {}): {safe_stderr}",
+            exit_code.unwrap_or(-1),
+        )));
+    }
+    Ok(ToolResult::ok_text("patch 已应用"))
+}
+
+fn read_std_pipe_capped(pipe: Option<std::fs::File>, cap: usize) -> Vec<u8> {
+    use std::io::Read as _;
+    let Some(mut f) = pipe else {
+        return Vec::new();
+    };
+    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
+    let mut chunk = [0u8; 8192];
+    loop {
+        match f.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = n.min(cap - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+    buf
 }
 
 /// 带字节上限的异步管道读取（达上限后持续消费防 SIGPIPE，不累积 OOM，C-07）。

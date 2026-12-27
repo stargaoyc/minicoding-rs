@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Activity,
+  Cpu,
   FileDiff,
   History,
   MessageSquare,
@@ -9,6 +10,7 @@ import {
   Moon,
   PanelLeft,
   Plus,
+  RotateCw,
   Search,
   Settings,
   ShieldCheck,
@@ -18,14 +20,14 @@ import {
 import { useUIStore, PERMISSION_MODE_OPTIONS } from "../../stores/ui";
 import { useTraceStore } from "../../stores/trace";
 import { useSessions } from "../../hooks/useSessions";
-import { useSetPermissionMode } from "../../hooks/useTurnControl";
+import { useSetPermissionMode, useSetSessionModel } from "../../hooks/useTurnControl";
 import { notifyToast } from "../../stores/toast";
 import { cn, truncate } from "../../lib/utils";
 import type { PermissionMode } from "../../api/generated";
 
 interface CommandItem {
   id: string;
-  group: "快捷操作" | "权限模式" | "切换会话";
+  group: "快捷操作" | "权限模式" | "切换会话模型" | "切换会话";
   label: string;
   subtitle?: string;
   shortcut?: string;
@@ -36,8 +38,10 @@ interface CommandItem {
 
 interface CommandPaletteProps {
   turnBusy: boolean;
+  currentModel?: string;
   onCompact: () => void;
   onRewind: () => void;
+  onRedoRewind: () => void;
   onUndo: () => void;
 }
 
@@ -49,8 +53,10 @@ interface CommandPaletteProps {
  */
 export function CommandPalette({
   turnBusy,
+  currentModel,
   onCompact,
   onRewind,
+  onRedoRewind,
   onUndo,
 }: CommandPaletteProps) {
   const {
@@ -71,6 +77,7 @@ export function CommandPalette({
   const traceSetOpen = useTraceStore((s) => s.setOpen);
   const { data: sessions } = useSessions();
   const setModeApi = useSetPermissionMode();
+  const setModelApi = useSetSessionModel();
 
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -138,10 +145,22 @@ export function CommandPalette({
         },
       },
       {
+        id: "undo",
+        group: "快捷操作",
+        label: "检查点回溯：仅还原代码改动（保留对话）",
+        subtitle: "对应 /undo，撤销最近一步工作区文件变更",
+        icon: Undo2,
+        disabled: !activeSessionId || turnBusy,
+        onSelect: () => {
+          close();
+          onUndo();
+        },
+      },
+      {
         id: "rewind",
         group: "快捷操作",
-        label: "Shadow Git 检查点回溯（/rewind）",
-        subtitle: "同时回溯代码状态与对话历史到上一检查点",
+        label: "检查点回溯：还原代码并回退对话",
+        subtitle: "对应 /rewind，恢复至上一轮 Shadow Git 检查点",
         icon: History,
         disabled: !activeSessionId || turnBusy,
         onSelect: () => {
@@ -150,15 +169,15 @@ export function CommandPalette({
         },
       },
       {
-        id: "undo",
+        id: "redo-rewind",
         group: "快捷操作",
-        label: "回滚最近一步文件改动（/undo）",
-        subtitle: "仅还原工作区代码改动",
-        icon: Undo2,
-        disabled: !activeSessionId,
+        label: "撤销上次检查点回溯（/redo-rewind）",
+        subtitle: "反悔并恢复回溯前的代码与对话状态",
+        icon: RotateCw,
+        disabled: !activeSessionId || turnBusy,
         onSelect: () => {
           close();
-          onUndo();
+          onRedoRewind();
         },
       },
       {
@@ -233,6 +252,45 @@ export function CommandPalette({
       }
     }
 
+    // 会话内快捷切换任意模型（直接输入模型 ID 回车即切，不硬编码过时列表）
+    if (activeSessionId) {
+      const trimmedQ = query.trim();
+      if (trimmedQ.length >= 2 && !trimmedQ.includes(" ")) {
+        list.push({
+          id: `model-custom-${trimmedQ}`,
+          group: "切换会话模型",
+          label: `切换模型：${trimmedQ}`,
+          subtitle: currentModel
+            ? `当前：${currentModel} · 会话内热切换（窗口缩小自动预压缩）`
+            : "会话内热切换至你输入的模型 ID（窗口缩小自动预压缩）",
+          icon: Cpu,
+          disabled: turnBusy || currentModel === trimmedQ,
+          onSelect: () => {
+            close();
+            if (currentModel === trimmedQ) return;
+            void setModelApi(activeSessionId, trimmedQ)
+              .then(() => notifyToast(`当前会话已切换模型为「${trimmedQ}」`, "success"))
+              .catch((e: unknown) =>
+                notifyToast(
+                  `切换模型失败：${e instanceof Error ? e.message : String(e)}`,
+                  "error",
+                ),
+              );
+          },
+        });
+      } else if (currentModel) {
+        list.push({
+          id: "model-current-hint",
+          group: "切换会话模型",
+          label: `当前模型：${currentModel}`,
+          subtitle: "直接输入任意 OpenAI 兼容模型 ID 即可热切换",
+          icon: Cpu,
+          disabled: true,
+          onSelect: () => {},
+        });
+      }
+    }
+
     // 历史会话快速跳转（前 15 条）
     for (const s of (sessions ?? []).slice(0, 15)) {
       const display =
@@ -254,15 +312,19 @@ export function CommandPalette({
     return list;
   }, [
     activeSessionId,
+    currentModel,
     onCompact,
+    onRedoRewind,
     onRewind,
     onUndo,
     permissionMode,
+    query,
     sessions,
     setActiveSession,
     setCommandPaletteOpen,
     setDiffOpen,
     setModeApi,
+    setModelApi,
     setNewSessionOpen,
     setPermissionMode,
     setSettingsOpen,

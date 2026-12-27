@@ -344,6 +344,7 @@ async fn handle_prompt(
         return Ok(());
     };
 
+    let session_workdir = session.runtime.workspace_snapshot().workdir;
     let mut rx = session.subscribe_sequenced();
     let mgr_clone = mgr.clone();
     let sid_clone = session_id.clone();
@@ -366,6 +367,7 @@ async fn handle_prompt(
                         stdout,
                         client_caps,
                         &session_id,
+                        Some(session_workdir.as_path()),
                         seq,
                         &kind,
                         &session.pending_permissions,
@@ -405,6 +407,7 @@ async fn handle_prompt(
                             stdout,
                             client_caps,
                             &session_id,
+                            Some(session_workdir.as_path()),
                             seq,
                             &kind,
                             &session.pending_permissions,
@@ -511,10 +514,12 @@ async fn handle_turn_message(
 
 /// 将内部 `EventKind` 转发为标准 ACP v1 `session/update` 通知、双向 `elicitation/create`（`ui.ask`）
 /// 或双向 `session/request_permission` 请求。
+#[allow(clippy::too_many_arguments)]
 async fn forward_event_as_update(
     stdout: &SharedStdout,
     client_caps: AcpClientCapabilities,
     session_id: &str,
+    workdir: Option<&camino::Utf8Path>,
     seq: u64,
     kind: &EventKind,
     pending_permissions: &PendingPermissions,
@@ -578,7 +583,7 @@ async fn forward_event_as_update(
             build_acp_permission_request(req_id, session_id, perm_id, tool, summary, &options);
         return write_jsonrpc(stdout, &req).await;
     }
-    if let Some(notif) = build_acp_v1_session_update(session_id, seq, kind) {
+    if let Some(notif) = build_acp_v1_session_update(session_id, seq, kind, workdir) {
         return write_jsonrpc(stdout, &notif).await;
     }
     Ok(())

@@ -72,6 +72,10 @@ struct PolicyFile {
 
 /// 权限规则 TTL（30 天）。超过后自动失效，需重新确认。
 const POLICY_TTL: time::Duration = time::Duration::days(30);
+/// `policy.toml` 最大读取字节数（512 KiB，防异常大文件 OOM）。
+const MAX_POLICY_FILE_BYTES: u64 = 512 * 1024;
+/// 进程内串行化 `policy.toml` 读-改-写互斥锁（防多并发会话互相覆盖 `AllowAlways`/`DenyAlways`）。
+static POLICY_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl PolicyPersist {
     /// 创建指向 `path` 的存储（调用方经 [`crate::paths::policy_path`] 构造）。
@@ -100,7 +104,10 @@ impl PolicyPersist {
 
     /// 读取并按 `(mtime, len)` 缓存 `policy.toml`，文件未变化时直接命中内存副本。
     fn load_cached_file(&self) -> Option<std::sync::Arc<PolicyFile>> {
-        let meta = std::fs::metadata(self.path.as_std_path()).ok()?;
+        let meta = std::fs::symlink_metadata(self.path.as_std_path()).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_POLICY_FILE_BYTES {
+            return None;
+        }
         let mtime = meta.modified().ok();
         let len = meta.len();
         if let Some(hit) = self
@@ -213,19 +220,38 @@ impl PolicyPersist {
             policy: &PolicyPersist,
             file: &PolicyFile,
         ) -> Option<usize> {
+            let norm_p = crate::util::normalize_lexical_rel_path(&p.replace('\\', "/"));
             keys.filter(|k| !PolicyPersist::expired(file, k))
                 .filter_map(|k| {
                     policy
                         .strip_scope_prefix(k.as_str())?
                         .strip_prefix(tool_prefix)
                 })
-                .filter(|prefix| {
-                    p.starts_with(*prefix)
-                        && (prefix.is_empty()
-                            || p.len() == prefix.len()
-                            || p[prefix.len()..].starts_with('/'))
+                .filter_map(|prefix| {
+                    let norm_pref = crate::util::normalize_lexical_rel_path(
+                        prefix.replace('\\', "/").trim_end_matches('/'),
+                    );
+                    let matched = {
+                        #[cfg(windows)]
+                        {
+                            let p_low = norm_p.to_ascii_lowercase();
+                            let pref_low = norm_pref.to_ascii_lowercase();
+                            p_low.starts_with(&pref_low)
+                                && (pref_low.is_empty()
+                                    || p_low.len() == pref_low.len()
+                                    || p_low[pref_low.len()..].starts_with('/'))
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            norm_p.starts_with(&norm_pref)
+                                && (norm_pref.is_empty()
+                                    || norm_p.len() == norm_pref.len()
+                                    || norm_p[norm_pref.len()..].starts_with('/'))
+                        }
+                    };
+                    // 按归一化后的前缀长度比较特指度，防止 `./src/` (6) 压过更具体的 `src/a` (5)。
+                    matched.then_some(norm_pref.len())
                 })
-                .map(str::len)
                 .max()
         }
 
@@ -325,9 +351,30 @@ impl PolicyPersist {
     }
 
     fn mutate(&self, f: impl FnOnce(&mut PolicyFile)) -> Result<(), PolicyPersistError> {
-        let mut file = match std::fs::read_to_string(&self.path) {
-            Ok(text) => toml::from_str::<PolicyFile>(&text)
-                .map_err(|e| PolicyPersistError::Parse(e.to_string()))?,
+        let _write_guard = POLICY_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut file = match std::fs::symlink_metadata(self.path.as_std_path()) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(PolicyPersistError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing to mutate symlink or non-regular policy.toml",
+                    )));
+                }
+                if meta.len() > MAX_POLICY_FILE_BYTES {
+                    return Err(PolicyPersistError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "policy.toml exceeds {MAX_POLICY_FILE_BYTES} bytes limit ({} bytes)",
+                            meta.len()
+                        ),
+                    )));
+                }
+                let text = std::fs::read_to_string(&self.path).map_err(PolicyPersistError::Io)?;
+                toml::from_str::<PolicyFile>(&text)
+                    .map_err(|e| PolicyPersistError::Parse(e.to_string()))?
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => PolicyFile::default(),
             Err(e) => return Err(PolicyPersistError::Io(e)),
         };
@@ -537,5 +584,28 @@ mod tests {
         std::fs::write(&path, toml::to_string_pretty(&file).expect("serialize"))
             .expect("write expired");
         assert_eq!(store.decision_for("fs.read"), None, "过期规则应惰性失效");
+    }
+
+    #[test]
+    fn path_specificity_uses_normalized_length_and_blocks_dotdot_traversal() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = Utf8PathBuf::from_path_buf(tmp.path().join("policy.toml")).expect("utf8");
+        let store = PolicyPersist::new(path);
+        // `./src/` 未归一化长度 6，归一化后 `src` 长度 3；`src/a` 长度 5 必须胜出
+        store.set_allow_path("fs.write", "./src/").expect("allow");
+        store
+            .set_deny_path("fs.write", "src/a", "deny subdir")
+            .expect("deny");
+        assert_eq!(
+            store.decision_for_path("fs.write", Some("src/a/file.rs")),
+            Some(false),
+            "more specific normalized deny `src/a` must beat `./src/`"
+        );
+        // `src/../outside.rs` 归一化后落到 `outside.rs`，绝不可命中 `allow` 的 `src`
+        assert_eq!(
+            store.decision_for_path("fs.write", Some("src/../outside.rs")),
+            None,
+            "parent traversal must not match allowed prefix"
+        );
     }
 }

@@ -177,13 +177,33 @@ fn migrate_session_snapshot(
     Ok(())
 }
 
+/// 历史 `audit.log` 迁移单文件体积上限（64 MiB，防异常大文件或符号链接触发 OOM，C-07）。
+const MAX_MIGRATE_AUDIT_BYTES: u64 = 64 * 1024 * 1024;
+
 fn migrate_audit_log(
     tx: &Transaction<'_>,
     audit: &Utf8Path,
     report: &mut MigrationReport,
 ) -> Result<(), StorageError> {
-    if !audit.exists() {
-        return Ok(());
+    let meta = match std::fs::symlink_metadata(audit.as_std_path()) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to migrate symlink or non-regular audit.log",
+        )));
+    }
+    if meta.len() > MAX_MIGRATE_AUDIT_BYTES {
+        return Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "audit.log exceeds {MAX_MIGRATE_AUDIT_BYTES} bytes limit ({} bytes)",
+                meta.len()
+            ),
+        )));
     }
     let existing_audit: i64 = tx
         .query_row("SELECT COUNT(1) FROM audit_log", [], |r| r.get(0))
@@ -236,6 +256,10 @@ fn collect_session_ids(sessions_dir: &Utf8Path) -> Result<BTreeSet<String>, Stor
     };
     for entry in entries {
         let entry = entry?;
+        // 拒绝符号链接文件，防止历史迁移读取工作区/配置目录外文件（C-03）。
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
         let Ok(path) = Utf8PathBuf::from_path_buf(entry.path()) else {
             continue;
         };

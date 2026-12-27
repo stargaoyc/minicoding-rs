@@ -140,7 +140,7 @@ impl Tool for LspDefinitionTool {
                 match fallback {
                     Some(res) => Ok(ToolResult::ok_json(res)),
                     None => Ok(ToolResult::ok_text(format!(
-                        "LSP definition unavailable for {raw_path}:{line}:{character} (also checked builtin symbol index; try `repo.symbol` with `action: \"search\"`)"
+                        "LSP definition unavailable for {raw_path}:{line}:{character} (also checked builtin symbol index; try `repo.map` with `action: \"search\"`)"
                     ))),
                 }
             }

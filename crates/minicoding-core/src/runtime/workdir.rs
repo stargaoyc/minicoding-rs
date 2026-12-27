@@ -81,6 +81,7 @@ impl Runtime {
             tool: prompt.tool.clone(),
             summary: prompt.summary.clone(),
             risk: prompt.risk,
+            options: prompt.options.clone(),
         });
         let decision = self.prompter.prompt(prompt.clone()).await;
         let prompt_id = prompt.id.clone();

@@ -4,7 +4,7 @@ import { ShieldAlert, ShieldCheck, ShieldX } from "lucide-react";
 import { Button } from "../ui/button";
 import { Badge } from "../ui/badge";
 import type { PendingPermission, PermissionChoice } from "../../hooks/usePermissions";
-import type { Risk } from "../../api/generated";
+import type { PermissionMode, Risk } from "../../api/generated";
 import { cn } from "../../lib/utils";
 
 const RISK_CONFIG: Record<
@@ -59,9 +59,18 @@ const ALL_CHOICES: {
 interface PermissionDialogProps {
   pending: PendingPermission | null;
   onResolve: (choice: PermissionChoice) => void;
+  /** 当前会话权限模式（用于在 `default` 模式下提供一键切换「智能自动」减少审批疲劳）。 */
+  currentMode?: PermissionMode;
+  /** 一键切换至 `auto` 模式并允许本次调用的回调。 */
+  onSwitchToAuto?: () => void;
 }
 
-export function PermissionDialog({ pending, onResolve }: PermissionDialogProps) {
+export function PermissionDialog({
+  pending,
+  onResolve,
+  currentMode,
+  onSwitchToAuto,
+}: PermissionDialogProps) {
   return (
     <AnimatePresence>
       {pending && (
@@ -79,7 +88,12 @@ export function PermissionDialog({ pending, onResolve }: PermissionDialogProps) 
             transition={{ type: "spring", damping: 20, stiffness: 300 }}
             className="glass w-full max-w-lg rounded-2xl p-6 shadow-2xl"
           >
-            <PermissionContent pending={pending} onResolve={onResolve} />
+            <PermissionContent
+              pending={pending}
+              onResolve={onResolve}
+              currentMode={currentMode}
+              onSwitchToAuto={onSwitchToAuto}
+            />
           </motion.div>
         </motion.div>
       )}
@@ -90,9 +104,13 @@ export function PermissionDialog({ pending, onResolve }: PermissionDialogProps) 
 function PermissionContent({
   pending,
   onResolve,
+  currentMode,
+  onSwitchToAuto,
 }: {
   pending: PendingPermission;
   onResolve: (c: PermissionChoice) => void;
+  currentMode?: PermissionMode;
+  onSwitchToAuto?: () => void;
 }) {
   const riskConfig = RISK_CONFIG[pending.risk] ?? RISK_CONFIG.medium;
   const RiskIcon = riskConfig.icon;
@@ -102,28 +120,35 @@ function PermissionContent({
     (c) => !pending.options?.length || pending.options.includes(c.requires),
   );
 
-  // 键盘流审批：Y/Enter 允许、A 始终允许、D 始终拒绝（仅在 options 开放时生效，严格遵守 C-23）、N/Esc 拒绝
+  // 键盘流审批：Y 允许（低/中风险且焦点不在输入框时 Enter 也可允许；高风险与 IME 组合态禁止 Enter 误放行）、
+  // A 始终允许、D 始终拒绝（仅在 options 开放时生效，严格遵守 C-23）、N/Esc 拒绝
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || e.repeat) return;
+      const activeTag = document.activeElement?.tagName;
+      const typingInField = activeTag === "INPUT" || activeTag === "TEXTAREA";
       const key = e.key.toLowerCase();
-      if (key === "escape" || key === "n") {
+      if (key === "escape" || (!typingInField && key === "n")) {
         e.preventDefault();
         onResolve("deny");
-      } else if ((key === "y" || key === "enter") && choices.some((c) => c.value === "allow")) {
+      } else if (
+        !typingInField &&
+        (key === "y" || (key === "enter" && pending.risk !== "high")) &&
+        choices.some((c) => c.value === "allow")
+      ) {
         e.preventDefault();
         onResolve("allow");
-      } else if (key === "a" && choices.some((c) => c.value === "allow_always")) {
+      } else if (!typingInField && key === "a" && choices.some((c) => c.value === "allow_always")) {
         e.preventDefault();
         onResolve("allow_always");
-      } else if (key === "d" && choices.some((c) => c.value === "deny_always")) {
+      } else if (!typingInField && key === "d" && choices.some((c) => c.value === "deny_always")) {
         e.preventDefault();
         onResolve("deny_always");
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [choices, onResolve]);
+  }, [choices, onResolve, pending.risk]);
 
   return (
     <>
@@ -197,6 +222,21 @@ function PermissionContent({
           </Button>
         ))}
       </div>
+
+      {/* Default 模式下非受限编辑/命令提供一键切 Auto 快捷入口，缓解连续审批疲劳（仍受 L0 + C-23 + 沙箱保护） */}
+      {currentMode === "default" &&
+        onSwitchToAuto &&
+        choices.some((c) => c.value === "allow_always") && (
+          <div className="mt-3 border-t border-[var(--color-border)] pt-2.5 text-center">
+            <button
+              type="button"
+              onClick={onSwitchToAuto}
+              className="text-xs text-[var(--color-text-muted)] underline-offset-4 transition-colors hover:text-[var(--color-accent-hover)] hover:underline"
+            >
+              工作区内编辑与安全测试自动放行（本会话切换至 Auto 模式）
+            </button>
+          </div>
+        )}
     </>
   );
 }

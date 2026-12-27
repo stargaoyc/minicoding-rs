@@ -24,11 +24,12 @@ pub use crate::sdk::cred::load_api_key_from_file;
 use camino::Utf8PathBuf;
 use minicoding_core::paths;
 use std::fs;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "cred-keyring")]
 use minicoding_core::util::{KEYRING_ACCOUNT, KEYRING_SERVICE};
+
+static CRED_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 文件 fallback 路径：`~/.minicoding/credentials`（0600 权限）。
 fn credentials_file_path() -> Result<Utf8PathBuf> {
@@ -52,9 +53,16 @@ pub fn load_api_key() -> Result<Option<String>> {
 /// # Errors
 /// keyring 写入失败且文件 fallback 写入失败时返回错误。
 pub fn store_api_key(key: &str) -> Result<()> {
-    // 1. 尝试 OS keyring
+    // 1. 尝试 OS keyring；成功后清理历史明文 fallback 文件，避免旧密钥残留磁盘（C-04）。
     match try_keyring_set(key) {
         Ok(()) => {
+            if let Ok(path) = credentials_file_path()
+                && let Ok(meta) = fs::symlink_metadata(path.as_std_path())
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
+                let _ = fs::remove_file(path.as_std_path());
+            }
             tracing::info!("api key 已写入 OS keyring");
             return Ok(());
         }
@@ -70,26 +78,38 @@ pub fn store_api_key(key: &str) -> Result<()> {
     store_api_key_to_file(key)
 }
 
-/// 仅写入文件 fallback（不查 keyring，测试用）。
+/// 仅写入文件 fallback（不查 keyring，测试用）：以 `0600` 原子创建唯一临时文件再 rename，
+/// 消除先 `0644` 写入后 `chmod` 的权限暴露窗口与固定 `.tmp` 竞态（C-04）。
 ///
 /// # Errors
-/// 文件 IO 失败时返回错误。
+/// 文件 IO 或符号链接拒止失败时返回错误。
 fn store_api_key_to_file(key: &str) -> Result<()> {
     let path = credentials_file_path()?;
+    if let Ok(meta) = fs::symlink_metadata(path.as_std_path())
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!("refusing to write credentials through symlink: {path}");
+    }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
+        paths::ensure_private_dir(parent)
             .with_context(|| format!("创建 credentials 父目录失败: {parent}"))?;
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, key.as_bytes())
-        .with_context(|| format!("写入 credentials 临时文件失败: {tmp}"))?;
-    // Unix 设置 0600 权限（Windows 文件 ACL 由用户目录权限保障）
-    #[cfg(unix)]
-    {
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("设置 credentials 临时文件权限失败: {tmp}"))?;
+    let seq = CRED_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = Utf8PathBuf::from(format!(
+        "{}.{}.{seq}.tmp",
+        path.as_str(),
+        std::process::id()
+    ));
+    let res = minicoding_core::util::write_private(tmp.as_std_path(), key.as_bytes())
+        .with_context(|| format!("写入 credentials 临时文件失败: {tmp}"))
+        .and_then(|()| {
+            fs::rename(tmp.as_std_path(), path.as_std_path())
+                .with_context(|| format!("rename credentials 失败: {tmp} -> {path}"))
+        });
+    if res.is_err() {
+        let _ = fs::remove_file(tmp.as_std_path());
     }
-    fs::rename(&tmp, &path).with_context(|| format!("rename credentials 失败: {tmp} -> {path}"))?;
+    res?;
     tracing::info!("api key 已写入文件 fallback（0600）");
     Ok(())
 }
@@ -205,6 +225,7 @@ mod tests {
         store_api_key_to_file("sk-test-perms").expect("store api key to file");
 
         let path = credentials_file_path().unwrap();
+        use std::os::unix::fs::PermissionsExt;
         let meta = std::fs::metadata(&path).expect("metadata");
         let mode = meta.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "credentials 文件权限应为 0600");

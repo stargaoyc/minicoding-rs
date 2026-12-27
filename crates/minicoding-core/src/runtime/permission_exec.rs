@@ -5,6 +5,29 @@ use super::rt::Runtime;
 use crate::model::{RuntimeError, SideEffect, ToolCall, ToolCallId, ToolResult};
 use crate::policy::Decision;
 
+/// 判断已成功执行的工具调用是否可能改变动态 system prompt 贡献源（记忆、任务进度、规则或技能文件）。
+fn should_invalidate_prompt_cache(call: &ToolCall, side_effect: SideEffect) -> bool {
+    if matches!(
+        call.name.as_str(),
+        "memory.write" | "task.create" | "task.update"
+    ) {
+        return true;
+    }
+    side_effect == SideEffect::FileWrite
+        && call
+            .input
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|p| {
+                let lower = p.replace('\\', "/").to_ascii_lowercase();
+                lower.ends_with("agents.md")
+                    || lower.ends_with("claude.md")
+                    || lower.contains(".minicoding/")
+                    || lower.contains(".agents/")
+                    || lower.ends_with("skill.md")
+            })
+}
+
 impl Runtime {
     /// 持久化规则查表（`tool` / `tool@路径前缀`）。
     ///
@@ -21,7 +44,7 @@ impl Runtime {
         Some(if allow {
             Decision::Allow
         } else {
-            Decision::Deny(format!("persisted deny for {}", call.name))
+            Decision::Deny(format!("[policy:persist] persisted deny for {}", call.name))
         })
     }
 
@@ -85,7 +108,37 @@ impl Runtime {
         }
     }
 
-    /// 执行已 Allow 的工具调用（含沙箱拒绝检测、PostToolUse/PostToolUseFailure Hook）。
+    /// 懒捕获本回合 Shadow Git 工作区检查点：推迟至首个获准执行的变更类副作用工具前触发一次，
+    /// 纯问答与只读探索回合彻底跳过 `git add/write-tree` 扫描，消除首字延迟（TTFT）。
+    pub(super) async fn ensure_turn_checkpoint(&self) {
+        if self
+            .turn_checkpoint_captured
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let ws_snap = self.workspace_snapshot();
+        if matches!(
+            ws_snap.sandbox_policy,
+            crate::sandbox::SandboxPolicy::ReadOnly
+        ) {
+            return;
+        }
+        let ws_dir = ws_snap.workdir;
+        let turn_idx = self.current_turn.load(std::sync::atomic::Ordering::Relaxed);
+        let msg_count = self
+            .turn_start_msg_count
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if let Err(e) = self
+            .checkpoints
+            .capture(&self.session.id, &ws_dir, turn_idx, msg_count)
+            .await
+        {
+            tracing::debug!(error = %e, "lazy shadow checkpoint capture skipped");
+        }
+    }
+
+    /// 执行已 Allow 的工具调用（含懒检查点捕获、沙箱拒绝检测、PostToolUse/PostToolUseFailure Hook）。
     pub(super) async fn execute_allowed_call(
         &self,
         original_call: &ToolCall,
@@ -93,6 +146,12 @@ impl Runtime {
         side_effect: SideEffect,
         ctx: &crate::tool::ToolContext,
     ) -> Result<(ToolCallId, ToolResult), RuntimeError> {
+        if matches!(
+            side_effect,
+            SideEffect::FileWrite | SideEffect::Command | SideEffect::Spawn
+        ) {
+            self.ensure_turn_checkpoint().await;
+        }
         self.events.emit(Event::ToolCallStarted {
             call_id: original_call.id.clone(),
             tool: original_call.name.clone(),
@@ -151,6 +210,9 @@ impl Runtime {
         }
         // PostToolUse Hook：仅在工具成功执行后触发（失败路径已触发 PostToolUseFailure，避免双重派发）
         if !tool_failed.load(std::sync::atomic::Ordering::SeqCst) {
+            if should_invalidate_prompt_cache(effective_call, side_effect) {
+                self.ctx.invalidate_system_prompt_cache();
+            }
             self.run_post_success_hook(effective_call, side_effect, &result)
                 .await;
         }

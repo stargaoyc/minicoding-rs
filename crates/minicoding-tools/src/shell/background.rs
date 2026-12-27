@@ -110,6 +110,85 @@ impl InMemoryBackgroundShellStore {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// 将驱动原生隔离进程（如 Win10/11 `AppContainer`）注册为受管后台 shell 条目。
+    async fn register_sandboxed_process(
+        &self,
+        mut proc: minicoding_core::sandbox::SandboxedProcess,
+        max_output_bytes: usize,
+    ) -> String {
+        let shell_id = ulid::Ulid::new().to_string();
+        let stdout_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let stderr_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let exit_code: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
+        let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
+
+        if let Some(stdout) = proc.stdout.take() {
+            let buf_clone = Arc::clone(&stdout_buf);
+            tokio::spawn(async move {
+                read_capped_to_buffer(
+                    tokio::fs::File::from_std(stdout),
+                    buf_clone,
+                    max_output_bytes,
+                )
+                .await;
+            });
+        }
+        if let Some(stderr) = proc.stderr.take() {
+            let buf_clone = Arc::clone(&stderr_buf);
+            tokio::spawn(async move {
+                read_capped_to_buffer(
+                    tokio::fs::File::from_std(stderr),
+                    buf_clone,
+                    max_output_bytes,
+                )
+                .await;
+            });
+        }
+
+        let exit_code_clone = Arc::clone(&exit_code);
+        let handle = Arc::new(proc.handle);
+        tokio::spawn(async move {
+            let wait_handle = Arc::clone(&handle);
+            let mut wait_task = tokio::task::spawn_blocking(move || wait_handle.wait_exit_code());
+            let code = tokio::select! {
+                wait_res = &mut wait_task => {
+                    match wait_res {
+                        Ok(Ok(Some(c))) => c,
+                        _ => -1,
+                    }
+                }
+                _ = kill_rx => {
+                    let _ = handle.kill();
+                    if let Ok(Ok(Ok(Some(c)))) = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        &mut wait_task,
+                    )
+                    .await
+                    {
+                        c
+                    } else {
+                        wait_task.abort();
+                        -1
+                    }
+                }
+            };
+            *exit_code_clone.lock().await = Some(code);
+        });
+
+        let entry = ShellEntry {
+            stdout: stdout_buf,
+            stderr: stderr_buf,
+            exit_code,
+            kill_tx: std::sync::Mutex::new(Some(kill_tx)),
+            seq: self.next_seq.fetch_add(1, Ordering::Relaxed),
+        };
+        let mut shells = self.shells.lock().await;
+        evict_oldest(&mut shells);
+        shells.insert(shell_id.clone(), entry);
+        metrics::set_background_shells(shells.len() as u64);
+        shell_id
+    }
 }
 
 impl BackgroundShellStore for InMemoryBackgroundShellStore {
@@ -123,6 +202,39 @@ impl BackgroundShellStore for InMemoryBackgroundShellStore {
         max_output_bytes: usize,
     ) -> BoxFuture<'_, Result<String, ToolError>> {
         Box::pin(async move {
+            // 0. 若当前 OS 沙箱驱动支持原生隔离启动（如 Win10/11 AppContainer `CreateProcessW`），
+            //    直接走驱动原生启动路径，使 `shell.background` 与 `shell.run` / `git.apply` 享有同等 Tier 2 隔离。
+            if let Some(sb) = sandbox.as_ref() {
+                let spec = minicoding_core::sandbox::SandboxedCommandSpec {
+                    program: if cfg!(windows) {
+                        "cmd.exe".to_string()
+                    } else {
+                        "sh".to_string()
+                    },
+                    args: if cfg!(windows) {
+                        vec!["/C".to_string(), command.clone()]
+                    } else {
+                        vec!["-c".to_string(), command.clone()]
+                    },
+                    workdir: camino::Utf8PathBuf::from(&workdir),
+                    env: env.clone(),
+                    pipe_stdin: false,
+                };
+                let driver_bg = Arc::clone(&sb.driver);
+                let policy_bg = sb.policy.clone();
+                let maybe_proc = tokio::task::spawn_blocking(move || {
+                    driver_bg.spawn_sandboxed(&policy_bg, &spec)
+                })
+                .await
+                .map_err(|e| ToolError::Exec(format!("sandbox spawn join failed: {e}")))?
+                .map_err(|e| ToolError::Exec(format!("sandbox spawn failed: {e}")))?;
+                if let Some(proc) = maybe_proc {
+                    return Ok(self
+                        .register_sandboxed_process(proc, max_output_bytes)
+                        .await);
+                }
+            }
+
             // 1. 构造命令（复用 shell::build_shell_command：Unix `sh -c`，Windows `cmd /C`，清空继承 env）
             let mut cmd = super::build_shell_command(&command, &workdir);
             cmd.envs(env);

@@ -50,7 +50,7 @@ pub fn resolve_under(workdir: &Utf8PathBuf, input: &str) -> Result<Utf8PathBuf, 
     //  显式拒绝 `~` 前缀路径——`~/.ssh/id_rsa` 若不拦，策略层按相对
     // 路径解析成 `<workdir>/~/...`（在边界内，std::fs 也不展开 `~` 所以当前
     // 无害），但任何未来 shell 展开路径都会把 `~` 变绝对逃逸。
-    if input.starts_with('~') || input.starts_with("~/") {
+    if input.trim_start().starts_with('~') {
         return Err(PathSandboxError::Escaped {
             path: input.to_string(),
             workdir: workdir.to_string(),

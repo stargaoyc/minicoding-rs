@@ -121,6 +121,35 @@ impl TargetMode {
     }
 }
 
+/// 单次 `plan.exit` 允许预批准的最大命令条目数（C-07 防滥用）。
+const MAX_ALLOWED_PROMPTS: usize = 16;
+
+/// 校验 `plan.exit` 携带的 `allowed_prompts`：禁止空条目、超限或夹带 L0 黑名单危险命令。
+fn validate_allowed_prompts(prompts: &[PreApprovedPrompt]) -> Result<(), ToolError> {
+    if prompts.len() > MAX_ALLOWED_PROMPTS {
+        return Err(ToolError::InvalidInput(format!(
+            "allowed_prompts exceeds limit of {MAX_ALLOWED_PROMPTS} entries"
+        )));
+    }
+    for entry in prompts {
+        let tool = entry.tool.trim();
+        let prompt = entry.prompt.trim();
+        if tool.is_empty() || prompt.is_empty() {
+            return Err(ToolError::InvalidInput(
+                "allowed_prompts entries must have non-empty `tool` and `prompt`".to_string(),
+            ));
+        }
+        if tool.starts_with("shell.")
+            && minicoding_core::policy::is_shell_command_blacklisted(prompt)
+        {
+            return Err(ToolError::InvalidInput(format!(
+                "allowed_prompts entry rejected by L0 shell blacklist: `{prompt}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Tool for PlanExit {
     fn name(&self) -> &'static str {
         "plan.exit"
@@ -149,6 +178,7 @@ impl Tool for PlanExit {
         Box::pin(async move {
             let args: ExitPlanModeInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
+            validate_allowed_prompts(&args.allowed_prompts)?;
 
             // 1. 校验当前为 Plan 模式（C-25：plan.exit 仅 Plan 模式可调）
             let snap = controller.snapshot().await;
@@ -369,5 +399,41 @@ mod tests {
             RenderIntent::Json { .. } => {}
             other => panic!("expected Json, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn plan_exit_rejects_blacklisted_or_excessive_allowed_prompts() {
+        let controller = make_controller(PermissionMode::Plan);
+        let tool = PlanExit::new(controller);
+
+        let bad_shell = json!({
+            "plan_path": ".minicoding/plan.md",
+            "allowed_prompts": [{"tool": "shell.run", "prompt": "rm -rf /"}]
+        });
+        assert!(matches!(
+            tool.execute(bad_shell, &make_ctx()).await,
+            Err(ToolError::InvalidInput(_))
+        ));
+
+        let empty_prompt = json!({
+            "plan_path": ".minicoding/plan.md",
+            "allowed_prompts": [{"tool": "shell.run", "prompt": "   "}]
+        });
+        assert!(matches!(
+            tool.execute(empty_prompt, &make_ctx()).await,
+            Err(ToolError::InvalidInput(_))
+        ));
+
+        let too_many: Vec<serde_json::Value> = (0..17)
+            .map(|i| json!({"tool": "shell.run", "prompt": format!("echo {i}")}))
+            .collect();
+        let excessive = json!({
+            "plan_path": ".minicoding/plan.md",
+            "allowed_prompts": too_many
+        });
+        assert!(matches!(
+            tool.execute(excessive, &make_ctx()).await,
+            Err(ToolError::InvalidInput(_))
+        ));
     }
 }

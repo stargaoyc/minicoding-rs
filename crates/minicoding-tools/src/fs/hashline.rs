@@ -171,12 +171,19 @@ pub fn apply_hashline_edits(
         }
     }
 
-    // 从大行号向小行号（bottom-up）应用替换，避免上方行号漂移
+    // 从大行号向小行号（bottom-up）应用替换，避免上方行号漂移。
+    // 若非空 `new_string` 末尾带单个换行（LLM 常见输出形态），先剥离这一个尾换行再分行，
+    // 防止在替换块后凭空注入多余空行（单个 `"\n"` 仍按一个空行处理；`"\n\n"` 保留显式空行）。
     for edit in ordered.into_iter().rev() {
         let replacement: Vec<String> = if edit.new_string.is_empty() {
             Vec::new()
         } else {
-            edit.new_string
+            let trimmed_eol = edit
+                .new_string
+                .strip_suffix("\r\n")
+                .or_else(|| edit.new_string.strip_suffix('\n'))
+                .unwrap_or(&edit.new_string);
+            trimmed_eol
                 .split('\n')
                 .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
                 .collect()
@@ -322,5 +329,24 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err3, HashlineError::EditConflict { .. }));
+    }
+
+    #[test]
+    fn trailing_newline_in_new_string_does_not_inject_spurious_blank_line() {
+        let content = "let a = 1;\nlet b = 2;\n";
+        let cs = file_checksum(content);
+        let updated = apply_hashline_edits(
+            content,
+            &cs,
+            &[HashlineEdit {
+                start_line: 1,
+                end_line: 1,
+                new_string: "let a = 42;\n".into(),
+                start_hash: Some(line_hash("let a = 1;")),
+                end_hash: None,
+            }],
+        )
+        .expect("apply ok");
+        assert_eq!(updated, "let a = 42;\nlet b = 2;\n");
     }
 }

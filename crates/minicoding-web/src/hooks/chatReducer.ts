@@ -182,6 +182,7 @@ export function applyChatEvent(
           tool: event.tool,
           summary: event.summary,
           risk: event.risk,
+          options: event.options,
         },
         permissionDeniedMsg: null,
       });

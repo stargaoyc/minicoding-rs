@@ -211,11 +211,13 @@ impl Runtime {
                 match &delta {
                     Delta::Text(s) => {
                         text_chars += s.chars().count();
-                        self.events.emit(Event::Token(s.clone()));
+                        self.events
+                            .emit(Event::Token(std::sync::Arc::from(s.as_str())));
                     }
                     Delta::Reasoning(s) => {
                         reasoning_chars += s.chars().count();
-                        self.events.emit(Event::ReasoningDelta(s.clone()));
+                        self.events
+                            .emit(Event::ReasoningDelta(std::sync::Arc::from(s.as_str())));
                     }
                     Delta::ToolCall(_) => tool_calls += 1,
                     _ => {}

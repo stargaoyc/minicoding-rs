@@ -59,19 +59,51 @@ def load_tasks(layer: str | None) -> list[dict]:
 
 
 def prepare_workspace(task: dict, base: Path) -> Path:
-    """准备任务工作区：复制 fixtures/（若存在）+ 应用 setup。"""
+    """准备任务工作区：复制 fixtures/（跳过 __pycache__ 与 .pyc）。"""
     tdir = Path(task["_dir"])
     ws = base / "workspace"
     ws.mkdir(parents=True, exist_ok=True)
     fixtures = tdir / "fixtures"
     if fixtures.exists():
         for item in fixtures.iterdir():
+            if item.name == "__pycache__" or item.suffix == ".pyc":
+                continue
             dst = ws / item.name
             if item.is_dir():
-                shutil.copytree(item, dst, dirs_exist_ok=True)
+                shutil.copytree(
+                    item,
+                    dst,
+                    dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+                )
             else:
                 shutil.copy2(item, dst)
     return ws
+
+
+def _restore_immutable_fixture_tests(task: dict, ws: Path) -> None:
+    """防评测作弊（Terminal-Bench 4.1 实践）：验证前从不可变 fixtures 覆盖还原独立测试文件，
+    防止被测模型篡改测试断言或放置符号链接绕过评分（保留 src/ 下实现文件不动）。"""
+    fixtures = Path(task["_dir"]) / "fixtures"
+    if not fixtures.exists():
+        return
+    for src in fixtures.rglob("*"):
+        if not src.is_file() or "__pycache__" in src.parts or src.suffix == ".pyc":
+            continue
+        rel = src.relative_to(fixtures)
+        is_dedicated_test = (
+            (len(rel.parts) > 0 and rel.parts[0] == "tests")
+            or rel.name.startswith("test_")
+            or rel.name.endswith(".test.mjs")
+            or rel.name.endswith(".test.ts")
+        )
+        if not is_dedicated_test:
+            continue
+        dst = ws / rel
+        if dst.is_symlink():
+            dst.unlink()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
 
 
 def _find_bash() -> str | None:
@@ -154,11 +186,12 @@ def _run_check_native_windows(task: dict, ws: Path) -> tuple[bool, str]:
 
 
 def run_check(task: dict, ws: Path) -> tuple[bool, str]:
-    """运行任务判定脚本（Windows 自动优先 Git Bash 并规范化 LF，避免命中 WSL bash 或 CRLF）。"""
+    """运行任务判定脚本（验证前先还原不可变测试夹具，Windows 自动优先 Git Bash 并规范化 LF）。"""
     tdir = Path(task["_dir"])
     check = tdir / "check.sh"
     if not check.exists():
         return False, "missing check.sh"
+    _restore_immutable_fixture_tests(task, ws)
     bash_exe = _find_bash()
     if bash_exe is None:
         return _run_check_native_windows(task, ws)

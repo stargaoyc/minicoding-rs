@@ -25,7 +25,7 @@ use minicoding_core::runtime::{Runtime, RuntimeBuilder};
 use minicoding_core::sandbox::{SandboxDriver, SandboxPolicy};
 use minicoding_core::storage::AuditSink;
 use minicoding_core::tool::ToolRegistry;
-use minicoding_providers::{OLLAMA_PROVIDER_ID, RetryConfig, RetryProvider, TiktokenTokenizer};
+use minicoding_providers::{RetryConfig, RetryProvider, TiktokenTokenizer, is_loopback_api_base};
 use minicoding_store::{AutoCategory, AutoMemory, StorageBundle};
 use minicoding_tools::{
     AutoMemoryReader, AutoMemoryWriter, MemoryCategory, MemoryRead, MemoryWrite,
@@ -213,18 +213,18 @@ fn inner_build_runtime(
     }
 
     // 2. 校验 API key：CLI/env 未提供时尝试 OS keyring / 文件 fallback（C-04）
-    //    Ollama 本地模型无需 API key（本地 `/api/chat` 不鉴权），跳过校验。
+    //    本机环回 OpenAI 兼容服务（如 Ollama `/v1`、vLLM、LM Studio）免鉴权，跳过密钥校验。
     let provider_kind = config.provider.default.as_str();
-    let is_ollama = provider_kind == OLLAMA_PROVIDER_ID;
-    if !is_ollama
+    let is_local_endpoint = is_loopback_api_base(&config.provider.api_base);
+    if !is_local_endpoint
         && config.provider.api_key.is_empty()
         && let Some(key) = super::cred::load_api_key().context("加载凭证失败")?
     {
         config.provider.api_key = key;
     }
-    if !is_ollama && config.provider.api_key.is_empty() {
+    if !is_local_endpoint && config.provider.api_key.is_empty() {
         anyhow::bail!(
-            "API key 未配置：请设置 OPENAI_API_KEY 环境变量，或在 config.toml 中配置 api_key"
+            "API key 未配置：请设置 OPENAI_API_KEY 环境变量、运行 `minicoding init` 或配置本机环回 OpenAI 兼容端点"
         );
     }
 
@@ -547,7 +547,9 @@ fn inner_build_runtime(
         // 子 Agent 继承父权限模式（Plan 模式下子级保持只读硬门）。
         initial_mode,
     )
-    .with_role_router(role_router);
+    .with_role_router(role_router)
+    .with_hook_registry(hook_registry.clone())
+    .with_sandbox_fail_closed(sandbox_fail_closed);
     let subagent_runner: Arc<dyn minicoding_core::agent::SubagentRunner> = Arc::new(
         minicoding_tools::WorktreeSubagentRunner::new(
             Arc::new(subagent_inner),

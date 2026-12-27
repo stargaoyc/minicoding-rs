@@ -7,26 +7,32 @@ export const PROVIDER_OPTIONS: {
   api_base: string;
   model: string;
 }[] = [
-  { value: "openai", label: "OpenAI", api_base: "https://api.openai.com/v1", model: "gpt-4o" },
+  {
+    value: "openai",
+    label: "OpenAI / 兼容网关（Chat Completions）",
+    api_base: "https://api.openai.com/v1",
+    model: "",
+  },
   {
     value: "openai-responses",
-    label: "OpenAI Responses API",
+    label: "OpenAI Responses API（/v1/responses）",
     api_base: "https://api.openai.com/v1",
-    model: "gpt-5",
-  },
-  {
-    value: "anthropic",
-    label: "Anthropic",
-    api_base: "https://api.anthropic.com",
-    model: "claude-sonnet-4-20250514",
-  },
-  {
-    value: "ollama",
-    label: "Ollama（本地）",
-    api_base: "http://localhost:11434",
-    model: "qwen2.5-coder:14b",
+    model: "",
   },
 ];
+
+/** 本机环回 OpenAI 兼容网关免 API Key 判定（Ollama `/v1`、vLLM、LM Studio）。 */
+export function isLoopbackApiBase(apiBase: string): boolean {
+  const trimmed = apiBase.trim();
+  const rest = trimmed.replace(/^https?:\/\//i, "");
+  const authority = rest.split(/[/?#]/)[0] ?? "";
+  const hostPort = authority.split("@").pop() ?? authority;
+  const host = hostPort.startsWith("[")
+    ? hostPort.slice(1).split("]")[0] ?? ""
+    : hostPort.split(":")[0] ?? "";
+  const lower = host.toLowerCase();
+  return lower === "localhost" || lower === "127.0.0.1" || lower === "::1";
+}
 
 /** 模型/上下文参数默认值（与 `RuntimeConfig::default()` 对齐）。 */
 export const PARAM_DEFAULTS = {

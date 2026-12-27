@@ -19,22 +19,23 @@ struct ToolGroup {
     end: usize,
 }
 
-/// 扫描消息序列中的全部配对组（按 `start` 升序、互不重叠）。
+/// 扫描消息序列中的全部配对组（按 `start` 升序、互不重叠），零克隆支持任意索引投影。
 ///
 /// 组定义：`Role::Assistant` 且 `tool_calls` 非空的消息 + 其后**紧随**的连续
 /// `Role::Tool` 消息。中间夹任何其他角色即断组；无 tool 结果的悬空 assistant
 /// 自成一组（删除它不会新增孤儿）。其余消息不属于任何组。
-fn scan_groups(messages: &[Message]) -> Vec<ToolGroup> {
+fn scan_groups_by<'a>(len: usize, get: impl Fn(usize) -> &'a Message) -> Vec<ToolGroup> {
     let mut groups = Vec::new();
     let mut i = 0;
-    while i < messages.len() {
-        let is_caller = messages[i].role == Role::Assistant && !messages[i].tool_calls.is_empty();
+    while i < len {
+        let msg = get(i);
+        let is_caller = msg.role == Role::Assistant && !msg.tool_calls.is_empty();
         if !is_caller {
             i += 1;
             continue;
         }
         let mut end = i;
-        while end + 1 < messages.len() && messages[end + 1].role == Role::Tool {
+        while end + 1 < len && get(end + 1).role == Role::Tool {
             end += 1;
         }
         groups.push(ToolGroup { start: i, end });
@@ -42,6 +43,10 @@ fn scan_groups(messages: &[Message]) -> Vec<ToolGroup> {
         i = end + 1;
     }
     groups
+}
+
+fn scan_groups(messages: &[Message]) -> Vec<ToolGroup> {
+    scan_groups_by(messages.len(), |i| &messages[i])
 }
 
 /// 配对组扩展：候选集合中任一消息命中某组，则整组纳入。
@@ -75,20 +80,31 @@ pub(crate) fn expand_to_groups(messages: &[Message], candidates: &[usize]) -> Ve
     out.into_iter().collect()
 }
 
-/// 前缀边界扩展：丢弃区为某子序列的前缀 `[0, prefix)` 时（L4），若边界落在
-/// 配对组中间，则把整组纳入丢弃，返回新的前缀长度。
-///
-/// 单趟扫描即可收敛：扩展只会越过当前组的 `end`，而下一组的 `start` ≥ 当前组
-/// `end + 1`，不会产生级联。
-pub(crate) fn extend_prefix_to_group_boundary(messages: &[Message], prefix: usize) -> usize {
+/// 前缀边界扩展（零克隆投影版本）：丢弃区为子序列前缀 `[0, prefix)` 时（L4），
+/// 若边界落在配对组中间，则把整组纳入丢弃，返回新的前缀长度。
+pub(crate) fn extend_prefix_to_group_boundary_by<'a>(
+    len: usize,
+    get: impl Fn(usize) -> &'a Message,
+    prefix: usize,
+) -> usize {
     let mut prefix = prefix;
-    for g in scan_groups(messages) {
+    for g in scan_groups_by(len, get) {
         // 仅处理与边界相交（部分丢弃）的组；完全在界内/界外的组无需处理
         if g.start < prefix && prefix <= g.end {
             prefix = g.end + 1;
         }
     }
     prefix
+}
+
+/// 前缀边界扩展：丢弃区为某子序列的前缀 `[0, prefix)` 时（L4），若边界落在
+/// 配对组中间，则把整组纳入丢弃，返回新的前缀长度。
+///
+/// 单趟扫描即可收敛：扩展只会越过当前组的 `end`，而下一组的 `start` ≥ 当前组
+/// `end + 1`，不会产生级联。
+#[cfg(test)]
+pub(crate) fn extend_prefix_to_group_boundary(messages: &[Message], prefix: usize) -> usize {
+    extend_prefix_to_group_boundary_by(messages.len(), |i| &messages[i], prefix)
 }
 
 #[cfg(test)]

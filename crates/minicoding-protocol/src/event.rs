@@ -4,7 +4,7 @@
 //! `EventDto` 是 `core::Event` 的序列化友好表示，所有变体共享 `seq` 字段。
 
 use minicoding_core::model::{Message, StopReason, Task, ToolCallId, ToolResult};
-use minicoding_core::policy::{Decision, PermissionMode, Risk};
+use minicoding_core::policy::{Decision, PermissionMode, PromptOption, Risk};
 use minicoding_core::runtime::Event;
 use minicoding_core::storage::PersistedEvent;
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,8 @@ pub enum EventKind {
         tool: String,
         summary: String,
         risk: Risk,
+        #[serde(default)]
+        options: Vec<PromptOption>,
     },
     /// 权限已 resolved。
     PermissionResolved { id: String, decision: Decision },
@@ -91,8 +93,12 @@ pub enum EventKind {
 impl From<&Event> for EventKind {
     fn from(e: &Event) -> Self {
         match e {
-            Event::Token(text) => Self::Token { text: text.clone() },
-            Event::ReasoningDelta(text) => Self::ReasoningDelta { text: text.clone() },
+            Event::Token(text) => Self::Token {
+                text: text.to_string(),
+            },
+            Event::ReasoningDelta(text) => Self::ReasoningDelta {
+                text: text.to_string(),
+            },
             Event::MessageAppended(msg) => Self::MessageAppended {
                 message: msg.clone(),
             },
@@ -119,11 +125,13 @@ impl From<&Event> for EventKind {
                 tool,
                 summary,
                 risk,
+                options,
             } => Self::PermissionRequested {
                 id: id.clone(),
                 tool: tool.clone(),
                 summary: summary.clone(),
                 risk: *risk,
+                options: options.clone(),
             },
             Event::PermissionResolved { id, decision } => Self::PermissionResolved {
                 id: id.clone(),
@@ -370,6 +378,7 @@ mod tests {
                 tool: "fs.write".to_string(),
                 summary: "write file".to_string(),
                 risk: Risk::High,
+                options: vec![PromptOption::AllowOnce, PromptOption::DenyOnce],
             },
         );
         match dto.kind {
@@ -378,11 +387,16 @@ mod tests {
                 tool,
                 summary,
                 risk,
+                options,
             } => {
                 assert_eq!(id, "perm-1");
                 assert_eq!(tool, "fs.write");
                 assert_eq!(summary, "write file");
                 assert_eq!(risk, Risk::High);
+                assert_eq!(
+                    options,
+                    vec![PromptOption::AllowOnce, PromptOption::DenyOnce]
+                );
             }
             _ => panic!("expected PermissionRequested"),
         }
@@ -582,6 +596,7 @@ mod tests {
                 tool: "shell.run".to_string(),
                 summary: "rm -rf".to_string(),
                 risk: Risk::High,
+                options: vec![PromptOption::AllowOnce, PromptOption::DenyOnce],
             },
         };
         let json = serde_json::to_string(&dto).unwrap();

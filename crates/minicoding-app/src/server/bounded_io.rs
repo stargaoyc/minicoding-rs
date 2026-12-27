@@ -43,7 +43,7 @@ pub async fn read_line_bounded<R: AsyncBufRead + Unpin>(
         };
         if let Some(pos) = newline_pos {
             // Check full accumulated line length against `max` before copying.
-            if !too_long && buf.len() + pos > max {
+            if !too_long && buf.len().saturating_add(pos) > max {
                 too_long = true;
             }
             if !too_long {
@@ -58,7 +58,7 @@ pub async fn read_line_bounded<R: AsyncBufRead + Unpin>(
                 Ok(String::from_utf8_lossy(&buf).into_owned())
             }));
         }
-        if !too_long && buf.len() + avail_len > max {
+        if !too_long && buf.len().saturating_add(avail_len) > max {
             too_long = true;
         }
         if !too_long {

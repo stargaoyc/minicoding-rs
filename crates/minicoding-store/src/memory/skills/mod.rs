@@ -62,16 +62,22 @@ impl DiskSkillStore {
         vec![self.global_dir.clone(), project_dir]
     }
 
-    /// 扫描目录收集技能名（项目级覆盖全局）。
+    /// 扫描目录收集技能名（项目级覆盖全局；拒绝符号链接目录，防止越界加载工作区外 `SKILL.md`，C-03）。
     fn scan_dirs(&self) -> Vec<SkillInfo> {
         let mut names: Vec<(String, Utf8PathBuf)> = Vec::new();
         for root in self.root_dirs() {
+            if !is_non_symlink_skill_root(root.as_std_path()) {
+                continue;
+            }
             let Ok(entries) = std::fs::read_dir(&root) else {
                 continue;
             };
             for entry in entries.flatten() {
                 let path = entry.path();
-                if !path.is_dir() {
+                let Ok(dir_meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().to_string();
@@ -128,6 +134,24 @@ struct SkillPeekMeta {
     params: Vec<SkillParam>,
     sandbox: Option<String>,
     verify_command: Option<String>,
+}
+
+/// 校验技能根目录及其 `.minicoding` 父目录均非符号链接（C-03 防止借目录符号链接逃逸工作区）。
+fn is_non_symlink_skill_root(root: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    if let Some(parent) = root.parent()
+        && parent.file_name().and_then(|n| n.to_str()) == Some(".minicoding")
+        && let Ok(pmeta) = std::fs::symlink_metadata(parent)
+        && pmeta.file_type().is_symlink()
+    {
+        return false;
+    }
+    true
 }
 
 /// 安全读取 `SKILL.md`（拒绝符号链接、非常规文件与超限文件，返回规范化内容与 mtime）。
@@ -203,16 +227,32 @@ fn load_skill(dir: &Utf8PathBuf) -> Result<Option<Skill>, SkillError> {
 
 impl SkillStore for DiskSkillStore {
     fn list_skills(&self) -> Vec<SkillInfo> {
-        // 目录扫描结果缓存（避免每次 prompt 构建都 re-scan）。
+        // 目录扫描结果缓存（避免每次 prompt 构建都 re-scan）：
+        // 同时校验根目录 mtime 与已缓存每个技能的 `SKILL.md` 存在性及 mtime，
+        // 避免原地编辑 `SKILL.md` frontmatter 或删除技能目录后持续返回陈旧元数据。
         if let Ok(mut listing) = self.listing.lock() {
-            if let Some((mtime, cached)) = listing.as_ref()
-                && self.root_dirs().iter().all(|d| {
-                    std::fs::metadata(d)
-                        .and_then(|m| m.modified())
-                        .map_or(true, |t| OffsetDateTime::from(t) <= *mtime)
-                })
-            {
-                return cached.clone();
+            if let Some((cached_at, cached)) = listing.as_ref() {
+                let roots_unchanged = self.root_dirs().iter().all(|d| {
+                    match std::fs::symlink_metadata(d.as_std_path()) {
+                        Ok(m) if !m.file_type().is_symlink() && m.is_dir() => m
+                            .modified()
+                            .is_ok_and(|t| OffsetDateTime::from(t) <= *cached_at),
+                        // 根目录不存在或不可用时，仅当缓存中无来自该根的条目才可视为未变更
+                        _ => !cached.iter().any(|info| info.source.starts_with(d)),
+                    }
+                });
+                let files_unchanged = cached.iter().all(|info| {
+                    let skill_md = info.source.join(SKILL_FILE);
+                    std::fs::symlink_metadata(skill_md.as_std_path()).is_ok_and(|m| {
+                        !m.file_type().is_symlink()
+                            && m.is_file()
+                            && m.modified()
+                                .is_ok_and(|t| OffsetDateTime::from(t) <= *cached_at)
+                    })
+                });
+                if roots_unchanged && files_unchanged {
+                    return cached.clone();
+                }
             }
             let skills = self.scan_dirs();
             let now = OffsetDateTime::now_utc();
@@ -233,13 +273,19 @@ impl SkillStore for DiskSkillStore {
         {
             return Ok(None);
         }
-        // O(1) 精确查找（项目级优先覆盖全局级），避免为查找单个技能全量扫描并解析所有 SKILL.md。
+        // O(1) 精确查找（项目级优先覆盖全局级），拒绝任何符号链接目录或文件（C-03）。
         let dir = self
             .root_dirs()
             .into_iter()
             .rev()
+            .filter(|root| is_non_symlink_skill_root(root.as_std_path()))
             .map(|root| root.join(name))
-            .find(|candidate| candidate.join(SKILL_FILE).is_file());
+            .find(|candidate| {
+                std::fs::symlink_metadata(candidate.as_std_path())
+                    .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+                    && std::fs::symlink_metadata(candidate.join(SKILL_FILE).as_std_path())
+                        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+            });
         let Some(dir) = dir else {
             return Ok(None);
         };
@@ -570,5 +616,29 @@ mod tests {
         };
         assert!(store.list_skills().is_empty());
         assert!(store.get_skill("sym").unwrap().is_none());
+    }
+
+    #[test]
+    fn list_skills_invalidates_when_skill_file_deleted() {
+        let tmp = tempdir().unwrap();
+        write_skill(
+            tmp.path(),
+            "alpha",
+            "---\nname: alpha\ndescription: v1\n---\nbody\n",
+        );
+        let store = DiskSkillStore {
+            global_dir: Utf8PathBuf::from_path_buf(tmp.path().join("skills")).unwrap(),
+            project_dir: Mutex::new(
+                Utf8PathBuf::from_path_buf(tmp.path().join("proj/.minicoding/skills")).unwrap(),
+            ),
+            cache: Mutex::new(std::collections::HashMap::new()),
+            listing: Mutex::new(None),
+        };
+        assert_eq!(store.list_skills().len(), 1);
+        std::fs::remove_dir_all(tmp.path().join("skills")).unwrap();
+        assert!(
+            store.list_skills().is_empty(),
+            "deleting skill root dir must invalidate cached listing"
+        );
     }
 }

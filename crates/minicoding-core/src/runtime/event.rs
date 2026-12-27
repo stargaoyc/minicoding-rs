@@ -4,19 +4,20 @@
 //! 权限交互不走总线（点对点 `PermissionPrompter`，见 `policy::trait`）。
 
 use crate::model::{Message, SessionId, StopReason, Task, ToolCallId, ToolResult};
-use crate::policy::{Decision, PermissionMode, Risk};
+use crate::policy::{Decision, PermissionMode, PromptOption, Risk};
+use std::sync::Arc;
 use tokio::sync::broadcast;
 
 /// 运行时事件（向前端广播，仅通知无回复通道）。
 #[derive(Debug, Clone)]
 pub enum Event {
-    /// 流式 token 增量。
-    Token(String),
-    /// 思考过程增量（reasoning/thinking，见 `provider::Delta::Reasoning`）。
+    /// 流式 token 增量（`Arc<str>` 零拷贝共享，消除多订阅者 broadcast 每 token 堆分配）。
+    Token(Arc<str>),
+    /// 思考过程增量（reasoning/thinking，见 `provider::Delta::Reasoning`，`Arc<str>` 零拷贝共享）。
     ///
     /// 瞬态事件：仅作流式展示，不落盘、不进 `messages`（与正文分离，避免污染
     /// 上下文与审计）。模型不支持 reasoning 时不发出。
-    ReasoningDelta(String),
+    ReasoningDelta(Arc<str>),
     /// 一条消息已追加（落盘 + 入上下文后）。
     MessageAppended(Message),
     /// 流式开始。
@@ -42,6 +43,8 @@ pub enum Event {
         tool: String,
         summary: String,
         risk: Risk,
+        /// 允许展示的决策选项（随事件实时推送，消除前端弹窗初始按钮闪烁）。
+        options: Vec<PromptOption>,
     },
     /// 权限已 resolved（带最终决策，供 UI 关闭弹窗与审计，见 `design.md` §9.2）。
     PermissionResolved { id: String, decision: Decision },
@@ -174,11 +177,11 @@ mod tests {
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
         for i in 0..DEFAULT_CAPACITY {
-            bus.emit(Event::Token(i.to_string()));
+            bus.emit(Event::Token(Arc::from(i.to_string())));
         }
         for i in 0..DEFAULT_CAPACITY {
             match rx.recv().await.expect("容量内事件不应 Lagged") {
-                Event::Token(t) => assert_eq!(t, i.to_string()),
+                Event::Token(t) => assert_eq!(t.as_ref(), i.to_string()),
                 other => panic!("expected Token, got {other:?}"),
             }
         }
@@ -201,7 +204,7 @@ mod tests {
     async fn emit_without_subscribers_is_silent() {
         // 无订阅者时 emit 不应 panic 或报错。
         let bus = EventBus::new();
-        bus.emit(Event::Token("orphan".to_string()));
+        bus.emit(Event::Token(Arc::from("orphan")));
         bus.emit(Event::ConfigChanged);
     }
 
@@ -209,10 +212,10 @@ mod tests {
     async fn subscribe_receives_emitted_events() {
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
-        bus.emit(Event::Token("hello".to_string()));
+        bus.emit(Event::Token(Arc::from("hello")));
         let event = rx.recv().await.expect("应收到事件");
         match event {
-            Event::Token(t) => assert_eq!(t, "hello"),
+            Event::Token(t) => assert_eq!(t.as_ref(), "hello"),
             other => panic!("expected Token, got {other:?}"),
         }
     }
@@ -237,7 +240,7 @@ mod tests {
         let mut rx = bus.subscribe();
 
         let task = Task::new("test task".to_string());
-        bus.emit(Event::Token("t".to_string()));
+        bus.emit(Event::Token(Arc::from("t")));
         bus.emit(Event::MessageAppended(crate::model::Message::user_text(
             "m",
         )));
@@ -262,6 +265,7 @@ mod tests {
             tool: "fs.write".to_string(),
             summary: "write file".to_string(),
             risk: Risk::Low,
+            options: vec![PromptOption::AllowOnce, PromptOption::DenyOnce],
         });
         bus.emit(Event::PermissionResolved {
             id: "perm-1".to_string(),
@@ -284,12 +288,12 @@ mod tests {
     async fn late_subscriber_misses_earlier_events() {
         // broadcast 不保留历史：后订阅者只收到订阅后的事件。
         let bus = EventBus::new();
-        bus.emit(Event::Token("before".to_string()));
+        bus.emit(Event::Token(Arc::from("before")));
         let mut rx = bus.subscribe();
-        bus.emit(Event::Token("after".to_string()));
+        bus.emit(Event::Token(Arc::from("after")));
         let event = rx.recv().await.expect("应收到订阅后的事件");
         match event {
-            Event::Token(t) => assert_eq!(t, "after"),
+            Event::Token(t) => assert_eq!(t.as_ref(), "after"),
             other => panic!("expected Token('after'), got {other:?}"),
         }
     }

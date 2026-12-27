@@ -146,16 +146,20 @@ impl Tool for FsGrep {
                     if out.len() > max_output_bytes {
                         break;
                     }
-                    let entry =
-                        entry.map_err(|e| ToolError::Io(std::io::Error::other(e.to_string())))?;
+                    let Ok(entry) = entry else {
+                        continue;
+                    };
                     let Some(ft) = entry.file_type() else {
                         continue;
                     };
                     if !ft.is_file() {
                         continue;
                     }
-                    // 跳过超大文件（如未忽略的数百 MB 日志/数据文件），防止整文件读入内存 OOM（C-07）。
-                    if entry.metadata().is_ok_and(|m| m.len() > max_file_bytes) {
+                    // 跳过无法读取元数据或超大文件（如未忽略的数百 MB 日志/数据文件），fail-closed 防止整文件读入内存 OOM（C-07）。
+                    let Ok(meta) = entry.metadata() else {
+                        continue;
+                    };
+                    if meta.len() > max_file_bytes {
                         continue;
                     }
                     let rel = match entry.path().strip_prefix(base.as_std_path()) {
@@ -188,6 +192,9 @@ impl Tool for FsGrep {
 
                     if ctx_lines == 0 {
                         for (i, line) in content.lines().enumerate() {
+                            if i.trailing_zeros() >= 8 && canceller.is_cancelled() {
+                                return Err(ToolError::Cancelled);
+                            }
                             if re.is_match(line) {
                                 match head_limit {
                                     Some(limit) if matches_emitted >= limit => {
@@ -210,6 +217,9 @@ impl Tool for FsGrep {
                         let mut ranges: Vec<(usize, usize)> = Vec::new();
                         let mut file_hits = 0usize;
                         for (i, line) in lines.iter().enumerate() {
+                            if i.trailing_zeros() >= 8 && canceller.is_cancelled() {
+                                return Err(ToolError::Cancelled);
+                            }
                             if let Some(limit) = head_limit
                                 && matches_emitted + file_hits >= limit
                             {

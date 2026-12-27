@@ -129,11 +129,13 @@ impl TiktokenTokenizer {
     #[must_use]
     pub fn uses_o200k_vocab(model: &str) -> bool {
         let lower = model.to_ascii_lowercase();
-        lower.starts_with("gpt-4o")
-            || lower.starts_with("o1")
-            || lower.starts_with("o3")
-            || lower.starts_with("o4")
-            || lower.starts_with("gpt-5")
+        let base = lower.rsplit('/').next().unwrap_or(&lower);
+        base.starts_with("gpt-4o")
+            || base.starts_with("o1")
+            || base.starts_with("o3")
+            || base.starts_with("o4")
+            || base.starts_with("o5")
+            || base.starts_with("gpt-5")
     }
 
     /// 编码文本并返回 token 数（不含特殊 token）。
@@ -314,9 +316,12 @@ mod tests {
 
     #[test]
     fn new_for_model_case_insensitive_prefix() {
-        // 大写前缀也应匹配（model.to_ascii_lowercase）
+        // 大写前缀与兼容网关命名空间前缀（如 openai/gpt-4o、azure/o5）均应命中 o200k
         let tok = TiktokenTokenizer::new_for_model("GPT-4O").expect("加载 o200k 词表");
         assert_eq!(tok.kind(), TiktokenKind::O200k);
+        assert!(TiktokenTokenizer::uses_o200k_vocab("openai/gpt-4o-mini"));
+        assert!(TiktokenTokenizer::uses_o200k_vocab("openai/o3-mini"));
+        assert!(TiktokenTokenizer::uses_o200k_vocab("azure/o5-preview"));
     }
 
     #[test]

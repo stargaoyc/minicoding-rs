@@ -142,24 +142,37 @@ impl Tool for FsRead {
                 }
             };
 
-            let lines: Vec<&str> = content.lines().collect();
             let offset = args.offset.unwrap_or(0);
-            let limit = args.limit.unwrap_or(lines.len());
+            let limit = args.limit.unwrap_or(usize::MAX);
 
-            // 敏感文件在格式化与哈希计算前先整体脱敏（C-04），防止明文凭证影响 checksum 或泄露。
-            let safe_content = if is_sensitive_path(&path) {
+            // 敏感文件在格式化与哈希计算前先整体脱敏（C-04）：同时校验用户输入路径与 canonicalize 后路径，
+            // 防止 `.env` 符号链接指向普通文件名时漏脱敏。
+            let sensitive =
+                is_sensitive_path(camino::Utf8Path::new(&args.path)) || is_sensitive_path(&path);
+            let (safe_content, was_redacted) = if sensitive {
                 let redacted = minicoding_core::policy::redact(&content);
+                let changed = redacted != content;
                 tracing::debug!(
                     path = %path,
+                    redacted = changed,
                     "fs.read 应用脱敏（敏感文件）"
                 );
-                redacted
+                (redacted, changed)
             } else {
-                content
+                (content, false)
             };
 
             let out = if args.with_hashes {
-                crate::fs::hashline::format_hashline_view(&safe_content, offset, limit)
+                let view = crate::fs::hashline::format_hashline_view(&safe_content, offset, limit);
+                if was_redacted {
+                    // 敏感文件含脱敏密钥时，脱敏视图的 checksum 与磁盘原文不一致：提前显式告知模型改用
+                    // `old_string`/`new_string` 编辑非密钥行，避免陷入 `E_STALE_CHECKSUM` 死循环（同时守住 C-04）。
+                    format!(
+                        "# note: sensitive values redacted; Hashline checksum reflects redacted view and will not match disk — edit non-secret lines with `old_string`/`new_string` instead of Hashline mode\n{view}"
+                    )
+                } else {
+                    view
+                }
             } else {
                 safe_content
                     .lines()
@@ -266,7 +279,8 @@ async fn read_large_file_segment(
     let scan_cap = max_read_bytes.saturating_mul(8).max(16 * 1024 * 1024);
     // 单行硬上限：防无换行符的巨型压缩文件/二进制文件击穿内存（C-07）
     let per_line_cap = max_output_bytes.clamp(64 * 1024, 1024 * 1024);
-    let sensitive = is_sensitive_path(path);
+    let sensitive =
+        is_sensitive_path(camino::Utf8Path::new(display_path)) || is_sensitive_path(path);
 
     while selected.len() < limit {
         let n = match read_line_capped(&mut reader, &mut raw_line, per_line_cap)

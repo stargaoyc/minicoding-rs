@@ -274,12 +274,16 @@ def evaluate_invariants() -> dict[str, dict]:
         "WindowsJobDriver must terminate suspended child if AssignProcessToJobObject fails",
     )
 
-    # 15. Anthropic provider merges consecutive same-role messages and propagates is_error
-    anthropic = strip_test_module(read_text("crates/minicoding-providers/src/anthropic.rs"))
+    # 15. Pure OpenAI protocol consolidation: legacy Anthropic/Ollama/NdjsonStream removed; loopback endpoints allowed keyless
+    providers_lib = strip_test_module(read_text("crates/minicoding-providers/src/lib.rs"))
     record(
         "anthropic_merges_same_role_and_is_error",
-        "coalesce_anthropic_messages" in anthropic and '"is_error"' in anthropic,
-        "Anthropic provider must coalesce consecutive user/tool_result messages and pass is_error",
+        not (REPO_ROOT / "crates/minicoding-providers/src/anthropic.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-providers/src/ollama.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-providers/src/common/ndjson.rs").exists()
+        and "OpenAiProvider" in providers_lib
+        and "OpenAiResponsesProvider" in providers_lib,
+        "Workspace must stay consolidated on pure OpenAI protocols (OpenAiProvider + OpenAiResponsesProvider) with legacy anthropic/ollama/ndjson removed",
     )
 
     # 16. CredentialResolver separates static explicit keys from env refresh
@@ -770,14 +774,13 @@ def evaluate_invariants() -> dict[str, dict]:
         "shell.run must preserve head+tail on truncation and exec must support --output json",
     )
 
-    # 61. Prompt Cache zero-invalidation: append ephemeral hook_context after delimiter, split in Anthropic, move AutoMemory to Extension, track hit ratio
+    # 61. Prompt Cache zero-invalidation: append ephemeral hook_context after delimiter, move AutoMemory to Extension, track hit ratio
     auto_contrib_rs = strip_test_module(read_text("crates/minicoding-store/src/memory/auto_contributor.rs"))
     metrics_rs = strip_test_module(read_text("crates/minicoding-core/src/metrics.rs"))
     record(
         "prompt_cache_zero_invalidation_and_hit_ratio",
         "req.system.insert_str(0," not in rt_rs
         and "EPHEMERAL_SYSTEM_DELIMITER" in rt_rs
-        and "EPHEMERAL_SYSTEM_DELIMITER" in anthropic
         and "PromptSectionOrder::Extension" in auto_contrib_rs
         and "minicoding_llm_cache_hit_ratio_pct" in metrics_rs
         and "record_llm_cache_hit_ratio(" in rt_rs,
@@ -1009,10 +1012,9 @@ def evaluate_invariants() -> dict[str, dict]:
         "Providers must expose ProviderTransform & FallbackProvider/RoleRouter, CLI `exec` must support parameterized `--skill` workflows, and .pre-commit-config.yaml must align with 7+1 crates",
     )
 
-    # 77. RFC-0004 Track 1: CompactionPhase::MidTurn, ProviderTransform wired in OpenAI/Anthropic, FallbackProvider wired via ProviderConfig.fallbacks, ShadowGit orphan cleanup & persistence
+    # 77. RFC-0004 Track 1: CompactionPhase::MidTurn, ProviderTransform wired in OpenAI, FallbackProvider wired via ProviderConfig.fallbacks, ShadowGit orphan cleanup & persistence
     ctx_trait_rs = strip_test_module(read_text("crates/minicoding-core/src/context/trait.rs"))
     openai_rs = strip_test_module(read_text("crates/minicoding-providers/src/openai.rs"))
-    anthropic_rs = strip_test_module(read_text("crates/minicoding-providers/src/anthropic.rs"))
     provider_setup_rs = strip_test_module(read_text("crates/minicoding-app/src/sdk/provider_setup.rs"))
     checkpoint_rs = strip_test_module(read_text("crates/minicoding-store/src/checkpoint.rs"))
     record(
@@ -1020,7 +1022,6 @@ def evaluate_invariants() -> dict[str, dict]:
         "fn compact_phase(" in ctx_trait_rs
         and "CompactionPhase::MidTurn" in rt_rs
         and "apply_request_transforms(" in openai_rs
-        and "apply_request_transforms(" in anthropic_rs
         and "pub fallbacks: Vec<FallbackProviderConfig>" in core_cfg
         and "FallbackProvider::new(" in provider_setup_rs
         and "fn remove_orphan_files(" in checkpoint_rs
@@ -1058,8 +1059,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and "pub fn build_user_message_from_input(" in harness_rs
         and "pub fn encode_base64(" in harness_rs
         and "build_user_message_from_input(" in rt_rs
-        and "resolve_context_window(" in openai_rs
-        and "resolve_context_window(" in anthropic_rs,
+        and "resolve_context_window(" in openai_rs,
         "Dynamic model catalog, SessionCostStats (/cost), max_budget_usd fail-closed guardrail, and zero-dep multimodal UserInput.attachments must be wired",
     )
 
@@ -1130,7 +1130,7 @@ def evaluate_invariants() -> dict[str, dict]:
         "Deep audit invariants: OpenAI vision image_url, FallbackProvider model clear, ModelSwitch compaction, review_diff & worktree hook config wiring, zero rt.rs Outbox bypass, and Web mid-turn steer",
     )
 
-    # 84. RFC-0005 Track A: Anthropic ThinkingBlock persistence (unblocking thinking+tools) & native OpenAI Responses API
+    # 84. RFC-0005 Track A: ThinkingBlock persistence & native OpenAI Responses API
     msg_rs = strip_test_module(read_text("crates/minicoding-core/src/model/message.rs"))
     acc_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/accumulator.rs"))
     responses_rs = strip_test_module(read_text("crates/minicoding-providers/src/openai_responses.rs"))
@@ -1138,12 +1138,11 @@ def evaluate_invariants() -> dict[str, dict]:
         "anthropic_thinking_block_and_openai_responses_api",
         "Thinking {" in msg_rs
         and "ThinkingSignature(" in acc_rs
-        and '"signature_delta"' in anthropic_rs
         and "strip_thinking_blocks" in transform_rs
         and "pub struct OpenAiResponsesProvider" in responses_rs
         and "fn supports_remote_compaction(&self) -> bool" in responses_rs
         and "OPENAI_RESPONSES_PROVIDER_ID" in provider_setup_rs,
-        "ContentBlock::Thinking + signature persistence must unblock Anthropic thinking+tools, and OpenAiResponsesProvider must implement /v1/responses with remote compaction",
+        "ContentBlock::Thinking + signature persistence must stay intact, and OpenAiResponsesProvider must implement /v1/responses with remote compaction",
     )
 
     # 85. RFC-0005 Track B: [provider.roles] -> RoleRouter & anti-bloat ToolProfile wired end-to-end
@@ -1228,7 +1227,6 @@ def evaluate_invariants() -> dict[str, dict]:
         and "targets_host_exec_config" in patch_rules_rs
         and "-encodedcommand" in shell_analyzer_rs
         and "lines_to_deltas_fallible" in stream_runner_rs
-        and "parse_event_fallible" in anthropic_rs
         and "parse_fallible" in responses_rs
         and "saturating_sub(cached_write)" in catalog_rs
         and "pub fn merge(&mut self, other: &Self)" in catalog_rs
@@ -1437,7 +1435,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and "shutdown_guard()" in review_rs
         and "shutdown_guard()" in tui_bin_rs
         and "shutdown_guard()" in http_rs
-        and "shutdown_all_sync()" in cli_main
+        and "shutdown_guard()" in cli_main
         and "legacy_jsonl" not in session_mgr
         and "load_messages_from_sqlite(" in session_load_rs
         and "cache_read_tokens" in accumulator_rs
@@ -1565,6 +1563,8 @@ def evaluate_invariants() -> dict[str, dict]:
     # Always-On PromptPipeline (no extensions feature gate), Mandatory SQLite Core,
     # NonInteractivePrompter in exec/review, ReadOnly shadow-checkpoint skip, & zero-poll background shell
     deferred_tool_rs = strip_test_module(read_text("crates/minicoding-core/src/tool/deferred.rs"))
+    perm_exec_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/permission_exec.rs"))
+    perm_exec_early_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/permission_exec.rs"))
     record(
         "rfc0008_deferred_tools_session_hygiene_mandatory_sqlite_and_zero_poll_bg",
         "pub struct ToolSearch" in deferred_tool_rs
@@ -1585,7 +1585,10 @@ def evaluate_invariants() -> dict[str, dict]:
         and 'feature = "extensions"' not in provider_setup_rs
         and "rusqlite = { workspace = true }" in store_cargo_txt
         and ":(exclude,glob)**/node_modules" in checkpoint_rs
-        and "SandboxPolicy::ReadOnly" in rt_rs
+        and (
+            "SandboxPolicy::ReadOnly" in rt_rs
+            or "SandboxPolicy::ReadOnly" in perm_exec_early_rs
+        )
         and "tokio::select!" in shell_bg
         and "try_wait(" not in shell_bg
         and "WARNED_UNKNOWN_MODELS" in catalog_rs,
@@ -1716,7 +1719,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and not (REPO_ROOT / "crates/minicoding-core/src/runtime/checkpoint_ops.rs").exists()
         and not (REPO_ROOT / "crates/minicoding-core/src/runtime/llm_stream.rs").exists()
         and not (REPO_ROOT / "crates/minicoding-store/src/sqlite/sessions.rs").exists()
-        and "pub struct RepoSymbolTool" in symbol_index_rs
+        and "pub(crate) async fn execute_symbol_action(" in symbol_index_rs
         and "builtin_symbol_index_fallback" in lsp_tools_rs
         and not (REPO_ROOT / "crates/minicoding-store/src/memory/long_term.rs").exists()
         and "LEGACY_LONG_TERM_FILE" in auto_mem_rs
@@ -1746,12 +1749,12 @@ def evaluate_invariants() -> dict[str, dict]:
         and "pub struct ScopedRulesContributor" in scoped_rules_rs
         and "pub fn glob_matches(" in scoped_rules_rs
         and "pub active_files: Vec<String>" in prompt_ctx_rs
-        and "collect_active_files_from_messages(" in ctx_mgr
+        and "active_files_scan" in ctx_mgr
         and "ScopedRulesContributor" in provider_setup_rs
         and "evicted_through: u64" in cursor_rs
         and "Event::LlmRetrying" in cli_repl
         and "Event::LlmRetrying" in cli_main
-        and "idents: HashSet<String>" in symbol_index_rs,
+        and "idents: Arc<HashSet<String>>" in symbol_index_rs,
         "Must implement incremental delta compaction (split_previous_checkpoint + generation counter), promote cacheable ProjectRules to slot 3, wire ScopedRulesContributor (.minicoding/rules/*.md paths/globs + active_files), track EventCursor::evicted_through, print LlmRetrying in CLI, and prune symbol_index references via cached idents",
     )
 
@@ -1881,10 +1884,7 @@ def evaluate_invariants() -> dict[str, dict]:
     # LongTermMemory consolidated into SQLite AutoMemory, --as-mcp-server removed,
     # dead core/provider/router.rs removed, and 45-turn compaction + Python/JS eval tasks added
     dispatch_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/dispatch.rs"))
-    perm_exec_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/permission_exec.rs"))
     rt_turn_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt_turn.rs"))
-    anthropic_rs = strip_test_module(read_text("crates/minicoding-providers/src/anthropic.rs"))
-    ollama_rs = strip_test_module(read_text("crates/minicoding-providers/src/ollama.rs"))
     responses_rs = strip_test_module(read_text("crates/minicoding-providers/src/openai_responses.rs"))
     comp_eval_rs = read_text("crates/minicoding-core/tests/compression_eval.rs")
     mock_srv_py = read_text("eval/mock_server.py")
@@ -1897,8 +1897,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and "HookEvent::Stop" in rt_turn_rs
         and "HookEvent::UserPromptSubmit" in rt_turn_rs
         and '"user_message_chunk"' in acp_rs
-        and "with_supports_vision(" in anthropic_rs
-        and "with_supports_vision(" in ollama_rs
+        and "with_supports_vision(" in openai_rs
         and "with_supports_vision(" in responses_rs
         and "spawn_blocking(move || {" in perm_rs
         and (REPO_ROOT / "crates/minicoding-tools/src/worktree_tests.rs").exists()
@@ -2022,7 +2021,6 @@ def evaluate_invariants() -> dict[str, dict]:
     # NDJSON O(N) Incremental Scan + Sticky Overflow Latch, Credential TTL Refresh on None,
     # Lock-Free Concurrent MCP Shutdown, LSP Cold-Race Child Cleanup, & Web PermissionDialog D Shortcut
     macos_sb_rs = strip_test_module(read_text("crates/minicoding-sandbox/src/macos.rs"))
-    ndjson_rs = strip_test_module(read_text("crates/minicoding-providers/src/common/ndjson.rs"))
     cred_rs = strip_test_module(read_text("crates/minicoding-providers/src/common/credential.rs"))
     rmcp_rs = strip_test_module(read_text("crates/minicoding-tools/src/mcp/client/rmcp.rs"))
     record(
@@ -2032,13 +2030,11 @@ def evaluate_invariants() -> dict[str, dict]:
         and "&lt;/git_diff&gt;" in review_rs
         and review_rs.count("LspClientManager::shutdown_guard()") == 1
         and 'for harness_dir in [".minicoding", ".agents"]' in macos_sb_rs
-        and "scan_offset: usize" in ndjson_rs
-        and "overflowed: bool" in ndjson_rs
         and "c.fetched_at = Instant::now();" in cred_rs
         and "futures::future::join_all(futs).await" in rmcp_rs
         and "unused.kill_sync();" in lsp_mgr_rs
         and 'key === "d" && choices.some((c) => c.value === "deny_always")' in web_perm_tsx,
-        "Invariant #114 failed: review.rs must disable git hooks/ext-diff, escape </git_diff> & bind single shutdown_guard; macos.rs must deny writes to .minicoding/.agents; ndjson.rs must use scan_offset + sticky overflowed latch; credential.rs must refresh TTL on None; rmcp.rs must drop lock & join_all shutdown; lsp/manager.rs must kill_sync raced spawns; PermissionDialog.tsx must handle D shortcut for deny_always",
+        "Invariant #114 failed: review.rs must disable git hooks/ext-diff, escape </git_diff> & bind single shutdown_guard; macos.rs must deny writes to .minicoding/.agents; credential.rs must refresh TTL on None; rmcp.rs must drop lock & join_all shutdown; lsp/manager.rs must kill_sync raced spawns; PermissionDialog.tsx must handle D shortcut for deny_always",
     )
 
     # 115. Fifth-Pass Pure ACP v1 NDJSON, Dead Code Removal & High-LOC File Decomposition:
@@ -2080,13 +2076,10 @@ def evaluate_invariants() -> dict[str, dict]:
     actor_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/actor.rs"))
     record(
         "sixth_pass_ndjson_appcontainer_worktree_web_cancel_utf8_and_acp_elicitation_wiring",
-        "self.scan_offset = 0;" in ndjson_rs
-        and "self.scan_offset.min(self.buffer.len())" in ndjson_rs
-        and "self.buffer.clear();" in sse_common_rs
+        "self.buffer.clear();" in sse_common_rs
         and "settings.is_file()" in win_ac_rs
         and (REPO_ROOT / "crates/minicoding-sandbox/src/windows_appcontainer_tests.rs").exists()
         and (REPO_ROOT / "crates/minicoding-sandbox/src/windows_tests.rs").exists()
-        and '"redacted_thinking"' in anthropic_rs
         and "fn sanitize_branch_prefix(" in worktree_rs
         and "async fn run_git_with_timeout(" in worktree_rs
         and "canceller.cancelled()" in web_fetch_rs
@@ -2097,7 +2090,400 @@ def evaluate_invariants() -> dict[str, dict]:
         and "allow(dead_code)" not in acp_wire_rs
         and "build_acp_elicitation_request(" in acp_rs
         and "build_acp_url_elicitation_request(" in acp_rs,
-        "Invariant #116 failed: must reset scan_offset in ndjson/sse, fix rustup settings.toml & split windows tests, skip thinking cache_control in anthropic, sanitize worktree branch_prefix + timeout, wire cancel/timeout in web tools, preserve UTF-8 in shell.background, log detached steer errors, and wire ui.ask -> ACP elicitation/create with zero dead_code",
+        "Invariant #116 failed: must clear SSE overflow buffer, fix rustup settings.toml & split windows tests, sanitize worktree branch_prefix + timeout, wire cancel/timeout in web tools, preserve UTF-8 in shell.background, log detached steer errors, and wire ui.ask -> ACP elicitation/create with zero dead_code",
+    )
+
+    # 117. Seventh & Eighth-Pass Deep Security, Provider Streaming, Hashline & Concurrency Hardening:
+    # - Extend ScanMcpInjection to web.fetch/web.search, strip zero-width Cf chars, case-insensitive </tool_output> escape;
+    # - Surface in-stream JSON errors in OpenAiProvider & OllamaProvider (`lines_to_deltas_fallible`),
+    #   strip namespaced model prefixes for reasoning detection & evaluate Ollama vision against active req model;
+    # - Block high-impact tools & wildcard/bare fs.write allow rules in ProjectPermissions;
+    # - Trim split UTF-8 tails in workspace_read & redact/escape </lsp_diagnostics> in LspDiagnosticsMiddleware;
+    # - Fix Hashline trailing-newline spurious blank line, SSRF multicast/Teredo/IPv4-compat IPv6 gaps,
+    #   harness.rs symlink redaction bypass & </file_attachment> escape, DeltaAccumulator empty tool_call_id synthesis,
+    #   PolicyPersist in-process write mutex + symlink/size cap + slash normalization, and Desktop atomic tmp + stale cred cleanup.
+    providers_common_rs = strip_test_module(read_text("crates/minicoding-providers/src/common/mod.rs"))
+    openai_rs = strip_test_module(read_text("crates/minicoding-providers/src/openai.rs"))
+    workspace_rs = strip_test_module(read_text("crates/minicoding-app/src/server/workspace.rs"))
+    lsp_mw_rs = strip_test_module(read_text("crates/minicoding-tools/src/lsp/middleware.rs"))
+    harness_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/harness.rs"))
+    acc_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/accumulator.rs"))
+    hashline_rs = strip_test_module(read_text("crates/minicoding-tools/src/fs/hashline.rs"))
+    ssrf_rs = strip_test_module(read_text("crates/minicoding-tools/src/web/ssrf.rs"))
+    persist_rs = strip_test_module(read_text("crates/minicoding-core/src/policy/persist.rs"))
+    desktop_cfg_rs = strip_test_module(read_text("crates/minicoding-desktop/src/config.rs"))
+    record(
+        "seventh_eighth_pass_stream_errors_injection_ssrf_hashline_harness_and_persist_hardening",
+        '"web.fetch"' in hooks_builtin_rs
+        and '"</tool_output>"' in hooks_builtin_rs
+        and "escape_closing_tag_ci(" in providers_common_rs
+        and "fn parse_chunk_fallible(" in openai_rs
+        and "fn is_never_project_allow_tool(" in proj_rules_rs
+        and "fn trim_incomplete_utf8_tail(" in workspace_rs
+        and "escape_closing_tag_ci(" in lsp_mw_rs
+        and "is_sensitive_path(&resolved)" in harness_rs
+        and "escape_closing_tag_ci(" in harness_rs
+        and 'format!("call-{index}-' in acc_rs
+        and 'strip_suffix("\\r\\n")' in hashline_rs
+        and "fn is_teredo(" in ssrf_rs
+        and "fn is_ipv4_compatible(" in ssrf_rs
+        and "v6.is_multicast()" in ssrf_rs
+        and "POLICY_WRITE_LOCK" in persist_rs
+        and "fn unique_tmp_path(" in desktop_cfg_rs,
+        "Invariant #117 failed: must harden ScanMcpInjection/wrap_tool_output, OpenAI/Ollama in-stream error handling, ProjectPermissions allow scoping, workspace_read UTF-8 truncation, LSP diagnostics redaction/escape, harness symlink redaction & tag escape, DeltaAccumulator call_id synthesis, Hashline trailing-newline handling, SSRF multicast/Teredo/IPv4-compat IPv6, PolicyPersist mutex, and Desktop unique tmp/cred cleanup",
+    )
+
+    # 118. Eighth & Ninth-Pass Subagent Security Inheritance, Bounded UTF-8 Readers, Prompt Boundary Escape,
+    # Async Sandbox Spawn, Chronological Hard-Truncate & Multi-Session Eval Metrics:
+    # - Redact & truncate malformed tool args in DeltaAccumulator;
+    # - Inherit hook_registry & sandbox_fail_closed in InProcessSubagentRunner (SDK + Server);
+    # - Skip failed write/edit/delete/apply calls in detect_stale_read_call_ids (mask.rs);
+    # - Stream spill.read line-by-line instead of loading up to 16 MiB into heap;
+    # - Aggregate all changed sessions (incl. subagent sessions) in eval/metrics.py;
+    # - Escape closing boundary tags centrally in PromptPipeline::build (C-05);
+    # - Use shared bounded UTF-8 reader (`read_file_bounded_utf8`) in progress.rs, scoped_rules.rs & subagent.rs;
+    # - Move `driver.spawn_sandboxed` to `spawn_blocking` in shell/run.rs, wire cancellation in repo_map.rs,
+    #   strip gateway namespace prefixes + `o5` in TiktokenTokenizer, and preserve pinned chronology in hard_truncate.rs.
+    util_mod_rs = strip_test_module(read_text("crates/minicoding-core/src/util/mod.rs"))
+    pipeline_rs = strip_test_module(read_text("crates/minicoding-core/src/prompt/pipeline.rs"))
+    scoped_rules_rs = strip_test_module(read_text("crates/minicoding-core/src/prompt/contributors/scoped_rules.rs"))
+    mask_rs = strip_test_module(read_text("crates/minicoding-core/src/context/engine/compress/mask.rs"))
+    hard_trunc_rs = strip_test_module(read_text("crates/minicoding-core/src/context/engine/compress/hard_truncate.rs"))
+    repo_map_rs = strip_test_module(read_text("crates/minicoding-tools/src/repo_map.rs"))
+    tokenizer_rs = strip_test_module(read_text("crates/minicoding-providers/src/tokenizer.rs"))
+    eval_metrics_py = read_text("eval/metrics.py")
+    record(
+        "eighth_ninth_pass_subagent_hooks_bounded_utf8_prompt_escape_streaming_spill_and_chronology",
+        "args_preview" in acc_rs
+        and "pub fn with_hook_registry(" in subagent_sdk_rs
+        and "pub const fn with_sandbox_fail_closed(" in subagent_sdk_rs
+        and "failed_call_ids" in mask_rs
+        and "async fn read_spilled_page_streaming(" in spill_rs
+        and "changed_sessions" in eval_metrics_py
+        and "pub fn read_file_bounded_utf8(" in util_mod_rs
+        and "pub fn escape_closing_tag_ci(" in util_mod_rs
+        and "escape_closing_tag_ci(" in pipeline_rs
+        and "read_file_bounded_utf8(" in progress_contrib_rs
+        and "read_file_bounded_utf8(" in scoped_rules_rs
+        and "read_file_bounded_utf8(" in subagent_sdk_rs
+        and "driver_bg.spawn_sandboxed(" in shell_run
+        and "canceller.cancelled()" in repo_map_rs
+        and 'base.starts_with("o5")' in tokenizer_rs
+        and "protected.sort_by_key(|(orig_idx, _)| *orig_idx);" in hard_trunc_rs,
+        "Invariant #118 failed: must redact malformed args in accumulator, inherit hooks/sandbox_fail_closed in subagents, skip failed edits in stale-read mask, stream spill.read, aggregate multi-session eval metrics, escape prompt boundary tags in PromptPipeline, use read_file_bounded_utf8 across prompt/subagent readers, move spawn_sandboxed to spawn_blocking, cancel repo.map, strip namespace prefixes in tokenizer, and keep pinned chronology in hard_truncate",
+    )
+
+    # 119. Tenth-Pass Fail-Closed Required MCP CLI/Exec Propagation, Sandbox Wait Kill & Cap UTF-8 Trim,
+    # Repo-Map Focus Priority, Compact Focus Bound, Web Session-Switch Permission Guard & Anti-Cheat Eval Runner:
+    # - Propagate required=true MCP startup failure as exit code 1 in both `exec.rs` and `bin/cli.rs`;
+    # - Kill sandboxed process handle on wait error & trim split UTF-8 tails at byte cap in `shell/run.rs`;
+    # - Prioritize `focus_files` before `max_files` truncation in `symbol_index::snapshot_repo_map_entries`;
+    # - Bound `POST /sessions/{id}/compact` `focus` length (`MAX_COMPACT_FOCUS_CHARS`) in `control_api.rs`;
+    # - Guard `useChat.ts` async pending-permission snapshots against rapid session-switch race (`activeSessionIdRef`);
+    # - Restore immutable dedicated test files before `run_check` in `eval/runner.py` and simplify tilde guard in `path_sandbox.rs`.
+    exec_cmd_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/exec.rs"))
+    control_api_rs = strip_test_module(read_text("crates/minicoding-app/src/server/control_api.rs"))
+    path_sandbox_rs = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/path_sandbox.rs"))
+    web_use_chat_ts = read_text("crates/minicoding-web/src/hooks/useChat.ts")
+    eval_runner_py = read_text("eval/runner.py")
+    record(
+        "tenth_pass_mcp_fail_closed_cli_shell_utf8_repomap_focus_web_race_and_eval_anticheat",
+        "required server 未满足" in exec_cmd_rs
+        and "required server 未满足" in cli_main
+        and "fn trim_incomplete_utf8_tail(" in shell_run
+        and "focus_files: &[String]" in symbol_index_rs
+        and "MAX_COMPACT_FOCUS_CHARS" in control_api_rs
+        and "input.trim_start().starts_with('~')" in path_sandbox_rs
+        and "activeSessionIdRef" in web_use_chat_ts
+        and "def _restore_immutable_fixture_tests(" in eval_runner_py,
+        "Invariant #119 failed: must fail-closed on required MCP error in exec.rs/cli.rs, trim UTF-8 & kill on wait error in shell/run.rs, prioritize focus_files in symbol_index/repo_map, bound compact focus in control_api.rs, trim tilde check in path_sandbox.rs, guard session-switch pending permission race in useChat.ts, and restore immutable fixture tests in eval/runner.py",
+    )
+
+    # 120. Eleventh-Pass Dead-Code & Duplicate Elimination, Zero-Clone Compaction, Bounded Spill & Symlink Redaction:
+    # - Remove dead `lines_to_deltas` in stream_runner.rs, dead `effective_context_window` in providers/common/mod.rs
+    #   (replaced by `resolve_context_window_with_override` in catalog.rs + ollama.rs), and dead `policy/engine/ssrf.rs`
+    #   (dropping unused `url` dependency from minicoding-core/Cargo.toml);
+    # - Deduplicate `escape_closing_tag_ci` onto `minicoding_core::util::escape_closing_tag_ci` across
+    #   providers/common, harness.rs, lsp/middleware.rs & review.rs;
+    # - Eliminate `non_system_only` Vec<Message> clone in hard_truncate.rs via `extend_prefix_to_group_boundary_by`;
+    # - Close symlink-named `.env` redaction gap & remove wasted `content.lines().collect()` in fs/read.rs;
+    # - Enforce O(1) bounded single-line streaming in spill.rs (`read_or_skip_line_bounded`), drain stderr in review.rs,
+    #   and unconditionally clear `redo_messages_stack` at new turn start in rt_turn.rs.
+    tool_group_rs = strip_test_module(read_text("crates/minicoding-core/src/context/engine/compress/tool_group.rs"))
+    core_cargo_toml = read_text("crates/minicoding-core/Cargo.toml")
+    record(
+        "eleventh_pass_dead_code_ssrf_url_dedup_zero_clone_spill_and_fs_read_hardening",
+        "fn lines_to_deltas(" not in stream_runner_rs
+        and "effective_context_window" not in providers_common_rs
+        and "pub fn resolve_context_window_with_override(" in catalog_rs
+        and "fn escape_closing_tag_ci(" not in providers_common_rs
+        and "fn escape_closing_tag_ci(" not in harness_rs
+        and "escape_closing_tag_ci(" in review_rs
+        and "fn extend_prefix_to_group_boundary_by" in tool_group_rs
+        and "non_system_only" not in hard_trunc_rs
+        and not (REPO_ROOT / "crates/minicoding-core/src/policy/engine/ssrf.rs").exists()
+        and "\nurl = " not in core_cargo_toml
+        and "is_sensitive_path(camino::Utf8Path::new(&args.path))" in fs_read_rs
+        and "content.lines().collect()" not in fs_read_rs
+        and "async fn read_or_skip_line_bounded" in spill_rs
+        and "const STDERR_CAP: usize = 32 * 1024;" in review_rs
+        and "self.redo_messages_stack" in rt_turn_rs,
+        "Invariant #120 failed: must remove dead lines_to_deltas, effective_context_window & policy/engine/ssrf.rs (+ unused url dep in core), deduplicate escape_closing_tag_ci across core/providers/tools/review, use zero-clone extend_prefix_to_group_boundary_by, fix fs.read symlink redaction & lines Vec alloc, bound single-line streaming in spill.rs, drain review stderr, and clear redo_messages_stack on every new turn",
+    )
+
+    # 121. Twelfth-Pass Sensitive Hashline Guard, Zero-Copy Symbol Index, LSP Notify,
+    # Windows Shell AST Normalization, SQLite Memory Lock-Order & Checkpoint Symlink Ancestor Guard:
+    # - Guard redacted sensitive files from Hashline checksum deadlock in fs/{mod,read,edit,multiedit}.rs;
+    # - Use Arc<[SymbolEntry]> & Arc<HashSet<String>> zero-copy snapshots in symbol_index.rs & repo_map.rs;
+    # - Enable LSP Notify waiter before sync_document & cap doc size (`MAX_LSP_SYNC_DOC_BYTES`) in lsp/manager.rs;
+    # - Enforce symlink + size caps on models.json (`MAX_MODELS_JSON_BYTES`) & checkpoint index (`MAX_CHECKPOINT_INDEX_BYTES`),
+    #   clear checkpoint redo_stack on deduplicated turns, and guard orphan file deletion against symlink ancestors;
+    # - Normalize Windows paths & `.exe`/`.cmd`/`.bat`/`.com` suffixes + `cmd /c` unpacking in shell_ast/analyzer.rs;
+    # - Enforce consistent `conn -> memory_corpus_hash` lock order in sqlite/memory.rs (`replace_memory_corpus_on_conn`)
+    #   and check cancellation inside fs.grep inner line loops.
+    fs_mod_rs = strip_test_module(read_text("crates/minicoding-tools/src/fs/mod.rs"))
+    fs_edit_rs = strip_test_module(read_text("crates/minicoding-tools/src/fs/edit.rs"))
+    fs_multiedit_rs = strip_test_module(read_text("crates/minicoding-tools/src/fs/multiedit.rs"))
+    checkpoint_rs = strip_test_module(read_text("crates/minicoding-store/src/checkpoint.rs"))
+    sqlite_mem_rs = strip_test_module(read_text("crates/minicoding-store/src/sqlite/memory.rs"))
+    record(
+        "twelfth_pass_sensitive_hashline_guard_zero_copy_symbol_index_lsp_notify_and_checkpoint_sync",
+        "pub(crate) fn sensitive_redacted_hashline_guard(" in fs_mod_rs
+        and "sensitive_redacted_hashline_guard(" in fs_edit_rs
+        and "sensitive_redacted_hashline_guard(" in fs_multiedit_rs
+        and "# note: sensitive values redacted" in fs_read_rs
+        and "symbols: Arc<[SymbolEntry]>" in symbol_index_rs
+        and "idents: Arc<HashSet<String>>" in symbol_index_rs
+        and "notified.as_mut().enable();" in lsp_mgr_rs
+        and "MAX_LSP_SYNC_DOC_BYTES" in lsp_mgr_rs
+        and "MAX_MODELS_JSON_BYTES" in catalog_rs
+        and "MAX_CHECKPOINT_INDEX_BYTES" in checkpoint_rs
+        and "fn has_symlink_ancestor(" in checkpoint_rs
+        and "fn normalize_verb_base(" in shell_analyzer_rs
+        and 'verb_base == "cmd"' in shell_analyzer_rs
+        and "fn replace_memory_corpus_on_conn(" in sqlite_mem_rs
+        and "i.trailing_zeros() >= 8 && canceller.is_cancelled()" in fs_grep_rs,
+        "Invariant #121 failed: must guard redacted sensitive Hashline edits, use Arc zero-copy snapshots in symbol_index/repo_map, enable LSP Notify waiter + cap sync_document, bound models.json/checkpoint reads + check symlink ancestors, normalize Windows exe/path + cmd /c in shell_ast/analyzer.rs, hold conn lock across memory_corpus_hash update in sqlite/memory.rs, and check cancellation inside fs.grep line loops",
+    )
+
+    # 122. Thirteenth-Pass Sandbox Parity (Bubblewrap Credential Masking + macOS Inline Seatbelt),
+    # Skill Directory Symlink Rejection & PolicyPersist Normalized Specificity/Mutate Guard:
+    # - Mask host credential dirs/files (`--tmpfs` / `--ro-bind /dev/null`) in `bwrap.rs` via `credential_dir_deny_paths()`
+    #   (extending `hardening.rs` with `.kube`, `.netrc`, `_netrc`, `.minicoding/credentials`);
+    # - Switch macOS `apply_seatbelt` to in-memory `SANDBOX_INLINE_PROFILE` (zero `.sb` tempfile leak on EPERM);
+    # - Reject symlink `.minicoding`/`skills/<name>` directories in `DiskSkillStore` (`is_non_symlink_skill_root`);
+    # - Normalize lexical paths & score normalized length in `PolicyPersist::decision_for_path`, and guard `mutate` against symlinks/oversized files.
+    hardening_rs = strip_test_module(read_text("crates/minicoding-sandbox/src/hardening.rs"))
+    record(
+        "thirteenth_pass_bwrap_cred_mask_macos_inline_seatbelt_skill_symlink_dir_and_persist_norm",
+        "credential_dir_deny_paths()" in bwrap_rs
+        and 'OsString::from("/dev/null")' in bwrap_rs
+        and 'home.join(".kube")' in hardening_rs
+        and 'home.join(".minicoding/credentials")' in hardening_rs
+        and "const SANDBOX_INLINE_PROFILE: u64 = 0;" in macos_sb_rs
+        and "SANDBOX_NAMED_EXTERNAL" not in macos_sb_rs
+        and "fn is_non_symlink_skill_root(" in skills_store_rs
+        and "normalize_lexical_rel_path(" in persist_rs
+        and "matched.then_some(norm_pref.len())" in persist_rs
+        and "refusing to mutate symlink or non-regular policy.toml" in persist_rs,
+        "Invariant #122 failed: must mask host credentials in bwrap.rs via credential_dir_deny_paths, use inline SANDBOX_INLINE_PROFILE in macos.rs without tempfile leaks, reject symlink skill roots/dirs in skills/mod.rs, and normalize path specificity + guard mutate symlinks in persist.rs",
+    )
+
+    # 123. Fourteenth-Pass PermissionMode Escalation Audit, Skill Cache Invalidation & Init Symlink Guard:
+    # - Record every `PermissionModeChanged` transition (`plan.exit` / `set_mode`) into `AuditSink` (`plan_handle.rs`);
+    # - Validate cached skill root existence & per-skill `SKILL.md` mtime in `DiskSkillStore::list_skills`;
+    # - Guard `minicoding init` (`write_init_files`) against symlink writes on config, permissions.toml & AGENTS.md.
+    plan_handle_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/plan_handle.rs"))
+    record(
+        "fourteenth_pass_permission_mode_audit_skill_cache_invalidation_and_init_symlink_guard",
+        "pub(super) audit: Arc<dyn AuditSink>" in plan_handle_rs
+        and 'tool: Some("permission_mode".to_string())' in plan_handle_rs
+        and "let files_unchanged = cached.iter().all(" in skills_store_rs
+        and "fn ensure_not_symlink(" in init_rs
+        and "ensure_not_symlink(perm_path.as_std_path())" in init_rs,
+        "Invariant #123 failed: plan_handle.rs must audit PermissionModeChanged to AuditSink, DiskSkillStore::list_skills must validate per-skill SKILL.md mtime & root deletion, and init.rs must refuse symlink writes via ensure_not_symlink",
+    )
+
+    # 124. Fifteenth-Pass Windows AppContainer git.apply Stdin, Credential Singleflight,
+    # fs.list Truncation Notice, Strict Host Header Validation, Skill Boundary Escape & CLI Cred Atomic 0600:
+    # - Add `pipe_stdin` & `SandboxedProcess::stdin` and wire `git.apply` to `driver.spawn_sandboxed` for Win10/11 AppContainer parity;
+    # - Add `refresh_lock` singleflight double-check in `CredentialResolver::resolve` to prevent keyring thundering herd;
+    # - Surface `hit_cap` truncation notice & `metadata.truncated` in `fs.list`;
+    # - Replace loose `strip_host_port` with strict `parse_host_header` in `http_guard.rs` (blocking `localhost:8080@evil.com` & `[::1]evil`);
+    # - Escape `</skill_output>` & offload `skill.list`/`skill.read` to `spawn_blocking` in `tools/skills/mod.rs`;
+    # - Use atomic `0600` unique temp files (`write_private`) + stale plaintext removal on keyring store in `cli/cred.rs`
+    #   and symlink/16 KiB caps in `sdk/cred.rs`.
+    sandbox_trait_rs = strip_test_module(read_text("crates/minicoding-core/src/sandbox/trait.rs"))
+    fs_list_rs = strip_test_module(read_text("crates/minicoding-tools/src/fs/list.rs"))
+    cli_cred_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/cred.rs"))
+    sdk_cred_rs = strip_test_module(read_text("crates/minicoding-app/src/sdk/cred.rs"))
+    record(
+        "fifteenth_pass_appcontainer_git_apply_cred_singleflight_host_parser_skill_escape_and_cli_cred",
+        "pub pipe_stdin: bool" in sandbox_trait_rs
+        and "pub stdin: Option<std::fs::File>" in sandbox_trait_rs
+        and "if spec.pipe_stdin" in win_ac_rs
+        and "async fn apply_patch_in_sandboxed_process(" in git_apply
+        and "refresh_lock: Mutex<()>" in cred_rs
+        and "directory listing truncated:" in fs_list_rs
+        and "pub(super) fn parse_host_header(" in http_guard_rs
+        and "escape_closing_tag_ci(" in skill_tool_txt
+        and "spawn_blocking(move || store.get_skill(" in skill_tool_txt
+        and "minicoding_core::util::write_private(" in cli_cred_rs
+        and "MAX_CRED_FILE_BYTES" in sdk_cred_rs,
+        "Invariant #124 failed: must add pipe_stdin/stdin to SandboxedProcess & wire git.apply to spawn_sandboxed, add CredentialResolver refresh_lock singleflight, report fs.list early truncation, strictly parse Host headers in http_guard.rs, escape </skill_output> & offload skill I/O to spawn_blocking, and harden cli/cred.rs & sdk/cred.rs with atomic 0600 writes and symlink/size checks",
+    )
+
+    # 125. Sixteenth-Pass Layered Failure Attribution, Unified `repo.map` Tool,
+    # ACP 1.0 Locations Compliance, MCP SSRF/ReadOnly Inflight & fs.list Truncation Order:
+    # - Add lightweight layered denial attribution prefixes (`[policy:L0]`, `[project_rules]`,
+    #   `[policy:persist]`, `[hook:<name>]`, `[user_denied]`, `[sandbox:<platform>]`) via `DispatchResult::source_hook`
+    #   and `tag_denial_source`;
+    # - Unify `repo.symbol` into `repo.map` (`action: map|search|definition|references|outline`, default `map`),
+    #   removing duplicate `RepoSymbolTool` registration;
+    # - Comply with ACP 1.0 `locations` (absolute path resolution against session workdir + 1-based `offset + 1`);
+    # - Harden MCP HTTP SSRF against IPv6 tunneling (NAT64/6to4/IPv4-compat/Teredo) & multicast + `MINICODING_*`/`DATABASE_URL`
+    #   env expansion, and restrict `RmcpClient::call` inflight merge strictly to `ToolHint::ReadOnly`;
+    # - Reserve notice budget before `truncate_output` in `fs.list` & use CI `</hook>` escape in `hooks/engine/registry.rs`.
+    denial_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/denial.rs"))
+    registry_tool_rs = strip_test_module(read_text("crates/minicoding-core/src/tool/registry.rs"))
+    record(
+        "sixteenth_pass_failure_attribution_unified_repo_map_acp_locations_and_mcp_readonly_inflight",
+        "pub source_hook: Option<String>" in hooks_trait_rs
+        and "fn tag_denial_source(" in perm_rs
+        and "[project_rules]" in proj_rules_rs
+        and "[policy:persist]" in perm_exec_rs
+        and "[sandbox:{platform}]" in denial_rs
+        and "execute_symbol_action(" in repo_map_rs
+        and "pub struct RepoSymbolTool" not in symbol_index_rs
+        and '"repo.symbol"' not in registry_tool_rs
+        and "off.saturating_add(1)" in acp_wire_rs
+        and "fn is_blocked_mcp_ipv6(" in mcp_security
+        and "ToolHint::ReadOnly" in mcp_rmcp
+        and "let body_budget = max_output_bytes.saturating_sub(DIR_TRUNC_NOTICE.len());" in fs_list_rs
+        and 'escape_closing_tag_ci(&clipped, "</hook>")' in hooks_registry_rs,
+        "Invariant #125 failed: must attribute denials with layered prefixes ([policy:L0]/[project_rules]/[policy:persist]/[hook:<name>]/[sandbox:<platform>]), unify repo.symbol into repo.map without duplicate RepoSymbolTool, resolve ACP locations to absolute paths + 1-based line, block IPv6 tunnel SSRF & restrict MCP inflight merge to ReadOnly, preserve fs.list truncation notice, and use CI </hook> escape",
+    )
+
+    # 126. Seventeenth-Pass Unified Telemetry, RAII ExitCode Governance, MCP Shutdown & Sidecar Hardening:
+    # - Consolidate `cli/otel_init.rs` & `server/otel_init.rs` into single `crates/minicoding-app/src/telemetry.rs`
+    #   with explicit `.with_writer(std::io::stderr)` (preventing ACP stdout pollution) and TUI/Server rolling file logs;
+    # - Replace `std::process::exit` with `fn main() -> std::process::ExitCode` in `bin/cli.rs` & `bin/tui.rs`
+    #   so RAII guards (`TracingGuard` / `LspShutdownGuard` / `Runtime`) always drop cleanly, and wire MCP into CLI one-shot mode;
+    # - Wire `McpClient::shutdown().await` on partial start failure and supervisor cancellation in `mcp_setup.rs`;
+    # - Drain sidecar stderr before waiting for stdout port, redact Tauri stderr logs & force-kill replaced sidecars in `sidecar.rs`;
+    # - Remove dead `SessionManager::resolve_permission_loaded_only`, cancel `root_cancel_token` on session delete,
+    #   and use `saturating_add` in `bounded_io.rs`.
+    telemetry_rs = strip_test_module(read_text("crates/minicoding-app/src/telemetry.rs"))
+    tui_main_rs = strip_test_module(read_text("crates/minicoding-app/src/bin/tui.rs"))
+    sidecar_rs = strip_test_module(read_text("crates/minicoding-desktop/src/sidecar.rs"))
+    bounded_io_rs = strip_test_module(read_text("crates/minicoding-app/src/server/bounded_io.rs"))
+    record(
+        "seventeenth_pass_unified_telemetry_exitcode_mcp_shutdown_and_sidecar_hardening",
+        not (REPO_ROOT / "crates/minicoding-app/src/cli/otel_init.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-app/src/server/otel_init.rs").exists()
+        and "pub enum TelemetryMode" in telemetry_rs
+        and ".with_writer(std::io::stderr)" in telemetry_rs
+        and "fn main() -> std::process::ExitCode" in cli_main
+        and "std::process::exit(" not in cli_main
+        and "fn main() -> std::process::ExitCode" in tui_main_rs
+        and "std::process::exit(" not in tui_main_rs
+        and cli_main.count("attach_mcp_tools(") >= 2
+        and "client.shutdown().await" in mcp_setup_rs
+        and "supervisor_client.shutdown().await" in mcp_setup_rs
+        and "let stderr_task = stderr.map(" in sidecar_rs
+        and "force_kill_by_pid(old_pid);" in sidecar_rs
+        and "resolve_permission_loaded_only" not in session_mgr_rs
+        and "session.runtime.root_cancel_token().cancel();" in session_mgr_rs
+        and "buf.len().saturating_add(pos) > max" in bounded_io_rs,
+        "Invariant #126 failed: must consolidate cli/server otel_init into telemetry.rs (stderr writer), replace std::process::exit with ExitCode in cli/tui + attach MCP in CLI one-shot, shut down MCP on start error & supervisor cancel, drain/redact sidecar stderr + force-kill replaced sidecar, remove dead resolve_permission_loaded_only + cancel root_cancel_token on delete, and use saturating_add in bounded_io.rs",
+    )
+
+    # 127. Eighteenth-Pass MCP Config/Approval Hardening, HTTP Graceful Shutdown & Actor Root Cancel:
+    # - Reject symlinks & enforce 256 KiB cap in `mcp/config.rs` (`read_mcp_config_safe`);
+    # - Use in-process `CHOICES_WRITE_LOCK`, unique temp files (`write_private`), symlink & 512 KiB caps in `mcp/approval.rs`;
+    # - Add `with_graceful_shutdown(server_shutdown_signal())` + `mgr.shutdown_all()` in `server/http.rs` & `session_mgr.rs`;
+    # - Sanitize Windows `doctor.rs::probe_command_exists` env + `CREATE_NO_WINDOW`, and cancel `root_cancel_token` in `actor.rs::drain_on_shutdown`.
+    mcp_config_rs = strip_test_module(read_text("crates/minicoding-tools/src/mcp/config.rs"))
+    mcp_approval_rs = strip_test_module(read_text("crates/minicoding-tools/src/mcp/approval.rs"))
+    doctor_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/doctor.rs"))
+    record(
+        "eighteenth_pass_mcp_config_approval_http_graceful_shutdown_and_actor_root_cancel",
+        "fn read_mcp_config_safe(" in mcp_config_rs
+        and "MAX_MCP_CONFIG_BYTES" in mcp_config_rs
+        and "CHOICES_WRITE_LOCK" in mcp_approval_rs
+        and "MAX_CHOICES_FILE_BYTES" in mcp_approval_rs
+        and "with_graceful_shutdown(server_shutdown_signal())" in http_rs
+        and "pub fn shutdown_all(&self)" in session_mgr_rs
+        and "mgr.shutdown_all();" in http_rs
+        and "self.runtime.root_cancel_token.cancel();" in actor_rs
+        and "sanitized_env()" in doctor_rs,
+        "Invariant #127 failed: must guard mcp/config.rs & mcp/approval.rs against symlinks/oversize/fixed-tmp races, wire graceful shutdown + shutdown_all in http.rs/session_mgr.rs, cancel root_cancel_token in actor drain_on_shutdown, and sanitize doctor.rs Windows probe",
+    )
+
+    # 128. Nineteenth-Pass PlanExit Privilege Guard, Subagent/Worktree Cascade Cancel,
+    # POST /sessions api_base SSRF & Remote Lock, AppContainer Background Shell & Migrate Symlink Cap:
+    # - Force explicit user confirmation (`check_plan_exit`, no `AllowAlways`) for `plan.exit`, emit
+    #   `PermissionRequested`/`PermissionResolved` for readonly `Verdict::Ask` in `dispatch.rs`, and
+    #   validate `allowed_prompts` (cap 16, non-empty, L0 shell blacklist) in `plan/exit.rs`;
+    # - Add RAII `ChildTurnCancelGuard` + `spec.max_iters`/`spec.model` enforcement in `sdk/subagent.rs`,
+    #   listen to `ctx.canceller` & bound `max_iters` (1..=100) in `task/spawn.rs`, and add RAII
+    #   `WorktreeCancelGuard` in `worktree.rs` so cancelled subagents never leak worktrees/branches;
+    # - Guard `POST /sessions` `api_base` against SSRF/IPv6 tunnels (`validate_session_api_base`) and
+    #   forbid custom `api_base` overrides on non-loopback binds (C-04), removing duplicate mode audit in `http.rs`;
+    # - Wire `driver.spawn_sandboxed` into `shell/background.rs` for full Win10/11 AppContainer parity,
+    #   and enforce symlink + 64 MiB bounds in `sqlite/migrate.rs`.
+    builtin_policy_rs = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/builtin.rs"))
+    dispatch_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/dispatch.rs"))
+    plan_exit_rs = strip_test_module(read_text("crates/minicoding-tools/src/plan/exit.rs"))
+    subagent_sdk_rs = strip_test_module(read_text("crates/minicoding-app/src/sdk/subagent.rs"))
+    task_spawn_rs = strip_test_module(read_text("crates/minicoding-tools/src/task/spawn.rs"))
+    worktree_rs = strip_test_module(read_text("crates/minicoding-tools/src/worktree.rs"))
+    shell_bg_rs = strip_test_module(read_text("crates/minicoding-tools/src/shell/background.rs"))
+    sqlite_migrate_rs = strip_test_module(read_text("crates/minicoding-store/src/sqlite/migrate.rs"))
+    record(
+        "nineteenth_pass_plan_exit_ask_cascade_cancel_session_ssrf_bg_appcontainer_and_migrate_guard",
+        "fn check_plan_exit(" in builtin_policy_rs
+        and "Event::PermissionRequested {" in dispatch_rs
+        and "fn validate_allowed_prompts(" in plan_exit_rs
+        and "struct ChildTurnCancelGuard" in subagent_sdk_rs
+        and "spec.max_iters.clamp(1, cap)" in subagent_sdk_rs
+        and "canceller.cancelled()" in task_spawn_rs
+        and "struct WorktreeCancelGuard" in worktree_rs
+        and "pub(super) fn validate_session_api_base(" in http_guard_rs
+        and "validate_session_api_base(custom_base)" in http_rs
+        and "!state.cfg.bind.ip().is_loopback()" in http_rs
+        and "register_sandboxed_process(" in shell_bg_rs
+        and "MAX_MIGRATE_AUDIT_BYTES" in sqlite_migrate_rs,
+        "Invariant #128 failed: must require Ask on plan.exit + emit readonly PermissionRequested + validate allowed_prompts, cascade-cancel subagents & worktrees + honor max_iters/model, validate POST /sessions api_base against SSRF & remote override, wire spawn_sandboxed into shell.background, and guard sqlite/migrate.rs against symlinks & oversized audit logs",
+    )
+
+    # 129. Twentieth-Pass Pure OpenAI Consolidation, Zero-Copy Event::Token(Arc<str>),
+    # SQLite WAL Read Pool, Incremental System Prompt Cache & Lazy Shadow Git Checkpoints:
+    # - Remove legacy anthropic.rs/ollama.rs/ndjson.rs and consolidate onto pure OpenAI protocols
+    #   (`openai` + `openai-responses`) with keyless loopback support (`is_loopback_api_base`) and zero hardcoded default models;
+    # - Switch `Event::Token` & `Event::ReasoningDelta` to `Arc<str>` for zero-copy multi-subscriber fanout;
+    # - Add 3-connection WAL read-only pool (`read_pool` + `read_conn()`) in `SqliteStore` so long reads never block writes;
+    # - Add O(Δ) `ActiveFilesScanState` & `system_prompt_cache` (`prompt_cache_gen`) in `ContextManagerImpl`;
+    # - Defer Shadow Git `checkpoints.capture()` from turn start to `ensure_turn_checkpoint` before first mutating tool.
+    event_rs_latest = strip_test_module(read_text("crates/minicoding-core/src/runtime/event.rs"))
+    ctx_mgr_latest = strip_test_module(read_text("crates/minicoding-core/src/context/engine/manager.rs"))
+    sqlite_mod_latest = strip_test_module(read_text("crates/minicoding-store/src/sqlite/mod.rs"))
+    record(
+        "twentieth_pass_pure_openai_arc_token_sqlite_read_pool_prompt_cache_and_lazy_checkpoint",
+        not (REPO_ROOT / "crates/minicoding-providers/src/anthropic.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-providers/src/ollama.rs").exists()
+        and not (REPO_ROOT / "crates/minicoding-providers/src/common/ndjson.rs").exists()
+        and "pub fn is_loopback_api_base(" in providers_common_rs
+        and 'model: "gpt-4o-mini"' not in core_cfg
+        and "Token(Arc<str>)" in event_rs_latest
+        and "ReasoningDelta(Arc<str>)" in event_rs_latest
+        and "SQLITE_READ_POOL_SIZE" in sqlite_mod_latest
+        and "pub(crate) fn read_conn(&self)" in sqlite_mod_latest
+        and "system_prompt_cache:" in ctx_mgr_latest
+        and "active_files_scan:" in ctx_mgr_latest
+        and "pub(super) async fn ensure_turn_checkpoint(&self)" in perm_exec_rs
+        and "self.checkpoints\n" not in rt_turn_rs,
+        "Invariant #129 failed: must consolidate onto pure OpenAI protocols with keyless loopback & zero hardcoded default models, use Arc<str> for Token/ReasoningDelta, add SQLite WAL read_pool/read_conn, add incremental active_files + system_prompt_cache in ContextManagerImpl, and defer Shadow Git checkpoint capture to ensure_turn_checkpoint before first mutating tool",
     )
 
     return checks

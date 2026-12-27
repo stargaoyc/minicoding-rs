@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use minicoding_app::sdk::builder::{self, SessionLoadMode};
+use minicoding_app::telemetry::{self, TelemetryMode};
 use minicoding_app::tui::{App, AppEvent, UiCommand, spawn_runtime_bridge};
 use minicoding_core::policy::TuiPrompter;
 use minicoding_core::policy::{PermissionPrompter, TuiPermissionRequest};
@@ -26,19 +27,26 @@ use minicoding_store::StorageBundle;
 use std::io::IsTerminal;
 use tokio::sync::mpsc;
 
-/// TUI 主入口。
-///
-/// # Errors
-/// Runtime 构建失败、终端初始化失败、事件循环 IO 错误时返回错误。
-fn main() -> Result<()> {
+/// TUI 主入口：返回 [`std::process::ExitCode`] 替代 `std::process::exit`，确保所有 RAII 守卫完整析构。
+fn main() -> std::process::ExitCode {
     // 非 TTY 降级（验收：非 TTY 降级为 CLI 模式）
     if !std::io::stdout().is_terminal() {
         eprintln!("minicoding-tui 需要 TTY 终端。非交互环境请使用 `minicoding` CLI。");
-        std::process::exit(2);
+        return std::process::ExitCode::from(2);
     }
 
-    let _tracing_guard = init_tui_tracing();
+    let _tracing_guard = telemetry::init_tracing(TelemetryMode::Tui, false);
 
+    match run_tui() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("错误: {e:?}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_tui() -> Result<()> {
     let workdir = std::env::current_dir()
         .context("无法确定当前目录")?
         .to_string_lossy()
@@ -57,34 +65,6 @@ fn main() -> Result<()> {
     let result = run_loop(&mut terminal, &workdir, &SessionLoadMode::None);
     ratatui::restore();
     result
-}
-
-/// 初始化 TUI 文件日志（写 `~/.minicoding/logs/tui.log`，按天轮转保留 3 份，避免污染 alternate screen）。
-fn init_tui_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
-    use tracing_subscriber::prelude::*;
-    let home = minicoding_core::paths::minicoding_home().ok()?;
-    if std::fs::create_dir_all(home.join("logs")).is_err() {
-        return None;
-    }
-    let appender = tracing_appender::rolling::RollingFileAppender::builder()
-        .rotation(tracing_appender::rolling::Rotation::DAILY)
-        .filename_prefix("tui.log")
-        .max_log_files(3)
-        .build(home.join("logs"))
-        .ok()?;
-    let (writer, guard) = tracing_appender::non_blocking(appender);
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_target(false)
-                .with_ansi(false)
-                .with_writer(writer),
-        )
-        .with(filter)
-        .try_init();
-    Some(guard)
 }
 
 /// 外层循环：构建 Runtime → 进入主循环 → 检查会话切换请求 → 必要时重建。

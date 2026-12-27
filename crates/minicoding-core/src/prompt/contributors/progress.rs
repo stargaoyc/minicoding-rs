@@ -138,13 +138,7 @@ fn read_progress_file_safe(path: &camino::Utf8Path) -> Option<String> {
     {
         return None;
     }
-    let bytes = std::fs::read(std_path).ok()?;
-    let sliced = if bytes.len() > MAX_PROGRESS_BYTES {
-        &bytes[..MAX_PROGRESS_BYTES]
-    } else {
-        &bytes
-    };
-    let text = String::from_utf8_lossy(sliced);
+    let text = crate::util::read_file_bounded_utf8(std_path, MAX_PROGRESS_BYTES).ok()?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;

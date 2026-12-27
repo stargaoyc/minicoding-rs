@@ -49,7 +49,7 @@ mod http_guard;
 mod http_types;
 #[cfg(test)]
 use http_guard::constant_time_eq;
-use http_guard::{apply_auth_guard, apply_host_guard};
+use http_guard::{apply_auth_guard, apply_host_guard, validate_session_api_base};
 #[cfg(test)]
 use http_types::is_local_origin;
 pub use http_types::{AppState, HttpError, ServerConfig, ServerConfigResponse};
@@ -143,6 +143,10 @@ fn build_router(
             "/sessions/{id}/cost",
             get(crate::server::control_api::session_cost),
         )
+        .route(
+            "/sessions/{id}/model",
+            post(crate::server::control_api::set_session_model),
+        )
         .route("/sessions/{id}/cancel", post(cancel_turn))
         .route("/sessions/{id}/undo", post(undo_session))
         .route("/sessions/{id}/permission-mode", post(set_permission_mode))
@@ -203,7 +207,7 @@ pub async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     let permission_timeout = Duration::from_secs(cfg.permission_timeout_sec);
     let mgr = Arc::new(SessionManager::new(params, permission_timeout));
     let state = AppState {
-        mgr,
+        mgr: Arc::clone(&mgr),
         cfg: cfg.clone(),
     };
 
@@ -231,9 +235,36 @@ pub async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     println!("MINICODING_LISTENING_PORT={}", local_addr.port());
     tracing::info!(addr = %local_addr, web_dir = ?cfg.web_dir, "minicoding-server 启动");
     axum::serve(listener, app)
+        .with_graceful_shutdown(server_shutdown_signal())
         .await
         .map_err(|e| anyhow::anyhow!("server 运行错误: {e}"))?;
+    mgr.shutdown_all();
     Ok(())
+}
+
+/// 监听 Ctrl-C / Unix SIGTERM，触发 HTTP Server 优雅停机，确保 `_lsp_guard`、`_otel_guard` 与活跃会话干净收尾。
+async fn server_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+    tracing::info!("shutdown signal received, draining minicoding-server");
 }
 
 // ─── Handlers ───────────────────────────────────────────────────────────────
@@ -295,12 +326,30 @@ async fn create_session(
         None => None,
     };
     let default = state.mgr.default_params();
+    let requested_api_base = body
+        .api_base
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(custom_base) = requested_api_base {
+        validate_session_api_base(custom_base).map_err(|message| HttpError {
+            status: axum::http::StatusCode::BAD_REQUEST,
+            message,
+        })?;
+        // 非环回远程绑定模式下禁止客户端覆盖 api_base 重定向服务端持有的 API Key（防凭证外泄，C-04）。
+        if !state.cfg.bind.ip().is_loopback() && custom_base != default.api_base {
+            return Err(HttpError {
+                status: axum::http::StatusCode::FORBIDDEN,
+                message: "远程绑定模式下禁止按请求覆盖 api_base，防止服务端 API Key 被重定向至第三方端点（C-04）".to_string(),
+            });
+        }
+    }
     let mut params = ServerRuntimeParams {
         provider_kind: body
             .provider
             .unwrap_or_else(|| default.provider_kind.clone()),
         provider_name: body.provider_name.or(default.provider_name.clone()),
-        api_base: body.api_base.unwrap_or_else(|| default.api_base.clone()),
+        api_base: requested_api_base.map_or_else(|| default.api_base.clone(), str::to_owned),
         api_key: default.api_key.clone(),
         model: body.model.unwrap_or_else(|| default.model.clone()),
         workdir: canonical_workdir.unwrap_or_else(|| default.workdir.clone()),
@@ -466,11 +515,14 @@ async fn get_session(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
+    let status = session.actor.status();
     Ok(Json(GetSessionResponse {
         session_id,
         messages,
         tasks,
         turn_running: session.runtime.turn_running(),
+        model: status.model,
+        permission_mode: status.permission_mode,
     }))
 }
 
@@ -691,19 +743,8 @@ async fn set_permission_mode(
             status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             message: e.to_string(),
         })?;
+    // `PlanControllerHandle::set_mode` 已统一落盘 `AuditKind::PermissionResolved` 审计记录（单一事实源，避免重复写入）。
     tracing::info!(session = %session_id, to = ?mode, "permission mode switched via HTTP");
-    // 权限模式变更落审计（AGENTS.md §5.5）。
-    let audit_rec = minicoding_core::storage::AuditRecord {
-        ts: time::OffsetDateTime::now_utc(),
-        session: session_id.clone(),
-        kind: minicoding_core::storage::AuditKind::PermissionResolved,
-        tool: None,
-        decision: Some(format!("mode_switch:{mode:?}")),
-        detail: "permission mode switched via HTTP endpoint".to_string(),
-    };
-    if let Err(e) = session.runtime.audit().record(audit_rec).await {
-        tracing::warn!(error = %e, "permission-mode switch audit failed (best-effort)");
-    }
     Ok(Json(serde_json::json!({ "ok": true, "mode": mode })))
 }
 

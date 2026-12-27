@@ -146,6 +146,8 @@ pub(super) struct GetSessionResponse {
     pub(super) messages: Vec<minicoding_core::model::Message>,
     pub(super) tasks: Vec<minicoding_core::model::Task>,
     pub(super) turn_running: bool,
+    pub(super) model: String,
+    pub(super) permission_mode: PermissionMode,
 }
 
 /// `ListSessions` 响应。

@@ -29,17 +29,61 @@ pub struct RewindBody {
     pub mode: RewindMode,
 }
 
+/// `POST /sessions/{id}/model` 请求体。
+#[derive(Debug, Deserialize)]
+pub struct SetModelBody {
+    pub model: String,
+}
+
+/// `POST /sessions/{id}/model` — 会话内热切换模型（窗口缩小时自动触发预压缩）。
+///
+/// # Errors
+/// 会话不存在返回 404；模型名为空或过长返回 400；Actor 已关闭返回 500。
+pub async fn set_session_model(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(body): Json<SetModelBody>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    let model = body.model.trim();
+    if model.is_empty() || model.len() > 160 {
+        return Err(HttpError {
+            status: StatusCode::BAD_REQUEST,
+            message: "model 名称不能为空且长度不得超过 160 字符".to_string(),
+        });
+    }
+    let session = state.mgr.get_or_load(&session_id).await?;
+    session
+        .actor
+        .set_model(model.to_string())
+        .await
+        .map_err(map_runtime_err)?;
+    tracing::info!(session = %session_id, model, "session model switched via HTTP");
+    Ok(Json(serde_json::json!({ "ok": true, "model": model })))
+}
+
+/// `POST /sessions/{id}/compact` `focus` 指令最大字符上限（C-07 防异常超长聚焦文本灌爆摘要提示词）。
+const MAX_COMPACT_FOCUS_CHARS: usize = 2048;
+
 /// `POST /sessions/{id}/compact` — 主动触发正交 V2 结构化上下文压缩。
 ///
 /// # Errors
-/// 会话不存在返回 404；正在运行 turn 返回 409；压缩失败返回 500。
+/// 会话不存在返回 404；`focus` 超长返回 400；正在运行 turn 返回 409；压缩失败返回 500。
 pub async fn compact_session(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     body: Option<Json<CompactBody>>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
-    let session = state.mgr.get_or_load(&session_id).await?;
     let focus = body.and_then(|Json(b)| b.focus);
+    if focus
+        .as_deref()
+        .is_some_and(|f| f.chars().count() > MAX_COMPACT_FOCUS_CHARS)
+    {
+        return Err(HttpError {
+            status: StatusCode::BAD_REQUEST,
+            message: format!("compact focus exceeds {MAX_COMPACT_FOCUS_CHARS} characters limit"),
+        });
+    }
+    let session = state.mgr.get_or_load(&session_id).await?;
     let summary = session
         .actor
         .compact(focus)

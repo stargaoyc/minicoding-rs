@@ -96,9 +96,11 @@ export function describeToolAction(tool: string, input?: JsonValue): ActionMeta 
     case "web.search":
       return { verb: "联网搜索", target: clip(str("query")), icon: Globe };
     case "repo.map":
-      return { verb: "生成代码地图", target: clip(str("path") || "."), icon: FolderOpen };
     case "repo.symbol": {
       const action = str("action");
+      if (!action || action === "map") {
+        return { verb: "生成代码地图", target: clip(str("path") || "."), icon: FolderOpen };
+      }
       const verb =
         action === "definition"
           ? "跳转定义"

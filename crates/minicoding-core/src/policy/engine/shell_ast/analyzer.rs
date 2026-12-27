@@ -13,7 +13,7 @@ mod allow;
 #[path = "analyzer_tables.rs"]
 mod tables;
 pub(crate) use allow::{is_harmless_command, is_safe_auto_dev_command, matches_pre_approved};
-#[cfg_attr(not(test), allow(unused_imports))]
+#[cfg(test)]
 pub(crate) use tables::tokenize_command;
 use tables::{
     INTERPRETER_BINARIES, SHELL_BINARIES, WRAPPER_VALUE_FLAGS, WRAPPERS, WRITE_VERBS,
@@ -25,6 +25,44 @@ const MAX_EVAL_DEPTH: usize = 8;
 
 /// Maximum command length accepted by the Shell AST parser (fail-closed against parser `DoS`).
 const MAX_COMMAND_LEN: usize = 64 * 1024;
+
+/// 归一化命令名：剥离 Unix/Windows 路径前缀（`/` 与 `\`）及 Windows 可执行扩展名
+/// （`.exe` / `.cmd` / `.bat` / `.com`），防止 `powershell.exe -enc`、`C:\...\cmd.exe /c` 或 `python.exe -c` 绕过 L0 黑名单。
+fn normalize_verb_base(verb: &str) -> &str {
+    let base = verb.rsplit(['/', '\\']).next().unwrap_or(verb);
+    base.strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .or_else(|| base.strip_suffix(".com"))
+        .unwrap_or(base)
+}
+
+/// 从 AST `Word` 提取供 L0 黑名单分析的小写 token。
+///
+/// POSIX 词法器会将未加引号的反斜杠视为转义符并吞掉（用于识破 `r\m` / `\rm` 混淆），
+/// 但这会破坏未加引号的 Windows 路径（如 `C:\Windows\...\powershell.exe`）。
+/// 当 `raw` 呈现 Windows 路径形态（盘符 `X:\`、UNC `\\`、相对 `.\`/`..\` 或含 `\` 且带可执行后缀）
+/// 时保留原始反斜杠供 `normalize_verb_base` 准确切出可执行基名。
+fn word_lower_for_analysis(w: &Word) -> String {
+    let raw_trimmed = w.raw.trim_matches(|c| matches!(c, '"' | '\''));
+    let raw_lower = raw_trimmed.to_ascii_lowercase();
+    let looks_win_drive = raw_lower.len() >= 3
+        && raw_lower.as_bytes()[0].is_ascii_alphabetic()
+        && raw_lower.as_bytes()[1] == b':'
+        && raw_lower.as_bytes()[2] == b'\\';
+    let looks_win_rel_or_unc = raw_lower.starts_with(r"\\")
+        || raw_lower.starts_with(r".\")
+        || raw_lower.starts_with(r"..\");
+    let looks_win_exe_path = raw_lower.contains('\\')
+        && raw_lower
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| matches!(ext, "exe" | "cmd" | "bat" | "com"));
+    if looks_win_drive || looks_win_rel_or_unc || looks_win_exe_path {
+        raw_lower
+    } else {
+        w.unquoted.to_ascii_lowercase()
+    }
+}
 
 /// Extract command text from tool input (`command` or `cmd`).
 #[must_use]
@@ -145,9 +183,14 @@ fn redirect_hits_blacklist(redir: &Redirect, eval_depth: usize) -> bool {
         return true;
     }
     if redir.op.writes_file() {
-        let target = redir.target.unquoted.as_str();
-        if targets_project_doc(target) || in_vcs_metadata(target) || in_harness_config_dir(target) {
-            return true;
+        let raw_trimmed = redir.target.raw.trim_matches(|c| matches!(c, '"' | '\''));
+        for target in [redir.target.unquoted.as_str(), raw_trimmed] {
+            if targets_project_doc(target)
+                || in_vcs_metadata(target)
+                || in_harness_config_dir(target)
+            {
+                return true;
+            }
         }
     }
     false
@@ -179,11 +222,7 @@ fn simple_hits_blacklist(cmd: &SimpleCommand, eval_depth: usize) -> bool {
         return true;
     }
 
-    let lowered: Vec<String> = cmd
-        .words
-        .iter()
-        .map(|w| w.unquoted.to_ascii_lowercase())
-        .collect();
+    let lowered: Vec<String> = cmd.words.iter().map(word_lower_for_analysis).collect();
     let raw_words: Vec<String> = cmd.words.iter().map(|w| w.unquoted.clone()).collect();
 
     let start = strip_wrapper_prefix(&lowered);
@@ -194,7 +233,7 @@ fn simple_hits_blacklist(cmd: &SimpleCommand, eval_depth: usize) -> bool {
         .find(|(_, t)| !t.starts_with('-'))
         .map_or(start, |(i, _)| i);
     let verb = lowered.get(verb_idx).map_or_default(String::as_str);
-    let verb_base = verb.rsplit('/').next().unwrap_or(verb);
+    let verb_base = normalize_verb_base(verb);
 
     if SHELL_BINARIES.contains(&verb_base)
         && let Some(c_pos) = lowered
@@ -206,6 +245,18 @@ fn simple_hits_blacklist(cmd: &SimpleCommand, eval_depth: usize) -> bool {
         && let Some(payload) = raw_words.get(c_pos + 1)
     {
         return analyze_command_text(payload, eval_depth + 1);
+    }
+    if verb_base == "cmd"
+        && let Some(c_pos) = lowered
+            .iter()
+            .enumerate()
+            .skip(verb_idx + 1)
+            .find(|(_, t)| matches!(t.as_str(), "/c" | "/k"))
+            .map(|(i, _)| i)
+        && c_pos + 1 < raw_words.len()
+    {
+        let payload = raw_words[c_pos + 1..].join(" ");
+        return analyze_command_text(&payload, eval_depth + 1);
     }
     if verb_base == "eval" && verb_idx + 1 < raw_words.len() {
         let joined = raw_words[verb_idx + 1..].join(" ");
@@ -228,13 +279,13 @@ fn simple_hits_blacklist(cmd: &SimpleCommand, eval_depth: usize) -> bool {
     write_verb_targets_protected(
         verb_base,
         &lowered[verb_idx + 1..],
-        &raw_words[verb_idx + 1..],
+        &cmd.words[verb_idx + 1..],
     )
 }
 
 fn process_sub_fetches_remote(cmd: &SimpleCommand) -> bool {
-    let head_lower = cmd.words[0].unquoted.to_ascii_lowercase();
-    let head_base = head_lower.rsplit('/').next().unwrap_or(&head_lower);
+    let head_lower = word_lower_for_analysis(&cmd.words[0]);
+    let head_base = normalize_verb_base(&head_lower);
     (SHELL_BINARIES.contains(&head_base)
         || INTERPRETER_BINARIES.contains(&head_base)
         || matches!(head_base, "source" | "."))
@@ -249,7 +300,7 @@ fn process_sub_fetches_remote(cmd: &SimpleCommand) -> bool {
 fn write_verb_targets_protected(
     verb_base: &str,
     lowered_args: &[String],
-    raw_args: &[String],
+    arg_words: &[Word],
 ) -> bool {
     let verb_writes = match verb_base {
         "sed" => lowered_args
@@ -260,18 +311,23 @@ fn write_verb_targets_protected(
     if !verb_writes {
         return false;
     }
-    raw_args.iter().any(|raw_arg| {
-        let param_target = raw_arg
-            .strip_prefix("of==")
-            .or_else(|| raw_arg.strip_prefix("of="))
-            .unwrap_or("");
-        targets_project_doc(raw_arg)
-            || in_vcs_metadata(raw_arg)
-            || in_harness_config_dir(raw_arg)
-            || (!param_target.is_empty()
-                && (targets_project_doc(param_target)
-                    || in_vcs_metadata(param_target)
-                    || in_harness_config_dir(param_target)))
+    arg_words.iter().any(|word| {
+        let raw_trimmed = word.raw.trim_matches(|c| matches!(c, '"' | '\''));
+        [word.unquoted.as_str(), raw_trimmed]
+            .into_iter()
+            .any(|candidate| {
+                let param_target = candidate
+                    .strip_prefix("of==")
+                    .or_else(|| candidate.strip_prefix("of="))
+                    .unwrap_or("");
+                targets_project_doc(candidate)
+                    || in_vcs_metadata(candidate)
+                    || in_harness_config_dir(candidate)
+                    || (!param_target.is_empty()
+                        && (targets_project_doc(param_target)
+                            || in_vcs_metadata(param_target)
+                            || in_harness_config_dir(param_target)))
+            })
     })
 }
 
@@ -350,16 +406,12 @@ fn pipeline_feeds_payload_to_shell(pipeline: &Pipeline, eval_depth: usize) -> bo
         let CommandNode::Simple(simple) = node else {
             continue;
         };
-        let lowered: Vec<String> = simple
-            .words
-            .iter()
-            .map(|w| w.unquoted.to_ascii_lowercase())
-            .collect();
+        let lowered: Vec<String> = simple.words.iter().map(word_lower_for_analysis).collect();
         let start = strip_wrapper_prefix(&lowered);
         let Some(verb) = lowered.get(start).map(String::as_str) else {
             continue;
         };
-        let base = verb.rsplit('/').next().unwrap_or(verb);
+        let base = normalize_verb_base(verb);
 
         if DECODER_BINARIES.contains(&base) {
             saw_decoder = true;
@@ -443,15 +495,11 @@ fn pipeline_is_remote_script_exec(pipeline: &Pipeline) -> bool {
             continue;
         }
         if let CommandNode::Simple(simple) = node {
-            let lowered: Vec<String> = simple
-                .words
-                .iter()
-                .map(|w| w.unquoted.to_ascii_lowercase())
-                .collect();
+            let lowered: Vec<String> = simple.words.iter().map(word_lower_for_analysis).collect();
             let start = strip_wrapper_prefix(&lowered);
             if let Some(verb) = lowered.get(start).map(String::as_str) {
-                let base = verb.rsplit('/').next().unwrap_or(verb);
-                if SHELL_BINARIES.contains(&base) {
+                let base = normalize_verb_base(verb);
+                if SHELL_BINARIES.contains(&base) || base == "cmd" {
                     return true;
                 }
                 // Bare interpreter reading stdin (no script path arg)
@@ -479,14 +527,10 @@ fn program_invokes_fetcher(prog: &Program) -> bool {
 fn command_invokes_fetcher(node: &CommandNode) -> bool {
     match node {
         CommandNode::Simple(simple) => {
-            let lowered: Vec<String> = simple
-                .words
-                .iter()
-                .map(|w| w.unquoted.to_ascii_lowercase())
-                .collect();
+            let lowered: Vec<String> = simple.words.iter().map(word_lower_for_analysis).collect();
             let start = strip_wrapper_prefix(&lowered);
             lowered.get(start).is_some_and(|w| {
-                let base = w.rsplit('/').next().unwrap_or(w);
+                let base = normalize_verb_base(w);
                 matches!(base, "curl" | "wget")
             })
         }
@@ -498,10 +542,13 @@ fn command_invokes_fetcher(node: &CommandNode) -> bool {
 
 fn inline_interpreter_args_dangerous(verb_base: &str, args: &[String]) -> bool {
     const INLINE_FLAGS: &[&str] = &["-e", "-c", "-pe", "-ne", "-command", "--command"];
-    let is_powershell = matches!(verb_base, "pwsh" | "powershell" | "powershell.exe");
+    let is_powershell = matches!(verb_base, "pwsh" | "powershell");
     for (idx, arg) in args.iter().enumerate() {
-        // PowerShell Base64 编码命令（-enc / -encodedcommand / -ec）直接绕过静态审计，L0 fail-closed 拦截。
-        if is_powershell && matches!(arg.as_str(), "-enc" | "-encodedcommand" | "-ec" | "-e") {
+        // PowerShell Base64 编码命令（-e / -ec / -enc / -enco ... -encodedcommand）直接绕过静态审计，L0 fail-closed 拦截。
+        if is_powershell
+            && (arg == "-ec"
+                || (arg.starts_with("-e") && "-encodedcommand".starts_with(arg.as_str())))
+        {
             return true;
         }
         if INLINE_FLAGS.contains(&arg.as_str())
@@ -518,7 +565,7 @@ fn strip_wrapper_prefix(tokens: &[String]) -> usize {
     let mut idx = 0usize;
     while idx < tokens.len() {
         let cur = tokens[idx].as_str();
-        let base = cur.rsplit('/').next().unwrap_or(cur);
+        let base = normalize_verb_base(cur);
         if WRAPPERS.contains(&base) {
             idx += 1;
             while idx < tokens.len() {

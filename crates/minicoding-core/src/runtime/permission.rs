@@ -15,6 +15,45 @@ use crate::policy::{Decision, PermissionContext, Verdict};
 use std::time::Duration;
 use tracing::Instrument;
 
+/// 将工具输入路径归一为相对 `workdir` 的 `/` 分隔词法路径：
+/// 即使调用方传入工作区内的绝对路径（如 `/repo/infra/prod/db.tf` 或 `E:\repo\infra\prod\db.tf`），
+/// 也能正确剥离 `workdir` 前缀命中 `ProjectPermissions` / `PolicyPersist` 的相对路径规则，防止绝对路径绕过 `deny`。
+fn normalize_rule_rel_path(workdir: &camino::Utf8Path, raw: &str) -> String {
+    let raw_path = std::path::Path::new(raw);
+    if raw_path.is_absolute() {
+        if let Ok(rel) = raw_path.strip_prefix(workdir.as_std_path()) {
+            return crate::util::normalize_lexical_rel_path(
+                &rel.to_string_lossy().replace('\\', "/"),
+            );
+        }
+        if let Ok(canon_wd) = std::fs::canonicalize(workdir.as_std_path()) {
+            if let Ok(rel) = raw_path.strip_prefix(&canon_wd) {
+                return crate::util::normalize_lexical_rel_path(
+                    &rel.to_string_lossy().replace('\\', "/"),
+                );
+            }
+            if let Ok(canon_raw) = std::fs::canonicalize(raw_path)
+                && let Ok(rel) = canon_raw.strip_prefix(&canon_wd)
+            {
+                return crate::util::normalize_lexical_rel_path(
+                    &rel.to_string_lossy().replace('\\', "/"),
+                );
+            }
+        }
+    }
+    crate::util::normalize_lexical_rel_path(&raw.replace('\\', "/"))
+}
+
+/// 为拒绝原因附加轻量层级归因前缀（如 `[policy:L0]` / `[hook:<name>]` / `[project_rules]` / `[user_denied]`），
+/// 已携带 `[...]` 归因标签时幂等透传，避免重复嵌套。
+fn tag_denial_source(source: &str, reason: String) -> String {
+    if reason.starts_with('[') {
+        reason
+    } else {
+        format!("[{source}] {reason}")
+    }
+}
+
 /// 合并两个 Verdict 取较严者（Deny > Ask > Allow）。
 ///
 /// 用途：Hook `modify_input` 改写工具入参后，原始输入与修改后输入的策略判定
@@ -441,7 +480,16 @@ impl Runtime {
                 let reason = result
                     .reason
                     .unwrap_or_else(|| "blocked by hook".to_string());
-                Some(Decision::Deny(reason))
+                let tagged = if is_hard_deny && result.source_hook.is_none() {
+                    tag_denial_source("policy:L0", reason)
+                } else {
+                    let src = result
+                        .source_hook
+                        .as_deref()
+                        .map_or_else(|| "hook".to_string(), |name| format!("hook:{name}"));
+                    tag_denial_source(&src, reason)
+                };
+                Some(Decision::Deny(tagged))
             }
             HookDecision::Allow if !is_hard_deny => {
                 // Hook 升级 Ask→Allow（不降级已有 Allow）
@@ -494,7 +542,11 @@ impl Runtime {
     ) -> Result<(Decision, Option<String>, Option<String>), RuntimeError> {
         match verdict {
             Verdict::Allow => Ok((Decision::Allow, None, None)),
-            Verdict::Deny(msg) => Ok((Decision::Deny(msg.clone()), None, None)),
+            Verdict::Deny(msg) => Ok((
+                Decision::Deny(tag_denial_source("policy:L0", msg.clone())),
+                None,
+                None,
+            )),
             Verdict::Ask(prompt) => {
                 // PermissionRequest Hook runs before persisted/session caches and interactive prompt.
                 let hook_input = self
@@ -522,18 +574,23 @@ impl Runtime {
                         let reason = result
                             .reason
                             .unwrap_or_else(|| "blocked by hook".to_string());
+                        let src = result
+                            .source_hook
+                            .as_deref()
+                            .map_or_else(|| "hook".to_string(), |name| format!("hook:{name}"));
                         Ok((
-                            Decision::Deny(reason),
+                            Decision::Deny(tag_denial_source(&src, reason)),
                             None,
                             Some(format!("hook denied {tool}", tool = call.name)),
                         ))
                     }
                     _ => {
+                        let ws_dir_for_rules = self.workspace_snapshot().workdir;
                         let rule_path = call
                             .input
                             .get("path")
                             .and_then(|v| v.as_str())
-                            .map(crate::util::normalize_lexical_rel_path);
+                            .map(|raw| normalize_rule_rel_path(&ws_dir_for_rules, raw));
                         // Session and persisted Always rules only apply when the prompt offers AllowAlways.
                         let always_allowed = prompt
                             .options
@@ -541,7 +598,6 @@ impl Runtime {
                         // 项目级声明式权限规则（<workdir>/.minicoding/permissions.toml）：
                         // deny 优先且始终生效；allow 仅在非受限 prompt（always_allowed）时生效，
                         // shell allow 经 Shell AST 防拼接校验，绝不绕过 L0 黑名单或 C-23 写保护。
-                        let ws_dir_for_rules = self.workspace_snapshot().workdir;
                         if let Some(proj_rules) =
                             crate::policy::ProjectPermissions::load_from_workdir(&ws_dir_for_rules)
                             && let Some(decision) =
@@ -618,6 +674,7 @@ impl Runtime {
                             tool: prompt_with_preview.tool.clone(),
                             summary: prompt_with_preview.summary.clone(),
                             risk: prompt_with_preview.risk,
+                            options: prompt_with_preview.options.clone(),
                         });
                         let mut d = self.prompter.prompt(prompt_with_preview).await;
                         // Collapse any unoffered AllowAlways/DenyAlways decision to one-shot semantics.
@@ -708,7 +765,13 @@ impl Runtime {
                         };
                         self.persist_event(&event).await;
                         self.events.emit(event);
-                        Ok((d, Some(prompt_id), audit_note))
+                        let attributed = match d {
+                            Decision::Deny(reason) => {
+                                Decision::Deny(tag_denial_source("user_denied", reason))
+                            }
+                            other => other,
+                        };
+                        Ok((attributed, Some(prompt_id), audit_note))
                     }
                 }
             }

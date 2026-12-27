@@ -82,7 +82,17 @@ fn models_json_path() -> Result<camino::Utf8PathBuf> {
 }
 
 fn load_existing_models(path: &camino::Utf8Path) -> BTreeMap<String, ModelSpec> {
-    let Ok(raw) = std::fs::read_to_string(path.as_std_path()) else {
+    const MAX_MODELS_JSON_BYTES: usize = 8 * 1024 * 1024;
+    let std_path = path.as_std_path();
+    let Ok(meta) = std::fs::symlink_metadata(std_path) else {
+        return BTreeMap::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_MODELS_JSON_BYTES as u64
+    {
+        return BTreeMap::new();
+    }
+    let Ok(raw) = minicoding_core::util::read_file_bounded_utf8(std_path, MAX_MODELS_JSON_BYTES)
+    else {
         return BTreeMap::new();
     };
     serde_json::from_str::<BTreeMap<String, ModelSpec>>(&raw).unwrap_or_default()

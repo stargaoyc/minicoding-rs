@@ -43,14 +43,29 @@ pub fn load_api_key() -> Result<Option<String>> {
     load_api_key_from_file()
 }
 
-/// 仅从文件 fallback 加载 API key（不查 keyring，测试用）。
+/// 仅从文件 fallback 加载 API key（不查 keyring，测试用；拒绝符号链接与超 16 KiB 文件，C-04/C-07）。
 ///
 /// # Errors
-/// 文件存在但读取失败时返回错误；文件不存在返回 `Ok(None)`。
+/// 文件存在但为符号链接、超限或读取失败时返回错误；文件不存在返回 `Ok(None)`。
 pub fn load_api_key_from_file() -> Result<Option<String>> {
+    const MAX_CRED_FILE_BYTES: u64 = 16 * 1024;
     let path = credentials_file_path()?;
-    if !path.exists() {
-        return Ok(None);
+    let meta = match fs::symlink_metadata(path.as_std_path()) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(anyhow::Error::new(e))
+                .with_context(|| format!("检查 credentials 元数据失败: {path}"));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        anyhow::bail!("refusing to read symlink or non-regular credentials file: {path}");
+    }
+    if meta.len() > MAX_CRED_FILE_BYTES {
+        anyhow::bail!(
+            "credentials file exceeds {MAX_CRED_FILE_BYTES} bytes limit ({} bytes): {path}",
+            meta.len()
+        );
     }
     let raw =
         fs::read_to_string(&path).with_context(|| format!("读取 credentials 文件失败: {path}"))?;

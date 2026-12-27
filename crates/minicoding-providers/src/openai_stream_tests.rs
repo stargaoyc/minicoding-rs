@@ -413,3 +413,28 @@ async fn chat_stream_trailing_slash_in_api_base_normalized() {
     let deltas = collect_deltas(stream).await;
     assert!(deltas.is_empty(), "expected empty: deltas");
 }
+
+#[tokio::test]
+async fn chat_stream_surfaces_in_stream_json_error_as_llm_error() {
+    use futures::StreamExt;
+    let server = MockServer::start().await;
+    let sse_body = "data: {\"error\":{\"message\":\"maximum context length exceeded\",\"code\":\"context_length_exceeded\"}}\n\n";
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(sse_body)
+                .insert_header("content-type", "text/event-stream"),
+        )
+        .mount(&server)
+        .await;
+
+    let provider = OpenAiProvider::new(server.uri(), "sk-test", "openai/o3-mini").expect("构造");
+    assert!(uses_max_completion_tokens("openai/o3-mini"));
+    let mut stream = provider
+        .chat_stream(basic_req())
+        .await
+        .expect("chat_stream");
+    let first = stream.next().await.expect("error item");
+    assert!(matches!(first, Err(LlmError::ContextLength(_))));
+}

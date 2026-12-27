@@ -107,25 +107,55 @@ impl FileChoicesStore {
     }
 }
 
+/// `mcp_choices.toml` 最大允许读取字节数（512 KiB，C-07 防异常大文件 OOM）。
+const MAX_CHOICES_FILE_BYTES: u64 = 512 * 1024;
+/// 进程内串行化 `mcp_choices.toml` 写入（防并发会话审批互踩）。
+static CHOICES_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// 唯一临时文件计数器（防固定 `.toml.tmp` 竞态与预置符号链接写穿）。
+static CHOICES_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl ChoicesStore for FileChoicesStore {
     fn load(&self) -> Result<ChoicesFile, McpError> {
-        let text = match std::fs::read_to_string(&self.path) {
-            Ok(t) => t,
+        let meta = match std::fs::symlink_metadata(self.path.as_std_path()) {
+            Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(ChoicesFile::new());
             }
             Err(e) => {
                 return Err(McpError::Config(format!(
-                    "read mcp_choices.toml failed: {e}"
+                    "read mcp_choices.toml metadata failed: {e}"
                 )));
             }
         };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(McpError::Config(
+                "refusing to read symlink or non-regular mcp_choices.toml".into(),
+            ));
+        }
+        if meta.len() > MAX_CHOICES_FILE_BYTES {
+            return Err(McpError::Config(format!(
+                "mcp_choices.toml exceeds {MAX_CHOICES_FILE_BYTES} bytes limit ({} bytes)",
+                meta.len()
+            )));
+        }
+        let text = std::fs::read_to_string(&self.path)
+            .map_err(|e| McpError::Config(format!("read mcp_choices.toml failed: {e}")))?;
         let choices: ChoicesFile = toml::from_str(&text)
             .map_err(|e| McpError::Config(format!("parse mcp_choices.toml failed: {e}")))?;
         Ok(choices)
     }
 
     fn save(&self, choices: &ChoicesFile) -> Result<(), McpError> {
+        let _write_guard = CHOICES_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Ok(meta) = std::fs::symlink_metadata(self.path.as_std_path())
+            && meta.file_type().is_symlink()
+        {
+            return Err(McpError::Config(
+                "refusing to overwrite symlink mcp_choices.toml".into(),
+            ));
+        }
         let text = toml::to_string_pretty(choices)
             .map_err(|e| McpError::Config(format!("serialize mcp_choices.toml failed: {e}")))?;
         let parent = self
@@ -134,38 +164,27 @@ impl ChoicesStore for FileChoicesStore {
             .ok_or_else(|| McpError::Config("mcp_choices.toml has no parent dir".into()))?;
         std::fs::create_dir_all(parent)
             .map_err(|e| McpError::Config(format!("create mcp_choices dir failed: {e}")))?;
-        // 原子写 + 0600 从创建起生效——
-        // 此前 `std::fs::write`（默认 0644）→ rename → 事后 chmod 0600，
-        // rename 与 chmod 间存在 0644 窗口，崩溃即永久残留宽权限（
-        // 只修了审计侧，本子项遗漏）；且无 fsync。用 `mode(0o600)` 创建 tmp
-        //（rename 保留 tmp 权限，无窗口），写后 fsync + 父目录 fsync。
-        {
-            use std::io::Write;
-            let tmp = self.path.with_extension("toml.tmp");
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts
-                .open(&tmp)
-                .map_err(|e| McpError::Config(format!("write mcp_choices.toml.tmp failed: {e}")))?;
-            file.write_all(text.as_bytes())
-                .map_err(|e| McpError::Config(format!("write mcp_choices.toml.tmp failed: {e}")))?;
-            file.sync_all()
-                .map_err(|e| McpError::Config(format!("fsync mcp_choices.toml.tmp failed: {e}")))?;
-            drop(file);
-            std::fs::rename(&tmp, &self.path)
-                .map_err(|e| McpError::Config(format!("rename mcp_choices.toml failed: {e}")))?;
-            // 父目录 fsync（rename 持久化）
-            #[cfg(unix)]
-            {
-                if let Ok(dir) = std::fs::File::open(parent) {
-                    let _ = dir.sync_all();
-                }
-            }
+        // 唯一临时文件 + 原子 0600 写入（`write_private`）+ rename + 失败清理，
+        // 消除固定 `mcp_choices.toml.tmp` 并发互踩与符号链接写穿窗口。
+        let seq = CHOICES_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = Utf8PathBuf::from(format!(
+            "{}.{}.{}.tmp",
+            self.path.as_str(),
+            std::process::id(),
+            seq
+        ));
+        let write_res =
+            minicoding_core::util::fs_private::write_private(tmp.as_std_path(), text.as_bytes())
+                .and_then(|()| std::fs::rename(tmp.as_std_path(), self.path.as_std_path()));
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(tmp.as_std_path());
+            return Err(McpError::Config(format!(
+                "write/rename mcp_choices.toml failed: {e}"
+            )));
+        }
+        #[cfg(unix)]
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
         }
         Ok(())
     }

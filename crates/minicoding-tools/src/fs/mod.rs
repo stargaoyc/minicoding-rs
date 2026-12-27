@@ -58,14 +58,44 @@ pub(crate) async fn read_editable_file(
         })
 }
 
+/// 判定用户传入路径或规范化目标路径是否指向敏感文件（同时覆盖指向普通文件的 `.env` 符号链接，C-04）。
+#[must_use]
+pub(crate) fn is_sensitive_edit_path(
+    display_path: &str,
+    canonical_path: &camino::Utf8Path,
+) -> bool {
+    is_sensitive_path(camino::Utf8Path::new(display_path)) || is_sensitive_path(canonical_path)
+}
+
+/// 若文件属敏感路径且实际包含会被 `policy::redact` 改写的密钥明文，返回提示消息并禁用 Hashline 模式，
+/// 彻底消除 `fs.read(with_hashes=true)`（脱敏校验和）与 `fs.edit`/`fs.multiedit`（磁盘原文校验和）之间的 Checksum 死锁（C-04）。
+pub(crate) fn sensitive_redacted_hashline_guard(
+    display_path: &str,
+    canonical_path: &camino::Utf8Path,
+    raw_content: &str,
+) -> Option<String> {
+    if !is_sensitive_edit_path(display_path, canonical_path) {
+        return None;
+    }
+    if minicoding_core::policy::redact(raw_content) == raw_content {
+        return None;
+    }
+    Some(format!(
+        "Hashline mode is disabled for `{display_path}` because the file contains redacted secrets (C-04), \
+         so redacted read checksums intentionally differ from raw disk content. \
+         Retry using traditional `old_string`/`new_string` mode on non-secret lines, or ask the user to edit secrets directly."
+    ))
+}
+
 /// 统一格式化 Hashline 错误切片：敏感文件必须先经 `policy::redact` 脱敏再返回上下文行（C-04）。
 pub(crate) fn format_hashline_error_redacted(
+    display_path: &str,
     path: &camino::Utf8Path,
     content: &str,
     err: &hashline::HashlineError,
     hint_line: Option<usize>,
 ) -> String {
-    if is_sensitive_path(path) {
+    if is_sensitive_edit_path(display_path, path) {
         let redacted = minicoding_core::policy::redact(content);
         hashline::format_actionable_hashline_error(&redacted, err, hint_line)
     } else {

@@ -178,6 +178,9 @@ fn load_file_attachment(workdir: &Utf8Path, rel_path: &Utf8Path) -> String {
     let Ok(meta) = std::fs::metadata(&resolved) else {
         return format!("[file attachment `{rel_path}` not readable]");
     };
+    if !meta.is_file() {
+        return format!("[file attachment `{rel_path}` skipped: not a regular file]");
+    }
     if meta.len() > MAX_FILE_ATTACHMENT_BYTES as u64 {
         return format!(
             "[file attachment `{rel_path}` skipped: {} bytes exceeds 128 KiB limit]",
@@ -190,12 +193,14 @@ fn load_file_attachment(workdir: &Utf8Path, rel_path: &Utf8Path) -> String {
     let Ok(raw) = String::from_utf8(bytes) else {
         return format!("[file attachment `{rel_path}` skipped: binary content]");
     };
-    let safe_body = if crate::policy::is_sensitive_path(camino::Utf8Path::new(rel_path.as_str())) {
-        redact(&raw)
-    } else {
-        raw
-    };
-    format!("<file_attachment path=\"{rel_path}\">\n{safe_body}\n</file_attachment>")
+    // C-04：同时校验用户输入路径与 canonicalize 后的真实目标路径，防止工作区内 symlink 指向 `.env` 绕过脱敏。
+    let sensitive = crate::policy::is_sensitive_path(camino::Utf8Path::new(rel_path.as_str()))
+        || crate::policy::is_sensitive_path(&resolved);
+    let body = if sensitive { redact(&raw) } else { raw };
+    // C-05：转义字面闭合标签与路径属性引号，防止恶意附件提前闭合 `<file_attachment>` 边界。
+    let safe_body = crate::util::escape_closing_tag_ci(&body, "</file_attachment>");
+    let safe_path = rel_path.as_str().replace('"', "&quot;");
+    format!("<file_attachment path=\"{safe_path}\">\n{safe_body}\n</file_attachment>")
 }
 
 /// 权限弹窗 Hashline 预览单文件读取上限（512 KiB，防大文件阻塞 Tokio worker 或 OOM，C-07）。

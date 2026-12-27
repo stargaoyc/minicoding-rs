@@ -8,15 +8,14 @@
 
 use camino::Utf8Path;
 use ignore::WalkBuilder;
-use minicoding_core::model::{SideEffect, ToolError, ToolResult, ToolSchema};
-use minicoding_core::provider::BoxFuture;
-use minicoding_core::tool::{Tool, ToolContext};
+use minicoding_core::model::{ToolError, ToolResult};
+use minicoding_core::tool::ToolContext;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
 
 /// 增量符号索引最多扫描文件数（覆盖大型多 crate / monorepo 仓库，C-07 有界）。
@@ -63,9 +62,10 @@ static IDENT_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
 struct CachedFile {
     mtime_ns: u128,
     len: u64,
-    symbols: Vec<SymbolEntry>,
-    /// 该文件内出现的标识符集合，用于 `find_references` O(1) 剪枝候选文件，避免大仓库全盘重复扫描。
-    idents: HashSet<String>,
+    /// 提取出的符号定义切片（`Arc` 共享只读快照，消除 `repo.map` 锁内深拷贝）。
+    symbols: Arc<[SymbolEntry]>,
+    /// 该文件内出现的标识符集合（`Arc` 共享只读快照，供 `find_references` O(1) 剪枝与 `repo.map` 零深拷贝构图）。
+    idents: Arc<HashSet<String>>,
 }
 
 #[derive(Debug, Default)]
@@ -82,8 +82,17 @@ fn parse_cached_file(
     mtime_ns: u128,
     len: u64,
 ) -> Option<(String, CachedFile)> {
-    let content = std::fs::read_to_string(abs_path).ok()?;
-    let symbols = extract_file_symbols(&rel, &content);
+    let raw = std::fs::read_to_string(abs_path).ok()?;
+    let sensitive = crate::fs::is_sensitive_path(Utf8Path::new(&rel))
+        || abs_path
+            .to_str()
+            .is_some_and(|p| crate::fs::is_sensitive_path(Utf8Path::new(p)));
+    let content = if sensitive {
+        minicoding_core::policy::redact(&raw)
+    } else {
+        raw
+    };
+    let symbols: Arc<[SymbolEntry]> = extract_file_symbols(&rel, &content).into();
     let mut idents = HashSet::new();
     for m in IDENT_WORD_RE.find_iter(&content) {
         let s = m.as_str();
@@ -97,7 +106,7 @@ fn parse_cached_file(
             mtime_ns,
             len,
             symbols,
-            idents,
+            idents: Arc::new(idents),
         },
     ))
 }
@@ -281,14 +290,17 @@ fn ensure_workspace_indexed(workdir: &Utf8Path) -> PathBuf {
     canonical_key
 }
 
-/// `repo.map` 使用的单文件增量符号快照：`(rel_path, defs(kind, name), idents)`。
-pub(crate) type RepoMapSnapshotEntry = (String, Vec<(String, String)>, HashSet<String>);
+/// `repo.map` 使用的单文件增量符号快照（`Arc` 共享符号切片与标识符集，锁内零深拷贝）。
+pub(crate) type RepoMapSnapshotEntry = (String, Arc<[SymbolEntry]>, Arc<HashSet<String>>);
 
-/// 为 `repo.map` 提供共享增量符号索引快照（复核 `(path, mtime, len)` 并行缓存，零重复扫盘与正则解析）。
+/// 为 `repo.map` 提供共享增量符号索引快照（复核 `(path, mtime, len)` 并行缓存，锁内仅递增 `Arc` 引用计数）。
+///
+/// 优先纳入 `focus_files`，避免大型仓库超过 `max_files` 上限时按字典序截断掉用户关注的后部模块。
 #[must_use]
 pub(crate) fn snapshot_repo_map_entries(
     workdir: &Utf8Path,
     max_files: usize,
+    focus_files: &[String],
 ) -> Vec<RepoMapSnapshotEntry> {
     let key = ensure_workspace_indexed(workdir);
     let cache = INDEX_CACHE
@@ -297,18 +309,36 @@ pub(crate) fn snapshot_repo_map_entries(
     let Some(repo) = cache.get(&key) else {
         return Vec::new();
     };
-    repo.files
-        .iter()
-        .take(max_files)
-        .map(|(rel, file)| {
-            let defs = file
-                .symbols
-                .iter()
-                .map(|s| (s.kind.clone(), s.name.clone()))
-                .collect();
-            (rel.clone(), defs, file.idents.clone())
-        })
-        .collect()
+    let mut out = Vec::with_capacity(repo.files.len().min(max_files));
+    let mut seen: HashSet<&str> = HashSet::new();
+    for focus in focus_files {
+        if out.len() >= max_files {
+            break;
+        }
+        let norm = focus.trim().trim_start_matches("./");
+        if let Some((rel, file)) = repo.files.get_key_value(norm)
+            && seen.insert(rel.as_str())
+        {
+            out.push((
+                rel.clone(),
+                Arc::clone(&file.symbols),
+                Arc::clone(&file.idents),
+            ));
+        }
+    }
+    for (rel, file) in &repo.files {
+        if out.len() >= max_files {
+            break;
+        }
+        if seen.insert(rel.as_str()) {
+            out.push((
+                rel.clone(),
+                Arc::clone(&file.symbols),
+                Arc::clone(&file.idents),
+            ));
+        }
+    }
+    out
 }
 
 /// 增量刷新并返回工作区全部符号列表（基于 `ignore::WalkBuilder::build_parallel` 多核并行扫盘，仅重新解析新增或 `mtime/len` 发生变化的源码文件）。
@@ -465,14 +495,21 @@ pub fn find_references(workdir: &Utf8Path, symbol: &str, limit: usize) -> Vec<Sy
             break;
         }
         let abs = workdir.join(&rel);
-        let Ok(meta) = std::fs::metadata(abs.as_std_path()) else {
+        let Ok(meta) = std::fs::symlink_metadata(abs.as_std_path()) else {
             continue;
         };
-        if meta.len() > MAX_INDEX_FILE_BYTES {
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_INDEX_FILE_BYTES {
             continue;
         }
-        let Ok(content) = std::fs::read_to_string(abs.as_std_path()) else {
+        let Ok(raw_content) = std::fs::read_to_string(abs.as_std_path()) else {
             continue;
+        };
+        let sensitive =
+            crate::fs::is_sensitive_path(Utf8Path::new(&rel)) || crate::fs::is_sensitive_path(&abs);
+        let content = if sensitive {
+            minicoding_core::policy::redact(&raw_content)
+        } else {
+            raw_content
         };
         if !content.contains(name) {
             continue;
@@ -540,68 +577,8 @@ mod extract;
 pub use extract::extract_file_symbols;
 use extract::is_supported_source_ext;
 
-/// 大仓库增量符号检索与跳转只读工具（`repo.symbol`）。
-pub struct RepoSymbolTool {
-    schema: ToolSchema,
-}
-
-impl Default for RepoSymbolTool {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl RepoSymbolTool {
-    /// 构造 `repo.symbol` 工具。
-    #[must_use]
-    pub fn new() -> Self {
-        let schema = ToolSchema {
-            name: "repo.symbol".to_string(),
-            description: "Fast mtime-cached incremental symbol index & jump tool across Rust/TS/JS/Python/Go repositories (works offline without an external LSP server). Supports `search` (fuzzy workspace symbol search), `definition` (jump to exact file:line:col with snippet), `references` (cross-file call/usage sites), and `outline` (file symbol tree).".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["search", "definition", "references", "outline"],
-                        "description": "Operation mode: `search` symbols by query, jump to `definition`, find `references`, or list file `outline`."
-                    },
-                    "query": {
-                        "type": "string",
-                        "description": "Symbol name or fuzzy query (required for `search`, `definition`, `references`; supports `Scope::method`)."
-                    },
-                    "path": {
-                        "type": "string",
-                        "description": "Workspace-relative file path (required for `outline`, optional for `definition`/`references` with `line`+`character`)."
-                    },
-                    "line": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional 1-based line number to resolve symbol at cursor when `query` is omitted."
-                    },
-                    "character": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional 1-based column number to resolve symbol at cursor when `query` is omitted."
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 100,
-                        "default": DEFAULT_LIMIT,
-                        "description": "Maximum number of results to return."
-                    }
-                }
-            }),
-        };
-        Self { schema }
-    }
-}
-
 #[derive(Debug, Deserialize)]
 struct RepoSymbolInput {
-    action: String,
     #[serde(default)]
     query: Option<String>,
     #[serde(default)]
@@ -614,95 +591,90 @@ struct RepoSymbolInput {
     limit: Option<usize>,
 }
 
-impl Tool for RepoSymbolTool {
-    fn name(&self) -> &'static str {
-        "repo.symbol"
-    }
+/// 执行统一 `repo.map` 工具的符号导航子动作（`search` / `definition` / `references` / `outline`）。
+///
+/// 由 `RepoMapTool::execute` 委托调用，与 `PageRank` 骨架图共享同一份 `INDEX_CACHE`，避免双工具重叠。
+///
+/// # Errors
+/// 缺少必需参数、路径越界、任务被取消或后台索引失败时返回 `ToolError`。
+pub(crate) async fn execute_symbol_action(
+    action: &str,
+    params: Value,
+    ctx: &ToolContext,
+) -> Result<ToolResult, ToolError> {
+    let workdir = ctx.workdir.clone();
+    let canceller = ctx.canceller.clone();
+    let input: RepoSymbolInput = serde_json::from_value(params)
+        .map_err(|e| ToolError::InvalidInput(format!("invalid repo.map symbol input: {e}")))?;
+    let limit = input.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let action = action.trim().to_ascii_lowercase();
 
-    fn schema(&self) -> &ToolSchema {
-        &self.schema
-    }
-
-    fn side_effect(&self) -> SideEffect {
-        SideEffect::None
-    }
-
-    fn execute(
-        &self,
-        params: Value,
-        ctx: &ToolContext,
-    ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
-        let workdir = ctx.workdir.clone();
-        Box::pin(async move {
-            let input: RepoSymbolInput = serde_json::from_value(params)
-                .map_err(|e| ToolError::InvalidInput(format!("invalid repo.symbol input: {e}")))?;
-            let limit = input.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-            let action = input.action.trim().to_ascii_lowercase();
-
-            if action == "outline" {
-                let raw_path = input.path.as_deref().ok_or_else(|| {
-                    ToolError::InvalidInput("`outline` requires `path`".to_string())
-                })?;
-                let resolved = crate::util::resolve_path(&workdir, raw_path)?;
-                let rel = raw_path.replace('\\', "/");
-                let rendered =
-                    tokio::task::spawn_blocking(move || render_outline(&resolved, &rel, limit))
-                        .await
-                        .map_err(|e| {
-                            ToolError::Exec(format!("repo.symbol outline failed: {e}"))
-                        })??;
-                return Ok(ToolResult::ok_text(rendered));
+    if action == "outline" {
+        let raw_path = input
+            .path
+            .as_deref()
+            .ok_or_else(|| ToolError::InvalidInput("`outline` requires `path`".to_string()))?;
+        let resolved = crate::util::resolve_path(&workdir, raw_path)?;
+        let rel = raw_path.replace('\\', "/");
+        let rendered = tokio::select! {
+            () = canceller.cancelled() => return Err(ToolError::Cancelled),
+            res = tokio::task::spawn_blocking(move || render_outline(&resolved, &rel, limit)) => {
+                res.map_err(|e| ToolError::Exec(format!("repo.map outline failed: {e}")))??
             }
-
-            let pre_resolved = match (
-                input
-                    .query
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-                input.path.as_deref(),
-                input.line,
-                input.character,
-            ) {
-                (Some(q), _, _, _) => SymbolTarget::Query(q.to_string()),
-                (None, Some(raw_path), Some(line), Some(character)) => {
-                    let resolved = crate::util::resolve_path(&workdir, raw_path)?;
-                    SymbolTarget::Position {
-                        resolved,
-                        raw_path: raw_path.to_string(),
-                        line,
-                        character,
-                    }
-                }
-                _ => {
-                    return Err(ToolError::InvalidInput(format!(
-                        "`{action}` requires `query` (or `path` + `line` + `character`)"
-                    )));
-                }
-            };
-
-            let rendered = tokio::task::spawn_blocking(move || {
-                let query = match pre_resolved {
-                    SymbolTarget::Query(q) => q,
-                    SymbolTarget::Position {
-                        resolved,
-                        raw_path,
-                        line,
-                        character,
-                    } => identifier_at_position(&resolved, line, character).ok_or_else(|| {
-                        ToolError::InvalidInput(format!(
-                            "no identifier found at {raw_path}:{line}:{character}"
-                        ))
-                    })?,
-                };
-                render_symbol_query(&workdir, &action, &query, limit)
-            })
-            .await
-            .map_err(|e| ToolError::Exec(format!("repo.symbol task failed: {e}")))??;
-
-            Ok(ToolResult::ok_text(rendered))
-        })
+        };
+        return Ok(ToolResult::ok_text(rendered));
     }
+
+    let pre_resolved = match (
+        input
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        input.path.as_deref(),
+        input.line,
+        input.character,
+    ) {
+        (Some(q), _, _, _) => SymbolTarget::Query(q.to_string()),
+        (None, Some(raw_path), Some(line), Some(character)) => {
+            let resolved = crate::util::resolve_path(&workdir, raw_path)?;
+            SymbolTarget::Position {
+                resolved,
+                raw_path: raw_path.to_string(),
+                line,
+                character,
+            }
+        }
+        _ => {
+            return Err(ToolError::InvalidInput(format!(
+                "`{action}` requires `query` (or `path` + `line` + `character`)"
+            )));
+        }
+    };
+
+    let rendered = tokio::select! {
+        () = canceller.cancelled() => return Err(ToolError::Cancelled),
+        res = tokio::task::spawn_blocking(move || {
+            let query = match pre_resolved {
+                SymbolTarget::Query(q) => q,
+                SymbolTarget::Position {
+                    resolved,
+                    raw_path,
+                    line,
+                    character,
+                } => identifier_at_position(&resolved, line, character).ok_or_else(|| {
+                    ToolError::InvalidInput(format!(
+                        "no identifier found at {raw_path}:{line}:{character}"
+                    ))
+                })?,
+            };
+            render_symbol_query(&workdir, &action, &query, limit)
+        }) => {
+            res.map_err(|e| ToolError::Exec(format!("repo.map symbol task failed: {e}")))??
+        }
+    };
+
+    Ok(ToolResult::ok_text(rendered))
 }
 
 enum SymbolTarget {

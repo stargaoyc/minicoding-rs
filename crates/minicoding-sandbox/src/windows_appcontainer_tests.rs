@@ -71,6 +71,7 @@ fn appcontainer_executes_with_kernel_token_isolation_and_scoped_write() {
         args: vec!["/C".to_string(), cmd_str],
         workdir,
         env,
+        pipe_stdin: false,
     };
     let mut proc = spawn_in_named_appcontainer(&profile, &policy, &spec)
         .expect("spawn inside AppContainer should succeed on Win10/11");

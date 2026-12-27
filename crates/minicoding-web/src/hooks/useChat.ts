@@ -38,9 +38,24 @@ export function useMessages(sessionId: string | null) {
     queryFn: async () => {
       const r = await getSession(sessionId!);
       qc.setQueryData<boolean>(["turn-running", sessionId], r.turn_running);
+      if (r.model) {
+        qc.setQueryData<string>(["session-model", sessionId], r.model);
+      }
+      if (r.permission_mode) {
+        useUIStore.getState().setPermissionMode(r.permission_mode);
+      }
       return r.messages;
     },
     enabled: !!sessionId,
+  });
+}
+
+/** 当前会话正在使用的模型名（由 `useMessages` 与 `useSetSessionModel` 同源写入）。 */
+export function useSessionModel(sessionId: string | null) {
+  return useQuery({
+    queryKey: ["session-model", sessionId],
+    queryFn: () => getSession(sessionId!).then((r) => r.model ?? ""),
+    enabled: false,
   });
 }
 
@@ -176,6 +191,9 @@ export function useSSEStream(
   const workspaceInvalidateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // turn 开始时刻（发消息或首个 SSE 活跃事件），供 elapsed 连续计时不归零
   const turnStartedAt = useRef<number | null>(null);
+  // 活跃会话 ID 引用：防止快速切会话时旧会话的异步 pending 权限快照回写污染新会话弹窗
+  const activeSessionIdRef = useRef<string | null>(sessionId);
+  activeSessionIdRef.current = sessionId;
   const subRef = useRef<ReturnType<typeof subscribeEvents> | null>(null);
   const optsRef = useRef(options);
   optsRef.current = options;
@@ -325,8 +343,10 @@ export function useSSEStream(
         // 异步补拉 pending 快照，为实时弹窗补齐完整 options 与行级 Diff preview
         if (sessionId) {
           const requestedId = event.id;
-          getPendingPermissions(sessionId)
+          const requestedSid = sessionId;
+          getPendingPermissions(requestedSid)
             .then(({ pending }) => {
+              if (activeSessionIdRef.current !== requestedSid) return;
               if (waitingRef.current?.id !== requestedId) return;
               const matched = pending.find((p) => p.id === requestedId);
               if (matched) {
@@ -365,13 +385,16 @@ export function useSSEStream(
     setRetryNotice(null);
     setIsTurnActive(false);
     if (!sessionId) return;
+    let cancelled = false;
     useTraceStore.getState().clear();
     // 拉取未决权限快照，恢复丢失的弹窗（`PermissionRequested` 是瞬态事件，
     // SSE 断线/事件丢失时重放不可用，见 server `sse.rs`）。幂等：同 pid
     // 重复设置 waitingPermission 无副作用；已决请求会从快照消失。
     const refreshPending = () => {
-      getPendingPermissions(sessionId)
+      const targetSid = sessionId;
+      getPendingPermissions(targetSid)
         .then(({ pending }) => {
+          if (cancelled || activeSessionIdRef.current !== targetSid) return;
           for (const p of pending) {
             handlePermissionRequested({
               id: p.id,
@@ -398,12 +421,14 @@ export function useSSEStream(
       // RehydrateRequired → 重拉消息 snapshot。
       // 此前该信号被静默丢弃，broadcast 溢出/断线丢失的事件区间永久缺失。
       () => {
+        if (cancelled) return;
         qc.invalidateQueries({ queryKey: ["messages", sessionId] });
         qc.invalidateQueries({ queryKey: ["sessions"] });
         refreshPending();
       },
     );
     return () => {
+      cancelled = true;
       subRef.current?.close();
       if (workspaceInvalidateTimerRef.current) {
         clearTimeout(workspaceInvalidateTimerRef.current);
@@ -417,10 +442,13 @@ export function useSSEStream(
   const shouldPollPending = isTurnActive || isStreaming || waitingPermission !== null;
   useEffect(() => {
     if (!sessionId || !shouldPollPending) return;
+    let cancelled = false;
+    const pollSid = sessionId;
     const pollTimer = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
-      getPendingPermissions(sessionId)
+      getPendingPermissions(pollSid)
         .then(({ pending }) => {
+          if (cancelled || activeSessionIdRef.current !== pollSid) return;
           if (pending.length === 0) {
             if (waitingRef.current !== null) {
               waitingRef.current = null;
@@ -449,7 +477,10 @@ export function useSSEStream(
           // 快照拉取失败静默（下次轮询重试）
         });
     }, 5_000);
-    return () => clearInterval(pollTimer);
+    return () => {
+      cancelled = true;
+      clearInterval(pollTimer);
+    };
   }, [sessionId, shouldPollPending, handlePermissionRequested]);
 
   // turn 进行中 elapsed 秒数（按整轮 isTurnActive 连续计时，多步工具切换时不归零跳动）

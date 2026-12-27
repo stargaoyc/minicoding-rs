@@ -18,7 +18,7 @@ use minicoding_core::sandbox::{SandboxDriver, SandboxPolicy};
 use minicoding_core::skill::SkillStore;
 use minicoding_core::storage::AuditSink;
 use minicoding_core::tool::ToolRegistry;
-use minicoding_providers::{OLLAMA_PROVIDER_ID, RetryConfig, RetryProvider, TiktokenTokenizer};
+use minicoding_providers::{RetryConfig, RetryProvider, TiktokenTokenizer, is_loopback_api_base};
 use minicoding_store::{
     AutoMemory, DiskSkillStore, ProjectDocLoaderImpl, StorageBundle, find_repo_root,
     inject_project_doc_sync,
@@ -135,9 +135,9 @@ pub fn build_runtime_with_storage(
     config.context.turn_timeout_sec = turn_timeout_sec;
     config.context.compress = compress;
 
-    // 2. 校验 API key（Ollama 免鉴权）；缺失时走 SDK 统一凭证加载（OS keyring -> 0600 credentials fallback）
-    let is_ollama = provider_kind == OLLAMA_PROVIDER_ID;
-    if !is_ollama && config.provider.api_key.is_empty() {
+    // 2. 校验 API key（本机环回 OpenAI 兼容端点免鉴权）；缺失时走 SDK 统一凭证加载（OS keyring -> 0600 credentials fallback）
+    let is_local_endpoint = is_loopback_api_base(&config.provider.api_base);
+    if !is_local_endpoint && config.provider.api_key.is_empty() {
         match crate::sdk::cred::load_api_key() {
             Ok(Some(key)) => {
                 tracing::info!("API key loaded via credential store fallback");
@@ -335,7 +335,8 @@ pub fn build_runtime_with_storage(
         workdir.clone(),
         permission_mode,
     )
-    .with_role_router(role_router);
+    .with_role_router(role_router)
+    .with_hook_registry(hook_registry.clone());
     let subagent_runner: Arc<dyn minicoding_core::agent::SubagentRunner> = Arc::new(
         minicoding_tools::WorktreeSubagentRunner::new(Arc::new(subagent_inner), workdir.clone())
             .with_setup_hook(config.tools.allow_worktree_setup_hook),

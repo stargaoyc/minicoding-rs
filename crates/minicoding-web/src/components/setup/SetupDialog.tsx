@@ -20,7 +20,7 @@ import {
 } from "../../stores/webSettings";
 import { cn } from "../../lib/utils";
 // 拆分：常量与子组件外置
-import { DEFAULTS, INPUT_CLASS, PARAM_DEFAULTS, PROVIDER_OPTIONS } from "./constants";
+import { DEFAULTS, INPUT_CLASS, PARAM_DEFAULTS, PROVIDER_OPTIONS, isLoopbackApiBase } from "./constants";
 import { Field } from "./Field";
 import { SectionTitle } from "./SectionTitle";
 
@@ -177,9 +177,9 @@ export function SetupDialog() {
     if (saving) return;
 
     // Web 模式无需 API key（由 server 端持有，C-04）
-    // Tauri 模式：非 ollama 必须填 API key（首次启动时），编辑模式允许留空
-    if (!webMode && provider !== "ollama" && !apiKey.trim() && !isEditMode) {
-      setFormError("请填写 API Key（ollama 本地模式可留空）");
+    // Tauri 模式：非本机环回端点必须填 API key（首次启动时），编辑模式允许留空
+    if (!webMode && !isLoopbackApiBase(apiBase) && !apiKey.trim() && !isEditMode) {
+      setFormError("请填写 API Key（本机 Ollama / vLLM 环回地址可留空）");
       return;
     }
     if (!apiBase.trim() || !model.trim()) {
@@ -366,7 +366,7 @@ export function SetupDialog() {
                       value={model}
                       onChange={(e) => setModel(e.target.value)}
                       disabled={saving}
-                      placeholder="gpt-4o"
+                      placeholder="输入目标模型 ID"
                       className={INPUT_CLASS}
                     />
                   </Field>
@@ -376,8 +376,8 @@ export function SetupDialog() {
                     <Field
                       label="API Key"
                       hint={
-                        provider === "ollama"
-                          ? "ollama 本地模式可留空"
+                        isLoopbackApiBase(apiBase)
+                          ? "本机环回端点（如 Ollama / vLLM）可留空"
                           : isEditMode
                             ? "存入 OS keyring，不落明文（C-04）。留空表示不修改"
                             : "存入 OS keyring，不落明文（C-04）"
@@ -433,7 +433,7 @@ export function SetupDialog() {
                       value={smallModel}
                       onChange={(e) => setSmallModel(e.target.value)}
                       disabled={saving}
-                      placeholder={webMode ? "gpt-4o-mini" : "不启用（留空）"}
+                      placeholder={webMode ? "可选：输入轻量摘要模型 ID" : "不启用（留空）"}
                       className={INPUT_CLASS}
                     />
                   </Field>

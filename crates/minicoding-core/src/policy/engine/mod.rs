@@ -21,7 +21,6 @@ mod prompter;
 mod redact;
 mod replay;
 pub(crate) mod shell_ast;
-mod ssrf;
 mod tui;
 
 pub use builtin::BuiltinPolicy;
@@ -32,7 +31,6 @@ pub use prompter::{
 };
 pub use redact::{is_sensitive_path, redact};
 pub use replay::ReplayPolicy;
-pub use ssrf::{SsrfError, SsrfOptions, check_host, check_ip, check_url};
 pub use tui::TuiPrompter;
 
 /// 判断一条 shell 命令文本或脚本内容是否命中 L0 Shell AST 安全黑名单（供跨 crate 钩子守卫复用）。

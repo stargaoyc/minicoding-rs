@@ -8,7 +8,6 @@
 //! （防死循环）。
 
 pub mod credential;
-pub mod ndjson;
 pub mod retry;
 pub mod router;
 pub mod sse;
@@ -17,13 +16,36 @@ pub mod transform;
 
 pub use credential::CredentialResolver;
 pub use minicoding_core::config::ModelRole;
-pub use ndjson::NdjsonStream;
 pub use retry::{RetryConfig, RetryProvider};
 pub use router::{FallbackConfig, FallbackProvider, RoleRouter};
 pub use transform::{
     TransformConfig, apply_request_transforms, coalesce_adjacent_roles, is_reasoning_model_name,
     sanitize_single_tool_call_id, sanitize_tool_call_ids, strip_unsupported_reasoning_params,
 };
+
+/// 判断 `api_base` 是否指向本机环回地址（`localhost` / `127.0.0.1` / `[::1]`）。
+///
+/// 本地 `OpenAI` 兼容端点（Ollama `/v1`、vLLM、LM Studio、`llama.cpp`）免 API Key 即可访问，
+/// 且在未显式提供密钥时绝不应读取并外发宿主 `OPENAI_API_KEY`（C-04）。
+#[must_use]
+pub fn is_loopback_api_base(api_base: &str) -> bool {
+    let trimmed = api_base.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(inner) = host_port.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
 
 /// 进程级共享 `reqwest::Client`：避免每次构造 Provider（新会话 / 子 Agent / 角色路由 / 故障转移）
 /// 重复加载系统 TLS 根证书并重建连接池；30s 建链超时 + 300s 流式空闲读超时。
@@ -61,27 +83,6 @@ pub fn tool_call_id_of(m: &minicoding_core::model::Message) -> Option<String> {
             }
         })
     })
-}
-
-/// 返回生效的模型上下文窗口（`context_window` 单一事实来源）。
-///
-/// 所有 provider（`OpenAI`/`Anthropic`/`Ollama`）统一经此函数读取
-/// `MINICODING_CONTEXT_WINDOW` 环境变量覆盖（整数 token 数）；未设置或非法时
-/// 返回 `fallback` 并记录 warn 日志。
-#[must_use]
-pub fn effective_context_window(fallback: usize) -> usize {
-    if let Ok(env_val) = std::env::var("MINICODING_CONTEXT_WINDOW")
-        && let Ok(n) = env_val.trim().parse::<usize>()
-        && n > 0
-    {
-        return n;
-    }
-    tracing::warn!(
-        fallback = fallback,
-        "未设置 MINICODING_CONTEXT_WINDOW，使用 provider 默认上下文窗口；\
-         若模型实际窗口更小，请设环境变量覆盖（如 `32768`）以防压缩触发过晚致真实 400"
-    );
-    fallback
 }
 
 /// 从 HTTP 响应头解析限流建议等待时长（毫秒）。
@@ -252,7 +253,7 @@ pub fn wrap_tool_output(content: &str) -> String {
     if content.is_empty() {
         return String::new();
     }
-    let escaped = content.replace("</tool_output>", "</tool_output\u{200B}>");
+    let escaped = minicoding_core::util::escape_closing_tag_ci(content, "</tool_output>");
     format!("<tool_output>\n{escaped}\n</tool_output>")
 }
 
@@ -308,5 +309,19 @@ mod wrap_tests {
     #[test]
     fn wrap_tool_output_empty_content_unwrapped() {
         assert_eq!(wrap_tool_output(""), "");
+    }
+
+    #[test]
+    fn wrap_tool_output_escapes_uppercase_closing_tag() {
+        let wrapped = wrap_tool_output("hello </TOOL_OUTPUT> world </Tool_Output>");
+        assert!(!wrapped.contains("</TOOL_OUTPUT>"));
+        assert!(!wrapped.contains("</Tool_Output>"));
+        assert_eq!(
+            wrapped
+                .to_ascii_lowercase()
+                .matches("</tool_output>")
+                .count(),
+            1
+        );
     }
 }

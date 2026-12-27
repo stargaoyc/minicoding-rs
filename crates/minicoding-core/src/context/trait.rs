@@ -72,6 +72,9 @@ pub trait ContextManager: Send + Sync {
     /// 工作目录提示：供 `Runtime::switch_workdir` 同步动态 system prompt 与 Hook cwd。
     fn set_workdir_hint(&self, _workdir: &camino::Utf8Path) {}
 
+    /// 使动态 system prompt 增量缓存失效（当记忆、任务进度或规则文件变更后调用）。
+    fn invalidate_system_prompt_cache(&self) {}
+
     /// 用 provider 返回的真实 `Usage.input_tokens` 校准本地 token 估算
     /// 本地 BPE/近似分词与 provider 实际计费口径
     /// 存在漂移，长会话累积显著。默认 no-op；实现方以指数平滑吸收校准值，

@@ -10,6 +10,7 @@ pub mod cli;
 pub mod sdk;
 #[cfg(feature = "serve")]
 pub mod server;
+pub mod telemetry;
 #[cfg(feature = "tui")]
 pub mod tui;
 

@@ -153,15 +153,11 @@ pub fn resolve_serve_provider_config(
     let api_key = api_key.map_or_else(|| file_provider.api_key.clone(), str::to_owned);
     let model = model.map_or_else(|| file_provider.model.clone(), str::to_owned);
 
-    // api_base：CLI > config.toml > 按 provider 选默认
+    // api_base：CLI > config.toml > OpenAI 默认端点
     let api_base = api_base.map_or_else(
         || {
             if file_provider.api_base.is_empty() {
-                match provider_kind.as_str() {
-                    "ollama" => "http://localhost:11434".to_string(),
-                    "anthropic" => "https://api.anthropic.com".to_string(),
-                    _ => "https://api.openai.com/v1".to_string(),
-                }
+                "https://api.openai.com/v1".to_string()
             } else {
                 file_provider.api_base.clone()
             }

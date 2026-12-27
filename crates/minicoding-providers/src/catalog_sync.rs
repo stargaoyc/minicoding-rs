@@ -262,7 +262,12 @@ pub fn merge_and_save_local_models(
     let target = home.join("models.json");
 
     let mut merged: BTreeMap<String, ModelSpec> = if preserve_existing_custom
-        && let Ok(existing_raw) = std::fs::read_to_string(target.as_std_path())
+        && let Ok(meta) = std::fs::symlink_metadata(target.as_std_path())
+        && !meta.file_type().is_symlink()
+        && meta.is_file()
+        && meta.len() <= MAX_CATALOG_BYTES as u64
+        && let Ok(existing_raw) =
+            minicoding_core::util::read_file_bounded_utf8(target.as_std_path(), MAX_CATALOG_BYTES)
         && let Ok(existing_map) = serde_json::from_str::<BTreeMap<String, ModelSpec>>(&existing_raw)
     {
         existing_map

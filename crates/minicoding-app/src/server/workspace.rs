@@ -40,6 +40,8 @@ const IGNORE_DIRS: &[&str] = &[
 
 /// 文件内容读取上限（C-07：与 `fs.read` 对齐，超出截断）。
 const MAX_READ_BYTES: usize = 64 * 1024;
+/// 单层目录枚举上限（C-07：防巨型未忽略目录耗尽内存/阻塞 HTTP 响应）。
+const MAX_LIST_ENTRIES: usize = 1000;
 
 /// `GET /workspace/list` 查询参数。
 #[derive(Debug, Deserialize)]
@@ -111,6 +113,9 @@ pub async fn workspace_list(
         .await
         .map_err(|e| io_err(&dir, &e))?;
     while let Some(entry) = read_dir.next_entry().await.map_err(|e| io_err_any(&e))? {
+        if entries.len() >= MAX_LIST_ENTRIES {
+            break;
+        }
         let name = entry.file_name().to_string_lossy().to_string();
         // 隐藏文件/目录默认不展示（`list` 是浏览视图，非工具沙箱逃逸面）
         if name.starts_with('.') {
@@ -166,10 +171,10 @@ pub async fn workspace_read(
     let metadata = tokio::fs::metadata(&path)
         .await
         .map_err(|e| io_err(&path, &e))?;
-    if metadata.is_dir() {
+    if !metadata.is_file() {
         return Err(HttpError {
             status: StatusCode::BAD_REQUEST,
-            message: format!("is a directory: {}", path.as_str()),
+            message: format!("not a regular file: {}", path.as_str()),
         });
     }
     // 精确读取 `MAX_READ_BYTES + 1` 字节而非整
@@ -200,12 +205,13 @@ pub async fn workspace_read(
         read_total += n;
     }
     let truncated = read_total > MAX_READ_BYTES || size > MAX_READ_BYTES as u64;
-    let raw_content = String::from_utf8_lossy(&buf[..read_total.min(MAX_READ_BYTES)]).to_string();
-    let content = if minicoding_tools::is_sensitive_path(&path) {
-        minicoding_core::policy::redact(&raw_content)
-    } else {
-        raw_content
-    };
+    let slice_len = trim_incomplete_utf8_tail(&buf[..read_total.min(MAX_READ_BYTES)], truncated);
+    let raw_content = String::from_utf8_lossy(&buf[..slice_len]).to_string();
+    // C-04 全量脱敏：即使非敏感文件名（如 `src/config.rs`）内含硬编码密钥也一并脱敏，敏感路径额外记日志。
+    if minicoding_tools::is_sensitive_path(&path) {
+        tracing::debug!(path = %path, "workspace.read redacting sensitive file");
+    }
+    let content = minicoding_core::policy::redact(&raw_content);
 
     record_audit(&session.runtime, "workspace.read", path.as_ref()).await;
     Ok(Json(WorkspaceReadResponse {
@@ -295,6 +301,39 @@ pub async fn workspace_switch(
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
+/// 截断读取场景下剥离尾部被切半的 UTF-8 多字节序列（最多回退 3 字节），避免末尾产生 `U+FFFD` 乱码。
+fn trim_incomplete_utf8_tail(bytes: &[u8], truncated: bool) -> usize {
+    if !truncated || bytes.is_empty() {
+        return bytes.len();
+    }
+    let check_from = bytes.len().saturating_sub(4);
+    if std::str::from_utf8(&bytes[check_from..]).is_ok() {
+        return bytes.len();
+    }
+    // 仅在最后 1..=3 字节属于不完整 UTF-8 起始序列时回退；中间损坏字节仍交 lossy 处理。
+    for back in 1..=3.min(bytes.len()) {
+        let candidate_start = bytes.len() - back;
+        let lead = bytes[candidate_start];
+        let expected_len = if lead & 0xE0 == 0xC0 {
+            2
+        } else if lead & 0xF0 == 0xE0 {
+            3
+        } else if lead & 0xF8 == 0xF0 {
+            4
+        } else {
+            continue;
+        };
+        if back < expected_len
+            && bytes[candidate_start + 1..]
+                .iter()
+                .all(|&b| (b & 0xC0) == 0x80)
+        {
+            return candidate_start;
+        }
+    }
+    bytes.len()
+}
+
 /// 只读浏览审计（不落权限决策，仅记录轨迹，供会话审计）。
 async fn record_audit(runtime: &minicoding_core::runtime::Runtime, tool: &str, path: &str) {
     let rec = AuditRecord {
@@ -310,17 +349,12 @@ async fn record_audit(runtime: &minicoding_core::runtime::Runtime, tool: &str, p
     }
 }
 
-/// 把 `FileChange` 转为前端 DTO（tag 序列化，`minicoding_protocol::workspace`；敏感路径二次脱敏兜底 C-04）。
+/// 把 `FileChange` 转为前端 DTO（tag 序列化，`minicoding_protocol::workspace`；统一经 C-04 脱敏防密钥外泄）。
 fn to_dto(change: &minicoding_core::journal::FileChange) -> WorkspaceFileChange {
     use minicoding_core::journal::FileChange;
-    let sensitive = minicoding_tools::is_sensitive_path(change.path());
     let text = |b: &[u8]| {
-        let raw = String::from_utf8_lossy(b).to_string();
-        if sensitive {
-            minicoding_core::policy::redact(&raw)
-        } else {
-            raw
-        }
+        let raw = String::from_utf8_lossy(b);
+        minicoding_core::policy::redact(&raw)
     };
     match change {
         FileChange::Written {
@@ -454,5 +488,15 @@ mod tests {
             &std::io::Error::new(std::io::ErrorKind::NotFound, "nope"),
         );
         assert_eq!(http.status, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn trim_incomplete_utf8_tail_avoids_replacement_char_on_truncated_boundary() {
+        let full = "abc中".as_bytes();
+        let cut = &full[..5];
+        let trimmed_len = trim_incomplete_utf8_tail(cut, true);
+        assert_eq!(trimmed_len, 3);
+        assert_eq!(String::from_utf8_lossy(&cut[..trimmed_len]), "abc");
+        assert_eq!(trim_incomplete_utf8_tail(full, false), full.len());
     }
 }

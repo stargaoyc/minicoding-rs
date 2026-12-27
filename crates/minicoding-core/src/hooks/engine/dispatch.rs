@@ -62,12 +62,14 @@ pub(super) fn merge_decision(
     result: &mut DispatchResult,
     incoming: HookDecision,
     reason: Option<String>,
+    hook_name: &str,
     config: &DispatchConfig,
 ) {
     match incoming {
         HookDecision::Deny => {
             result.decision = HookDecision::Deny;
             result.reason = reason.or_else(|| result.reason.take());
+            result.source_hook = Some(hook_name.to_string());
         }
         HookDecision::Allow => {
             // C-21：内置黑名单 Deny 时，Hook 的 Allow 被忽略
@@ -79,6 +81,7 @@ pub(super) fn merge_decision(
             if !matches!(result.decision, HookDecision::Deny | HookDecision::Defer) {
                 result.decision = HookDecision::Allow;
                 result.reason = reason;
+                result.source_hook = Some(hook_name.to_string());
             }
         }
         HookDecision::Defer => {
@@ -86,6 +89,7 @@ pub(super) fn merge_decision(
             if result.decision != HookDecision::Deny {
                 result.decision = HookDecision::Defer;
                 result.reason = reason.or_else(|| result.reason.take());
+                result.source_hook = Some(hook_name.to_string());
             }
         }
         HookDecision::Ask => {
@@ -93,6 +97,7 @@ pub(super) fn merge_decision(
             if result.decision == HookDecision::Continue {
                 result.decision = HookDecision::Ask;
                 result.reason = reason;
+                result.source_hook = Some(hook_name.to_string());
             }
         }
         HookDecision::Continue => {

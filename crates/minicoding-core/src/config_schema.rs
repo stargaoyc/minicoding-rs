@@ -16,11 +16,11 @@ pub fn config_json_schema() -> serde_json::Value {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "default": { "type": "string", "enum": ["openai", "openai-responses", "anthropic", "ollama"], "default": "openai" },
+                    "default": { "type": "string", "enum": ["openai", "openai-responses"], "default": "openai" },
                     "name": { "type": ["string", "null"] },
                     "api_base": { "type": "string", "default": "https://api.openai.com/v1" },
                     "api_key": { "type": "string" },
-                    "model": { "type": "string", "default": "gpt-4o-mini" },
+                    "model": { "type": "string", "default": "" },
                     "timeout_sec": { "type": "integer", "minimum": 1, "default": 120 },
                     "max_retries": { "type": "integer", "minimum": 0, "default": 3 },
                     "small": {
@@ -40,7 +40,7 @@ pub fn config_json_schema() -> serde_json::Value {
                             "additionalProperties": false,
                             "required": ["model"],
                             "properties": {
-                                "kind": { "type": ["string", "null"], "enum": ["openai", "openai-responses", "anthropic", "ollama", null] },
+                                "kind": { "type": ["string", "null"], "enum": ["openai", "openai-responses", null] },
                                 "name": { "type": ["string", "null"] },
                                 "api_base": { "type": ["string", "null"] },
                                 "api_key": { "type": ["string", "null"] },
@@ -56,7 +56,7 @@ pub fn config_json_schema() -> serde_json::Value {
                             "additionalProperties": false,
                             "required": ["model"],
                             "properties": {
-                                "kind": { "type": ["string", "null"], "enum": ["openai", "openai-responses", "anthropic", "ollama", null] },
+                                "kind": { "type": ["string", "null"], "enum": ["openai", "openai-responses", null] },
                                 "name": { "type": ["string", "null"] },
                                 "api_base": { "type": ["string", "null"] },
                                 "api_key": { "type": ["string", "null"] },

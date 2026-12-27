@@ -151,7 +151,7 @@ async fn token_events_broadcast() {
         let mut tokens = Vec::new();
         while let Ok(ev) = rx.recv().await {
             match ev {
-                Event::Token(s) => tokens.push(s),
+                Event::Token(s) => tokens.push(s.to_string()),
                 Event::TurnEnd { .. } => break,
                 _ => {}
             }

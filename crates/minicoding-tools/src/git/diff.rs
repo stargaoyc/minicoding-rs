@@ -185,10 +185,11 @@ impl Tool for GitDiff {
             let (stdout_bytes, stream_truncated) = out_task.await.unwrap_or_default();
             let (stderr_bytes, _) = err_task.await.unwrap_or_default();
             if !status.success() {
+                let safe_stderr =
+                    minicoding_core::policy::redact(&String::from_utf8_lossy(&stderr_bytes));
                 return Err(ToolError::Exec(format!(
-                    "git diff 失败 (exit {}): {}",
+                    "git diff 失败 (exit {}): {safe_stderr}",
                     status.code().unwrap_or(-1),
-                    String::from_utf8_lossy(&stderr_bytes)
                 )));
             }
             // C-04 脱敏 + C-07 输出字节上限（防止已跟踪敏感文件 diff 泄露密钥）

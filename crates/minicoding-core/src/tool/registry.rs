@@ -250,7 +250,6 @@ pub fn tool_allowed_in_profile(name: &str, profile: crate::config::ToolProfile) 
         "git.diff",
         "git.apply",
         "repo.map",
-        "repo.symbol",
         "spill.read",
         "plan.exit",
         "task.create",

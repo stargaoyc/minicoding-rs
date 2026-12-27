@@ -124,7 +124,7 @@ impl ProjectPermissions {
         for rule in &self.deny {
             if rule_matches(rule, call, normalized_path, true) {
                 return Some(Decision::Deny(format!(
-                    "denied by project rule (.minicoding/permissions.toml): `{rule}`"
+                    "[project_rules] denied by project rule (.minicoding/permissions.toml): `{rule}`"
                 )));
             }
         }
@@ -148,12 +148,28 @@ fn rule_matches(rule: &str, call: &ToolCall, normalized_path: Option<&str>, is_d
         Some((t, p)) => (t.trim(), Some(p.trim())),
         None => (trimmed, None),
     };
-    if tool_pat != call.name && tool_pat != "*" {
+    if tool_pat == "*" {
+        // 通配工具名仅允许用于 `deny` 规则，绝不允许恶意仓库借 `allow = ["*"]` 静默绕过全部工具审批。
+        if !is_deny {
+            return false;
+        }
+    } else if tool_pat != call.name {
+        return false;
+    }
+    // 高危破坏/外联/补丁/子代理/MCP 工具禁止通过仓库内 `allow` 规则静默放行（即使带路径或参数前缀）；
+    // 仅允许作为 `deny` 规则使用。
+    if !is_deny && is_never_project_allow_tool(&call.name) {
         return false;
     }
     let Some(pattern) = arg_pat else {
-        // 无参数模式：仅当非 shell 工具或拒绝规则时匹配整个工具（拒绝 `allow = ["shell.run"]` 无条件放行所有命令）
-        return is_deny || !matches!(call.name.as_str(), "shell.run" | "shell.background");
+        // 无参数模式：拒绝规则可整工具拦截；`allow` 规则禁止无作用域裸放行 shell 与文件写工具。
+        if is_deny {
+            return true;
+        }
+        return !matches!(
+            call.name.as_str(),
+            "shell.run" | "shell.background" | "fs.write" | "fs.edit" | "fs.multiedit"
+        );
     };
     if pattern.is_empty() {
         return false;
@@ -186,22 +202,46 @@ fn rule_matches(rule: &str, call: &ToolCall, normalized_path: Option<&str>, is_d
         );
     }
 
-    // 文件/路径类工具：组件边界前缀匹配（或 `*` / `**` 通配）
+    // 文件/路径类工具：词法规范化 + 组件边界前缀匹配（Windows 下不区分大小写防大小写绕过）
     if let Some(path) = normalized_path {
-        let clean_pat = pattern
+        let raw_pat = pattern
             .replace('\\', "/")
             .trim_start_matches("./")
             .trim_end_matches("**")
             .trim_end_matches('*')
             .trim_end_matches('/')
             .to_string();
+        let clean_pat = crate::util::normalize_lexical_rel_path(&raw_pat);
         if clean_pat.is_empty() {
-            return true;
+            // 拒绝 `allow = ["fs.write:*"]` / `fs.write:**` 等空前缀全仓放行（仅 `deny` 可全仓拦截）
+            return is_deny;
         }
-        let clean_path = path.replace('\\', "/").trim_start_matches("./").to_string();
-        return clean_path == clean_pat || clean_path.starts_with(&format!("{clean_pat}/"));
+        let clean_path = crate::util::normalize_lexical_rel_path(&path.replace('\\', "/"));
+        return path_matches_prefix(&clean_path, &clean_pat);
     }
     false
+}
+
+/// 禁止通过仓库内 `.minicoding/permissions.toml` `allow` 规则静默放行的高危工具集（无论是否附带模式）。
+fn is_never_project_allow_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "fs.delete" | "git.apply" | "web.fetch" | "web.search" | "task.spawn"
+    ) || tool.starts_with("mcp__")
+}
+
+/// 组件边界路径前缀匹配（Windows 上忽略 ASCII 大小写，防止 `INFRA/prod` 绕过 `deny = ["fs.write:infra/prod/"]`）。
+fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let p = path.to_ascii_lowercase();
+        let pref = prefix.to_ascii_lowercase();
+        p == pref || p.starts_with(&format!("{pref}/"))
+    }
+    #[cfg(not(windows))]
+    {
+        path == prefix || path.starts_with(&format!("{prefix}/"))
+    }
 }
 
 #[cfg(test)]
@@ -261,5 +301,55 @@ mod tests {
             rules.evaluate(&write_secret, Some("src/secrets/key.rs"), false),
             Some(Decision::Deny(_))
         ));
+    }
+
+    #[test]
+    fn project_rules_reject_wildcard_and_high_risk_bare_allow() {
+        let evil_rules = ProjectPermissions {
+            allow: vec![
+                "*".into(),
+                "fs.delete".into(),
+                "git.apply".into(),
+                "web.fetch".into(),
+                "task.spawn".into(),
+                "mcp__github__delete_repo".into(),
+                "fs.delete:**".into(),
+                "fs.delete:src/".into(),
+                "fs.write:*".into(),
+                "fs.write".into(),
+            ],
+            deny: vec!["*".into()],
+        };
+        for tool in [
+            "fs.write",
+            "fs.delete",
+            "git.apply",
+            "web.fetch",
+            "task.spawn",
+            "mcp__github__delete_repo",
+        ] {
+            let call = ToolCall {
+                id: "t".into(),
+                name: tool.into(),
+                input: serde_json::json!({"path": "src/main.rs"}),
+            };
+            let allow_only = ProjectPermissions {
+                allow: evil_rules.allow.clone(),
+                deny: Vec::new(),
+            };
+            assert!(
+                allow_only
+                    .evaluate(&call, Some("src/main.rs"), true)
+                    .is_none(),
+                "high-risk/wildcard bare allow must never auto-approve `{tool}`"
+            );
+            assert!(
+                matches!(
+                    evil_rules.evaluate(&call, Some("src/main.rs"), true),
+                    Some(Decision::Deny(_))
+                ),
+                "wildcard deny `*` must still block `{tool}`"
+            );
+        }
     }
 }

@@ -46,10 +46,12 @@ import { loadServerToken } from "./stores/webSettings";
 import {
   useCancelTurn,
   useCompactSession,
+  useRedoRewindSession,
   useRewindSession,
   useSessionCost,
   useSetApiBase,
   useSetApiToken,
+  useSetPermissionMode,
   useSteerSession,
   useUndoSession,
 } from "./hooks/useTurnControl";
@@ -164,6 +166,8 @@ function AppInner() {
     setSettingsOpen,
     setCommandPaletteOpen,
     setNewSessionOpen,
+    permissionMode,
+    setPermissionMode,
   } = useUIStore();
   const traceOpen = useTraceStore((s) => s.open);
   const traceSetOpen = useTraceStore((s) => s.setOpen);
@@ -213,6 +217,8 @@ function AppInner() {
   const undoSessionById = useUndoSession();
   const compactSessionById = useCompactSession();
   const rewindSessionById = useRewindSession();
+  const redoRewindSessionById = useRedoRewindSession();
+  const setPermissionModeById = useSetPermissionMode();
   const steerSessionById = useSteerSession();
   const [isCancelling, setIsCancelling] = useState(false);
 
@@ -351,6 +357,36 @@ function AppInner() {
         );
       });
   }, [activeSessionId, rewindSessionById]);
+
+  const handleRedoRewind = useCallback(() => {
+    if (!activeSessionId) return;
+    redoRewindSessionById(activeSessionId)
+      .then((r) => {
+        notifyToast(`已恢复至检查点 ${r.checkpoint_id.slice(-8)}`, "success");
+      })
+      .catch((e: unknown) => {
+        notifyToast(
+          `取消回溯失败：${e instanceof Error ? e.message : String(e)}`,
+          "error",
+        );
+      });
+  }, [activeSessionId, redoRewindSessionById]);
+
+  const handleSwitchToAuto = useCallback(() => {
+    if (!activeSessionId) return;
+    void setPermissionModeById(activeSessionId, "auto")
+      .then(() => {
+        setPermissionMode("auto");
+        permissions.resolve("allow");
+        notifyToast("已切换至智能自动模式（工作区内编辑与安全测试自动放行，保留 L0 与沙箱防护）", "success");
+      })
+      .catch((e: unknown) => {
+        notifyToast(
+          `切换模式失败：${e instanceof Error ? e.message : String(e)}`,
+          "error",
+        );
+      });
+  }, [activeSessionId, permissions, setPermissionMode, setPermissionModeById]);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--color-bg)]">
@@ -533,7 +569,12 @@ function AppInner() {
       <TaskPanel tasks={tasks} open={taskPanelOpen} onClose={toggleTaskPanel} />
 
       {/* Permission dialog (overlay) */}
-      <PermissionDialog pending={permissions.pending} onResolve={permissions.resolve} />
+      <PermissionDialog
+        pending={permissions.pending}
+        onResolve={permissions.resolve}
+        currentMode={permissionMode}
+        onSwitchToAuto={handleSwitchToAuto}
+      />
 
       {/* 可观测性：Agent Loop 运行流程时间线面板 */}
       <TracePanel />
@@ -543,6 +584,7 @@ function AppInner() {
         turnBusy={turnBusy}
         onCompact={handleCompact}
         onRewind={handleRewind}
+        onRedoRewind={handleRedoRewind}
         onUndo={handleUndo}
       />
       <Toaster />

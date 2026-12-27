@@ -11,6 +11,7 @@ import {
   setApiBase,
   setApiToken,
   setPermissionMode,
+  setSessionModel,
   steerSession,
   undoSession,
 } from "../api/client";
@@ -78,6 +79,20 @@ export function useSetPermissionMode() {
     ) => {
       await setPermissionMode(sessionId, mode, confirmDanger);
       void qc.invalidateQueries({ queryKey: ["sessions"] });
+    },
+    [qc],
+  );
+}
+
+/** 运行时切换当前会话模型（`POST /sessions/{id}/model`，窗口缩小时自动预压缩）。 */
+export function useSetSessionModel() {
+  const qc = useQueryClient();
+  return useCallback(
+    async (sessionId: string, model: string) => {
+      const r = await setSessionModel(sessionId, model);
+      qc.setQueryData<string>(["session-model", sessionId], r.model);
+      void qc.invalidateQueries({ queryKey: ["sessions"] });
+      return r;
     },
     [qc],
   );

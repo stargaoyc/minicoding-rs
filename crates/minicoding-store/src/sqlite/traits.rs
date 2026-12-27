@@ -72,7 +72,7 @@ impl Storage for SqliteStore {
     }
 
     fn load(&self, session: &SessionId) -> BoxFuture<'_, Result<Vec<Message>, StorageError>> {
-        let conn = Arc::clone(&self.conn);
+        let conn = self.read_conn();
         let session_id = session.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || -> Result<Vec<Message>, StorageError> {
@@ -102,7 +102,7 @@ impl Storage for SqliteStore {
     }
 
     fn list_sessions(&self) -> BoxFuture<'_, Result<Vec<SessionListItem>, StorageError>> {
-        let conn = Arc::clone(&self.conn);
+        let conn = self.read_conn();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || -> Result<Vec<SessionListItem>, StorageError> {
                 let guard = conn
@@ -261,7 +261,7 @@ impl EventStore for SqliteStore {
         session: &SessionId,
         after_seq: u64,
     ) -> BoxFuture<'_, Result<Vec<EventRecord>, StorageError>> {
-        let conn = Arc::clone(&self.conn);
+        let conn = self.read_conn();
         let session_id = session.clone();
         let after_i64 = i64::try_from(after_seq).unwrap_or(i64::MAX);
         Box::pin(async move {
@@ -293,7 +293,7 @@ impl EventStore for SqliteStore {
     }
 
     fn next_seq(&self, session: &SessionId) -> BoxFuture<'_, Result<u64, StorageError>> {
-        let conn = Arc::clone(&self.conn);
+        let conn = self.read_conn();
         let session_id = session.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || -> Result<u64, StorageError> {
@@ -342,7 +342,7 @@ impl SnapshotStore for SqliteStore {
         &self,
         session: &SessionId,
     ) -> BoxFuture<'_, Result<Option<SessionSnapshot>, StorageError>> {
-        let conn = Arc::clone(&self.conn);
+        let conn = self.read_conn();
         let session_id = session.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || -> Result<Option<SessionSnapshot>, StorageError> {

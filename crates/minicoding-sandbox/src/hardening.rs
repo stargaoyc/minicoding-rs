@@ -176,10 +176,7 @@ pub fn home_read_allow_paths() -> Vec<PathBuf> {
 /// 均为同一"仓库即边界"凭证通道。补全 deny 列表后 Linux 展开与 macOS 尾部
 /// deny 自动覆盖。
 ///
-/// 仅返回实际存在的条目（避免 profile 内引用不存在路径）。
-// 仅 macOS Seatbelt profile 消费（Linux 侧用 `home_read_allow_paths_without_credentials`
-// 展开白名单，非 mac 平台标注 allow 防 dead_code——mac 编译时正常使用）。
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// 仅返回实际存在的条目（避免 profile / bwrap 内引用不存在路径）。
 #[must_use]
 pub fn credential_dir_deny_paths() -> Vec<PathBuf> {
     let home = std::env::var_os("HOME")
@@ -189,11 +186,15 @@ pub fn credential_dir_deny_paths() -> Vec<PathBuf> {
         return Vec::new();
     };
     let candidates = [
-        // 顶层凭证目录（不在 allow 白名单内，防御性双保险）
+        // 顶层凭证目录与文件（Linux Landlock/Bubblewrap 与 macOS Seatbelt 共享单一事实源，C-04）
         home.join(".ssh"),
         home.join(".aws"),
         home.join(".gnupg"),
         home.join(".docker"),
+        home.join(".kube"),
+        home.join(".netrc"),
+        home.join("_netrc"),
+        home.join(".minicoding/credentials"),
         // `~/.config` 子树内的活凭证落点
         home.join(".config/gh"),
         home.join(".config/gcloud"),

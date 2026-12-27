@@ -13,9 +13,9 @@
 | Shell 混淆与编码绕过 | `\r\m -rf /`、`sh -c '...'`、`eval`、`find -exec`、`base64 -d \| sh`、`powershell -enc` | 零依赖纯 Rust `shell_ast` 递归解析器与 fail-closed 分析器（`policy/engine/shell_ast/`） |
 | Host-Side Handoff（规则/执行劫持） | 在 `Auto` / `BypassPermissions` 下修改 `.minicoding/*`、`.agents/*`、`.cargo/config*`、`.github/workflows/*`、`.husky/*`、`.vscode/*`、`.envrc`、`.npmrc` | `patch_rules::{in_harness_config_dir, targets_host_exec_config}`：删除 `.minicoding/` 或 `.agents/` 硬 `Deny`；写入上述路径强制单次审批且禁止 `AllowAlways` |
 | 供应链与恶意仓库配置 | 仓库携带 `.minicoding/mcp.json` 或 `.minicoding/worktree-setup.sh` | 项目级 MCP 按命令指纹首次显式批准（C-24）并支持可选 `sha256` 可执行文件哈希校验；Worktree 钩子默认关闭（`allow_worktree_setup_hook = false`） |
-| SSRF 与内网探测 | `web.fetch` 访问 `127.0.0.1`、`169.254.169.254`、RFC1918 私网或 302 跳转至内网 | `policy/engine/ssrf.rs` DNS 解析后逐跳校验 IP 黑名单 |
+| SSRF 与内网探测 | `web.fetch` 访问 `127.0.0.1`、`169.254.169.254`、RFC1918 私网或 302 跳转至内网 | `minicoding-tools/src/web/ssrf.rs` 异步 DNS 解析 + 逐跳 IP 钉住校验（覆盖 IPv4/IPv6/NAT64/6to4/Teredo/多播） |
 | 凭证外泄 | 子进程继承 `OPENAI_API_KEY`、读取 `.env`、日志或 LKG 写明文 | `SAFE_ENV_WHITELIST` 子进程环境白名单；`redact()` 统一脱敏；OS keyring + `0600` 文件权限；`scrubbed_for_lkg` 剥离明文 key |
-| 本机 Server DNS Rebinding | 恶意网页将域名重绑定至 `127.0.0.1` 访问本机 API | `server/http.rs::apply_host_guard` 校验 `Host` 头（仅放行本机环回与显式 `--cors-origin`）+ 默认强制 Bearer Token |
+| 本机 Server DNS Rebinding | 恶意网页将域名重绑定至 `127.0.0.1` 访问本机 API | `server/http_guard.rs::apply_host_guard` 校验 `Host` 头（仅放行本机环回与显式 `--cors-origin`）+ 默认强制 Bearer Token |
 | 资源耗尽 | Fork bomb、巨型工具输出、超大图片附件、失控子 Agent | 命令超时、32 KiB 输出落盘、图片 ≤ 4 MiB、符号索引单文件 ≤ 512 KiB、Windows Job 64 进程 + 4 GiB 内存上限、子 Agent 成本冒泡计入 `max_budget_usd` |
 
 ---

@@ -222,6 +222,10 @@ pub struct Runtime {
     pub(crate) steering_queue: std::sync::Mutex<VecDeque<UserInput>>,
     /// 独立 Shadow Git 工作区检查点存储（RFC-0003 Stage 4：支持撤销含 shell.run 改动）。
     pub(crate) checkpoints: Arc<dyn crate::journal::CheckpointStore>,
+    /// 本回合是否已懒触发 Shadow Git 工作区检查点（推迟至首个变更类工具执行前单次捕获，纯问答/只读探索零 TTFT 延迟）。
+    pub(crate) turn_checkpoint_captured: std::sync::atomic::AtomicBool,
+    /// 本回合开始前的消息计数快照（供懒触发 Shadow Git 检查点记录回溯锚点）。
+    pub(crate) turn_start_msg_count: std::sync::atomic::AtomicUsize,
     /// `/rewind` 前保存的对话历史快照栈（`None` 对应 `CodeOnly` 回溯，与 `checkpoints.redo_stack` 1:1 对齐）。
     pub(crate) redo_messages_stack: std::sync::Mutex<Vec<Option<Vec<Message>>>>,
     /// 会话级实时 token 用量、Prompt Cache 命中率与美元花费统计（RFC-0004 Track 2）。
@@ -464,6 +468,7 @@ impl Runtime {
             event_store: self.event_store.clone(),
             event_seq: self.event_seq.clone(),
             durable_seq: self.durable_seq.clone(),
+            audit: self.audit.clone(),
         })
     }
 

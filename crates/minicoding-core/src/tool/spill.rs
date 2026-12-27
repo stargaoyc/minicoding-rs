@@ -325,37 +325,66 @@ impl Tool for SpillRead {
                 )));
             }
 
-            let raw = tokio::fs::read_to_string(path.as_std_path())
+            let file = tokio::fs::File::open(path.as_std_path())
                 .await
                 .map_err(ToolError::Io)?;
-            Ok(format_spilled_page(
-                &raw, &safe_call, offset, limit, byte_cap,
-            ))
+            read_spilled_page_streaming(file, &safe_call, offset, limit, byte_cap)
+                .await
+                .map_err(ToolError::Io)
         })
     }
 }
 
-fn format_spilled_page(
-    raw: &str,
+/// 流式有界逐行分页读取溢出日志：仅对目标窗口行按剩余字节配额拷贝缓冲，窗口外行与超长单行
+/// 直接在 `BufReader` 内部切片跳过（零整行 OOM），确保即使面对 16 MiB 单行压缩日志也保持 O(1) 峰值内存。
+async fn read_spilled_page_streaming(
+    file: tokio::fs::File,
     safe_call: &str,
     offset: usize,
     limit: usize,
     byte_cap: usize,
-) -> ToolResult {
+) -> std::io::Result<ToolResult> {
     use std::fmt::Write as _;
+    use tokio::io::BufReader;
+
     let start_idx = offset.saturating_sub(1);
     let end_idx = start_idx.saturating_add(limit);
-
-    // 单遍遍历：统计总行数同时流式拼装目标窗口，避免为 16 MiB 日志构造完整 Vec<&str>。
+    let mut reader = BufReader::new(file);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(512);
     let mut out = String::new();
     let mut emitted_lines = 0usize;
     let mut truncated = false;
     let mut total_lines = 0usize;
-    for (idx, line) in raw.lines().enumerate() {
-        total_lines = idx + 1;
-        if idx < start_idx || idx >= end_idx || truncated {
+
+    loop {
+        let idx = total_lines;
+        let in_window = idx >= start_idx && idx < end_idx && !truncated;
+        let remain_for_line = if in_window {
+            byte_cap.saturating_sub(out.len()).saturating_add(1)
+        } else {
+            0
+        };
+        line_buf.clear();
+        let (saw_any_byte, line_overflowed) =
+            read_or_skip_line_bounded(&mut reader, &mut line_buf, remain_for_line).await?;
+        if !saw_any_byte {
+            break;
+        }
+        total_lines += 1;
+        if !in_window {
             continue;
         }
+        if line_overflowed {
+            truncated = true;
+            continue;
+        }
+        if line_buf.last() == Some(&b'\n') {
+            line_buf.pop();
+        }
+        if line_buf.last() == Some(&b'\r') {
+            line_buf.pop();
+        }
+        let line = String::from_utf8_lossy(&line_buf);
         let line_no = idx + 1;
         let formatted = format!("L{line_no}: {line}\n");
         if out.len().saturating_add(formatted.len()) > byte_cap {
@@ -365,6 +394,7 @@ fn format_spilled_page(
         let _ = write!(out, "{formatted}");
         emitted_lines += 1;
     }
+
     let redacted = crate::policy::redact(&out);
     let (displayed_start, displayed_end) = if emitted_lines > 0 {
         (start_idx + 1, start_idx + emitted_lines)
@@ -381,7 +411,42 @@ fn format_spilled_page(
     );
     let mut res = ToolResult::ok_text(final_text);
     res.metadata.truncated = truncated;
-    res
+    Ok(res)
+}
+
+/// 从 `BufReader` 消费一整行（至 `\n` 或 EOF）：仅在 `copy_cap > 0` 且未超限时拷贝至 `out`，
+/// 其余字节原地跳过不分配堆内存。返回 `(是否读到任意字节, 是否超过 copy_cap)`。
+async fn read_or_skip_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    copy_cap: usize,
+) -> std::io::Result<(bool, bool)> {
+    use tokio::io::AsyncBufReadExt;
+    let mut saw_any = false;
+    let mut overflowed = false;
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            return Ok((saw_any, overflowed));
+        }
+        saw_any = true;
+        let (consume_len, hit_newline) = match buf.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (buf.len(), false),
+        };
+        if copy_cap > 0 && !overflowed {
+            if out.len().saturating_add(consume_len) > copy_cap {
+                overflowed = true;
+                out.clear();
+            } else {
+                out.extend_from_slice(&buf[..consume_len]);
+            }
+        }
+        reader.consume(consume_len);
+        if hit_newline {
+            return Ok((true, overflowed));
+        }
+    }
 }
 
 fn sanitize_component(raw: &str) -> String {

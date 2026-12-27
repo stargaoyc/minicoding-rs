@@ -71,17 +71,25 @@ impl OpenAiResponsesProvider {
         model: impl Into<String>,
     ) -> Result<Self, LlmError> {
         let model_str = model.into();
+        let api_base_str = api_base.into();
         let tokenizer = TiktokenTokenizer::new_for_model(&model_str).map_err(LlmError::Parse)?;
         let client = crate::common::shared_http_client()?;
         let key = api_key.into();
         let resolver = if key.is_empty() {
-            crate::common::CredentialResolver::from_env()
+            if crate::common::is_loopback_api_base(&api_base_str) {
+                crate::common::CredentialResolver::new(
+                    crate::common::credential::DEFAULT_TTL,
+                    Arc::new(|_| Ok(None)),
+                )
+            } else {
+                crate::common::CredentialResolver::from_env()
+            }
         } else {
             crate::common::CredentialResolver::static_key("openai", key)
         };
         Ok(Self {
             display_name,
-            api_base: api_base.into(),
+            api_base: api_base_str,
             resolver: Arc::new(resolver),
             model: model_str,
             client,
@@ -164,18 +172,20 @@ impl OpenAiResponsesProvider {
     }
 
     fn auth_headers(&self) -> Result<HeaderMap, LlmError> {
-        let key = self
-            .resolver
-            .resolve("openai")?
-            .ok_or(LlmError::NotConfigured)?;
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let bearer = format!("Bearer {key}");
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&bearer)
-                .map_err(|e| LlmError::Network(format!("invalid api key: {e}")))?,
-        );
+        match self.resolver.resolve("openai")? {
+            Some(key) if !key.is_empty() => {
+                let bearer = format!("Bearer {key}");
+                headers.insert(
+                    AUTHORIZATION,
+                    HeaderValue::from_str(&bearer)
+                        .map_err(|e| LlmError::Network(format!("invalid api key: {e}")))?,
+                );
+            }
+            _ if crate::common::is_loopback_api_base(&self.api_base) => {}
+            _ => return Err(LlmError::NotConfigured),
+        }
         Ok(headers)
     }
 }

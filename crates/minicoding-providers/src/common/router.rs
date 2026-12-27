@@ -232,9 +232,22 @@ impl RoleRouter {
 mod tests {
     #![allow(clippy::pedantic)]
     use super::*;
-    use crate::ApproxTokenizer;
     use futures::StreamExt;
     use minicoding_core::model::StopReason;
+
+    struct StubTokenizer;
+
+    impl Tokenizer for StubTokenizer {
+        fn count(&self, text: &str) -> usize {
+            text.len() / 4
+        }
+        fn count_messages(&self, msgs: &[Message]) -> usize {
+            msgs.iter().map(|m| self.count(&m.text())).sum()
+        }
+        fn id(&self) -> &'static str {
+            "stub"
+        }
+    }
 
     struct StubProvider {
         id: &'static str,
@@ -256,7 +269,7 @@ mod tests {
             }
         }
         fn tokenizer(&self) -> Arc<dyn Tokenizer> {
-            Arc::new(ApproxTokenizer)
+            Arc::new(StubTokenizer)
         }
         fn chat_stream(
             &self,

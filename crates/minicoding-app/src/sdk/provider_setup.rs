@@ -8,10 +8,9 @@ use minicoding_core::provider::LlmProvider;
 use minicoding_core::sandbox::{SandboxDriver, SandboxPolicy};
 use minicoding_core::storage::AuditSink;
 use minicoding_providers::{
-    ANTHROPIC_PROVIDER_ID, AnthropicProvider, FallbackConfig, FallbackProvider,
-    OLLAMA_DEFAULT_API_BASE, OLLAMA_PROVIDER_ID, OPENAI_RESPONSES_PROVIDER_ID, OllamaProvider,
-    OpenAiProvider, OpenAiResponsesProvider, PROVIDER_ID as OPENAI_PROVIDER_ID, RetryConfig,
-    RetryProvider, RoleRouter,
+    FallbackConfig, FallbackProvider, OPENAI_RESPONSES_PROVIDER_ID, OpenAiProvider,
+    OpenAiResponsesProvider, PROVIDER_ID as OPENAI_PROVIDER_ID, RetryConfig, RetryProvider,
+    RoleRouter,
 };
 use minicoding_store::{AutoMemory, ProjectDocLoaderImpl, inject_project_doc_sync};
 use std::sync::Arc;
@@ -126,7 +125,7 @@ fn load_project_doc_sync(workdir: &Utf8PathBuf) -> minicoding_core::prompt::Proj
     }
 }
 
-/// 构造单个底层 `LlmProvider` 实例（不含故障转移包装）。
+/// 构造单个底层 `LlmProvider` 实例（纯 `OpenAI` 协议栈：`/v1/chat/completions` 与 `/v1/responses`）。
 fn build_single_provider(
     kind: &str,
     name: Option<String>,
@@ -144,31 +143,16 @@ fn build_single_provider(
             OpenAiResponsesProvider::with_name(name, api_base, api_key, model)?
                 .with_supports_vision(supports_vision),
         )),
-        ANTHROPIC_PROVIDER_ID => Ok(Arc::new(
-            AnthropicProvider::with_name(name, api_base, api_key, model)?
-                .with_supports_vision(supports_vision),
-        )),
-        OLLAMA_PROVIDER_ID => {
-            let resolved_base = if api_base.is_empty() {
-                OLLAMA_DEFAULT_API_BASE.to_string()
-            } else {
-                api_base.to_string()
-            };
-            Ok(Arc::new(
-                OllamaProvider::with_name(name, resolved_base, model)?
-                    .with_supports_vision(supports_vision),
-            ))
-        }
         other => Err(minicoding_core::model::LlmError::Client {
             status: 400,
             body: format!(
-                "未知 provider `{other}`：支持 `openai`/`openai-responses`/`anthropic`/`ollama`"
+                "不支持的 provider 协议 `{other}`：已统一为纯 OpenAI 协议栈（支持 `openai` 或 `openai-responses`；本地 Ollama/vLLM 请配置 `default = \"openai\"` 且 `api_base = \"http://localhost:11434/v1\"`）"
             ),
         }),
     }
 }
 
-/// 根据 `kind` 分派构造主 LLM provider（`openai`/`anthropic`/`ollama`）；
+/// 根据 `kind` 分派构造主 LLM provider（`openai` / `openai-responses`）；
 /// 若配置了 `[[provider.fallbacks]]`，自动包裹 [`FallbackProvider`] 提供 429/5xx 无缝故障转移。
 ///
 /// # Errors

@@ -506,6 +506,25 @@ fn host_side_handoff_harness_and_encoded_powershell_hardened() {
     assert!(shell_hits_blacklist(&serde_json::json!({
         "command": "printf 'payload' | base64 --decode | python3"
     })));
+    // 5. Windows executable suffixes & absolute paths must not bypass L0 Shell AST
+    for win_bypass in [
+        "powershell.exe -enc SQBFAFgA",
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -EncodedCommand SQBFAFgA",
+        "pwsh.exe -enco SQBFAFgA",
+        "cmd.exe /c \"rm -rf /\"",
+        "cmd /c \"del AGENTS.md\"",
+        "python.exe -c \"import os; os.system('rm -rf /')\"",
+        "echo cm0gLXJmIC8= | base64.exe -d | sh.exe",
+        "echo cm0gLXJmIC8= | base64.exe -d | C:\\msys64\\usr\\bin\\sh.exe",
+        "del .minicoding\\mcp.json",
+        "echo evil > .minicoding\\worktree-setup.ps1",
+        "echo evil > .git\\hooks\\pre-commit",
+    ] {
+        assert!(
+            shell_hits_blacklist(&serde_json::json!({ "command": win_bypass })),
+            "Windows bypass must hit L0 blacklist: {win_bypass}"
+        );
+    }
 }
 
 proptest! {

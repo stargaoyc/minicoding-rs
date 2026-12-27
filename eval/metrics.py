@@ -79,19 +79,23 @@ def session_snapshot() -> dict[str, tuple[float, int]]:
 
 
 def extract_metrics(before: dict[str, tuple[float, int]]) -> dict:
-    """对比 before 快照，提取新增/更新会话的完整指标（优先 SQLite，回退 JSONL）。"""
+    """对比 before 快照，聚合所有新增/更新会话（含子代理会话）的完整指标（优先 SQLite，回退 JSONL）。"""
     after = session_snapshot()
     metrics = _empty_metrics()
+    changed_sessions: list[str] = []
 
     for key, (marker, size) in after.items():
         prev = before.get(key)
         if prev is None or prev[0] < marker or prev[1] < size:
-            metrics["session"] = key
+            changed_sessions.append(key)
             if key.startswith("sqlite:"):
                 _parse_sqlite_session(key.removeprefix("sqlite:"), metrics)
             else:
                 _parse_jsonl_session(SESSIONS_DIR / key, metrics)
-            break
+    if changed_sessions:
+        metrics["session"] = changed_sessions[0]
+        metrics["session_count"] = len(changed_sessions)
+    _finalize_cache_ratio(metrics)
     return metrics
 
 

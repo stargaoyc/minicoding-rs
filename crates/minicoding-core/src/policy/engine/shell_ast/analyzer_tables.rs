@@ -1,6 +1,8 @@
 //! Shell AST 安全分析静态词表与通用模式匹配辅助（自 `shell_ast/analyzer.rs` 拆分）。
 
+#[cfg(test)]
 use super::super::ast::RedirectOp;
+#[cfg(test)]
 use super::super::lexer::{Token, tokenize};
 
 pub(super) const READONLY_VERBS: &[&str] = &[
@@ -133,7 +135,7 @@ pub(super) fn is_root_or_system_target(t: &str) -> bool {
 }
 
 /// Compatibility word tokenizer backed by the AST lexer (falls back gracefully on malformed quotes).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[must_use]
 pub(crate) fn tokenize_command(cmd: &str) -> Vec<String> {
     if let Ok(tokens) = tokenize(cmd) {

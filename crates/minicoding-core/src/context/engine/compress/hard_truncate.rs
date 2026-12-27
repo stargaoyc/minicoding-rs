@@ -36,53 +36,54 @@ pub fn hard_truncate(
     // 本函数调用前的消息数（追溯区间推算基准，须在 drain 前取）
     let total_before = messages.len();
 
-    // 分离 system（全保留）与非 system（从头部丢弃）；pinned
-    // 消息并入"全保留"侧——L4 是最后兜底，此前 pinned 消息照样被硬截断丢弃
-    //（weight 的 ×2.0 只是软偏好，n 够大时照样被 L2 摘要替换；L3/L4 更是
-    // 直接选择器）。pinned 语义为"压缩时不裁剪"，此处兑现。
-    let mut system_msgs: Vec<Message> = Vec::new();
-    let mut non_system: Vec<Message> = Vec::new();
+    // 分离受保护消息（System + pinned）与可裁剪非 system 消息，同时保留原始下标以还原严格时间顺序：
+    // 防止对话中段的 pinned 消息在截断后被提前搬到更早的保留消息之前导致因果/角色交替错乱。
+    let mut protected: Vec<(usize, Message)> = Vec::new();
+    let mut non_system_indexed: Vec<(usize, Message)> = Vec::new();
     // 原列表中第一个非 system 消息的 index（追溯区间起点）
     let first_non_system_idx = messages
         .iter()
         .position(|m| m.role != Role::System)
         .unwrap_or(messages.len());
-    for msg in messages.drain(..) {
+    for (orig_idx, msg) in messages.drain(..).enumerate() {
         if msg.role == Role::System || msg.metadata.pinned {
-            system_msgs.push(msg);
+            protected.push((orig_idx, msg));
         } else {
-            non_system.push(msg);
+            non_system_indexed.push((orig_idx, msg));
         }
     }
 
-    // 一次性计算 token（system 总量 + 非 system 单条量），后缀和从尾部
-    // 累加，找到使总量 ≤ 阈值的最小 keep_from；永不满足时 keep_from = len
-    // （丢光非 system，与旧循环语义一致）。
-    let system_tokens = tokenizer.count_messages(&system_msgs);
-    let ns_tokens: Vec<usize> = non_system
+    let protected_tokens: usize = protected
         .iter()
-        .map(|m| tokenizer.count_messages(std::slice::from_ref(m)))
+        .map(|(_, m)| tokenizer.count_messages(std::slice::from_ref(m)))
+        .sum();
+    let ns_tokens: Vec<usize> = non_system_indexed
+        .iter()
+        .map(|(_, m)| tokenizer.count_messages(std::slice::from_ref(m)))
         .collect();
-    let mut keep_from = non_system.len();
+    let mut keep_from = non_system_indexed.len();
     let mut suffix = 0usize;
     for (i, t) in ns_tokens.iter().enumerate().rev() {
         suffix += t;
-        if system_tokens + suffix <= threshold {
+        if protected_tokens + suffix <= threshold {
             keep_from = i;
         } else {
             break;
         }
     }
 
-    // 截断边界落在配对组中间 → 整组纳入丢弃。
-    // 在非 system 子序列上扫描即可——配对组要求 assistant 与 tool 结果紧邻，
-    // system 消息夹在其间本就断组。
-    let dropped = super::tool_group::extend_prefix_to_group_boundary(&non_system, keep_from);
+    // 截断边界落在配对组中间 → 整组纳入丢弃（零克隆按索引投影扫描）。
+    let dropped = super::tool_group::extend_prefix_to_group_boundary_by(
+        non_system_indexed.len(),
+        |i| &non_system_indexed[i].1,
+        keep_from,
+    );
 
     // 被丢弃消息的 token 量（复用的单次计算结果）
     result.dropped_tokens += ns_tokens.iter().take(dropped).sum::<usize>();
-    system_msgs.extend(non_system.into_iter().skip(dropped));
-    *messages = system_msgs;
+    protected.extend(non_system_indexed.into_iter().skip(dropped));
+    protected.sort_by_key(|(orig_idx, _)| *orig_idx);
+    *messages = protected.into_iter().map(|(_, m)| m).collect();
 
     if dropped > 0 {
         result.truncated_count += dropped;
@@ -391,5 +392,30 @@ mod tests {
         // 本测试的 CharTokenizer 只统计 Text 块（T 的 ToolResult 内容不计），
         // 故为 4(u) + 7(A) + 0(T)
         assert_eq!(result.dropped_tokens, 11);
+    }
+
+    #[test]
+    fn pinned_message_preserves_original_chronological_order() {
+        let tokenizer = CharTokenizer;
+        let budget = TokenBudget {
+            context_window: 100,
+            reserved_output: 0,
+            safety_margin: 0,
+            ratio: 0.25, // threshold = 25
+        };
+        let mut pinned = Message::user_text("PIN12"); // 5 chars
+        pinned.metadata.pinned = true;
+        let mut msgs = vec![
+            Message::system_text("SYS"),         // 3
+            Message::user_text("OLD1234567890"), // 13 (dropped)
+            Message::assistant_text("KEEP1"),    // 5 (kept)
+            pinned,                              // 5 (pinned, MUST stay after KEEP1)
+            Message::assistant_text("KEEP2"),    // 5 (kept)
+        ];
+        // Total = 3 + 13 + 5 + 5 + 5 = 31 > 25; after dropping OLD -> 18 <= 25
+        let mut result = CompressResult::default();
+        hard_truncate(&mut msgs, &tokenizer, &budget, &mut result, None);
+        let texts: Vec<String> = msgs.iter().map(Message::text).collect();
+        assert_eq!(texts, vec!["SYS", "KEEP1", "PIN12", "KEEP2"]);
     }
 }

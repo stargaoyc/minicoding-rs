@@ -104,6 +104,9 @@ pub struct SandboxedCommandSpec {
     pub args: Vec<String>,
     pub workdir: Utf8PathBuf,
     pub env: std::collections::HashMap<String, String>,
+    /// 为 `true` 时保持子进程 `stdin` 写端开启并经 [`SandboxedProcess::stdin`] 返回（如 `git.apply` 喂入 patch）；
+    /// 为 `false` 时立即关闭写端实现 EOF（如 `shell.run` 防止交互式命令挂起）。
+    pub pipe_stdin: bool,
 }
 
 /// 沙箱驱动直接启动的子进程生命周期句柄抽象（跨平台屏蔽 OS 句柄细节）。
@@ -122,9 +125,10 @@ pub trait SandboxedChildHandle: Send + Sync {
     fn kill(&self) -> Result<(), SandboxError>;
 }
 
-/// 沙箱驱动直接启动的隔离进程（携带独立标准输出/错误管道与受管生命周期句柄）。
+/// 沙箱驱动直接启动的隔离进程（携带可选标准输入管道、标准输出/错误管道与受管生命周期句柄）。
 pub struct SandboxedProcess {
     pub pid: u32,
+    pub stdin: Option<std::fs::File>,
     pub stdout: Option<std::fs::File>,
     pub stderr: Option<std::fs::File>,
     pub handle: Box<dyn SandboxedChildHandle>,

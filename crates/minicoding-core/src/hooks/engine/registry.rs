@@ -115,7 +115,13 @@ async fn dispatch_hooks(
                 };
                 metrics::record_hook(&hook_name, event_str, result_str);
                 metrics::record_elapsed("hook_duration_ms", "hook", &hook_name, hook_timer);
-                merge_decision(&mut result, output.decision, output.reason, &config);
+                merge_decision(
+                    &mut result,
+                    output.decision,
+                    output.reason,
+                    &hook_name,
+                    &config,
+                );
                 if let Some(new_input) = output.modify_input {
                     if let Some(ref mut tool) = input.tool {
                         tool.input = new_input.clone();
@@ -123,13 +129,25 @@ async fn dispatch_hooks(
                     result.modify_input = Some(new_input);
                 }
                 if let Some(ctx) = output.inject_context {
-                    //  注入上下文包裹 hook 来源边界——Hook 可能处理不可信
-                    // 内容（如 PreToolUse on `web.fetch` 结果），无来源标注时模型
-                    // 无法区分"用户/项目指令"与"Hook 派生数据"。包裹后模型可识别
-                    // 来源并降低对派生内容的信任（`<hook name="...">` 声明非指令）。
+                    // C-04/C-05/C-07：Hook 注入上下文须先脱敏、有界截断（16 KiB）并转义 `</hook>` 闭合标签，
+                    // 防止恶意/不可信 Hook 借 `</hook>` 逃逸边界或撑爆系统提示词预算。
+                    const MAX_HOOK_INJECT_BYTES: usize = 16 * 1024;
+                    let redacted = minicoding_core::policy::redact(&ctx);
+                    let mut end = redacted.len().min(MAX_HOOK_INJECT_BYTES);
+                    while end > 0 && !redacted.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let clipped = if end < redacted.len() {
+                        format!("{}\n...[hook inject_context truncated]", &redacted[..end])
+                    } else {
+                        redacted
+                    };
+                    let safe_ctx =
+                        minicoding_core::util::escape_closing_tag_ci(&clipped, "</hook>");
+                    let safe_name = hook_name.replace(['"', '<', '>'], "_");
                     result
                         .inject_contexts
-                        .push(format!("<hook name=\"{hook_name}\">\n{ctx}\n</hook>"));
+                        .push(format!("<hook name=\"{safe_name}\">\n{safe_ctx}\n</hook>"));
                 }
                 if let Some(msg) = output.exit_message {
                     result.exit_messages.push(msg);
@@ -164,6 +182,7 @@ async fn dispatch_hooks(
                     .await;
                     result.decision = HookDecision::Deny;
                     result.reason = Some(reason);
+                    result.source_hook = Some(hook_name.clone());
                     result.errors.push((hook_name, e));
                     break;
                 }

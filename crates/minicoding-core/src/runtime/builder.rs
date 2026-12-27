@@ -516,6 +516,8 @@ impl RuntimeBuilder {
             checkpoints: self
                 .checkpoints
                 .unwrap_or_else(|| Arc::new(crate::journal::NoopCheckpointStore)),
+            turn_checkpoint_captured: std::sync::atomic::AtomicBool::new(false),
+            turn_start_msg_count: std::sync::atomic::AtomicUsize::new(0),
             redo_messages_stack: std::sync::Mutex::new(Vec::new()),
             cost_stats: Arc::new(std::sync::Mutex::new(
                 crate::provider::SessionCostStats::default(),

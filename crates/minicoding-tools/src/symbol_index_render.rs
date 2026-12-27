@@ -74,14 +74,25 @@ pub(super) fn clip_line(s: &str, max_chars: usize) -> String {
     format!("{prefix}…")
 }
 
-/// 读取定义点周围的紧凑代码上下文（定义行及其后 4 行），助力模型一步完成符号跳转。
+/// 读取定义点周围的紧凑代码上下文（定义行及其后 4 行），带体积上限与 C-04 敏感脱敏。
 pub(super) fn read_definition_snippet(
     workdir: &Utf8Path,
     rel_path: &str,
     line: u32,
 ) -> Option<String> {
     let abs = workdir.join(rel_path);
-    let text = std::fs::read_to_string(abs.as_std_path()).ok()?;
+    let meta = std::fs::metadata(abs.as_std_path()).ok()?;
+    if meta.len() > MAX_INDEX_FILE_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(abs.as_std_path()).ok()?;
+    let sensitive =
+        crate::fs::is_sensitive_path(Utf8Path::new(rel_path)) || crate::fs::is_sensitive_path(&abs);
+    let text = if sensitive {
+        minicoding_core::policy::redact(&raw)
+    } else {
+        raw
+    };
     let start = line.saturating_sub(1) as usize;
     let lines: Vec<&str> = text.lines().skip(start).take(5).collect();
     if lines.is_empty() {
@@ -106,7 +117,14 @@ pub(super) fn render_outline(
             MAX_INDEX_FILE_BYTES / 1024
         )));
     }
-    let content = std::fs::read_to_string(resolved.as_std_path())?;
+    let raw = std::fs::read_to_string(resolved.as_std_path())?;
+    let sensitive =
+        crate::fs::is_sensitive_path(Utf8Path::new(rel)) || crate::fs::is_sensitive_path(resolved);
+    let content = if sensitive {
+        minicoding_core::policy::redact(&raw)
+    } else {
+        raw
+    };
     let syms = extract_file_symbols(rel, &content);
     if syms.is_empty() {
         return Ok(format!("(no symbols extracted from {rel})"));
@@ -197,7 +215,7 @@ pub(super) fn render_symbol_query(
             Ok(out)
         }
         other => Err(ToolError::InvalidInput(format!(
-            "unsupported repo.symbol action `{other}` (expected search|definition|references|outline)"
+            "unsupported repo.map action `{other}` (expected map|search|definition|references|outline)"
         ))),
     }
 }

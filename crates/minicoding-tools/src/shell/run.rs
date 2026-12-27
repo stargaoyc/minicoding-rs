@@ -131,11 +131,22 @@ impl Tool for ShellRun {
                     },
                     workdir: workdir.clone(),
                     env: env_map,
+                    pipe_stdin: false,
                 };
-                if let Some(proc) = driver
-                    .spawn_sandboxed(policy, &spec)
-                    .map_err(|e| ToolError::Exec(format!("sandbox spawn failed: {e}")))?
-                {
+                if canceller.is_cancelled() {
+                    return Err(ToolError::Cancelled);
+                }
+                // 驱动原生启动（如 Win10/11 AppContainer Profile/ACL 配置 + CreateProcessW）含同步磁盘/内核调用，
+                // 移入 `spawn_blocking` 避免阻塞 Tokio async worker 线程。
+                let driver_bg = std::sync::Arc::clone(driver);
+                let policy_bg = policy.clone();
+                let maybe_proc = tokio::task::spawn_blocking(move || {
+                    driver_bg.spawn_sandboxed(&policy_bg, &spec)
+                })
+                .await
+                .map_err(|e| ToolError::Exec(format!("sandbox spawn task join failed: {e}")))?
+                .map_err(|e| ToolError::Exec(format!("sandbox spawn failed: {e}")))?;
+                if let Some(proc) = maybe_proc {
                     return run_driver_sandboxed_process(
                         proc,
                         timeout,
@@ -298,8 +309,18 @@ async fn run_driver_sandboxed_process(
         waited = tokio::time::timeout(timeout, &mut wait_task) => {
             match waited {
                 Ok(Ok(Ok(code))) => code,
-                Ok(Ok(Err(e))) => return Err(ToolError::Exec(format!("sandbox wait failed: {e}"))),
-                Ok(Err(e)) => return Err(ToolError::Exec(format!("sandbox wait join error: {e}"))),
+                Ok(Ok(Err(e))) => {
+                    let _ = handle.kill();
+                    out_task.abort();
+                    err_task.abort();
+                    return Err(ToolError::Exec(format!("sandbox wait failed: {e}")));
+                }
+                Ok(Err(e)) => {
+                    let _ = handle.kill();
+                    out_task.abort();
+                    err_task.abort();
+                    return Err(ToolError::Exec(format!("sandbox wait join error: {e}")));
+                }
                 Err(_) => {
                     let _ = handle.kill();
                     out_task.abort();
@@ -353,8 +374,18 @@ fn finalize_shell_output(
     cap: usize,
     exit_code: Option<i32>,
 ) -> ToolResult {
-    let stdout = String::from_utf8_lossy(out_bytes).into_owned();
-    let stderr = String::from_utf8_lossy(err_bytes).into_owned();
+    let out_slice = if out_bytes.len() >= cap {
+        &out_bytes[..trim_incomplete_utf8_tail(out_bytes)]
+    } else {
+        out_bytes
+    };
+    let err_slice = if err_bytes.len() >= cap {
+        &err_bytes[..trim_incomplete_utf8_tail(err_bytes)]
+    } else {
+        err_bytes
+    };
+    let stdout = String::from_utf8_lossy(out_slice).into_owned();
+    let stderr = String::from_utf8_lossy(err_slice).into_owned();
     let mut combined = stdout;
     if !stderr.is_empty() {
         if !combined.is_empty() {
@@ -392,6 +423,27 @@ fn finalize_shell_output(
     result.metadata.truncated = truncated;
     result.metadata.bytes = bytes;
     result
+}
+
+/// 当字节读取触达 `cap` 上限时，剥离末尾被切半的多字节 UTF-8 序列（1..=3 字节），避免输出尾出现 `U+FFFD`。
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> usize {
+    for back in 1..=3.min(bytes.len()) {
+        let start = bytes.len() - back;
+        let lead = bytes[start];
+        let expected = if lead & 0xE0 == 0xC0 {
+            2
+        } else if lead & 0xF0 == 0xE0 {
+            3
+        } else if lead & 0xF8 == 0xF0 {
+            4
+        } else {
+            continue;
+        };
+        if back < expected && bytes[start + 1..].iter().all(|&b| (b & 0xC0) == 0x80) {
+            return start;
+        }
+    }
+    bytes.len()
 }
 
 /// 按字符数执行头尾保留（Head+Tail）截断，超出则省略中间段并附加截断标记（C-07）。

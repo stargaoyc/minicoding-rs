@@ -16,7 +16,7 @@ use super::event::{Event, EventBus};
 use crate::model::{PolicyError, SessionId};
 use crate::policy::{PermissionMode, PlanModeController, PlanModeSnapshot, PreApprovedPrompt};
 use crate::provider::BoxFuture;
-use crate::storage::{EventRecord, EventStore, PersistedEvent};
+use crate::storage::{AuditKind, AuditRecord, AuditSink, EventRecord, EventStore, PersistedEvent};
 
 /// `PlanModeController` 适配器（共享 Runtime 的 `plan_state` + `events`）。
 ///
@@ -35,13 +35,33 @@ pub(super) struct PlanControllerHandle {
     pub(super) event_store: Arc<dyn EventStore>,
     pub(super) event_seq: Arc<TokioMutex<u64>>,
     pub(super) durable_seq: Arc<TokioMutex<u64>>,
+    /// 权限模式变更审计 sink（确保 `Default` -> `Auto` / `BypassPermissions` 等提权切换必落 `audit_log`）。
+    pub(super) audit: Arc<dyn AuditSink>,
 }
 
 impl PlanControllerHandle {
-    /// 持久化 `PermissionModeChanged` 事件到 EventStore（best-effort）。
+    /// 持久化 `PermissionModeChanged` 事件到 `EventStore` 并写入审计日志（best-effort）。
     ///
     /// 在 `event_seq` 互斥锁内完成 seq 分配与 `append`，失败时不递增 seq，防止产生缺口。
-    async fn persist_mode_changed(&self, from: PermissionMode, to: PermissionMode) {
+    async fn persist_mode_changed(&self, from: PermissionMode, to: PermissionMode, source: &str) {
+        if let Err(e) = self
+            .audit
+            .record(AuditRecord {
+                ts: time::OffsetDateTime::now_utc(),
+                session: self.session_id.clone(),
+                kind: AuditKind::PermissionResolved,
+                tool: Some("permission_mode".to_string()),
+                decision: Some(format!("{to:?}")),
+                detail: format!("permission mode changed: {from:?} -> {to:?} (via {source})"),
+            })
+            .await
+        {
+            tracing::warn!(
+                error = %e,
+                session = %self.session_id,
+                "PermissionModeChanged audit record failed (best-effort)"
+            );
+        }
         let seq = {
             let mut seq_guard = self.event_seq.lock().await;
             let seq = *seq_guard;
@@ -86,6 +106,7 @@ impl PlanModeController for PlanControllerHandle {
         let persister_store = self.event_store.clone();
         let persister_seq = self.event_seq.clone();
         let persister_durable = self.durable_seq.clone();
+        let persister_audit = self.audit.clone();
         Box::pin(async move {
             let mut snap = state.write().await;
             if snap.mode != PermissionMode::Plan {
@@ -98,7 +119,7 @@ impl PlanModeController for PlanControllerHandle {
             snap.mode = target_mode;
             snap.allowed_prompts = allowed_prompts;
             drop(snap);
-            // Event Sourcing：持久化 PermissionModeChanged（best-effort）
+            // Event Sourcing + Audit：持久化 PermissionModeChanged 并落盘权限变更审计（best-effort）
             let handle = PlanControllerHandle {
                 state,
                 events: events.clone(),
@@ -106,8 +127,11 @@ impl PlanModeController for PlanControllerHandle {
                 event_store: persister_store,
                 event_seq: persister_seq,
                 durable_seq: persister_durable,
+                audit: persister_audit,
             };
-            handle.persist_mode_changed(from, target_mode).await;
+            handle
+                .persist_mode_changed(from, target_mode, "plan.exit")
+                .await;
             events.emit(Event::PermissionModeChanged {
                 from,
                 to: target_mode,
@@ -124,13 +148,14 @@ impl PlanModeController for PlanControllerHandle {
         let persister_store = self.event_store.clone();
         let persister_seq = self.event_seq.clone();
         let persister_durable = self.durable_seq.clone();
+        let persister_audit = self.audit.clone();
         Box::pin(async move {
             let mut snap = state.write().await;
             let from = snap.mode;
             snap.mode = mode;
             // set_mode 是 CLI 显式切换，不重置 allowed_prompts（保留先前 plan.exit 缓存）
             drop(snap);
-            // Event Sourcing：持久化 PermissionModeChanged（best-effort）
+            // Event Sourcing + Audit：持久化 PermissionModeChanged 并落盘权限变更审计（best-effort）
             let handle = PlanControllerHandle {
                 state,
                 events: events.clone(),
@@ -138,8 +163,9 @@ impl PlanModeController for PlanControllerHandle {
                 event_store: persister_store,
                 event_seq: persister_seq,
                 durable_seq: persister_durable,
+                audit: persister_audit,
             };
-            handle.persist_mode_changed(from, mode).await;
+            handle.persist_mode_changed(from, mode, "set_mode").await;
             events.emit(Event::PermissionModeChanged { from, to: mode });
             tracing::info!(from = ?from, to = ?mode, "PermissionMode switched by CLI");
         })

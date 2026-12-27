@@ -137,9 +137,12 @@ pub fn help_lines() -> Vec<String> {
         "  /cost              累计 token、Prompt Cache 命中率与美元花费".to_string(),
         "  /context           上下文各部分 token 占用与高低水位透视".to_string(),
         "  /compact [focus]   主动触发正交 V2 结构化上下文压缩".to_string(),
-        "  /steer <msg>       轮中实时纠偏（向运行中 turn 注入补充指令）".to_string(),
+        "  /steer <msg>       轮中纠偏（Web/TUI 实时注入运行中 turn；CLI 直接作为本轮补充指令发送）"
+            .to_string(),
         "  /status            会话状态摘要".to_string(),
         "  /model [name]      查看/切换模型（缩小窗口自动预压缩）".to_string(),
+        "  /mode [auto|default|plan]  切换权限模式（Auto 推荐：自动编辑+安全测试，保留黑名单与沙箱）"
+            .to_string(),
         "  /plan [on|off|status] 切换或查询 Plan 模式".to_string(),
         "  /undo [steps]      统一撤销文件改动（优先内存账本，空时回退 Shadow Git 检查点）"
             .to_string(),

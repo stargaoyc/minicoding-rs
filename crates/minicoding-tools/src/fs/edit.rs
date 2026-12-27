@@ -135,6 +135,11 @@ impl Tool for FsEdit {
             let content = crate::fs::read_editable_file(&path, &args.path, max_read_bytes).await?;
 
             let (new_content, summary) = if use_hashline {
+                if let Some(msg) =
+                    crate::fs::sensitive_redacted_hashline_guard(&args.path, &path, &content)
+                {
+                    return Ok(ToolResult::err_text(msg));
+                }
                 let checksum = args.checksum.as_deref().ok_or_else(|| {
                     ToolError::InvalidInput("Hashline mode requires `checksum`".into())
                 })?;
@@ -164,6 +169,7 @@ impl Tool for FsEdit {
                     }
                     Err(e) => {
                         let actionable = crate::fs::format_hashline_error_redacted(
+                            &args.path,
                             &path,
                             &content,
                             &e,
@@ -182,8 +188,17 @@ impl Tool for FsEdit {
                 ) {
                     Ok(u) => u,
                     Err(crate::fs::TextReplaceError::NotFound) => {
+                        let hint = if crate::fs::sensitive_redacted_hashline_guard(
+                            &args.path, &path, &content,
+                        )
+                        .is_some()
+                        {
+                            "call `fs.read` to inspect non-secret lines and retry with exact `old_string` (Hashline is disabled on redacted sensitive files)."
+                        } else {
+                            "call `fs.read` with `with_hashes=true` to inspect exact lines and retry using Hashline (`checksum` + `start_line`/`end_line`)."
+                        };
                         return Ok(ToolResult::err_text(format!(
-                            "old_string not found in {}: call `fs.read` with `with_hashes=true` to inspect exact lines and retry using Hashline (`checksum` + `start_line`/`end_line`).",
+                            "old_string not found in {}: {hint}",
                             args.path
                         )));
                     }
@@ -397,5 +412,39 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn hashline_edit_on_redacted_sensitive_file_fails_fast_without_checksum_deadlock() {
+        let (tmp, workdir) = make_workdir();
+        let env_path = tmp.path().join(".env");
+        let raw = "APP_ENV=dev\nAPI_KEY=sk-secret-1234567890abcdef\n";
+        std::fs::write(&env_path, raw).expect("write .env");
+        let redacted_cs = crate::fs::hashline::file_checksum(&minicoding_core::policy::redact(raw));
+        let raw_cs = crate::fs::hashline::file_checksum(raw);
+
+        let ctx = ToolContext::new(workdir, "test".to_string());
+        let tool = FsEdit::new();
+        let res = tool
+            .execute(
+                json!({
+                    "path": ".env",
+                    "checksum": redacted_cs,
+                    "start_line": 1,
+                    "end_line": 1,
+                    "new_string": "APP_ENV=prod"
+                }),
+                &ctx,
+            )
+            .await
+            .expect("returns actionable error result");
+        assert!(res.is_error);
+        let text = text_of(&res);
+        assert!(text.contains("Hashline mode is disabled"));
+        assert!(text.contains("old_string"));
+        assert!(
+            !text.contains(&raw_cs),
+            "must not leak raw disk checksum of redacted file: {text}"
+        );
     }
 }

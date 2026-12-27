@@ -615,7 +615,7 @@ mod tests {
         let mut got_token = false;
         while let Ok(event) = rx.try_recv() {
             if let Event::Token(t) = event
-                && t == "event-test"
+                && t.as_ref() == "event-test"
             {
                 got_token = true;
             }

@@ -46,7 +46,9 @@ pub fn is_reasoning_model_name(model: &str) -> bool {
     base.starts_with("o1")
         || base.starts_with("o3")
         || base.starts_with("o4")
+        || base.starts_with("o5")
         || base.starts_with("gpt-5")
+        || base.starts_with("deepseek-r")
 }
 
 /// 将单个 `tool_call_id` 清洗为 ASCII 字母/数字/`_`/`-` 并在超长时以稳定 FNV-1a 哈希后缀压缩。

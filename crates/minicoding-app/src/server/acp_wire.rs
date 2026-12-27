@@ -249,12 +249,14 @@ pub(super) async fn write_ndjson_line(
     Ok(())
 }
 
-/// 将内部 `EventKind` 构造为标准 ACP v1 `session/update` 通知载荷（保留 `sessionId` 与 `sessionUpdate` 判别字段）。
+/// 将内部 `EventKind` 构造为标准 ACP v1 `session/update` 通知载荷（保留 `sessionId` 与 `sessionUpdate` 判别字段；
+/// 传入会话 `workdir` 时将相对工具路径解析为绝对路径并确保 `locations[].line` 严格为 1-based）。
 #[must_use]
 pub(super) fn build_acp_v1_session_update(
     session_id: &str,
     seq: u64,
     kind: &EventKind,
+    workdir: Option<&camino::Utf8Path>,
 ) -> Option<serde_json::Value> {
     let update = match kind {
         EventKind::Token { text } => serde_json::json!({
@@ -270,7 +272,7 @@ pub(super) fn build_acp_v1_session_update(
             tool,
             input,
         } => {
-            let locations = extract_acp_locations(input);
+            let locations = extract_acp_locations(input, workdir);
             let mut obj = serde_json::json!({
                 "sessionUpdate": "tool_call",
                 "toolCallId": call_id,
@@ -330,13 +332,24 @@ pub(super) fn build_acp_v1_session_update(
     }))
 }
 
-fn extract_acp_locations(input: &serde_json::Value) -> Vec<serde_json::Value> {
+/// 提取符合 ACP 1.0 规范的工具调用定位列表（绝对路径 + 严格 1-based 行号）。
+fn extract_acp_locations(
+    input: &serde_json::Value,
+    workdir: Option<&camino::Utf8Path>,
+) -> Vec<serde_json::Value> {
     let mut locations = Vec::new();
+    // `line` 与 `start_line` 已是 1-based；`fs.read` 的 `offset` 是 0-based，需 +1 转为 ACP 1.0 要求的 1-based 行号。
     let line = input
         .get("line")
         .or_else(|| input.get("start_line"))
-        .or_else(|| input.get("offset"))
-        .and_then(serde_json::Value::as_u64);
+        .and_then(serde_json::Value::as_u64)
+        .map(|n| n.max(1))
+        .or_else(|| {
+            input
+                .get("offset")
+                .and_then(serde_json::Value::as_u64)
+                .map(|off| off.saturating_add(1))
+        });
     for key in ["path", "file"] {
         if let Some(p) = input
             .get(key)
@@ -344,7 +357,11 @@ fn extract_acp_locations(input: &serde_json::Value) -> Vec<serde_json::Value> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let mut loc = serde_json::json!({ "path": p });
+            let resolved_path = match workdir {
+                Some(wd) if !std::path::Path::new(p).is_absolute() => wd.join(p).to_string(),
+                _ => p.to_string(),
+            };
+            let mut loc = serde_json::json!({ "path": resolved_path });
             if let Some(ln) = line
                 && let Some(m) = loc.as_object_mut()
             {
@@ -366,11 +383,13 @@ pub(super) struct AcpClientCapabilities {
     pub(super) elicitation_url: bool,
 }
 
-/// 从 `initialize` 请求的 `params.clientCapabilities` 解析客户端 Elicitation 能力。
+/// 从 `initialize` 请求的 `params.clientCapabilities`（ACP v1）或 `params.capabilities`（ACP v2 Preview）
+/// 解析客户端 Elicitation 能力。
 #[must_use]
 pub(super) fn parse_client_capabilities(params: &serde_json::Value) -> AcpClientCapabilities {
     let Some(elicit) = params
         .get("clientCapabilities")
+        .or_else(|| params.get("capabilities"))
         .and_then(|c| c.get("elicitation"))
         .and_then(serde_json::Value::as_object)
     else {

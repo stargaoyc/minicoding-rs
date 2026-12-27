@@ -343,7 +343,8 @@ pub fn run_exec_command(cmd: &ExecCommand) -> Result<i32> {
             )
             .await
             {
-                eprintln!("MCP 工具注册失败: {e}");
+                eprintln!("MCP 工具注册失败（required server 未满足，fail-closed 中止）: {e}");
+                return 1;
             }
         }
         // Event Sourcing：初始化事件流（exec 始终新建会话，持久化 SessionCreated）。
@@ -351,7 +352,10 @@ pub fn run_exec_command(cmd: &ExecCommand) -> Result<i32> {
             eprintln!("初始化事件流失败: {e}");
             return 1;
         }
-        run_single_turn(&rt, effective_prompt, cmd.output).await
+        let code = run_single_turn(&rt, effective_prompt, cmd.output).await;
+        rt.root_cancel_token().cancel();
+        tokio::task::yield_now().await;
+        code
     });
     if exit_code == 0 && (cmd.review || rt.verify_review_diff()) {
         let review_rc = crate::cli::commands::review::run_review_sensor(

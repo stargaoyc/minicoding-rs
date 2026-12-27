@@ -182,9 +182,12 @@ pub fn sse_live(session: Arc<ServerSession>) -> ReceiverStream<Result<String, In
     ReceiverStream::new(rx)
 }
 
-/// 从已带 seq 的实时通道转发新事件到 SSE 流，直到客户端断连。
+/// 从已带 seq 的实时通道转发新事件到 SSE 流，直到客户端断连、会话删除或服务端停机。
 ///
 /// `floor` 用于跳过重放窗口与实时订阅之间的重叠事件。
+/// 同时监听 `tx.closed()` 与 `session.shutdown_token().cancelled()`，彻底消除：
+/// ① 客户端静默断开后空闲会话 `sse_subscribers` 永不归零、无法被空闲驱逐的泄漏；
+/// ② 会话删除或 HTTP 优雅停机时 SSE 任务持有 `Arc<ServerSession>` 导致 `sequenced_tx` 永不关闭的挂起。
 async fn forward_live_events(
     session: Arc<ServerSession>,
     tx: mpsc::Sender<Result<String, Infallible>>,
@@ -192,27 +195,37 @@ async fn forward_live_events(
     floor: u64,
 ) {
     let mut floor = floor;
+    let shutdown = session.shutdown_token();
     loop {
-        match rx.recv().await {
-            Ok((seq, kind)) => {
-                if seq <= floor {
-                    continue; // 重放窗口重叠，幂等去重
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            () = tx.closed() => break,
+            recv = rx.recv() => match recv {
+                Ok((seq, kind)) => {
+                    if seq <= floor {
+                        continue; // 重放窗口重叠，幂等去重
+                    }
+                    floor = seq;
+                    let sse = format_sse_dto(seq, kind);
+                    if tx.send(Ok(sse)).await.is_err() {
+                        // 客户端断连
+                        break;
+                    }
                 }
-                floor = seq;
-                let sse = format_sse_dto(seq, kind);
-                if tx.send(Ok(sse)).await.is_err() {
-                    // 客户端断连
-                    break;
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    // broadcast 溢出——发 RehydrateRequired（携带实际已交付游标 floor 与当前 seq）
+                    let current = session.cursor.lock().await.current_seq();
+                    if tx
+                        .send(Ok(format_rehydrate(session.session_id(), floor, current)))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                // broadcast 溢出——发 RehydrateRequired（携带实际已交付游标 floor 与当前 seq）
-                let current = session.cursor.lock().await.current_seq();
-                let _ = tx
-                    .send(Ok(format_rehydrate(session.session_id(), floor, current)))
-                    .await;
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         }
     }
 }

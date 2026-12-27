@@ -40,11 +40,11 @@ export function saveServerToken(token: string): void {
 
 /** Web 模式 provider + 模型/上下文参数（子集，不含 api_key，C-04）。 */
 export interface WebProviderSettings {
-  /** Provider 标识：`openai` / `anthropic` / `ollama`。 */
+  /** Provider 协议标识：`openai` / `openai-responses`。 */
   default: string;
   /** API base URL。 */
   api_base: string;
-  /** 模型名。 */
+  /** 模型名（留空由服务端/环境变量决定）。 */
   model: string;
   /** LLM 请求超时（秒，默认 120）。 */
   timeout_sec?: number;
@@ -58,11 +58,11 @@ export interface WebProviderSettings {
   compress?: boolean;
 }
 
-/** 默认值（与 `PROVIDER_OPTIONS[0]` 对齐）。 */
+/** 默认值（与 `PROVIDER_OPTIONS[0]` 对齐，不硬编码过时模型名）。 */
 const DEFAULTS: WebProviderSettings = {
   default: "openai",
   api_base: "https://api.openai.com/v1",
-  model: "gpt-4o",
+  model: "",
   timeout_sec: 120,
   max_retries: 3,
   small_model: undefined,

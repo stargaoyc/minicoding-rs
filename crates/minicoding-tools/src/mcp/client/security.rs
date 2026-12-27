@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 /// Return true if an environment variable name looks like a host secret/credential.
 pub(super) fn is_sensitive_host_env_var(var: &str) -> bool {
-    let upper = var.to_ascii_uppercase();
+    let upper = var.trim().to_ascii_uppercase();
     matches!(
         upper.as_str(),
         "OPENAI_API_KEY"
@@ -18,17 +18,81 @@ pub(super) fn is_sensitive_host_env_var(var: &str) -> bool {
             | "AWS_ACCESS_KEY_ID"
             | "GITHUB_TOKEN"
             | "GH_TOKEN"
-    ) || upper.ends_with("_API_KEY")
+            | "DATABASE_URL"
+            | "REDIS_URL"
+    ) || upper.starts_with("MINICODING_")
+        || upper.ends_with("_API_KEY")
         || upper.ends_with("_SECRET")
         || upper.ends_with("_SECRET_KEY")
         || upper.ends_with("_ACCESS_KEY")
         || upper.ends_with("_PRIVATE_KEY")
         || upper.ends_with("_PASSWORD")
         || upper.ends_with("_TOKEN")
+        || upper.ends_with("_CREDENTIAL")
+        || upper.ends_with("_CREDENTIALS")
+}
+
+/// 校验嵌入或直连的 IPv4 地址是否属于云元数据 / 链路本地 / 未指定 / 多播禁区（放行本机开发回环与私网服务）。
+fn is_blocked_mcp_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.octets()[0] == 0
+}
+
+/// 校验 IPv6 地址（含 IPv4-mapped / IPv4-compatible / NAT64 / 6to4 / Teredo 隧道封装）是否命中 MCP HTTP SSRF 禁区。
+fn is_blocked_mcp_ipv6(v6: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return is_blocked_mcp_ipv4(v4);
+    }
+    let segs = v6.segments();
+    // IPv4-compatible IPv6 (`::a.b.c.d`, `::/96` excluding `::` and `::1`)
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && !(segs[6] == 0 && segs[7] <= 1) {
+        let v4 = std::net::Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_blocked_mcp_ipv4(v4);
+    }
+    // NAT64 (`64:ff9b::/96`)
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+        let v4 = std::net::Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_blocked_mcp_ipv4(v4);
+    }
+    // 6to4 (`2002::/16`)
+    if segs[0] == 0x2002 {
+        let v4 = std::net::Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            (segs[1] & 0xff) as u8,
+            (segs[2] >> 8) as u8,
+            (segs[2] & 0xff) as u8,
+        );
+        return is_blocked_mcp_ipv4(v4);
+    }
+    // Teredo (`2001::/32`) — embedded client IPv4 is bitwise inverted in segs[6..8]
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        let hi = !segs[6];
+        let lo = !segs[7];
+        let v4 = std::net::Ipv4Addr::new(
+            (hi >> 8) as u8,
+            (hi & 0xff) as u8,
+            (lo >> 8) as u8,
+            (lo & 0xff) as u8,
+        );
+        return is_blocked_mcp_ipv4(v4);
+    }
+    // 阻止未指定地址、多播、链路本地（fe80::/10）及 AWS IMDSv2 IPv6 元数据端点（fd00:ec2::254）。
+    let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+    v6.is_unspecified() || v6.is_multicast() || (segs[0] & 0xffc0) == 0xfe80 || is_aws_imds_v6
 }
 
 /// Validate MCP HTTP transport URI: allow `http`/`https` (including localhost/private
-/// dev servers), while blocking non-HTTP schemes and cloud metadata / link-local / unspecified IPs.
+/// dev servers), while blocking non-HTTP schemes and cloud metadata / link-local / multicast /
+/// unspecified IPs (including IPv6 tunneling encodings).
 pub(super) fn validate_mcp_http_url(server: &str, url: &str) -> Result<(), McpError> {
     let uri: http::Uri = url.parse().map_err(|e| McpError::StartFailed {
         server: server.to_string(),
@@ -66,24 +130,15 @@ pub(super) fn validate_mcp_http_url(server: &str, url: &str) -> Result<(), McpEr
     }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         let blocked = match ip {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_link_local() || v4.is_unspecified() || v4.octets()[0] == 0
-            }
-            std::net::IpAddr::V6(v6) => {
-                if let Some(v4) = v6.to_ipv4_mapped() {
-                    v4.is_link_local() || v4.is_unspecified() || v4.octets()[0] == 0
-                } else {
-                    // 阻止未指定地址、链路本地（fe80::/10）及 AWS IMDSv2 IPv6 元数据端点（fd00:ec2::254）。
-                    let segs = v6.segments();
-                    let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
-                    v6.is_unspecified() || (segs[0] & 0xffc0) == 0xfe80 || is_aws_imds_v6
-                }
-            }
+            std::net::IpAddr::V4(v4) => is_blocked_mcp_ipv4(v4),
+            std::net::IpAddr::V6(v6) => is_blocked_mcp_ipv6(v6),
         };
         if blocked {
             return Err(McpError::StartFailed {
                 server: server.to_string(),
-                reason: format!("SSRF blocked for MCP HTTP URL `{url}` (link-local/unspecified)"),
+                reason: format!(
+                    "SSRF blocked for MCP HTTP URL `{url}` (link-local/unspecified/multicast)"
+                ),
             });
         }
     }

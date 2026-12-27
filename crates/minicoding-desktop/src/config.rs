@@ -19,6 +19,18 @@ use minicoding_core::util::fs_private::write_private;
 #[cfg(feature = "desktop")]
 use minicoding_core::util::{KEYRING_ACCOUNT, KEYRING_SERVICE};
 
+static DESKTOP_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn unique_tmp_path(target: &camino::Utf8Path) -> camino::Utf8PathBuf {
+    let seq = DESKTOP_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    camino::Utf8PathBuf::from(format!(
+        "{}.{}.{}.tmp",
+        target.as_str(),
+        std::process::id(),
+        seq
+    ))
+}
+
 /// 读取 provider 配置（从 `~/.minicoding/config.toml`）。
 ///
 /// 配置文件不存在时返回默认值（`openai` + `https://api.openai.com/v1`）。
@@ -75,12 +87,18 @@ pub fn save_provider_config(
         paths::ensure_private_dir(parent).with_context(|| format!("创建配置目录失败: {parent}"))?;
     }
     let serialized = toml::to_string_pretty(&config).context("序列化配置失败")?;
-    // 原子写入（0600 权限）：tmp + rename
-    let tmp = config_path.with_extension("toml.tmp");
-    write_private(tmp.as_std_path(), serialized.as_bytes())
-        .with_context(|| format!("写入配置临时文件失败: {tmp}"))?;
-    std::fs::rename(&tmp, &config_path)
-        .with_context(|| format!("rename 配置文件失败: {tmp} -> {config_path}"))?;
+    // 原子写入（0600 权限 + 唯一临时文件名 + 失败清理）：防并发保存互相覆盖或残留 tmp
+    let tmp = unique_tmp_path(&config_path);
+    let write_res = write_private(tmp.as_std_path(), serialized.as_bytes())
+        .with_context(|| format!("写入配置临时文件失败: {tmp}"))
+        .and_then(|()| {
+            std::fs::rename(&tmp, &config_path)
+                .with_context(|| format!("rename 配置文件失败: {tmp} -> {config_path}"))
+        });
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res?;
     log::info!("provider 配置已保存: {config_path}");
     Ok(())
 }
@@ -141,6 +159,13 @@ pub fn store_api_key(key: &str) -> Result<()> {
                 .map_err(|e| anyhow::anyhow!("keyring set 失败: {e}"))
         }) {
         Ok(()) => {
+            // 若此前曾因 keyring 不可用落盘过明文 credentials 文件，keyring 恢复后清理陈旧明文副本（C-04）。
+            if let Ok(home) = paths::minicoding_home() {
+                let fallback = home.join("credentials");
+                if fallback.exists() {
+                    let _ = std::fs::remove_file(&fallback);
+                }
+            }
             log::info!("api key 已写入 OS keyring");
             Ok(())
         }
@@ -150,11 +175,17 @@ pub fn store_api_key(key: &str) -> Result<()> {
             paths::ensure_private_dir(&home)
                 .with_context(|| format!("创建配置目录失败: {home}"))?;
             let path = home.join("credentials");
-            let tmp = path.with_extension("tmp");
-            write_private(tmp.as_std_path(), key.as_bytes())
-                .with_context(|| format!("写入 credentials 临时文件失败: {tmp}"))?;
-            std::fs::rename(&tmp, &path)
-                .with_context(|| format!("rename credentials 文件失败: {tmp} -> {path}"))?;
+            let tmp = unique_tmp_path(&path);
+            let write_res = write_private(tmp.as_std_path(), key.as_bytes())
+                .with_context(|| format!("写入 credentials 临时文件失败: {tmp}"))
+                .and_then(|()| {
+                    std::fs::rename(&tmp, &path)
+                        .with_context(|| format!("rename credentials 文件失败: {tmp} -> {path}"))
+                });
+            if write_res.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            write_res?;
             log::info!("api key 已写入文件 fallback（0600）");
             Ok(())
         }

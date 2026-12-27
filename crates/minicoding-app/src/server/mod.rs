@@ -32,7 +32,6 @@ pub mod acp;
 pub(crate) mod bounded_io;
 pub mod control_api;
 pub mod http;
-pub mod otel_init;
 pub mod prompter;
 pub mod runtime_builder;
 pub mod session_mgr;

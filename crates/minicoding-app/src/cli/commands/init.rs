@@ -1,10 +1,10 @@
 //! 30 秒开箱引导向导（`minicoding init [--yes]`，RFC-0004 Track 4）。
 //!
 //! 解决新用户首次上手配置摩擦力过高的问题：
-//! 1. 自动探测环境变量中的 API Key（`ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `DEEPSEEK_API_KEY`）
-//!    或本机 Ollama 服务；
-//! 2. 以 `0600` 权限生成 `~/.minicoding/config.toml`（严守 C-04：只写 `env:VAR` 引用，绝不落明文密钥；
-//!    默认开启 `[storage] backend = "sqlite"` 与正交 V2 压缩参数）；
+//! 1. 自动探测环境变量中的 API Key（`OPENAI_API_KEY` / `DEEPSEEK_API_KEY`）
+//!    或本机 Ollama `OpenAI` 兼容服务（`http://localhost:11434/v1`）；
+//! 2. 以 `0600` 权限生成 `~/.minicoding/config.toml`（严守 C-04：只写 `env:VAR` 引用或存系统 Keyring，
+//!    绝不落明文密钥；默认开启 `[storage] backend = "sqlite"` 与正交 V2 压缩参数；不硬编码过时模型名）；
 //! 3. 可选在当前工作区生成 `AGENTS.md` 项目约束骨架（已有文件绝不覆盖，除非显式 `--force`）。
 
 use anyhow::{Context, Result};
@@ -12,9 +12,12 @@ use camino::{Utf8Path, Utf8PathBuf};
 use clap::Args;
 use minicoding_core::paths;
 use minicoding_core::util::fs_private::write_private;
-use minicoding_providers::OLLAMA_DEFAULT_API_BASE;
+use minicoding_providers::is_loopback_api_base;
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
+
+/// 本地 Ollama `OpenAI` 兼容端点地址（通过 `default = "openai"` 统一接入，无需独立协议实现）。
+const OLLAMA_OPENAI_API_BASE: &str = "http://localhost:11434/v1";
 
 /// `minicoding init` 子命令选项。
 #[derive(Args, Debug)]
@@ -47,29 +50,19 @@ pub struct DetectedProvider {
     pub reason: &'static str,
 }
 
-/// 按优先级自动探测当前宿主机可用的 LLM Provider（纯探测，不外泄凭证）。
+/// 按优先级自动探测当前宿主机可用的 `OpenAI` 兼容端点（纯探测，不外泄凭证，不硬编码过时模型名）。
 #[must_use]
 pub fn detect_provider_from_env_with<F>(env_lookup: F, ollama_reachable: bool) -> DetectedProvider
 where
     F: Fn(&str) -> Option<String>,
 {
-    if env_lookup("ANTHROPIC_API_KEY").is_some_and(|v| !v.trim().is_empty()) {
-        return DetectedProvider {
-            default_kind: "anthropic",
-            name: None,
-            api_base: "https://api.anthropic.com",
-            api_key_ref: "env:ANTHROPIC_API_KEY",
-            model: "claude-sonnet-4-20250514",
-            reason: "detected ANTHROPIC_API_KEY in environment",
-        };
-    }
     if env_lookup("OPENAI_API_KEY").is_some_and(|v| !v.trim().is_empty()) {
         return DetectedProvider {
             default_kind: "openai",
             name: None,
             api_base: "https://api.openai.com/v1",
             api_key_ref: "env:OPENAI_API_KEY",
-            model: "gpt-4o",
+            model: "",
             reason: "detected OPENAI_API_KEY in environment",
         };
     }
@@ -79,18 +72,18 @@ where
             name: Some("deepseek"),
             api_base: "https://api.deepseek.com/v1",
             api_key_ref: "env:DEEPSEEK_API_KEY",
-            model: "deepseek-chat",
+            model: "",
             reason: "detected DEEPSEEK_API_KEY in environment",
         };
     }
     if ollama_reachable {
         return DetectedProvider {
-            default_kind: "ollama",
-            name: None,
-            api_base: OLLAMA_DEFAULT_API_BASE,
+            default_kind: "openai",
+            name: Some("ollama"),
+            api_base: OLLAMA_OPENAI_API_BASE,
             api_key_ref: "",
-            model: "qwen2.5-coder:14b",
-            reason: "detected local Ollama server on port 11434",
+            model: "",
+            reason: "detected local Ollama OpenAI-compatible server on port 11434",
         };
     }
     DetectedProvider {
@@ -98,7 +91,7 @@ where
         name: None,
         api_base: "https://api.openai.com/v1",
         api_key_ref: "env:OPENAI_API_KEY",
-        model: "gpt-4o",
+        model: "",
         reason: "no API key or local Ollama detected; generated OpenAI env-ref template",
     }
 }
@@ -205,7 +198,7 @@ pub fn render_starter_config_for_stack(
          # allow_worktree_setup_hook = false\n\
          #\n\
          # [provider.roles.fast_search]\n\
-         # model = \"gpt-4o-mini\"\n",
+         # model = \"<fast-model-id>\"\n",
         detected.default_kind, detected.api_base, detected.api_key_ref, detected.model
     )
 }
@@ -253,10 +246,19 @@ fn render_starter_permissions_toml(stack: &DetectedProjectStack) -> String {
     )
 }
 
+fn ensure_not_symlink(path: &std::path::Path) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!("refusing to write through symlink: {}", path.display());
+    }
+    Ok(())
+}
+
 /// 将配置、推荐 `.minicoding/permissions.toml` 与可选 `AGENTS.md` 写入磁盘（可独立单测）。
 ///
 /// # Errors
-/// 目录创建或文件写入失败时返回错误。
+/// 目录创建、符号链接拒止或文件写入失败时返回错误。
 pub fn write_init_files(
     config_path: &Utf8Path,
     workdir: &Utf8Path,
@@ -267,6 +269,7 @@ pub fn write_init_files(
     let stack = detect_project_stack(workdir);
     let mut wrote_config = false;
     if force || !config_path.exists() {
+        ensure_not_symlink(config_path.as_std_path())?;
         if let Some(parent) = config_path.parent()
             && !parent.as_str().is_empty()
         {
@@ -282,6 +285,8 @@ pub fn write_init_files(
     let perm_dir = workdir.join(".minicoding");
     let perm_path = perm_dir.join("permissions.toml");
     if force || !perm_path.exists() {
+        ensure_not_symlink(perm_dir.as_std_path())?;
+        ensure_not_symlink(perm_path.as_std_path())?;
         std::fs::create_dir_all(perm_dir.as_std_path())
             .with_context(|| format!("failed to create {perm_dir}"))?;
         let perm_body = render_starter_permissions_toml(&stack);
@@ -293,6 +298,7 @@ pub fn write_init_files(
     if write_agents_md {
         let agents_path = workdir.join("AGENTS.md");
         if !agents_path.exists() {
+            ensure_not_symlink(agents_path.as_std_path())?;
             let agents_md = render_starter_agents_md(&stack);
             std::fs::write(agents_path.as_std_path(), agents_md)
                 .with_context(|| format!("failed to write {agents_path}"))?;
@@ -302,30 +308,130 @@ pub fn write_init_files(
     Ok((wrote_config, wrote_agents))
 }
 
-/// 执行 `minicoding init` 向导。
+/// 交互式引导收集纯 `OpenAI` 兼容网关、端点、模型与 Keyring API Key（零硬编码过时模型名）。
+fn run_interactive_provider_wizard()
+-> Result<(DetectedProvider, Option<String>, Option<String>, bool)> {
+    println!(
+        "minicoding init — 30 秒交互式配置向导（纯 OpenAI 协议；凭证存系统 Keyring / 0600 文件，绝不写入 config.toml）"
+    );
+    println!("选择 OpenAI 兼容网关预设:");
+    println!("  [1] OpenAI / 兼容网关（/v1/chat/completions，默认）");
+    println!("  [2] OpenAI Responses API（/v1/responses）");
+    println!("  [3] DeepSeek（OpenAI 兼容）");
+    println!("  [4] 本机 Ollama / vLLM / LM Studio（http://localhost:11434/v1，免 API Key）");
+    let choice = prompt_line("请输入编号 [1-4，回车默认 1]: ")?;
+    let mut detected = match choice.trim() {
+        "2" => DetectedProvider {
+            default_kind: "openai-responses",
+            name: None,
+            api_base: "https://api.openai.com/v1",
+            api_key_ref: "",
+            model: "",
+            reason: "selected OpenAI Responses API interactively",
+        },
+        "3" => DetectedProvider {
+            default_kind: "openai",
+            name: Some("deepseek"),
+            api_base: "https://api.deepseek.com/v1",
+            api_key_ref: "",
+            model: "",
+            reason: "selected DeepSeek OpenAI-compatible preset interactively",
+        },
+        "4" => DetectedProvider {
+            default_kind: "openai",
+            name: Some("ollama"),
+            api_base: OLLAMA_OPENAI_API_BASE,
+            api_key_ref: "",
+            model: "",
+            reason: "selected local Ollama OpenAI-compatible preset interactively",
+        },
+        _ => DetectedProvider {
+            default_kind: "openai",
+            name: None,
+            api_base: "https://api.openai.com/v1",
+            api_key_ref: "",
+            model: "",
+            reason: "selected OpenAI interactively",
+        },
+    };
+
+    let base_in = prompt_line(&format!("API Base [回车默认 {}]: ", detected.api_base))?;
+    let custom_api_base = (!base_in.trim().is_empty()).then(|| base_in.trim().to_string());
+    let effective_base = custom_api_base.as_deref().unwrap_or(detected.api_base);
+    let model_in = prompt_line("默认模型 ID（留空则通过 OPENAI_MODEL 或 config.toml 指定）: ")?;
+    let custom_model = (!model_in.trim().is_empty()).then(|| model_in.trim().to_string());
+    let mut stored_in_keyring = false;
+
+    if is_loopback_api_base(effective_base) {
+        println!(
+            "提示：本机 Ollama 兼容 OpenAI 协议时建议设置环境变量 OLLAMA_CONTEXT_LENGTH=32768 以避免默认 4K 截断。"
+        );
+    } else {
+        let secret = rpassword::prompt_password(
+            "请输入 API Key（隐藏回显，将安全存入系统 Keyring；留空则稍后配置环境变量）: ",
+        )
+        .unwrap_or_default();
+        let trimmed_secret = secret.trim();
+        if trimmed_secret.is_empty() {
+            detected.api_key_ref = if detected.name == Some("deepseek") {
+                "env:DEEPSEEK_API_KEY"
+            } else {
+                "env:OPENAI_API_KEY"
+            };
+        } else {
+            crate::cli::cred::store_api_key(trimmed_secret)
+                .context("保存 API Key 至系统凭证存储失败")?;
+            stored_in_keyring = true;
+            println!("已将 API Key 安全写入系统 Keyring / 0600 凭证存储（C-04）。");
+        }
+    }
+    Ok((detected, custom_api_base, custom_model, stored_in_keyring))
+}
+
+/// 执行 `minicoding init` 向导（终端交互模式下引导选择 Provider、确认模型并安全写入 Keyring）。
 ///
 /// # Errors
-/// 路径解析或文件写入失败时返回错误。
+/// 路径解析、终端交互读取或文件写入失败时返回错误。
 pub fn run_init_command(cmd: &InitCommand) -> Result<()> {
-    let detected = detect_provider_from_env_with(|k| std::env::var(k).ok(), probe_local_ollama());
+    use std::io::IsTerminal;
+
+    let mut detected =
+        detect_provider_from_env_with(|k| std::env::var(k).ok(), probe_local_ollama());
     let config_path =
         paths::config_path().context("failed to resolve ~/.minicoding/config.toml")?;
     let workdir = Utf8PathBuf::from(&cmd.workdir);
 
-    println!("minicoding init — {}", detected.reason);
-    println!(
-        "  provider = {} | model = {} | storage = sqlite",
-        detected.default_kind, detected.model
-    );
+    let interactive_tty =
+        !cmd.yes && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let needs_onboarding = detected.reason.starts_with("no API key") || cmd.force;
+    let mut custom_api_base: Option<String> = None;
+    let mut custom_model: Option<String> = None;
+    let mut stored_in_keyring = false;
+
+    if interactive_tty && needs_onboarding && (cmd.force || !config_path.exists()) {
+        let (d, base, model, stored) = run_interactive_provider_wizard()?;
+        detected = d;
+        custom_api_base = base;
+        custom_model = model;
+        stored_in_keyring = stored;
+    } else {
+        println!("minicoding init — {}", detected.reason);
+        println!(
+            "  provider = {} | model = {} | storage = sqlite",
+            detected.default_kind, detected.model
+        );
+    }
 
     if !cmd.yes && config_path.exists() && !cmd.force {
         println!("Existing config preserved at {config_path} (pass `--force` to overwrite).");
     }
 
-    let (wrote_cfg, wrote_agents) = write_init_files(
+    let (wrote_cfg, wrote_agents) = write_init_files_with_overrides(
         &config_path,
         &workdir,
         &detected,
+        custom_api_base.as_deref(),
+        custom_model.as_deref(),
         cmd.force,
         !cmd.no_agents_md,
     )?;
@@ -338,8 +444,58 @@ pub fn run_init_command(cmd: &InitCommand) -> Result<()> {
     if wrote_agents {
         println!("Created {workdir}/AGENTS.md starter guide.");
     }
-    println!("Ready! Run `minicoding --session` or `minicoding \"explain this repo\"`.");
+    if stored_in_keyring
+        || is_loopback_api_base(custom_api_base.as_deref().unwrap_or(detected.api_base))
+        || !detected.api_key_ref.is_empty()
+    {
+        println!("Ready! Run `minicoding --session` or `minicoding \"explain this repo\"`.");
+    }
     Ok(())
+}
+
+fn prompt_line(prompt: &str) -> Result<String> {
+    use std::io::Write as _;
+    print!("{prompt}");
+    std::io::stdout().flush().context("flush stdout")?;
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .context("read interactive input")?;
+    Ok(line)
+}
+
+fn write_init_files_with_overrides(
+    config_path: &Utf8Path,
+    workdir: &Utf8Path,
+    detected: &DetectedProvider,
+    api_base_override: Option<&str>,
+    model_override: Option<&str>,
+    force: bool,
+    write_agents_md: bool,
+) -> Result<(bool, bool)> {
+    let (wrote_cfg, wrote_agents) =
+        write_init_files(config_path, workdir, detected, force, write_agents_md)?;
+    if wrote_cfg && (api_base_override.is_some() || model_override.is_some()) {
+        let mut text = std::fs::read_to_string(config_path.as_std_path())
+            .with_context(|| format!("failed to re-read {config_path}"))?;
+        if let Some(base) = api_base_override {
+            let esc = base.replace('\\', "\\\\").replace('"', "\\\"");
+            text = text.replace(
+                &format!("api_base = \"{}\"", detected.api_base),
+                &format!("api_base = \"{esc}\""),
+            );
+        }
+        if let Some(model) = model_override {
+            let esc = model.replace('\\', "\\\\").replace('"', "\\\"");
+            text = text.replace(
+                &format!("model = \"{}\"", detected.model),
+                &format!("model = \"{esc}\""),
+            );
+        }
+        write_private(config_path.as_std_path(), text.as_bytes())
+            .with_context(|| format!("failed to update {config_path}"))?;
+    }
+    Ok((wrote_cfg, wrote_agents))
 }
 
 #[cfg(test)]
@@ -349,20 +505,24 @@ mod tests {
 
     #[test]
     fn detects_provider_priority_and_renders_valid_runtime_config() {
-        let anthropic = detect_provider_from_env_with(
-            |k| (k == "ANTHROPIC_API_KEY").then(|| "sk-ant".into()),
+        let openai = detect_provider_from_env_with(
+            |k| (k == "OPENAI_API_KEY").then(|| "sk-openai".into()),
             true,
         );
-        assert_eq!(anthropic.default_kind, "anthropic");
-        assert_eq!(anthropic.api_key_ref, "env:ANTHROPIC_API_KEY");
+        assert_eq!(openai.default_kind, "openai");
+        assert_eq!(openai.api_key_ref, "env:OPENAI_API_KEY");
+        assert!(openai.model.is_empty(), "must not hardcode outdated model");
 
         let ollama = detect_provider_from_env_with(|_| None, true);
-        assert_eq!(ollama.default_kind, "ollama");
+        assert_eq!(ollama.default_kind, "openai");
+        assert_eq!(ollama.name, Some("ollama"));
+        assert_eq!(ollama.api_base, OLLAMA_OPENAI_API_BASE);
+        assert!(ollama.model.is_empty());
 
-        let rendered = render_starter_config(&anthropic);
+        let rendered = render_starter_config(&openai);
         let parsed: minicoding_core::config::RuntimeConfig =
             toml::from_str(&rendered).expect("rendered starter config must parse as RuntimeConfig");
-        assert_eq!(parsed.provider.default, "anthropic");
+        assert_eq!(parsed.provider.default, "openai");
         assert_eq!(
             parsed.storage.backend,
             minicoding_core::config::StorageBackend::Sqlite

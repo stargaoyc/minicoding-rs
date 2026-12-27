@@ -100,8 +100,9 @@ impl Tool for FsGlob {
                     if approx_bytes > max_output_bytes {
                         break;
                     }
-                    let entry =
-                        entry.map_err(|e| ToolError::Io(std::io::Error::other(e.to_string())))?;
+                    let Ok(entry) = entry else {
+                        continue;
+                    };
                     let Some(ft) = entry.file_type() else {
                         continue;
                     };

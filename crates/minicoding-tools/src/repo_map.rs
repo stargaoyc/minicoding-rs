@@ -28,8 +28,8 @@ const PAGERANK_ITERS: usize = 15;
 #[derive(Debug, Clone)]
 struct FileEntry {
     rel_path: String,
-    defs: Vec<(String, String)>, // (kind, symbol_name)
-    idents: HashSet<String>,
+    defs: Arc<[crate::symbol_index::SymbolEntry]>,
+    idents: Arc<HashSet<String>>,
 }
 
 /// 纯 Rust 代码骨架图只读工具（`repo.map`）。
@@ -44,26 +44,57 @@ impl Default for RepoMapTool {
 }
 
 impl RepoMapTool {
-    /// 构造 `repo.map` 工具。
+    /// 构造统一的代码骨架与符号导航只读工具（`repo.map`，合并原 `repo.symbol` 的全部子动作）。
     #[must_use]
     pub fn new() -> Self {
         let schema = ToolSchema {
             name: "repo.map".to_string(),
-            description: "Generate a PageRank-ranked repository symbol skeleton map (Rust/TS/JS/Python/Go) within a compact token budget. Optionally pass focus_files to bias ranking toward related modules.".to_string(),
+            description: "Unified offline code navigation & symbol index tool across Rust/TS/JS/Python/Go repositories (shared mtime-cached index). Default `action=\"map\"` returns a PageRank-ranked repository skeleton map; also supports `action=\"search\"` (fuzzy symbol search), `definition` (jump to file:line:col with snippet), `references` (cross-file call sites), and `outline` (single-file symbol tree).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["map", "search", "definition", "references", "outline"],
+                        "default": "map",
+                        "description": "Operation mode: `map` (default PageRank repo skeleton), `search`, `definition`, `references`, or `outline`."
+                    },
                     "token_budget": {
                         "type": "integer",
                         "minimum": 200,
                         "maximum": 8000,
                         "default": DEFAULT_TOKEN_BUDGET,
-                        "description": "Approximate token budget for the rendered repository map"
+                        "description": "For `action=\"map\"`: approximate token budget for the rendered repository map."
                     },
                     "focus_files": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional workspace-relative paths to personalize PageRank bias"
+                        "description": "For `action=\"map\"`: optional workspace-relative paths to personalize PageRank bias."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "For `search`/`definition`/`references`: symbol name or fuzzy query (supports `Scope::method`)."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "For `outline` (required) or `definition`/`references` with `line`+`character`: workspace-relative file path."
+                    },
+                    "line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional 1-based line number to resolve symbol at cursor when `query` is omitted."
+                    },
+                    "character": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional 1-based column number to resolve symbol at cursor when `query` is omitted."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "default": 30,
+                        "description": "For symbol actions: maximum number of results to return."
                     }
                 }
             }),
@@ -87,8 +118,20 @@ impl Tool for RepoMapTool {
         input: Value,
         ctx: &ToolContext,
     ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
-        let workdir = ctx.workdir.clone();
+        let ctx_cloned = ctx.clone();
         Box::pin(async move {
+            let action = input
+                .get("action")
+                .and_then(Value::as_str)
+                .map_or("map", str::trim)
+                .to_ascii_lowercase();
+            if action != "map" && !action.is_empty() {
+                return crate::symbol_index::execute_symbol_action(&action, input, &ctx_cloned)
+                    .await;
+            }
+
+            let workdir = ctx_cloned.workdir;
+            let canceller = ctx_cloned.canceller;
             let token_budget = input
                 .get("token_budget")
                 .and_then(Value::as_u64)
@@ -104,11 +147,12 @@ impl Tool for RepoMapTool {
                         .collect()
                 });
 
-            let map_text = tokio::task::spawn_blocking(move || {
-                build_repo_map(&workdir, token_budget, &focus_files)
-            })
-            .await
-            .map_err(|e| ToolError::Exec(format!("repo.map task failed: {e}")))?;
+            let map_text = tokio::select! {
+                () = canceller.cancelled() => return Err(ToolError::Cancelled),
+                res = tokio::task::spawn_blocking(move || {
+                    build_repo_map(&workdir, token_budget, &focus_files)
+                }) => res.map_err(|e| ToolError::Exec(format!("repo.map task failed: {e}")))?,
+            };
 
             Ok(ToolResult::ok_text(map_text))
         })
@@ -119,16 +163,19 @@ impl Tool for RepoMapTool {
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
 pub fn build_repo_map(workdir: &Utf8Path, token_budget: usize, focus_files: &[String]) -> String {
-    let entries = collect_source_entries(workdir);
+    let entries = collect_source_entries(workdir, focus_files);
     if entries.is_empty() {
         return "(no supported source files found in workspace)".to_string();
     }
 
-    // 符号名 -> 定义该符号的文件索引列表
-    let mut symbol_definers: HashMap<String, Vec<usize>> = HashMap::new();
+    // 符号名 -> 定义该符号的文件索引列表（借用 `&str`，零 String 堆克隆）
+    let mut symbol_definers: HashMap<&str, Vec<usize>> = HashMap::new();
     for (idx, entry) in entries.iter().enumerate() {
-        for (_, sym) in &entry.defs {
-            symbol_definers.entry(sym.clone()).or_default().push(idx);
+        for sym in entry.defs.iter() {
+            symbol_definers
+                .entry(sym.name.as_str())
+                .or_default()
+                .push(idx);
         }
     }
 
@@ -137,8 +184,8 @@ pub fn build_repo_map(workdir: &Utf8Path, token_budget: usize, focus_files: &[St
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (src, entry) in entries.iter().enumerate() {
         let mut targets: HashSet<usize> = HashSet::new();
-        for ident in &entry.idents {
-            if let Some(definers) = symbol_definers.get(ident) {
+        for ident in entry.idents.iter() {
+            if let Some(definers) = symbol_definers.get(ident.as_str()) {
                 for &dst in definers {
                     if dst != src {
                         targets.insert(dst);
@@ -200,8 +247,8 @@ pub fn build_repo_map(workdir: &Utf8Path, token_budget: usize, focus_files: &[St
             continue;
         }
         let mut section = format!("\n{}:\n", entry.rel_path);
-        for (kind, name) in entry.defs.iter().take(24) {
-            let _ = writeln!(section, "  {kind} {name}");
+        for sym in entry.defs.iter().take(24) {
+            let _ = writeln!(section, "  {} {}", sym.kind, sym.name);
         }
         if entry.defs.len() > 24 {
             let _ = writeln!(section, "  ... (+{} more symbols)", entry.defs.len() - 24);
@@ -216,8 +263,8 @@ pub fn build_repo_map(workdir: &Utf8Path, token_budget: usize, focus_files: &[St
     out
 }
 
-fn collect_source_entries(workdir: &Utf8Path) -> Vec<FileEntry> {
-    crate::symbol_index::snapshot_repo_map_entries(workdir, MAX_SCANNED_FILES)
+fn collect_source_entries(workdir: &Utf8Path, focus_files: &[String]) -> Vec<FileEntry> {
+    crate::symbol_index::snapshot_repo_map_entries(workdir, MAX_SCANNED_FILES, focus_files)
         .into_iter()
         .map(|(rel_path, defs, idents)| FileEntry {
             rel_path,
@@ -227,10 +274,9 @@ fn collect_source_entries(workdir: &Utf8Path) -> Vec<FileEntry> {
         .collect()
 }
 
-/// 注册 `repo.map` 与 `repo.symbol` 增量代码导航工具到 `ToolRegistry`。
+/// 注册统一代码导航与增量符号索引工具（`repo.map`）到 `ToolRegistry`。
 pub fn register_repo_map_tool(registry: &mut ToolRegistry) {
     registry.register(Arc::new(RepoMapTool::new()));
-    registry.register(Arc::new(crate::symbol_index::RepoSymbolTool::new()));
 }
 
 #[cfg(test)]
@@ -267,5 +313,45 @@ mod tests {
         );
         assert!(rendered.contains("struct EngineConfig"));
         assert!(rendered.contains("fn run_engine"));
+    }
+
+    #[tokio::test]
+    async fn unified_repo_map_handles_default_map_and_symbol_actions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = camino::Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        std::fs::write(
+            root.join("svc.rs"),
+            "pub struct BillingEngine {}\nimpl BillingEngine {\n    pub fn charge(&self) {}\n}\n",
+        )
+        .unwrap();
+        let tool = RepoMapTool::new();
+        let ctx = ToolContext::new(root, "s1".to_string());
+
+        let map_res = tool.execute(json!({}), &ctx).await.expect("default map");
+        let minicoding_core::model::ToolContent::Text(map_txt) = map_res.content else {
+            panic!("expected text");
+        };
+        assert!(map_txt.contains("BillingEngine"));
+
+        let def_res = tool
+            .execute(
+                json!({ "action": "definition", "query": "BillingEngine::charge" }),
+                &ctx,
+            )
+            .await
+            .expect("definition");
+        let minicoding_core::model::ToolContent::Text(def_txt) = def_res.content else {
+            panic!("expected text");
+        };
+        assert!(def_txt.contains("svc.rs:3"));
+
+        let out_res = tool
+            .execute(json!({ "action": "outline", "path": "svc.rs" }), &ctx)
+            .await
+            .expect("outline");
+        let minicoding_core::model::ToolContent::Text(out_txt) = out_res.content else {
+            panic!("expected text");
+        };
+        assert!(out_txt.contains("BillingEngine::charge"));
     }
 }

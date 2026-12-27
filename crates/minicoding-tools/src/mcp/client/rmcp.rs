@@ -474,15 +474,27 @@ impl McpClient for RmcpClient {
         let connections = self.connections.clone();
         let inflight = self.inflight.clone();
         Box::pin(async move {
-            // 1. 检查 inflight（read lock）：已有同 key 的进行中请求则共享其结果
-            {
+            // 仅对显式声明 `ToolHint::ReadOnly` 的 MCP 工具启用并发 `inflight` 请求合并；
+            // 副作用/未知工具跳过合并，防止并发写/发消息请求被静默折叠而漏执行。
+            let is_readonly = {
+                let full_name = crate::mcp::naming::mcp_tool_name(&server, &tool).ok();
+                let guard = connections.read().await;
+                guard.get(&server).is_some_and(|conn| {
+                    full_name.as_deref().is_some_and(|n| {
+                        conn.hints.get(n) == Some(&minicoding_core::mcp::ToolHint::ReadOnly)
+                    })
+                })
+            };
+
+            // 1. 检查 inflight（read lock）：仅只读工具复用同 key 的进行中请求
+            if is_readonly {
                 let inflight_guard = inflight.read().await;
                 if let Some(shared) = inflight_guard.get(&key) {
                     let shared = shared.clone();
                     drop(inflight_guard);
                     tracing::debug!(
                         server = %server, tool = %tool,
-                        "mcp inflight merge: reusing existing request"
+                        "mcp inflight merge: reusing existing readonly request"
                     );
                     return shared
                         .await
@@ -552,39 +564,44 @@ impl McpClient for RmcpClient {
                 })
             });
 
-            // 3. 共享化并插入 inflight（write lock，double-check 防竞态）
-            let shared_fut = dispatch_fut.shared();
-            {
-                let mut inflight_guard = inflight.write().await;
-                // Double-check：write lock 期间可能有并发请求已插入同一 key
-                if let Some(existing) = inflight_guard.get(&key) {
-                    let existing = existing.clone();
-                    drop(inflight_guard);
-                    tracing::debug!(
-                        server = %server, tool = %tool,
-                        "mcp inflight merge: lost race, reusing existing request"
-                    );
-                    return existing
-                        .await
-                        .map_err(|e| map_call_failure(&server, &tool, e));
+            // 3. 仅只读工具进入共享 inflight 表（write lock，double-check 防竞态）；副作用工具直执不折叠。
+            let result = if is_readonly {
+                let shared_fut = dispatch_fut.shared();
+                {
+                    let mut inflight_guard = inflight.write().await;
+                    // Double-check：write lock 期间可能有并发请求已插入同一 key
+                    if let Some(existing) = inflight_guard.get(&key) {
+                        let existing = existing.clone();
+                        drop(inflight_guard);
+                        tracing::debug!(
+                            server = %server, tool = %tool,
+                            "mcp inflight merge: lost race, reusing existing readonly request"
+                        );
+                        return existing
+                            .await
+                            .map_err(|e| map_call_failure(&server, &tool, e));
+                    }
+                    inflight_guard.insert(key.clone(), shared_fut.clone());
                 }
-                inflight_guard.insert(key.clone(), shared_fut.clone());
-            }
 
-            // RAII 清理守卫：即使调用方 future 在 await 期间被取消/panic，也确保移除 inflight 条目防永久泄漏。
-            let mut cleanup = InflightRemoveGuard {
-                inflight: Arc::clone(&inflight),
-                key: Some(key),
+                // RAII 清理守卫：即使调用方 future 在 await 期间被取消/panic，也确保移除 inflight 条目防永久泄漏。
+                let mut cleanup = InflightRemoveGuard {
+                    inflight: Arc::clone(&inflight),
+                    key: Some(key),
+                };
+
+                // 4. 等待结果
+                let res = shared_fut.await;
+
+                // 5. 正常路径同步清理 inflight，释放守卫不再额外 spawn
+                if let Some(k) = cleanup.key.take() {
+                    let mut inflight_guard = inflight.write().await;
+                    inflight_guard.remove(&k);
+                }
+                res
+            } else {
+                dispatch_fut.await
             };
-
-            // 4. 等待结果
-            let result = shared_fut.await;
-
-            // 5. 正常路径同步清理 inflight，释放守卫不再额外 spawn
-            if let Some(k) = cleanup.key.take() {
-                let mut inflight_guard = inflight.write().await;
-                inflight_guard.remove(&k);
-            }
 
             // Metrics：MCP 工具调用计数 + 错误计数
             let result_str = match &result {

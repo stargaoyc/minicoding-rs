@@ -65,8 +65,8 @@ pub use shell::{
 };
 pub use skills::{SkillList, SkillRead, register_skill_tools};
 pub use symbol_index::{
-    RepoSymbolTool, SymbolEntry, SymbolReference, extract_file_symbols, find_definitions,
-    find_references, identifier_at_position, refresh_workspace_symbols, search_symbols,
+    SymbolEntry, SymbolReference, extract_file_symbols, find_definitions, find_references,
+    identifier_at_position, refresh_workspace_symbols, search_symbols,
 };
 pub use task::{
     InMemoryTaskStore, TaskCreate, TaskList, TaskPatch, TaskSpawn, TaskStore, TaskUpdate,
