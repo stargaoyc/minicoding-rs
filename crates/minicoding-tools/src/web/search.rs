@@ -80,7 +80,7 @@ impl Tool for WebSearch {
             let max_results: usize = params
                 .get("max_results")
                 .and_then(serde_json::Value::as_u64)
-                .map_or(5, |n| n as usize);
+                .map_or(5, |n| (n as usize).clamp(1, 20));
 
             // 整条重定向 + 读体流水线统一受 `ctx.timeout` 与 `ctx.canceller` 约束，避免慢速滴水响应体绕过超时。
             let html = tokio::select! {
@@ -144,6 +144,7 @@ async fn fetch_ddg_html(
     max_body: usize,
 ) -> Result<String, ToolError> {
     let mut current = DDG_HTML_ENDPOINT.to_string();
+    let mut use_get = false;
     let resp = {
         let mut hops = 0usize;
         loop {
@@ -161,9 +162,12 @@ async fn fetch_ddg_html(
                 .build()
                 .map_err(|e| ToolError::Exec(format!("HTTP client 构建失败: {e}")))?;
 
-            let r = client
-                .post(&current)
-                .form(&[("q", query)])
+            let req = if use_get {
+                client.get(&current)
+            } else {
+                client.post(&current).form(&[("q", query)])
+            };
+            let r = req
                 .header(
                     "User-Agent",
                     concat!("minicoding/", env!("CARGO_PKG_VERSION")),
@@ -173,6 +177,14 @@ async fn fetch_ddg_html(
                 .map_err(|e| ToolError::Exec(format!("搜索请求失败: {e}")))?;
             if !r.status().is_redirection() {
                 break r;
+            }
+            if matches!(
+                r.status(),
+                reqwest::StatusCode::MOVED_PERMANENTLY
+                    | reqwest::StatusCode::FOUND
+                    | reqwest::StatusCode::SEE_OTHER
+            ) {
+                use_get = true;
             }
             hops += 1;
             if hops > MAX_REDIRECTS {
@@ -188,6 +200,9 @@ async fn fetch_ddg_html(
                 return Err(ToolError::Exec("搜索重定向缺少 Location 头".into()));
             };
             current = super::fetch::join_redirect_url(&current, next)?;
+            if current.len() > 2048 {
+                return Err(ToolError::Exec("搜索重定向 URL 过长".into()));
+            }
         }
     };
 

@@ -126,12 +126,20 @@ pub fn load_api_key() -> Result<Option<String>> {
         }
     }
 
-    // 2. 文件 fallback：`~/.minicoding/credentials`（与 sdk/cred.rs 同一路径约定；
-    //     常量集中化后可改经共享实现）
+    // 2. 文件 fallback：`~/.minicoding/credentials`（拒绝符号链接并限定 ≤16 KiB，与 sdk/cred.rs 一致）
+    const MAX_CRED_FILE_BYTES: u64 = 16 * 1024;
     let home = minicoding_core::paths::minicoding_home().context("定位 MINICODING_HOME 失败")?;
     let path = home.join("credentials");
-    if !path.exists() {
-        return Ok(None);
+    let meta = match std::fs::symlink_metadata(path.as_std_path()) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("读取 credentials 元数据失败: {path}")),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        anyhow::bail!("安全策略拒绝读取符号链接或非常规 credentials 文件: {path}");
+    }
+    if meta.len() > MAX_CRED_FILE_BYTES {
+        anyhow::bail!("credentials 文件超过 {MAX_CRED_FILE_BYTES} 字节上限: {path}");
     }
     let raw = std::fs::read_to_string(&path)
         .with_context(|| format!("读取 credentials 文件失败: {path}"))?;
@@ -277,11 +285,18 @@ pub fn save_context_config(
         paths::ensure_private_dir(parent).with_context(|| format!("创建配置目录失败: {parent}"))?;
     }
     let serialized = toml::to_string_pretty(&config).context("序列化配置失败")?;
-    let tmp = config_path.with_extension("toml.tmp");
-    write_private(tmp.as_std_path(), serialized.as_bytes())
-        .with_context(|| format!("写入配置临时文件失败: {tmp}"))?;
-    std::fs::rename(&tmp, &config_path)
-        .with_context(|| format!("rename 配置文件失败: {tmp} -> {config_path}"))?;
+    // 原子写入（0600 权限 + 唯一临时文件名 + 失败清理，与 save_provider_config 一致）
+    let tmp = unique_tmp_path(&config_path);
+    let write_res = write_private(tmp.as_std_path(), serialized.as_bytes())
+        .with_context(|| format!("写入配置临时文件失败: {tmp}"))
+        .and_then(|()| {
+            std::fs::rename(&tmp, &config_path)
+                .with_context(|| format!("rename 配置文件失败: {tmp} -> {config_path}"))
+        });
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res?;
     log::info!("context 配置已保存: {config_path}");
     Ok(())
 }

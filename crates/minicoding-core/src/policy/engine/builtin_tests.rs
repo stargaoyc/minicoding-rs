@@ -875,10 +875,27 @@ fn auto_dev_command_blocks_outside_paths_and_config_override_flags() {
         "npm test --prefix /tmp/evil",
         "ruff check ~/.ssh/id_rsa",
         "pytest .env",
+        "pytest \\tmp\\evil.py",
+        "pytest .\\.env",
     ] {
         assert!(
             !is_safe_auto_dev_command("shell.run", &serde_json::json!({"command": cmd})),
             "Auto Mode 不得自动放行危险参数命令: {cmd}"
+        );
+    }
+
+    for readonly_escape in [
+        "cat ..\\.env",
+        "cat .\\.env",
+        "type \\Windows\\win.ini",
+        "type ..\\secret.txt",
+    ] {
+        assert!(
+            !is_harmless_command(
+                "shell.run",
+                &serde_json::json!({"command": readonly_escape})
+            ),
+            "只读白名单不得因 Windows 反斜杠转义放行越界或敏感文件: {readonly_escape}"
         );
     }
 

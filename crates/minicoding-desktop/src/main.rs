@@ -172,14 +172,22 @@ fn main() {
 fn show_error_dialog(title: &str, message: &str) {
     #[cfg(target_os = "windows")]
     {
-        // Windows: 用 PowerShell 弹出 MessageBox（阻塞等待用户确认）
+        use std::os::windows::process::CommandExt;
+        // Windows: 用 PowerShell 弹出 MessageBox（阻塞等待用户确认，无控制台黑窗，剥离控制字符防脚本截断）
+        let sanitize = |s: &str| -> String {
+            s.chars()
+                .filter(|c| !c.is_control() || *c == ' ')
+                .collect::<String>()
+                .replace('\'', "''")
+        };
         let ps_cmd = format!(
-            "Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('{message}', '{title}', 'OK', 'Error')",
-            message = message.replace('\'', "''"),
-            title = title.replace('\'', "''")
+            "Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('{}', '{}', 'OK', 'Error')",
+            sanitize(message),
+            sanitize(title)
         );
         let _ = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &ps_cmd])
+            .args(["-NoLogo", "-NoProfile", "-Command", &ps_cmd])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .status();
     }
 

@@ -92,7 +92,7 @@ async fn spawn_with_worktree_in_git_repo_full_flow_no_merge() {
 
     let list = worktree_list(&workdir).await;
     assert!(
-        !list.iter().any(|line| line.contains("subagent/")),
+        !list.iter().any(|line| line.contains("subagent-")),
         "worktree 应已从 git worktree list 移除: {list:?}"
     );
 }
@@ -115,7 +115,7 @@ async fn spawn_with_worktree_no_auto_cleanup_keeps_worktree() {
 
     let list = worktree_list(&workdir).await;
     assert!(
-        list.iter().any(|line| line.contains("subagent/")),
+        list.iter().any(|line| line.contains("subagent-")),
         "worktree 应保留在 git worktree list: {list:?}"
     );
 }

@@ -1,6 +1,6 @@
 //! AST 驱动的只读命令、Auto Mode 安全开发命令与 `plan.exit` 预批准白名单判定（自 `analyzer.rs` 拆分）。
 
-use super::super::ast::Program;
+use super::super::ast::{Program, Word};
 use super::super::parser::parse_program;
 use super::tables::{READONLY_PATH_VERBS, READONLY_VERBS};
 use super::{MAX_COMMAND_LEN, as_single_pure_simple_command, extract_command_text};
@@ -49,6 +49,14 @@ fn arg_targets_outside_or_sensitive(verb: &str, arg: &str) -> bool {
     crate::policy::is_sensitive_path(camino::Utf8Path::new(&normalized))
 }
 
+/// 同时检查 `Word::unquoted` 与去引号后的 `Word::raw`，防止 POSIX 词法器吞掉未加引号的 Windows 反斜杠
+/// （如 `cat ..\.env`、`type \Windows\win.ini`、`cat .\.env`）绕过越界/敏感路径拦截。
+fn word_targets_outside_or_sensitive(verb: &str, word: &Word) -> bool {
+    let raw_trimmed = word.raw.trim_matches(|c| matches!(c, '"' | '\''));
+    arg_targets_outside_or_sensitive(verb, &word.unquoted)
+        || arg_targets_outside_or_sensitive(verb, raw_trimmed)
+}
+
 fn parse_pure_simple_command(command_text: &str) -> Option<Program> {
     if command_text.len() > MAX_COMMAND_LEN {
         return None;
@@ -90,7 +98,7 @@ pub(crate) fn is_harmless_command(tool: &str, input: &Value) -> bool {
                 .words
                 .iter()
                 .skip(1)
-                .any(|w| arg_targets_outside_or_sensitive(verb, &w.unquoted))
+                .any(|w| word_targets_outside_or_sensitive(verb, w))
         {
             return false;
         }
@@ -137,11 +145,16 @@ pub(crate) fn is_safe_auto_dev_command(tool: &str, input: &Value) -> bool {
         return false;
     };
     // 禁止包含绝对路径、父目录穿越、主目录展开、URL、敏感文件、配置覆盖或跨工作区目录切换参数
-    let has_unsafe_auto_arg = args.iter().any(|a| {
+    // （同时校验 unquoted 与 raw 防止 Windows 反斜杠路径在 POSIX 词法解转义后绕过）。
+    let has_unsafe_auto_arg = cmd.words.iter().skip(1).any(|w| {
+        let a = w.unquoted.as_str();
+        let raw_trimmed = w.raw.trim_matches(|c| matches!(c, '"' | '\''));
         let low = a.to_ascii_lowercase();
         let val_after_eq = a.split_once('=').map(|(_, v)| v);
+        let raw_val_after_eq = raw_trimmed.split_once('=').map(|(_, v)| v);
         a.contains("://")
             || a.contains("..")
+            || raw_trimmed.contains("..")
             || matches!(
                 low.as_str(),
                 "--config"
@@ -169,8 +182,9 @@ pub(crate) fn is_safe_auto_dev_command(tool: &str, input: &Value) -> bool {
             || low.starts_with("--cwd=")
             || low.starts_with("--workspace-root=")
             || low.starts_with("--exec=")
-            || arg_targets_outside_or_sensitive(verb, a)
+            || word_targets_outside_or_sensitive(verb, w)
             || val_after_eq.is_some_and(|v| arg_targets_outside_or_sensitive(verb, v))
+            || raw_val_after_eq.is_some_and(|v| arg_targets_outside_or_sensitive(verb, v))
     });
     if has_unsafe_auto_arg {
         return false;

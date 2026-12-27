@@ -137,63 +137,10 @@ pub(super) fn is_allowed_host_header(host: &str, extra_allowed: &[String]) -> bo
     extra_allowed.iter().any(|allowed| allowed == &bare)
 }
 
-/// 校验 IPv4 地址是否命中云元数据 / 链路本地 / 未指定 / 多播禁区（放行本机开发回环与私网网关）。
-fn is_blocked_api_base_ipv4(v4: std::net::Ipv4Addr) -> bool {
-    v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.octets()[0] == 0
-}
-
-/// 校验 IPv6 地址（含 IPv4-mapped / IPv4-compatible / NAT64 / 6to4 / Teredo 隧道）是否命中 SSRF 禁区。
-fn is_blocked_api_base_ipv6(v6: std::net::Ipv6Addr) -> bool {
-    if let Some(v4) = v6.to_ipv4_mapped() {
-        return is_blocked_api_base_ipv4(v4);
-    }
-    let segs = v6.segments();
-    if segs[0..6] == [0, 0, 0, 0, 0, 0] && !(segs[6] == 0 && segs[7] <= 1) {
-        let v4 = std::net::Ipv4Addr::new(
-            (segs[6] >> 8) as u8,
-            (segs[6] & 0xff) as u8,
-            (segs[7] >> 8) as u8,
-            (segs[7] & 0xff) as u8,
-        );
-        return is_blocked_api_base_ipv4(v4);
-    }
-    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
-        let v4 = std::net::Ipv4Addr::new(
-            (segs[6] >> 8) as u8,
-            (segs[6] & 0xff) as u8,
-            (segs[7] >> 8) as u8,
-            (segs[7] & 0xff) as u8,
-        );
-        return is_blocked_api_base_ipv4(v4);
-    }
-    if segs[0] == 0x2002 {
-        let v4 = std::net::Ipv4Addr::new(
-            (segs[1] >> 8) as u8,
-            (segs[1] & 0xff) as u8,
-            (segs[2] >> 8) as u8,
-            (segs[2] & 0xff) as u8,
-        );
-        return is_blocked_api_base_ipv4(v4);
-    }
-    if segs[0] == 0x2001 && segs[1] == 0x0000 {
-        let hi = !segs[6];
-        let lo = !segs[7];
-        let v4 = std::net::Ipv4Addr::new(
-            (hi >> 8) as u8,
-            (hi & 0xff) as u8,
-            (lo >> 8) as u8,
-            (lo & 0xff) as u8,
-        );
-        return is_blocked_api_base_ipv4(v4);
-    }
-    let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
-    v6.is_unspecified() || v6.is_multicast() || (segs[0] & 0xffc0) == 0xfe80 || is_aws_imds_v6
-}
-
 /// 校验 `POST /sessions` 传入的自定义 `api_base`（防 SSRF 与云元数据/非 HTTP 协议注入）。
 ///
 /// 放行 `http://` 与 `https://`（含本机 Ollama/vLLM 环回与私网代理），拦截非 HTTP scheme、
-/// 缺失 host、云元数据域名、链路本地/未指定/多播 IP 及 IPv6 隧道封装变体。
+/// 缺失 host、云元数据域名、链路本地/未指定/多播 IP 及 IPv6 隧道封装变体（复用 `minicoding_core::util::net` 单一事实源）。
 pub(super) fn validate_session_api_base(raw_url: &str) -> Result<(), String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
@@ -217,26 +164,17 @@ pub(super) fn validate_session_api_base(raw_url: &str) -> Result<(), String> {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(raw_host);
-    let lower_host = host.to_ascii_lowercase();
-    if matches!(
-        lower_host.as_str(),
-        "metadata.google.internal" | "metadata.goog" | "instance-data"
-    ) || lower_host.ends_with(".metadata.google.internal")
-    {
+    if minicoding_core::util::is_cloud_metadata_host(host) {
         return Err(format!(
             "api_base 被 SSRF 守卫拒绝（云元数据端点）：`{trimmed}`"
         ));
     }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        let blocked = match ip {
-            std::net::IpAddr::V4(v4) => is_blocked_api_base_ipv4(v4),
-            std::net::IpAddr::V6(v6) => is_blocked_api_base_ipv6(v6),
-        };
-        if blocked {
-            return Err(format!(
-                "api_base 被 SSRF 守卫拒绝（链路本地/未指定/多播地址）：`{trimmed}`"
-            ));
-        }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>()
+        && minicoding_core::util::is_blocked_gateway_ip(ip)
+    {
+        return Err(format!(
+            "api_base 被 SSRF 守卫拒绝（链路本地/未指定/多播地址）：`{trimmed}`"
+        ));
     }
     Ok(())
 }

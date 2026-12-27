@@ -844,7 +844,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn xhtml_content_type_not_treated_as_html() {
+    async fn xhtml_content_type_converts_to_markdown() {
         let server = MockServer::start().await;
         let html = "<html><body><h1>XHTML</h1></body></html>";
         Mock::given(method("GET"))
@@ -861,8 +861,31 @@ mod tests {
             .await
             .expect("fetch should succeed");
         let text = result_text(&result);
-        // application/xhtml+xml 不含 "text/html" 子串，按非 HTML 处理，原样返回
-        assert!(text.contains("<h1>XHTML</h1>"));
+        // application/xhtml+xml 应作为 HTML 转换为 Markdown
+        assert!(text.contains("XHTML"));
+        assert!(!text.contains("<h1>"));
+    }
+
+    #[tokio::test]
+    async fn xml_content_type_not_treated_as_html() {
+        let server = MockServer::start().await;
+        let xml = "<root><item>XML</item></root>";
+        Mock::given(method("GET"))
+            .and(path("/xml"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(xml.as_bytes().to_owned(), "application/xml"),
+            )
+            .mount(&server)
+            .await;
+
+        let url = format!("{}/xml", server.uri());
+        let result = fetch_and_convert(&url, 1024 * 1024)
+            .await
+            .expect("fetch should succeed");
+        let text = result_text(&result);
+        // 非 HTML/XHTML 的 application/xml 按原文返回
+        assert!(text.contains("<item>XML</item>"));
     }
 
     #[tokio::test]

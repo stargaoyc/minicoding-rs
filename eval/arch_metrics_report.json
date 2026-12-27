@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 342,
-    "total_rust_loc": 104098,
+    "rust_file_count": 343,
+    "total_rust_loc": 104148,
     "god_files_gt_1000_loc": 0,
     "prod_god_files_gt_1000_loc": 0,
     "prod_god_files_list": [],
     "large_files_501_1000_loc": 70,
     "max_file": {
-      "path": "crates/minicoding-core/tests/agent_loop_guards.rs",
-      "loc": 955
+      "path": "crates/minicoding-core/src/policy/engine/builtin_tests.rs",
+      "loc": 969
     },
     "ai_diary_comment_lines": 0,
     "top_ai_diary_files": [],
@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 129,
-    "total": 129,
+    "passed": 130,
+    "total": 130,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -537,6 +537,10 @@
       "twentieth_pass_pure_openai_arc_token_sqlite_read_pool_prompt_cache_and_lazy_checkpoint": {
         "passed": true,
         "detail": "Invariant #129 failed: must consolidate onto pure OpenAI protocols with keyless loopback & zero hardcoded default models, use Arc<str> for Token/ReasoningDelta, add SQLite WAL read_pool/read_conn, add incremental active_files + system_prompt_cache in ContextManagerImpl, and defer Shadow Git checkpoint capture to ensure_turn_checkpoint before first mutating tool"
+      },
+      "twenty_first_pass_win_backslash_allowlist_shared_ssrf_net_desktop_atomic_and_search_redirect": {
+        "passed": true,
+        "detail": "Invariant #130 failed: must guard Windows backslash paths in both analyzer.rs & analyzer_allow.rs, share SSRF IPv6-tunnel logic via core::util::net, use unique_tmp_path + symlink/16KiB cred guard + CREATE_NO_WINDOW in desktop, and use RFC 7231 GET redirect + 2048 URL cap in web/search.rs"
       }
     }
   }

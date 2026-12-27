@@ -2357,7 +2357,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and "pub struct RepoSymbolTool" not in symbol_index_rs
         and '"repo.symbol"' not in registry_tool_rs
         and "off.saturating_add(1)" in acp_wire_rs
-        and "fn is_blocked_mcp_ipv6(" in mcp_security
+        and "is_blocked_gateway_ip(" in mcp_security
         and "ToolHint::ReadOnly" in mcp_rmcp
         and "let body_budget = max_output_bytes.saturating_sub(DIR_TRUNC_NOTICE.len());" in fs_list_rs
         and 'escape_closing_tag_ci(&clipped, "</hook>")' in hooks_registry_rs,
@@ -2484,6 +2484,35 @@ def evaluate_invariants() -> dict[str, dict]:
         and "pub(super) async fn ensure_turn_checkpoint(&self)" in perm_exec_rs
         and "self.checkpoints\n" not in rt_turn_rs,
         "Invariant #129 failed: must consolidate onto pure OpenAI protocols with keyless loopback & zero hardcoded default models, use Arc<str> for Token/ReasoningDelta, add SQLite WAL read_pool/read_conn, add incremental active_files + system_prompt_cache in ContextManagerImpl, and defer Shadow Git checkpoint capture to ensure_turn_checkpoint before first mutating tool",
+    )
+
+    # 130. Twenty-First-Pass Windows Backslash Allowlist Hardening, Shared Gateway SSRF Core,
+    # Desktop Atomic Context Save/Cred Guard, and Web Search Redirect/Clamp Compliance:
+    # - Inspect both `Word::unquoted` and `Word::raw` in `analyzer_allow.rs` (`word_targets_outside_or_sensitive`)
+    #   and `analyzer.rs` (`word_lower_for_analysis`) so unquoted Windows backslash paths cannot bypass L0 or allowlists;
+    # - Deduplicate gateway IPv4/IPv6-tunnel SSRF guards into single `minicoding_core::util::net` reused by
+    #   `mcp/client/security.rs` and `server/http_guard.rs`;
+    # - Harden `minicoding-desktop` (`save_context_config` unique atomic temp + `load_api_key` symlink/16 KiB cap +
+    #   Windows `CREATE_NO_WINDOW` error dialog) and `web/search.rs` (RFC 7231 GET redirect, 2048 URL cap, max_results clamp).
+    util_net_rs = strip_test_module(read_text("crates/minicoding-core/src/util/net.rs"))
+    allow_ast_rs = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/analyzer_allow.rs"))
+    desktop_cfg_rs = strip_test_module(read_text("crates/minicoding-desktop/src/config.rs"))
+    desktop_main_rs = strip_test_module(read_text("crates/minicoding-desktop/src/main.rs"))
+    web_search_rs = strip_test_module(read_text("crates/minicoding-tools/src/web/search.rs"))
+    record(
+        "twenty_first_pass_win_backslash_allowlist_shared_ssrf_net_desktop_atomic_and_search_redirect",
+        "fn word_lower_for_analysis(" in shell_ast_analyzer
+        and "fn word_targets_outside_or_sensitive(" in allow_ast_rs
+        and "pub fn is_blocked_gateway_ipv6(" in util_net_rs
+        and "is_blocked_gateway_ip(" in mcp_security
+        and "is_blocked_gateway_ip(" in http_guard_rs
+        and "is_blocked_api_base_ipv6" not in http_guard_rs
+        and "MAX_CRED_FILE_BYTES" in desktop_cfg_rs
+        and desktop_cfg_rs.count("unique_tmp_path(&config_path)") >= 2
+        and "creation_flags(0x0800_0000)" in desktop_main_rs
+        and "current.len() > 2048" in web_search_rs
+        and "use_get = true;" in web_search_rs,
+        "Invariant #130 failed: must guard Windows backslash paths in both analyzer.rs & analyzer_allow.rs, share SSRF IPv6-tunnel logic via core::util::net, use unique_tmp_path + symlink/16KiB cred guard + CREATE_NO_WINDOW in desktop, and use RFC 7231 GET redirect + 2048 URL cap in web/search.rs",
     )
 
     return checks
