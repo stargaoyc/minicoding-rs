@@ -328,8 +328,12 @@ impl SessionActor {
                 }
             }
             SessionCommand::Summarize { reply } => {
-                let res = self.runtime.summarize_session().await;
-                let _ = reply.send(res);
+                // 移入后台 task 执行（最长 30s LLM 摘要），避免阻塞 Actor 主循环响应 CancelTurn / Steer / Shutdown。
+                let rt = Arc::clone(&self.runtime);
+                tokio::spawn(async move {
+                    let res = rt.summarize_session().await;
+                    let _ = reply.send(res);
+                });
             }
             SessionCommand::Compact { focus, reply } => {
                 if self.active_turn.is_some() {
@@ -380,11 +384,23 @@ impl SessionActor {
         for (_, queued_reply) in self.follow_up_queue.drain(..) {
             let _ = queued_reply.send(Err(RuntimeError::Interrupted));
         }
-        if let Some(active) = self.active_turn.take() {
-            let outcome = match active.handle.await {
-                Ok(res) => res,
-                Err(e) => Err(RuntimeError::Config(format!("turn task aborted: {e}"))),
-            };
+        if let Some(mut active) = self.active_turn.take() {
+            // 有界等待活跃 turn 优雅收尾（5s），超时强杀兜底防优雅停机/删会话无限挂起。
+            let outcome =
+                match tokio::time::timeout(std::time::Duration::from_secs(5), &mut active.handle)
+                    .await
+                {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(e)) => Err(RuntimeError::Config(format!("turn task aborted: {e}"))),
+                    Err(_) => {
+                        active.handle.abort();
+                        tracing::warn!(
+                            session = %self.runtime.session().id,
+                            "actor shutdown timed out waiting for active turn; aborted"
+                        );
+                        Err(RuntimeError::Interrupted)
+                    }
+                };
             let _ = active.reply.send(outcome);
         }
         self.publish_status().await;

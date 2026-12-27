@@ -18,6 +18,8 @@
 //! 权限请求 / 失败摘要写 stderr，保持 stdout 干净以承载 LLM 回复。
 
 use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anstyle::{AnsiColor, Color, Style};
@@ -29,8 +31,30 @@ use minicoding_core::util::terminal;
 use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
-use rustyline::{Context as RlContext, Editor, Helper};
+use rustyline::{
+    Cmd, ConditionalEventHandler, Context as RlContext, Editor, Event as RlEvent, EventContext,
+    EventHandler, Helper, KeyCode as RlKeyCode, KeyEvent as RlKeyEvent, Modifiers as RlModifiers,
+    RepeatCount,
+};
 use tokio::sync::broadcast::error::RecvError;
+
+/// `Shift+Tab` 快捷键处理器：置位模式切换标志并立即退出当前 `readline` 以切档并刷新动态提示符。
+struct ShiftTabModeToggle {
+    flag: Arc<AtomicBool>,
+}
+
+impl ConditionalEventHandler for ShiftTabModeToggle {
+    fn handle(
+        &self,
+        _evt: &RlEvent,
+        _n: RepeatCount,
+        _positive: bool,
+        _ctx: &EventContext,
+    ) -> Option<Cmd> {
+        self.flag.store(true, Ordering::SeqCst);
+        Some(Cmd::Interrupt)
+    }
+}
 
 /// 渲染任务等待 `TurnEnd` 的超时。
 ///
@@ -60,7 +84,7 @@ fn print_welcome_banner(mode: PermissionMode) {
         PermissionMode::BypassPermissions => "bypass（容器全自动）",
     };
     anstream::eprintln!(
-        "{DIM}minicoding 交互会话 · 模式: {mode_tag} · 支持 `\\` 续行或 ``` 多行输入 · `@文件` 补全 · `/help` 查看命令{DIM:#}"
+        "{DIM}minicoding 交互会话 · 模式: {mode_tag} · Shift+Tab 切 Plan/Auto · `\\` 或 ``` 多行 · `@文件` 补全 · `/help` 帮助{DIM:#}"
     );
 }
 
@@ -125,11 +149,18 @@ pub async fn run_interactive_session(rt: &Runtime) -> i32 {
 
 #[allow(clippy::too_many_lines)] // REPL 循环线性展开，拆分降低可读性
 async fn run_interactive_inner(rt: &Runtime) -> i32 {
+    let shift_tab_toggle = Arc::new(AtomicBool::new(false));
     let mut rl = match Editor::<AtFileHelper, DefaultHistory>::new() {
         Ok(mut rl) => {
             rl.set_helper(Some(AtFileHelper {
                 workdir: rt.workspace_snapshot().workdir,
             }));
+            rl.bind_sequence(
+                RlKeyEvent(RlKeyCode::BackTab, RlModifiers::NONE),
+                EventHandler::Conditional(Box::new(ShiftTabModeToggle {
+                    flag: Arc::clone(&shift_tab_toggle),
+                })),
+            );
             rl
         }
         Err(e) => {
@@ -169,6 +200,25 @@ async fn run_interactive_inner(rt: &Runtime) -> i32 {
             Ok(line) => line,
             Err(ReadlineError::Eof) => break,
             Err(ReadlineError::Interrupted) => {
+                if shift_tab_toggle.swap(false, Ordering::SeqCst) {
+                    let current = rt.plan_controller().snapshot().await.mode;
+                    let next = if current == PermissionMode::Plan {
+                        PermissionMode::Auto
+                    } else {
+                        PermissionMode::Plan
+                    };
+                    rt.plan_controller().set_mode(next).await;
+                    match next {
+                        PermissionMode::Auto => anstream::eprintln!(
+                            "{GREEN}[Shift+Tab] 已切换至 Auto 模式（工作区内编辑与安全测试自动放行）{GREEN:#}"
+                        ),
+                        PermissionMode::Plan => anstream::eprintln!(
+                            "{YELLOW}[Shift+Tab] 已切换至 Plan 模式（只读规划硬门）{YELLOW:#}"
+                        ),
+                        _ => {}
+                    }
+                    continue;
+                }
                 // 提示符处 Ctrl-C：连续两次退出，否则继续
                 consecutive_ctrlc = consecutive_ctrlc.saturating_add(1);
                 if consecutive_ctrlc >= 2 {

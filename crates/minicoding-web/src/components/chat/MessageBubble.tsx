@@ -12,6 +12,7 @@ import {
   formatToolResultSummary,
   sandboxDenyLabel,
 } from "../../lib/message";
+import { parseLayeredDenial } from "../../lib/denialParser";
 import { describeToolAction } from "./ToolActivityGroup";
 
 /** 工具结果超过该长度默认折叠（用户反馈"工具调用结果太长占屏"，可展开查看全文）。 */
@@ -220,19 +221,52 @@ function MessageBubbleInner({
             </span>
           </div>
         ) : toolResult ? (
-          <div
-            className={cn(
-              "rounded-md border px-2.5 py-2 font-mono text-xs",
-              toolResult.isError
-                ? "border-[var(--color-risk-high)]/35 bg-[var(--color-risk-high)]/5 text-[var(--color-risk-high)]"
-                : "border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-text-muted)]",
-            )}
-          >
-            <CollapsibleText
-              text={formatToolResultSummary(toolResult.text, toolResult.isError)}
-              error={toolResult.isError}
-            />
-          </div>
+          (() => {
+            const parsedDenial = toolResult.isError
+              ? parseLayeredDenial(toolResult.text)
+              : null;
+            if (parsedDenial) {
+              return (
+                <div className="space-y-1.5 rounded-md border border-[var(--color-risk-high)]/35 bg-[var(--color-risk-high)]/5 px-2.5 py-2 text-xs">
+                  <div className="flex items-center gap-2">
+                    <span className="rounded bg-[var(--color-risk-high)]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[var(--color-risk-high)]">
+                      {parsedDenial.badge}
+                    </span>
+                    <span className="font-medium text-[var(--color-risk-high)]">
+                      {parsedDenial.title}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[var(--color-text)]">{parsedDenial.summary}</p>
+                  <p className="text-[11px] text-[var(--color-text-muted)]">
+                    建议：{parsedDenial.suggestion}
+                  </p>
+                  <details className="pt-0.5">
+                    <summary className="cursor-pointer text-[10px] text-[var(--color-text-muted)] hover:text-[var(--color-text)]">
+                      查看技术详情
+                    </summary>
+                    <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap break-all rounded bg-[var(--color-surface-2)] p-2 font-mono text-[10px] text-[var(--color-text-muted)]">
+                      {parsedDenial.rawDetail}
+                    </pre>
+                  </details>
+                </div>
+              );
+            }
+            return (
+              <div
+                className={cn(
+                  "rounded-md border px-2.5 py-2 font-mono text-xs",
+                  toolResult.isError
+                    ? "border-[var(--color-risk-high)]/35 bg-[var(--color-risk-high)]/5 text-[var(--color-risk-high)]"
+                    : "border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-text-muted)]",
+                )}
+              >
+                <CollapsibleText
+                  text={formatToolResultSummary(toolResult.text, toolResult.isError)}
+                  error={toolResult.isError}
+                />
+              </div>
+            );
+          })()
         ) : null}
       </div>
     );

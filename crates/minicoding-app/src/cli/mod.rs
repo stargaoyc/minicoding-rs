@@ -9,4 +9,5 @@
 pub mod builder;
 pub mod commands;
 pub mod cred;
+pub mod prompter;
 pub mod session;

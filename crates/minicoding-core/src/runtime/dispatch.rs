@@ -534,6 +534,15 @@ impl Runtime {
                 results.push(r?);
             }
         }
+        // `task.create` / `task.update` 归属只读桶（SideEffect::None），但会同步 `.minicoding/progress.md`；
+        // 成功执行后主动失效动态 system prompt 缓存，确保同 turn 后续推理步立即感知最新任务进度。
+        let task_mutated = readonly.iter().any(|c| {
+            matches!(c.name.as_str(), "task.create" | "task.update")
+                && results.iter().any(|(id, res)| id == &c.id && !res.is_error)
+        });
+        if task_mutated {
+            self.ctx.invalidate_system_prompt_cache();
+        }
         let collected_ctx: Vec<String> = pending_hook_contexts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

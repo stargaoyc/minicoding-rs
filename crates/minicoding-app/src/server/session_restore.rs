@@ -132,6 +132,12 @@ impl SessionManager {
             } else {
                 live_tasks
             };
+            let turn_running =
+                session.actor.status().phase != minicoding_core::runtime::TurnPhase::Idle;
+            let pending_permissions_count = session
+                .pending_permissions
+                .try_lock()
+                .map_or(0, |g| g.values().filter(|e| !e.tx.is_closed()).count());
             metas.push(SessionMeta {
                 id: session_model.id.clone(),
                 created_at: session_model.created_at,
@@ -141,6 +147,8 @@ impl SessionManager {
                     .map_or(session_model.created_at, |m| m.last_message_at),
                 summary: disk.and_then(|m| m.summary),
                 tasks,
+                turn_running,
+                pending_permissions_count,
             });
         }
         drop(guard);
@@ -154,6 +162,8 @@ impl SessionManager {
                 last_message_at: m.last_message_at,
                 summary: m.summary,
                 tasks,
+                turn_running: false,
+                pending_permissions_count: 0,
             });
         }
 

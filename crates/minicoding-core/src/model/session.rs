@@ -29,6 +29,12 @@ pub struct SessionMeta {
     /// Runtime 负责在 `TaskStore` 与该字段间同步状态。
     #[serde(default)]
     pub tasks: Vec<Task>,
+    /// 该会话当前是否有正在执行的 turn（供 Web 侧边栏跨会话并发状态徽章展示）。
+    #[serde(default)]
+    pub turn_running: bool,
+    /// 该会话当前等待用户审批的权限请求数量（供 Web 侧边栏跨会话待审批提醒）。
+    #[serde(default)]
+    pub pending_permissions_count: usize,
 }
 
 /// 会话（运行时镜像，与 storage 一致）。

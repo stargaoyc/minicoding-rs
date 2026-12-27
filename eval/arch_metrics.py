@@ -2574,6 +2574,42 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #132 failed: must sink TaskStore to core & persist tasks via SqliteTaskStore (session_tasks + cascade delete + session restore), use Arc<str> in EventKind::Token/ReasoningDelta, reload AGENTS.md off-thread via set_workdir_hint_async, and track turn_msg_anchors/redo_conv_only_stack for ConversationOnly rewind",
     )
 
+    # 133. Twenty-Fourth-Pass Readonly Task Prompt-Cache Invalidation, Bounded Actor Shutdown &
+    # Non-Blocking Summarize, Windows Shadow Git Hygiene, Large-File Splits, Cross-Session Badges,
+    # Single-Key CLI Approval, Shift+Tab Plan/Auto Toggle & Layered Web Denial Cards:
+    # - Invalidate system_prompt_cache in `dispatch.rs::run_readonly_bucket` after successful task.create/update;
+    # - Bound `actor.rs::drain_on_shutdown` active turn wait (5s + abort) and offload `Summarize` to `tokio::spawn`;
+    # - Add `Stdio::null()` + `CREATE_NO_WINDOW` in `checkpoint.rs::sanitized_git_command`;
+    # - Split `build_base_system_prompt` into `manager_helpers.rs` & permission helpers into `permission_exec.rs`;
+    # - Expose `turn_running` & `pending_permissions_count` on `SessionMeta` for Web sidebar live badges;
+    # - Ship `SingleKeyInteractivePrompter` (`cli/prompter.rs`), CLI/Web `Shift+Tab` mode toggle, and `denialParser.ts`.
+    cli_prompter_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/prompter.rs"))
+    cli_interactive_rs = strip_test_module(read_text("crates/minicoding-app/src/cli/session/interactive.rs"))
+    session_model_rs = strip_test_module(read_text("crates/minicoding-core/src/model/session.rs"))
+    actor_rs_latest = strip_test_module(read_text("crates/minicoding-core/src/runtime/actor.rs"))
+    denial_parser_ts = read_text("crates/minicoding-web/src/lib/denialParser.ts")
+    sidebar_tsx = read_text("crates/minicoding-web/src/components/layout/Sidebar.tsx")
+    chat_input_tsx = read_text("crates/minicoding-web/src/components/chat/ChatInput.tsx")
+    tool_group_tsx = read_text("crates/minicoding-web/src/components/chat/ToolActivityGroup.tsx")
+    record(
+        "twenty_fourth_pass_task_cache_actor_shutdown_single_key_shift_tab_badges_and_denial_cards",
+        "invalidate_system_prompt_cache()" in dispatch_rs
+        and "Duration::from_secs(5)" in actor_rs_latest
+        and "active.handle.abort();" in actor_rs_latest
+        and "rt.summarize_session().await" in actor_rs_latest
+        and "Stdio::null()" in checkpoint_rs
+        and "pub struct SingleKeyInteractivePrompter" in cli_prompter_rs
+        and "SingleKeyInteractivePrompter::new()" in sdk_builder
+        and "ShiftTabModeToggle" in cli_interactive_rs
+        and "pub turn_running: bool" in session_model_rs
+        and "pub pending_permissions_count: usize" in session_model_rs
+        and "pending_permissions_count" in sidebar_tsx
+        and "onToggleMode" in chat_input_tsx
+        and "export function parseLayeredDenial(" in denial_parser_ts
+        and "parseLayeredDenial(" in tool_group_tsx,
+        "Invariant #133 failed: must invalidate prompt cache on readonly task.create/update, bound actor drain_on_shutdown + spawn Summarize, set Stdio::null in checkpoint.rs, wire SingleKeyInteractivePrompter & CLI/Web Shift+Tab mode toggle, expose SessionMeta turn_running/pending_permissions_count in Sidebar, and render layered Web denial cards via denialParser.ts",
+    )
+
     return checks
 
 

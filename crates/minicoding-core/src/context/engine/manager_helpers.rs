@@ -3,7 +3,7 @@
 use super::{
     Arc, AuditKind, AuditRecord, AuditSink, CircuitBreaker, CircuitBreakerConfig, CompressResult,
     ContextManagerImpl, DispatchConfig, HookEvent, HookInput, HookRegistry, LlmProvider, Message,
-    Mutex, Ordering, SummarizeConfig, TokenBudget, Tokenizer, Utf8PathBuf,
+    Mutex, Ordering, RuntimeError, SummarizeConfig, TokenBudget, Tokenizer, Utf8PathBuf,
 };
 
 /// 增量提取 `active_files` 状态（避免每推理步全量重扫历史消息）。
@@ -349,5 +349,94 @@ impl ContextManagerImpl {
         if let Err(e) = audit.record(rec).await {
             tracing::warn!(error = %e, "compress audit record failed (best-effort)");
         }
+    }
+
+    /// 构建基础 system prompt（pipeline 启用时带指纹缓存动态构建，否则回退静态字段）。
+    ///
+    /// # Errors
+    /// pipeline `build` 失败时返回 `RuntimeError::Prompt`。
+    pub(super) async fn build_base_system_prompt(
+        &self,
+        enabled_tools: &[minicoding_core::model::ToolSchema],
+        deferred_tools: &[String],
+    ) -> Result<String, RuntimeError> {
+        use std::hash::{Hash, Hasher};
+
+        let Some(pipeline) = &self.pipeline else {
+            return Ok(self.system_prompt.clone());
+        };
+        let workdir_opt = self
+            .prompt_ctx_template
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|t| t.workdir.clone());
+        let Some(workdir) = workdir_opt else {
+            return Ok(self.system_prompt.clone());
+        };
+
+        // 增量更新 active_files（O(Δ)）并提取最新用户输入，同时计算 system prompt 缓存指纹。
+        let (latest_user_id, latest_user_query, active_files, active_files_hash) = {
+            let guard = self.messages.read().await;
+            let (uid, query) = guard
+                .iter()
+                .rev()
+                .find(|m| m.role == minicoding_core::model::Role::User)
+                .map_or((None, None), |m| {
+                    let t = m.text();
+                    (Some(m.id.clone()), (!t.trim().is_empty()).then_some(t))
+                });
+            let (files, files_hash) = self
+                .active_files_scan
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .update_and_snapshot(&guard);
+            (uid, query, files, files_hash)
+        };
+
+        let cache_gen = self.prompt_cache_gen.load(Ordering::SeqCst);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        cache_gen.hash(&mut hasher);
+        workdir.as_str().hash(&mut hasher);
+        latest_user_id.hash(&mut hasher);
+        latest_user_query.hash(&mut hasher);
+        active_files_hash.hash(&mut hasher);
+        enabled_tools.len().hash(&mut hasher);
+        for t in enabled_tools {
+            t.name.hash(&mut hasher);
+            t.description.len().hash(&mut hasher);
+        }
+        deferred_tools.hash(&mut hasher);
+        let fingerprint = hasher.finish();
+
+        if let Some((cached_fp, cached_prompt)) = self
+            .system_prompt_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            && *cached_fp == fingerprint
+        {
+            return Ok(cached_prompt.to_string());
+        }
+
+        let template_opt = self
+            .prompt_ctx_template
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(mut ctx) = template_opt else {
+            return Ok(self.system_prompt.clone());
+        };
+        ctx.enabled_tools = enabled_tools.to_vec();
+        ctx.deferred_tools = deferred_tools.to_vec();
+        ctx.user_query = latest_user_query;
+        ctx.active_files = active_files;
+        let built = pipeline.build(&ctx).await?;
+        let shared: Arc<str> = Arc::from(built.text.as_str());
+        *self
+            .system_prompt_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((fingerprint, shared));
+        Ok(built.text)
     }
 }

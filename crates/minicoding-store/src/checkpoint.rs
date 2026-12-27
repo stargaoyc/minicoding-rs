@@ -189,6 +189,12 @@ fn save_persisted_state(path: &Utf8Path, state: &SessionCheckpointState) {
 
 fn sanitized_git_command() -> Command {
     let mut cmd = Command::new("git");
+    cmd.stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     cmd.env_clear();
     for var in SAFE_ENV_WHITELIST {
         if let Ok(val) = std::env::var(var) {

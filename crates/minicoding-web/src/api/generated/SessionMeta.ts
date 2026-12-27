@@ -15,4 +15,12 @@ summary: string | null,
  * 任务列表存 `SessionMeta` 而非 `messages`，不受上下文压缩管道影响；
  * Runtime 负责在 `TaskStore` 与该字段间同步状态。
  */
-tasks: Array<Task>, };
+tasks: Array<Task>, 
+/**
+ * 该会话当前是否有正在执行的 turn（供 Web 侧边栏跨会话并发状态徽章展示）。
+ */
+turn_running: boolean, 
+/**
+ * 该会话当前等待用户审批的权限请求数量（供 Web 侧边栏跨会话待审批提醒）。
+ */
+pending_permissions_count: number, };

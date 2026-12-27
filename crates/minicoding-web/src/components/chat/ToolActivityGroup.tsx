@@ -18,6 +18,7 @@ import {
 import type { JsonValue } from "../../api/generated/bindings/serde_json/JsonValue";
 import type { SandboxDenyInfo as SandboxDenyInfoDto, ToolContent, ToolResult } from "../../api/generated";
 import { formatToolResultSummary, sandboxDenyLabel, summarizeToolContent } from "../../lib/message";
+import { parseLayeredDenial } from "../../lib/denialParser";
 import { cn } from "../../lib/utils";
 
 /** 配对后的单条工具执行记录（已落盘与运行中统一模型，消除双份渲染跳动）。 */
@@ -141,6 +142,10 @@ function describeToolResultBrief(step: ToolStepItem): string {
   if (!trimmed) return step.status === "err" ? "执行失败" : "完成";
 
   if (step.isError || step.status === "err") {
+    const parsed = parseLayeredDenial(trimmed);
+    if (parsed) {
+      return `${parsed.badge} · ${clip(parsed.summary, 42)}`;
+    }
     return clip(trimmed, 64);
   }
 
@@ -204,6 +209,8 @@ function ToolStepRow({ step }: { step: ToolStepItem }) {
   const rawOutput =
     step.resultText ??
     summarizeToolContent(step.resultContent ?? step.result?.content);
+  const parsedDenial =
+    step.isError || step.status === "err" ? parseLayeredDenial(rawOutput) : null;
   const hasDetails =
     (step.input !== undefined && step.input !== null) ||
     Boolean(rawOutput.trim()) ||
@@ -288,23 +295,49 @@ function ToolStepRow({ step }: { step: ToolStepItem }) {
               </pre>
             </div>
           )}
-          {rawOutput.trim() && (
-            <div>
-              <div className="mb-1 text-[10px] font-medium uppercase tracking-wide text-[var(--color-text-muted)]">
-                输出
+          {rawOutput.trim() &&
+            (parsedDenial ? (
+              <div className="space-y-1.5 rounded-md border border-[var(--color-risk-high)]/30 bg-[var(--color-risk-high)]/8 p-2.5 text-[var(--color-text)]">
+                <div className="flex items-center gap-2">
+                  <span className="rounded bg-[var(--color-risk-high)]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[var(--color-risk-high)]">
+                    {parsedDenial.badge}
+                  </span>
+                  <span className="font-medium text-[var(--color-risk-high)]">
+                    {parsedDenial.title}
+                  </span>
+                </div>
+                <p className="text-xs leading-relaxed text-[var(--color-text)]">
+                  {parsedDenial.summary}
+                </p>
+                <p className="text-[11px] leading-relaxed text-[var(--color-text-muted)]">
+                  建议：{parsedDenial.suggestion}
+                </p>
+                <details className="pt-1">
+                  <summary className="cursor-pointer text-[10px] text-[var(--color-text-muted)] hover:text-[var(--color-text)]">
+                    查看技术详情
+                  </summary>
+                  <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap break-all rounded bg-[var(--color-surface-2)] p-2 font-mono text-[10px] text-[var(--color-text-muted)]">
+                    {parsedDenial.rawDetail}
+                  </pre>
+                </details>
               </div>
-              <pre
-                className={cn(
-                  "max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-md p-2 font-mono text-[11px] leading-relaxed",
-                  step.status === "err"
-                    ? "bg-[var(--color-risk-high)]/10 text-[var(--color-risk-high)]"
-                    : "bg-[var(--color-surface-2)] text-[var(--color-text)]",
-                )}
-              >
-                {formatPrettyDetail(rawOutput)}
-              </pre>
-            </div>
-          )}
+            ) : (
+              <div>
+                <div className="mb-1 text-[10px] font-medium uppercase tracking-wide text-[var(--color-text-muted)]">
+                  输出
+                </div>
+                <pre
+                  className={cn(
+                    "max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-md p-2 font-mono text-[11px] leading-relaxed",
+                    step.status === "err"
+                      ? "bg-[var(--color-risk-high)]/10 text-[var(--color-risk-high)]"
+                      : "bg-[var(--color-surface-2)] text-[var(--color-text)]",
+                  )}
+                >
+                  {formatPrettyDetail(rawOutput)}
+                </pre>
+              </div>
+            ))}
         </div>
       )}
     </div>

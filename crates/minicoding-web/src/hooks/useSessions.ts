@@ -10,7 +10,14 @@ export function useSessions() {
   return useQuery({
     queryKey: ["sessions"],
     queryFn: listSessions,
-    refetchInterval: 10_000, // 轮询刷新（SSE 仅推送单会话事件，列表需轮询）
+    // 有后台会话正在执行或等待审批时提速至 3s 感知并发状态；全部空闲回落 10s 省流
+    refetchInterval: (query) => {
+      const list = query.state.data?.sessions;
+      const hasActive = list?.some(
+        (s) => s.turn_running || (s.pending_permissions_count ?? 0) > 0,
+      );
+      return hasActive ? 3_000 : 10_000;
+    },
     select: (data) => data.sessions,
   });
 }

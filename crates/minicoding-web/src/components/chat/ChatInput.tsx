@@ -31,6 +31,8 @@ interface ChatInputProps {
   onSlashCommand?: (command: string) => void;
   /** 当前工作区根目录文件/目录列表（供 `@` 路径自动补全使用）。 */
   workspaceFiles?: string[];
+  /** `Shift+Tab` 快捷键切换 `Plan` ↔ `Auto` 权限模式回调。 */
+  onToggleMode?: () => void;
   onCancel?: () => void;
   /** 回合运行中（跨多步工具调用始终为 true，右侧固定显示红色停止按钮）。 */
   isStreaming: boolean;
@@ -101,6 +103,7 @@ export function ChatInput({
   onSteer,
   onSlashCommand,
   workspaceFiles = [],
+  onToggleMode,
   onCancel,
   isStreaming,
   isCancelling = false,
@@ -292,6 +295,11 @@ export function ChatInput({
   };
 
   const handleKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Tab" && e.shiftKey && !e.nativeEvent.isComposing && onToggleMode) {
+      e.preventDefault();
+      onToggleMode();
+      return;
+    }
     if (activeMenu && activeMenu.items.length > 0) {
       const clamped = Math.min(menuIndex, activeMenu.items.length - 1);
       if (e.key === "ArrowDown") {
@@ -450,7 +458,7 @@ export function ChatInput({
                 ? onSteer
                   ? "运行中… 输入补充要求按 Enter 实时纠偏，或点右侧停止（Esc）"
                   : "正在运行… 可点击右侧停止按钮随时中止"
-                : "输入任务，`/` 快捷命令，`@` 引用工作区文件，Shift+Enter 换行，Ctrl+V 粘贴截图…"
+                : "输入任务，`/` 命令，`@` 文件，Shift+Tab 切 Plan/Auto，Shift+Enter 换行，Ctrl+V 贴图…"
             }
             rows={1}
             disabled={disabled}

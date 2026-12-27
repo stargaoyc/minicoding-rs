@@ -11,6 +11,8 @@ import {
   Trash2,
   Check,
   X,
+  Loader2,
+  ShieldAlert,
 } from "lucide-react";
 import { Button } from "../ui/button";
 import { Badge } from "../ui/badge";
@@ -298,9 +300,31 @@ function SessionItem({
             {formatTime(session.last_message_at)}
           </span>
         </div>
-        {session.tasks.length > 0 && (
-          <div className="flex items-center gap-1.5 pl-5">
-            <Badge variant="default">{session.tasks.length} 任务</Badge>
+        {(session.tasks.length > 0 ||
+          session.turn_running ||
+          session.pending_permissions_count > 0) && (
+          <div className="flex flex-wrap items-center gap-1.5 pl-5">
+            {session.pending_permissions_count > 0 && (
+              <span
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--color-risk-medium)]/40 bg-[var(--color-risk-medium)]/15 px-1.5 py-0.5 text-[10px] font-medium text-[var(--color-risk-medium)]"
+                title="该会话正在等待你的权限审批，点击立即处理"
+              >
+                <ShieldAlert className="h-2.5 w-2.5 animate-pulse" />
+                待审批 ({session.pending_permissions_count})
+              </span>
+            )}
+            {session.turn_running && session.pending_permissions_count === 0 && (
+              <span
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--color-accent)]/35 bg-[var(--color-accent)]/12 px-1.5 py-0.5 text-[10px] font-medium text-[var(--color-accent)]"
+                title="该会话后台运行中"
+              >
+                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                运行中
+              </span>
+            )}
+            {session.tasks.length > 0 && (
+              <Badge variant="default">{session.tasks.length} 任务</Badge>
+            )}
           </div>
         )}
       </button>

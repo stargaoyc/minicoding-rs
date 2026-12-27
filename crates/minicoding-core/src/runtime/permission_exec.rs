@@ -3,7 +3,59 @@
 use super::Event;
 use super::rt::Runtime;
 use crate::model::{RuntimeError, SideEffect, ToolCall, ToolCallId, ToolResult};
-use crate::policy::Decision;
+use crate::policy::{Decision, Verdict};
+
+/// 将工具输入路径归一为相对 `workdir` 的 `/` 分隔词法路径：
+/// 即使调用方传入工作区内的绝对路径（如 `/repo/infra/prod/db.tf` 或 `E:\repo\infra\prod\db.tf`），
+/// 也能正确剥离 `workdir` 前缀命中 `ProjectPermissions` / `PolicyPersist` 的相对路径规则，防止绝对路径绕过 `deny`。
+pub(super) fn normalize_rule_rel_path(workdir: &camino::Utf8Path, raw: &str) -> String {
+    let raw_path = std::path::Path::new(raw);
+    if raw_path.is_absolute() {
+        if let Ok(rel) = raw_path.strip_prefix(workdir.as_std_path()) {
+            return crate::util::normalize_lexical_rel_path(
+                &rel.to_string_lossy().replace('\\', "/"),
+            );
+        }
+        if let Ok(canon_wd) = std::fs::canonicalize(workdir.as_std_path()) {
+            if let Ok(rel) = raw_path.strip_prefix(&canon_wd) {
+                return crate::util::normalize_lexical_rel_path(
+                    &rel.to_string_lossy().replace('\\', "/"),
+                );
+            }
+            if let Ok(canon_raw) = std::fs::canonicalize(raw_path)
+                && let Ok(rel) = canon_raw.strip_prefix(&canon_wd)
+            {
+                return crate::util::normalize_lexical_rel_path(
+                    &rel.to_string_lossy().replace('\\', "/"),
+                );
+            }
+        }
+    }
+    crate::util::normalize_lexical_rel_path(&raw.replace('\\', "/"))
+}
+
+/// 合并两个 Verdict 取较严者（Deny > Ask > Allow）。
+///
+/// 用途：Hook `modify_input` 改写工具入参后，原始输入与修改后输入的策略判定
+/// 需同时满足（任一 Deny 即 Deny；任一要求 Ask 则升级为 Ask）。
+pub(super) fn merge_verdicts_stricter(a: &Verdict, b: Verdict) -> Verdict {
+    use Verdict::{Allow, Ask, Deny};
+    fn rank(v: &Verdict) -> u8 {
+        match v {
+            Allow => 0,
+            Ask(_) => 1,
+            Deny(_) => 2,
+        }
+    }
+    if rank(a) >= rank(&b) {
+        match a {
+            Deny(_) | Ask(_) => a.clone(),
+            Allow => b,
+        }
+    } else {
+        b
+    }
+}
 
 /// 判断已成功执行的工具调用是否可能改变动态 system prompt 贡献源（记忆、任务进度、规则或技能文件）。
 fn should_invalidate_prompt_cache(call: &ToolCall, side_effect: SideEffect) -> bool {
@@ -29,6 +81,49 @@ fn should_invalidate_prompt_cache(call: &ToolCall, side_effect: SideEffect) -> b
 }
 
 impl Runtime {
+    /// 派发生命周期 Hook（`SessionStart`/`UserPromptSubmit`/`Stop`/`SubagentStop`）。
+    ///
+    /// 返回完整 `DispatchResult` 供调用方执行阻断/续跑决策（如 `UserPromptSubmit` / `Stop` 返回 `Deny`）；
+    /// `inject_context` 自动收集进 pending 缓冲（下一请求 system 尾段）。
+    pub(crate) async fn run_lifecycle_hook(
+        &self,
+        event: crate::hooks::HookEvent,
+        extras: serde_json::Value,
+    ) -> crate::hooks::DispatchResult {
+        let input = crate::hooks::HookInput {
+            event,
+            session_id: self.session.id.clone(),
+            turn: self.current_turn.load(std::sync::atomic::Ordering::Relaxed),
+            tool: None,
+            side_effect: None,
+            verdict: None,
+            cwd: self.workspace_snapshot().workdir,
+            extras,
+        };
+        let cfg = {
+            let c = self
+                .config
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::hooks::DispatchConfig {
+                on_error: c.hooks.on_hook_error,
+                timeout: std::time::Duration::from_secs(c.hooks.default_timeout_sec),
+                builtin_deny: None,
+            }
+        };
+        let result = self.hook_registry.dispatch(input, cfg).await;
+        if let Some(ref fatal) = result.fatal_error {
+            tracing::warn!(event = event.as_str(), error = %fatal, "lifecycle hook fatal error");
+        }
+        for ctx_text in &result.inject_contexts {
+            self.pending_hook_contexts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(ctx_text.clone());
+        }
+        result
+    }
+
     /// 持久化规则查表（`tool` / `tool@路径前缀`）。
     ///
     /// `rule_path` 为工具输入的相对路径；命中返回折叠后的 `Allow`/`Deny` 决策，

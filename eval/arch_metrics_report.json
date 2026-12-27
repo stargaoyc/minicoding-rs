@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 345,
-    "total_rust_loc": 104898,
+    "rust_file_count": 346,
+    "total_rust_loc": 105197,
     "god_files_gt_1000_loc": 0,
     "prod_god_files_gt_1000_loc": 0,
     "prod_god_files_list": [],
     "large_files_501_1000_loc": 69,
     "max_file": {
-      "path": "crates/minicoding-core/src/context/engine/manager.rs",
-      "loc": 970
+      "path": "crates/minicoding-core/src/policy/engine/builtin_tests.rs",
+      "loc": 969
     },
     "ai_diary_comment_lines": 0,
     "top_ai_diary_files": [],
@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 132,
-    "total": 132,
+    "passed": 133,
+    "total": 133,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -549,6 +549,10 @@
       "twenty_third_pass_sqlite_task_store_arc_eventkind_async_workdir_and_conv_rewind_anchors": {
         "passed": true,
         "detail": "Invariant #132 failed: must sink TaskStore to core & persist tasks via SqliteTaskStore (session_tasks + cascade delete + session restore), use Arc<str> in EventKind::Token/ReasoningDelta, reload AGENTS.md off-thread via set_workdir_hint_async, and track turn_msg_anchors/redo_conv_only_stack for ConversationOnly rewind"
+      },
+      "twenty_fourth_pass_task_cache_actor_shutdown_single_key_shift_tab_badges_and_denial_cards": {
+        "passed": true,
+        "detail": "Invariant #133 failed: must invalidate prompt cache on readonly task.create/update, bound actor drain_on_shutdown + spawn Summarize, set Stdio::null in checkpoint.rs, wire SingleKeyInteractivePrompter & CLI/Web Shift+Tab mode toggle, expose SessionMeta turn_running/pending_permissions_count in Sidebar, and render layered Web denial cards via denialParser.ts"
       }
     }
   }

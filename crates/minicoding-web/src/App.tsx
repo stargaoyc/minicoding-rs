@@ -388,6 +388,28 @@ function AppInner() {
       });
   }, [activeSessionId, permissions, setPermissionMode, setPermissionModeById]);
 
+  const handleTogglePlanAuto = useCallback(() => {
+    if (!activeSessionId) return;
+    const nextMode = permissionMode === "plan" ? "auto" : "plan";
+    void setPermissionModeById(activeSessionId, nextMode)
+      .then(() => {
+        setPermissionMode(nextMode);
+        notifyToast(
+          nextMode === "auto"
+            ? "已切换至「智能自动」模式（Shift+Tab 切回规划模式）"
+            : "已切换至「规划（只读）」模式（Shift+Tab 切回智能自动）",
+          "info",
+          2_000,
+        );
+      })
+      .catch((e: unknown) => {
+        notifyToast(
+          `切换模式失败：${e instanceof Error ? e.message : String(e)}`,
+          "error",
+        );
+      });
+  }, [activeSessionId, permissionMode, setPermissionMode, setPermissionModeById]);
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--color-bg)]">
       <Sidebar />
@@ -548,6 +570,7 @@ function AppInner() {
             <ChatInput
               onSend={handleSend}
               onSteer={handleSteer}
+              onToggleMode={handleTogglePlanAuto}
               onCancel={handleCancel}
               isStreaming={turnBusy}
               isCancelling={isCancelling}

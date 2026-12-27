@@ -36,6 +36,8 @@ export const testSessionMeta: SessionMeta = {
   message_count: 0,
   summary: null,
   tasks: [],
+  turn_running: false,
+  pending_permissions_count: 0,
 };
 
 /**

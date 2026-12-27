@@ -17,8 +17,8 @@ use minicoding_core::context::ContextManagerImpl;
 use minicoding_core::hooks::HookRegistry;
 use minicoding_core::model::{MemoryError, ToolError};
 use minicoding_core::policy::{
-    BuiltinPolicy, InteractivePrompter, NonInteractivePrompter, PermissionMode, PermissionPolicy,
-    PermissionPrompter, ReplayPolicy,
+    BuiltinPolicy, NonInteractivePrompter, PermissionMode, PermissionPolicy, PermissionPrompter,
+    ReplayPolicy,
 };
 use minicoding_core::provider::{BoxFuture, LlmProvider, Tokenizer};
 use minicoding_core::runtime::{Runtime, RuntimeBuilder};
@@ -486,7 +486,9 @@ fn inner_build_runtime(
     };
     let prompter: Arc<dyn PermissionPrompter> = match prompter_override {
         Some(p) => p,
-        None if std::io::stdin().is_terminal() => Arc::new(InteractivePrompter::new()),
+        None if std::io::stdin().is_terminal() => {
+            Arc::new(crate::cli::prompter::SingleKeyInteractivePrompter::new())
+        }
         None => {
             tracing::warn!("stdin 非 TTY，切换为 NonInteractivePrompter（副作用工具将被拒绝）");
             Arc::new(NonInteractivePrompter::new())
