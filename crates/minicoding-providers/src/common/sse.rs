@@ -29,7 +29,9 @@ pub struct SseStream {
     /// 字节缓冲区（非 String）：避免 chunk 边界切断 UTF-8 字符导致 `from_utf8_lossy` 产生乱码。
     /// 仅在事件边界（空行）进行 UTF-8 解码，保证跨 chunk 的多字节字符正确拼接。
     buffer: Vec<u8>,
-    /// 增量边界扫描游标（避免大事件分片到达时反复从头扫描导致 O(N²) 退化）。
+    /// 已消费字节游标（均摊 O(1) 替代每条事件 `drain(..end)` 的 O(K²) 内存左移）。
+    read_pos: usize,
+    /// 增量边界扫描游标（相对 `buffer[0]`，避免大事件分片到达时反复从头扫描导致 O(N²) 退化）。
     scan_offset: usize,
     done: bool,
     /// 缓冲超限熔断标记（fail-closed：置位后后续 poll 一律终止流，
@@ -44,9 +46,26 @@ impl SseStream {
         Self {
             inner,
             buffer: Vec::new(),
+            read_pos: 0,
             scan_offset: 0,
             done: false,
             overflowed: false,
+        }
+    }
+
+    /// 当已消费前缀达到阈值或全部消费完时压缩缓冲区（均摊 O(1)）。
+    fn compact_buffer_if_needed(&mut self) {
+        if self.read_pos == 0 {
+            return;
+        }
+        if self.read_pos >= self.buffer.len() {
+            self.buffer.clear();
+            self.read_pos = 0;
+            self.scan_offset = 0;
+        } else if self.read_pos >= 4096 {
+            self.buffer.drain(..self.read_pos);
+            self.scan_offset = self.scan_offset.saturating_sub(self.read_pos);
+            self.read_pos = 0;
         }
     }
 
@@ -54,20 +73,22 @@ impl SseStream {
     fn take_event(&mut self) -> Option<String> {
         let Some((pos, sep_len)) = self.find_event_boundary() else {
             // 下次 chunk 到达时只需回退最多 3 字节即可覆盖跨 chunk 的 `\r\n\r\n` 边界。
-            self.scan_offset = self.buffer.len().saturating_sub(3);
+            self.scan_offset = self.buffer.len().saturating_sub(3).max(self.read_pos);
             return None;
         };
         let end = pos + sep_len;
-        let event_bytes: Vec<u8> = self.buffer.drain(..end).collect();
-        self.scan_offset = 0;
         // 事件边界解码：完整事件的字节序列应是有效 UTF-8
-        Some(String::from_utf8_lossy(&event_bytes).into_owned())
+        let text = String::from_utf8_lossy(&self.buffer[self.read_pos..end]).into_owned();
+        self.read_pos = end;
+        self.scan_offset = end;
+        self.compact_buffer_if_needed();
+        Some(text)
     }
 
     /// 单遍查找事件边界（空行）位置与分隔符长度：`\n\n` / `\r\r` / `\r\n\r\n` 中最早出现者。
     fn find_event_boundary(&self) -> Option<(usize, usize)> {
         let buf = &self.buffer;
-        let mut i = self.scan_offset;
+        let mut i = self.scan_offset.max(self.read_pos);
         while i + 1 < buf.len() {
             match buf[i] {
                 b'\n' if buf[i + 1] == b'\n' => return Some((i, 2)),
@@ -132,10 +153,11 @@ impl Stream for SseStream {
 
             // 2) buffer 不完整时尝试 flush 末尾残留（流结束后）
             if self.done {
-                if !self.buffer.is_empty() {
-                    let event_bytes = std::mem::take(&mut self.buffer);
+                if self.read_pos < self.buffer.len() {
+                    let event = String::from_utf8_lossy(&self.buffer[self.read_pos..]).into_owned();
+                    self.buffer.clear();
+                    self.read_pos = 0;
                     self.scan_offset = 0;
-                    let event = String::from_utf8_lossy(&event_bytes).into_owned();
                     return Poll::Ready(Self::extract_data(&event).map(Ok));
                 }
                 return Poll::Ready(None);
@@ -144,14 +166,24 @@ impl Stream for SseStream {
             // 3) 拉取底层流：字节直接追加到 buffer，不在 chunk 边界解码 UTF-8
             match self.inner.as_mut().poll_next(cx) {
                 Poll::Ready(Some(Ok(bytes))) => {
-                    if self.buffer.len().saturating_add(bytes.len()) > MAX_BUFFER_BYTES {
+                    let unread_len = self.buffer.len().saturating_sub(self.read_pos);
+                    if unread_len.saturating_add(bytes.len()) > MAX_BUFFER_BYTES {
                         // fail-closed：超限即释放缓冲并报错终止，不保留 16 MiB 内存直至 drop
                         self.overflowed = true;
                         self.buffer.clear();
+                        self.read_pos = 0;
                         self.scan_offset = 0;
                         return Poll::Ready(Some(Err(LlmError::Parse(format!(
                             "SSE 事件缓冲超过 {MAX_BUFFER_BYTES} 字节仍无事件边界，判定为异常流并终止"
                         )))));
+                    }
+                    if self.read_pos > 0
+                        && self.buffer.len().saturating_add(bytes.len()) > MAX_BUFFER_BYTES
+                    {
+                        let pos = self.read_pos;
+                        self.buffer.drain(..pos);
+                        self.scan_offset = self.scan_offset.saturating_sub(pos);
+                        self.read_pos = 0;
                     }
                     self.buffer.extend_from_slice(&bytes);
                 }

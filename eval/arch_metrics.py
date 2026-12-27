@@ -2610,6 +2610,33 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #133 failed: must invalidate prompt cache on readonly task.create/update, bound actor drain_on_shutdown + spawn Summarize, set Stdio::null in checkpoint.rs, wire SingleKeyInteractivePrompter & CLI/Web Shift+Tab mode toggle, expose SessionMeta turn_running/pending_permissions_count in Sidebar, and render layered Web denial cards via denialParser.ts",
     )
 
+    # 134. Twenty-Fifth-Pass Loopback API-Key Leak Guard, AppContainer Fallback & Remaining Prompter Cancels,
+    # Verification Gate C-05 Escape + Plan/ReadOnly Skip, O(1) Amortized SseStream & Web Compaction Divider:
+    # - Prevent leaking cloud `OPENAI_API_KEY` to loopback `api_base` overrides in `server/http.rs` & `sdk/builder.rs`;
+    # - Match `"sandbox spawn failed"` in `denial.rs::is_sandbox_setup_failure` and cancel-select prompter awaits in `denial.rs` & `workdir.rs`;
+    # - Escape `</verification_failed>` in `rt_stream.rs` and skip verification gate under `Plan`/`ReadOnly` in `rt_turn.rs`;
+    # - Use amortized O(1) `read_pos` cursor in `providers/src/common/sse.rs`;
+    # - Track `compacted_through_message_id` in `ContextManagerImpl` -> `GetSessionResponse` and render visual compaction divider in `MessageList.tsx`.
+    sse_rs_latest = strip_test_module(read_text("crates/minicoding-providers/src/common/sse.rs"))
+    rt_stream_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt_stream.rs"))
+    message_list_tsx = read_text("crates/minicoding-web/src/components/chat/MessageList.tsx")
+    record(
+        "twenty_fifth_pass_loopback_key_guard_sandbox_spawn_fallback_sse_cursor_and_compaction_divider",
+        "prev_api_base_was_remote" in sdk_builder
+        and "is_loopback_api_base(&resolved_api_base)" in http_rs
+        and 'msg.starts_with("sandbox spawn failed")' in denial_rs
+        and "() = cancel.cancelled()" in denial_rs
+        and "() = self.root_cancel_token.cancelled()" in workdir_rs
+        and 'escape_closing_tag_ci(&output, "</verification_failed>")' in rt_stream_rs
+        and "verify_allowed" in rt_turn_rs
+        and "read_pos: usize" in sse_rs_latest
+        and "fn compact_buffer_if_needed(" in sse_rs_latest
+        and "compacted_through_message_id" in ctx_mgr_latest
+        and "compacted_through_message_id" in http_rs
+        and "此处以上已压缩为交接摘要（保留历史可查阅）" in message_list_tsx,
+        "Invariant #134 failed: must strip cloud OPENAI_API_KEY on loopback overrides in http.rs/sdk/builder.rs, match sandbox spawn failed + cancel-select prompters in denial.rs/workdir.rs, escape </verification_failed> & skip verify in Plan/ReadOnly, use read_pos cursor in sse.rs, and surface compacted_through_message_id visual divider in MessageList.tsx",
+    )
+
     return checks
 
 

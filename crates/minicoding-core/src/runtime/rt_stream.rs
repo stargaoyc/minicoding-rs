@@ -114,9 +114,11 @@ impl Runtime {
                     return None;
                 }
                 tracing::warn!(attempt, max_retries, command = %verify_cmd, "verification gate failed; feeding back to agent");
+                let safe_output =
+                    crate::util::escape_closing_tag_ci(&output, "</verification_failed>");
                 Some(format!(
                     "<verification_failed attempt=\"{attempt}/{max_retries}\" command=\"{verify_cmd}\">\n\
-                     自动验证未通过，请根据下方输出修复问题后重新完成任务：\n\n{output}\n\
+                     自动验证未通过，请根据下方输出修复问题后重新完成任务：\n\n{safe_output}\n\
                      </verification_failed>"
                 ))
             }

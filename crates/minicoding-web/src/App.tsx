@@ -31,6 +31,7 @@ import { TracePanel } from "./components/trace/TracePanel";
 import { Button } from "./components/ui/button";
 import { notifyToast } from "./stores/toast";
 import {
+  useCompactedThroughMessageId,
   useMessages,
   useSendMessage,
   useSSEStream,
@@ -182,6 +183,7 @@ function AppInner() {
   const { data: messages, isLoading } = useMessages(activeSessionId);
   //  turn 运行状态轮询（SSE 断线/刷新后恢复 isStreaming）
   const { data: turnRunning } = useTurnRunning(activeSessionId);
+  const { data: compactedThroughMessageId } = useCompactedThroughMessageId(activeSessionId);
   const {
     streamingText,
     streamingReasoning,
@@ -522,6 +524,7 @@ function AppInner() {
             <MessageList
               sessionId={activeSessionId}
               messages={messages}
+              compactedThroughMessageId={compactedThroughMessageId}
               streamingText={streamingText}
               streamingReasoning={streamingReasoning}
               reasoningByMessageId={reasoningByMessageId}

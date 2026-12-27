@@ -344,13 +344,24 @@ async fn create_session(
             });
         }
     }
+    // 若默认端点是云端而本会话显式切往本机环回端点（如本地 Ollama `/v1`），剥离云端 API Key 防凭证外泄（C-04）。
+    let resolved_api_base =
+        requested_api_base.map_or_else(|| default.api_base.clone(), str::to_owned);
+    let resolved_api_key = if requested_api_base.is_some()
+        && minicoding_providers::is_loopback_api_base(&resolved_api_base)
+        && !minicoding_providers::is_loopback_api_base(&default.api_base)
+    {
+        String::new()
+    } else {
+        default.api_key.clone()
+    };
     let mut params = ServerRuntimeParams {
         provider_kind: body
             .provider
             .unwrap_or_else(|| default.provider_kind.clone()),
         provider_name: body.provider_name.or(default.provider_name.clone()),
-        api_base: requested_api_base.map_or_else(|| default.api_base.clone(), str::to_owned),
-        api_key: default.api_key.clone(),
+        api_base: resolved_api_base,
+        api_key: resolved_api_key,
         model: body.model.unwrap_or_else(|| default.model.clone()),
         workdir: canonical_workdir.unwrap_or_else(|| default.workdir.clone()),
         system: body.system.or(default.system.clone()),
@@ -523,6 +534,7 @@ async fn get_session(
         turn_running: session.runtime.turn_running(),
         model: status.model,
         permission_mode: status.permission_mode,
+        compacted_through_message_id: session.runtime.compacted_through_message_id(),
     }))
 }
 

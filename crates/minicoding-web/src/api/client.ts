@@ -187,6 +187,8 @@ export function getSession(sessionId: string): Promise<{
   turn_running: boolean;
   model?: string;
   permission_mode?: PermissionMode;
+  /** 最近一次 L2/L3 压缩覆盖到的最后一条原始消息 ID（供渲染历史压缩分割线）。 */
+  compacted_through_message_id?: string | null;
 }> {
   return http<{
     session_id: string;
@@ -195,6 +197,7 @@ export function getSession(sessionId: string): Promise<{
     turn_running: boolean;
     model?: string;
     permission_mode?: PermissionMode;
+    compacted_through_message_id?: string | null;
   }>(`/sessions/${sessionId}`);
 }
 

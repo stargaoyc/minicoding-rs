@@ -179,11 +179,21 @@ fn inner_build_runtime(
             RuntimeConfig::default()
         }
     };
-    // 环境变量快捷覆盖
+    // 1b. 先解析最终 `api_base`（CLI > 环境变量 > config.toml），再决定是否自动注入 `OPENAI_API_KEY`：
+    //     若用户将 `--api-base` 切往本机环回 OpenAI 兼容服务（如本地 Ollama `/v1`），
+    //     绝不自动附带宿主机云端 `OPENAI_API_KEY`（C-04 防密钥外泄）；显式 CLI `--api-key` 仍优先生效。
+    let prev_api_base_was_remote = !is_loopback_api_base(&config.provider.api_base);
     if let Ok(base) = std::env::var("OPENAI_API_BASE") {
         config.provider.api_base = base;
     }
-    if let Ok(key) = std::env::var("OPENAI_API_KEY") {
+    if let Some(base) = api_base {
+        config.provider.api_base = base.to_string();
+    }
+    let is_local_endpoint = is_loopback_api_base(&config.provider.api_base);
+    if is_local_endpoint && prev_api_base_was_remote {
+        config.provider.api_key.clear();
+    }
+    if !is_local_endpoint && let Ok(key) = std::env::var("OPENAI_API_KEY") {
         config.provider.api_key = key;
     }
     if let Ok(m) = std::env::var("OPENAI_MODEL") {
@@ -194,9 +204,6 @@ fn inner_build_runtime(
         config.provider.name = Some(name);
     }
     // CLI 参数覆盖
-    if let Some(base) = api_base {
-        config.provider.api_base = base.to_string();
-    }
     if let Some(key) = api_key {
         config.provider.api_key = key.to_string();
     }
@@ -215,7 +222,6 @@ fn inner_build_runtime(
     // 2. 校验 API key：CLI/env 未提供时尝试 OS keyring / 文件 fallback（C-04）
     //    本机环回 OpenAI 兼容服务（如 Ollama `/v1`、vLLM、LM Studio）免鉴权，跳过密钥校验。
     let provider_kind = config.provider.default.as_str();
-    let is_local_endpoint = is_loopback_api_base(&config.provider.api_base);
     if !is_local_endpoint
         && config.provider.api_key.is_empty()
         && let Some(key) = super::cred::load_api_key().context("加载凭证失败")?
@@ -236,8 +242,8 @@ fn inner_build_runtime(
     // 2b. 提前创建会话级 EventBus，供 RetryProvider（广播实时 429 重试倒计时）、TaskStore 与 Runtime 共享。
     let event_bus = minicoding_core::runtime::EventBus::new();
 
-    // 3. 构造 provider（按 `config.provider.default` 分派）
-    //    三家 provider 统一包装 `RetryProvider` 装饰器（C-13：bounded retries，
+    // 3. 构造 provider（纯 OpenAI 协议栈：`openai` / `openai-responses`）
+    //    统一包装 `RetryProvider` 装饰器（C-13：bounded retries，
     //    `max_retries` 上限防止死循环）。Arc 共享：主推理 + L2 摘要压缩复用同一实例。
     let main_provider: Arc<dyn LlmProvider> =
         build_main_provider(provider_kind, &config.provider).context("provider 构造失败")?;

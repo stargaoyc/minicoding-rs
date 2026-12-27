@@ -173,4 +173,11 @@ pub trait ContextManager: Send + Sync {
 
     /// 运行期切换模型后同步更新上下文窗口与输出预留（供 `/model` 与 `ModelSwitch` 使用）。
     fn set_context_window(&self, _context_window: usize, _max_output: Option<usize>) {}
+
+    /// 返回最近一次 L2/L3 压缩覆盖到的最后一条原始消息 ID（供 Web UI 渲染压缩分割线）。
+    ///
+    /// 未发生过 L2/L3 压缩或已恢复为未压缩历史时返回 `None`。
+    fn compacted_through_message_id(&self) -> Option<String> {
+        None
+    }
 }

@@ -88,6 +88,8 @@ pub struct ContextManagerImpl {
     prompt_cache_gen: AtomicU64,
     /// 上一次执行 L1 软消息数微压缩时的消息计数（滞回间隔 ≥24 条，保护 Prompt Cache）。
     last_micro_compact_msg_count: AtomicUsize,
+    /// 最近一次 L2/L3 压缩覆盖到的最后一条原始消息 ID（SQLite 保留全量历史，供 Web UI 渲染压缩分割线）。
+    compacted_through_message_id: std::sync::Mutex<Option<String>>,
     hook_registry: Option<Arc<dyn HookRegistry>>,
 }
 
@@ -130,6 +132,7 @@ impl ContextManagerImpl {
             system_prompt_cache: std::sync::Mutex::new(None),
             prompt_cache_gen: AtomicU64::new(0),
             last_micro_compact_msg_count: AtomicUsize::new(0),
+            compacted_through_message_id: std::sync::Mutex::new(None),
             hook_registry: None,
         }
     }
@@ -231,6 +234,11 @@ impl ContextManagerImpl {
         let (outcome, new_tokens, tokens_before) = {
             let mut guard = self.messages.write().await;
             let tokens_before = self.tokenizer.count_messages(&guard);
+            let pre_original_ids: Vec<String> = guard
+                .iter()
+                .filter(|m| !m.metadata.summarized)
+                .map(|m| m.id.clone())
+                .collect();
             let anchor_seq = self.last_append_seq();
             let outcome = compress_pipeline_with_options(
                 &mut guard,
@@ -243,6 +251,23 @@ impl ContextManagerImpl {
                 focus,
             )
             .await;
+            if let Ok(ref res) = outcome
+                && (res.summarized_count > 0 || res.truncated_count > 0)
+            {
+                let remaining_ids: std::collections::HashSet<&str> =
+                    guard.iter().map(|m| m.id.as_str()).collect();
+                if let Some(last_compacted) = pre_original_ids
+                    .iter()
+                    .rev()
+                    .find(|id| !remaining_ids.contains(id.as_str()))
+                {
+                    *self
+                        .compacted_through_message_id
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(last_compacted.clone());
+                }
+            }
             let tokens = self.tokenizer.count_messages(&guard);
             self.token_cache.store(tokens, Ordering::SeqCst);
             self.count.store(guard.len(), Ordering::SeqCst);
@@ -767,8 +792,15 @@ impl ContextManager for ContextManagerImpl {
             // 全量重算 token 与计数（await 前完成同步借用，避免跨 await 持有 snap 借用）。
             let new_count = snap.messages.len();
             let new_tokens = self.tokenizer.count_messages(&snap.messages);
+            let has_summary = snap.messages.iter().any(|m| m.metadata.summarized);
             let mut guard = self.messages.write().await;
             *guard = snap.messages;
+            if !has_summary {
+                *self
+                    .compacted_through_message_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
             self.count.store(new_count, Ordering::SeqCst);
             self.token_cache.store(new_tokens, Ordering::SeqCst);
             self.last_micro_compact_msg_count
@@ -870,6 +902,13 @@ impl ContextManager for ContextManagerImpl {
         if let Some(out) = max_output {
             guard.reserved_output = out.min(context_window / 2);
         }
+    }
+
+    fn compacted_through_message_id(&self) -> Option<String> {
+        self.compacted_through_message_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 

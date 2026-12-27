@@ -57,6 +57,7 @@ impl Runtime {
             crate::model::ToolError::Exec(msg) => {
                 msg.starts_with("sandbox apply failed")
                     || msg.starts_with("sandbox post_spawn failed")
+                    || msg.starts_with("sandbox spawn failed")
             }
             _ => false,
         }
@@ -114,7 +115,11 @@ impl Runtime {
             risk: prompt.risk,
             options: prompt.options.clone(),
         });
-        let decision = self.prompter.prompt(prompt.clone()).await;
+        let cancel = self.cancel_token();
+        let decision = tokio::select! {
+            () = cancel.cancelled() => Decision::Deny("turn cancelled".to_string()),
+            d = self.prompter.prompt(prompt.clone()) => d,
+        };
         let event = Event::PermissionResolved {
             id: prompt_id.clone(),
             decision: decision.clone(),

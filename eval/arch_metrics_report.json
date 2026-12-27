@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 133,
-    "total": 133,
+    "passed": 134,
+    "total": 134,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -553,6 +553,10 @@
       "twenty_fourth_pass_task_cache_actor_shutdown_single_key_shift_tab_badges_and_denial_cards": {
         "passed": true,
         "detail": "Invariant #133 failed: must invalidate prompt cache on readonly task.create/update, bound actor drain_on_shutdown + spawn Summarize, set Stdio::null in checkpoint.rs, wire SingleKeyInteractivePrompter & CLI/Web Shift+Tab mode toggle, expose SessionMeta turn_running/pending_permissions_count in Sidebar, and render layered Web denial cards via denialParser.ts"
+      },
+      "twenty_fifth_pass_loopback_key_guard_sandbox_spawn_fallback_sse_cursor_and_compaction_divider": {
+        "passed": true,
+        "detail": "Invariant #134 failed: must strip cloud OPENAI_API_KEY on loopback overrides in http.rs/sdk/builder.rs, match sandbox spawn failed + cancel-select prompters in denial.rs/workdir.rs, escape </verification_failed> & skip verify in Plan/ReadOnly, use read_pos cursor in sse.rs, and surface compacted_through_message_id visual divider in MessageList.tsx"
       }
     }
   }

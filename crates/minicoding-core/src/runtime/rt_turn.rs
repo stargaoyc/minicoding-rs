@@ -267,7 +267,17 @@ impl Runtime {
                         if self.drain_steering_messages().await? > 0 {
                             continue;
                         }
-                        if let Some(ref verify_cmd) = config_snapshot.verify.command
+                        let verify_allowed = {
+                            let is_plan = self.plan_state.read().await.mode
+                                == crate::policy::PermissionMode::Plan;
+                            let is_readonly = matches!(
+                                self.workspace_snapshot().sandbox_policy,
+                                crate::sandbox::SandboxPolicy::ReadOnly
+                            );
+                            !is_plan && !is_readonly
+                        };
+                        if verify_allowed
+                            && let Some(ref verify_cmd) = config_snapshot.verify.command
                             && !verify_cmd.trim().is_empty()
                             && verify_attempts < config_snapshot.verify.max_retries
                         {

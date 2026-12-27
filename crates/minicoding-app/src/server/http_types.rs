@@ -16,13 +16,13 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 pub struct ServerConfig {
     /// 监听地址（如 `127.0.0.1:8080`）。
     pub bind: SocketAddr,
-    /// 默认 LLM provider 类型（`openai`/`anthropic`/`ollama`）。
+    /// 默认 LLM provider 协议类型（`openai` / `openai-responses`）。
     pub provider_kind: String,
     /// 默认 provider 自定义显示名（`None` 回退到 `provider_kind`，与 CLI `--provider-name` 对齐）。
     pub provider_name: Option<String>,
     /// 默认 API base URL。
     pub api_base: String,
-    /// 默认 API key（Ollama 可为空）。
+    /// 默认 API key（本机环回 `OpenAI` 兼容端点可为空）。
     pub api_key: String,
     /// 默认模型名称。
     pub model: String,
@@ -148,6 +148,8 @@ pub(super) struct GetSessionResponse {
     pub(super) turn_running: bool,
     pub(super) model: String,
     pub(super) permission_mode: PermissionMode,
+    /// 最近一次 L2/L3 压缩覆盖到的最后一条原始消息 ID（SQLite 保留全量历史，供 Web UI 渲染压缩分割线）。
+    pub(super) compacted_through_message_id: Option<String>,
 }
 
 /// `ListSessions` 响应。

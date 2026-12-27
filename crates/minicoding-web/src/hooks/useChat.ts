@@ -38,6 +38,10 @@ export function useMessages(sessionId: string | null) {
     queryFn: async () => {
       const r = await getSession(sessionId!);
       qc.setQueryData<boolean>(["turn-running", sessionId], r.turn_running);
+      qc.setQueryData<string | null>(
+        ["compacted-through", sessionId],
+        r.compacted_through_message_id ?? null,
+      );
       if (r.model) {
         qc.setQueryData<string>(["session-model", sessionId], r.model);
       }
@@ -47,6 +51,15 @@ export function useMessages(sessionId: string | null) {
       return r.messages;
     },
     enabled: !!sessionId,
+  });
+}
+
+/** 最近一次 L2/L3 压缩覆盖到的最后一条原始消息 ID（由 `useMessages` 同源写入，供渲染非破坏性压缩分割线）。 */
+export function useCompactedThroughMessageId(sessionId: string | null) {
+  return useQuery({
+    queryKey: ["compacted-through", sessionId],
+    queryFn: () => getSession(sessionId!).then((r) => r.compacted_through_message_id ?? null),
+    enabled: false,
   });
 }
 

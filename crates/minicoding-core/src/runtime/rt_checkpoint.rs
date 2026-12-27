@@ -15,6 +15,12 @@ impl Runtime {
         self.ctx.compact_with_focus(focus).await
     }
 
+    /// 返回最近一次 L2/L3 压缩覆盖到的最后一条原始消息 ID（供 Web UI 渲染上下文压缩分割线）。
+    #[must_use]
+    pub fn compacted_through_message_id(&self) -> Option<String> {
+        self.ctx.compacted_through_message_id()
+    }
+
     /// 获取当前上下文各部分 token 占用透视（`/context`，与 `config.tools.profile` 与 `deferred_tools` 实际下发口径一致）。
     #[must_use]
     pub async fn context_breakdown(&self) -> crate::context::ContextBreakdown {

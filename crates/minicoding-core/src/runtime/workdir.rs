@@ -83,7 +83,10 @@ impl Runtime {
             risk: prompt.risk,
             options: prompt.options.clone(),
         });
-        let decision = self.prompter.prompt(prompt.clone()).await;
+        let decision = tokio::select! {
+            () = self.root_cancel_token.cancelled() => Decision::Deny("session shutting down".to_string()),
+            d = self.prompter.prompt(prompt.clone()) => d,
+        };
         let prompt_id = prompt.id.clone();
         let event = Event::PermissionResolved {
             id: prompt_id.clone(),

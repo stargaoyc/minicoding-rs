@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, Brain, Loader2, Sparkles } from "lucide-react";
+import { Archive, ArrowDown, Brain, Loader2, Sparkles } from "lucide-react";
 import { MessageBubble } from "./MessageBubble";
 import { ToolActivityGroup, type ToolStepItem } from "./ToolActivityGroup";
 import { ScrollArea } from "../ui/scroll-area";
@@ -16,6 +16,8 @@ interface MessageListProps {
   /** 当前会话 ID（用于“打开会话直跳到底部”）。 */
   sessionId: string;
   messages: Message[] | undefined;
+  /** 最近一次 L2/L3 压缩覆盖到的最后一条原始消息 ID（非空时在该消息后渲染压缩分割线）。 */
+  compactedThroughMessageId?: string | null;
   streamingText: string;
   streamingReasoning: string;
   /** 已完成的思考过程存档（按消息 id 关联）。 */
@@ -47,9 +49,10 @@ const STARTER_PROMPTS = [
   },
 ] as const;
 
-type DisplayItem =
-  | { kind: "message"; id: string; message: Message; hideToolCalls?: boolean }
-  | { kind: "tools"; id: string; steps: ToolStepItem[] };
+export type DisplayItem =
+  | { kind: "message"; id: string; message: Message; hideToolCalls?: boolean; archived?: boolean }
+  | { kind: "tools"; id: string; steps: ToolStepItem[]; archived?: boolean }
+  | { kind: "compaction_divider"; id: string };
 
 function collectToolCalls(message: Message): ToolCall[] {
   const seen = new Set<string>();
@@ -80,10 +83,11 @@ function extractSandboxDenied(m: Message) {
  * 将平铺的持久化消息（assistant tool_calls + tool results）与实时 activeTools
  * 按 `call_id` 精确配对并合并连续步骤组，消除满屏大卡片与双份渲染跳动。
  */
-function groupDisplayItems(
+export function groupDisplayItems(
   messages: Message[],
   activeTools: ActiveTool[],
   isTurnActive: boolean,
+  compactedThroughMessageId?: string | null,
 ): DisplayItem[] {
   const toolResultByCallId = new Map<
     string,
@@ -119,6 +123,18 @@ function groupDisplayItems(
   const items: DisplayItem[] = [];
   const consumedToolMsgIds = new Set<string>();
   const representedCallIds = new Set<string>();
+  let dividerInserted = false;
+
+  const markPriorArchivedAndInsertDivider = () => {
+    if (dividerInserted) return;
+    dividerInserted = true;
+    for (const prevItem of items) {
+      if (prevItem.kind !== "compaction_divider") {
+        prevItem.archived = true;
+      }
+    }
+    items.push({ kind: "compaction_divider", id: "compaction-divider" });
+  };
 
   const pushToolSteps = (idPrefix: string, newSteps: ToolStepItem[]) => {
     if (newSteps.length === 0) return;
@@ -132,13 +148,26 @@ function groupDisplayItems(
 
   for (const msg of messages) {
     if (msg.role === "tool") {
-      if (consumedToolMsgIds.has(msg.id)) continue;
+      if (consumedToolMsgIds.has(msg.id)) {
+        if (compactedThroughMessageId && msg.id === compactedThroughMessageId) {
+          markPriorArchivedAndInsertDivider();
+        }
+        continue;
+      }
       const callId =
         msg.tool_call_id ??
         msg.content.find((b): b is Extract<typeof b, { type: "tool_result" }> => b.type === "tool_result")
           ?.call_id;
-      if (callId && representedCallIds.has(callId)) continue;
+      if (callId && representedCallIds.has(callId)) {
+        if (compactedThroughMessageId && msg.id === compactedThroughMessageId) {
+          markPriorArchivedAndInsertDivider();
+        }
+        continue;
+      }
       items.push({ kind: "message", id: msg.id, message: msg });
+      if (compactedThroughMessageId && msg.id === compactedThroughMessageId) {
+        markPriorArchivedAndInsertDivider();
+      }
       continue;
     }
 
@@ -152,12 +181,16 @@ function groupDisplayItems(
         if (hasText || hasImages || hasThinking) {
           items.push({ kind: "message", id: msg.id, message: msg, hideToolCalls: true });
         }
+        let consumedBoundaryHere = false;
         const steps: ToolStepItem[] = calls.map((tc) => {
           representedCallIds.add(tc.id);
           const persisted = toolResultByCallId.get(tc.id);
           const live = activeByCallId.get(tc.id);
           if (persisted) {
             consumedToolMsgIds.add(persisted.msgId);
+            if (compactedThroughMessageId && persisted.msgId === compactedThroughMessageId) {
+              consumedBoundaryHere = true;
+            }
             return {
               callId: tc.id,
               tool: tc.name,
@@ -196,11 +229,20 @@ function groupDisplayItems(
               };
         });
         pushToolSteps(msg.id, steps);
+        if (
+          consumedBoundaryHere ||
+          (compactedThroughMessageId && msg.id === compactedThroughMessageId)
+        ) {
+          markPriorArchivedAndInsertDivider();
+        }
         continue;
       }
     }
 
     items.push({ kind: "message", id: msg.id, message: msg });
+    if (compactedThroughMessageId && msg.id === compactedThroughMessageId) {
+      markPriorArchivedAndInsertDivider();
+    }
   }
 
   const trailingSteps: ToolStepItem[] = activeTools
@@ -224,6 +266,7 @@ function groupDisplayItems(
 export function MessageList({
   sessionId,
   messages,
+  compactedThroughMessageId,
   streamingText,
   streamingReasoning,
   reasoningByMessageId,
@@ -260,8 +303,8 @@ export function MessageList({
   }, []);
 
   const displayItems = useMemo(
-    () => groupDisplayItems(messages ?? [], activeTools, isStreaming),
-    [messages, activeTools, isStreaming],
+    () => groupDisplayItems(messages ?? [], activeTools, isStreaming, compactedThroughMessageId),
+    [messages, activeTools, isStreaming, compactedThroughMessageId],
   );
 
   useEffect(() => {
@@ -339,11 +382,43 @@ export function MessageList({
     <div className="relative flex min-h-0 flex-1 flex-col">
       <ScrollArea ref={scrollRef} onScroll={handleScroll} className="flex-1 px-4 py-5">
         <div className="mx-auto max-w-3xl space-y-4">
-          {displayItems.map((item) =>
-            item.kind === "tools" ? (
-              <ToolActivityGroup key={item.id} steps={item.steps} />
-            ) : (
-              <div key={item.id} className="space-y-2.5">
+          {displayItems.map((item) => {
+            if (item.kind === "compaction_divider") {
+              return (
+                <div
+                  key={item.id}
+                  role="separator"
+                  aria-label="此处以上已压缩为交接摘要（保留历史可查阅）"
+                  className="my-5 flex items-center gap-3 select-none"
+                >
+                  <div className="h-px flex-1 bg-gradient-to-r from-transparent via-[var(--color-border)] to-[var(--color-border)]" />
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-1 text-[11px] font-medium text-[var(--color-text-muted)] shadow-2xs">
+                    <Archive className="h-3 w-3 text-[var(--color-accent)]" />
+                    此处以上已压缩为交接摘要（保留历史可查阅）
+                  </span>
+                  <div className="h-px flex-1 bg-gradient-to-l from-transparent via-[var(--color-border)] to-[var(--color-border)]" />
+                </div>
+              );
+            }
+            if (item.kind === "tools") {
+              return (
+                <div
+                  key={item.id}
+                  className={item.archived ? "opacity-75 transition-opacity hover:opacity-100" : undefined}
+                >
+                  <ToolActivityGroup steps={item.steps} />
+                </div>
+              );
+            }
+            return (
+              <div
+                key={item.id}
+                className={
+                  item.archived
+                    ? "space-y-2.5 opacity-75 transition-opacity hover:opacity-100"
+                    : "space-y-2.5"
+                }
+              >
                 {reasoningByMessageId?.[item.message.id] && !extractThinking(item.message) && (
                   <ReasoningBlock
                     text={reasoningByMessageId[item.message.id]}
@@ -352,8 +427,8 @@ export function MessageList({
                 )}
                 <MessageBubble message={item.message} hideToolCalls={item.hideToolCalls} />
               </div>
-            ),
-          )}
+            );
+          })}
 
           {streamingReasoning.length > 0 && <ReasoningBlock text={streamingReasoning} />}
 
