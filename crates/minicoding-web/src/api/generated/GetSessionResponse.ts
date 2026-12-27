@@ -6,4 +6,8 @@ import type { Task } from "./Task";
 /**
  * `GetSession` 响应。
  */
-export type GetSessionResponse = { session_id: string, messages: Array<Message>, tasks: Array<Task>, turn_running: boolean, model: string, permission_mode: PermissionMode, compacted_through_message_id: string | null, };
+export type GetSessionResponse = { session_id: string, messages: Array<Message>, tasks: Array<Task>, turn_running: boolean, model: string, permission_mode: PermissionMode, 
+/**
+ * 最近一次 L2/L3 压缩覆盖到的最后一条原始消息 ID（SQLite 保留全量历史，供 Web UI 渲染压缩分割线）。
+ */
+compacted_through_message_id: string | null, };

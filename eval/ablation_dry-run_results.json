@@ -123,7 +123,7 @@
     "mode": "dry-run",
     "provider": "none",
     "model": "none",
-    "generated_at_utc": "2026-12-24T02:58:26Z"
+    "generated_at_utc": "2026-12-27T09:21:32Z"
   },
   {
     "profile": "v2-standard",
@@ -249,11 +249,11 @@
     "mode": "dry-run",
     "provider": "none",
     "model": "none",
-    "generated_at_utc": "2026-12-24T02:58:26Z"
+    "generated_at_utc": "2026-12-27T09:21:32Z"
   },
   {
     "profile": "v2-full",
-    "description": "Full harness (Hashline + repo.map + repo.symbol + V2 compaction + stale-read mask + cross-language Verification Gate)",
+    "description": "Full harness (Hashline + unified repo.map + V2 compaction + stale-read mask + cross-language Verification Gate)",
     "passed": 0,
     "total": 10,
     "pass_rate_pct": 0.0,
@@ -375,6 +375,6 @@
     "mode": "dry-run",
     "provider": "none",
     "model": "none",
-    "generated_at_utc": "2026-12-24T02:58:26Z"
+    "generated_at_utc": "2026-12-27T09:21:32Z"
   }
 ]
