@@ -291,12 +291,19 @@ impl Runtime {
                     current_tokens = self.ctx.token_count(),
                     "model switch shrunk context window; triggering ModelSwitch compaction"
                 );
-                if let Err(e) = self
+                match self
                     .ctx
                     .compact_phase(crate::context::CompactionPhase::ModelSwitch, None)
                     .await
                 {
-                    tracing::warn!(error = %e, "ModelSwitch pre-compaction failed (continuing)");
+                    Ok(summary) => {
+                        if summary.summarized_count > 0 || summary.truncated_count > 0 {
+                            self.persist_snapshot_now().await;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "ModelSwitch pre-compaction failed (continuing)");
+                    }
                 }
             }
         }

@@ -254,6 +254,7 @@ struct DiskSessionStore {
 struct RestoredSecurityContext {
     permission_mode: Option<PermissionMode>,
     sandbox_preset: Option<String>,
+    compacted_through_message_id: Option<String>,
 }
 
 /// 快照中的 `permission_mode` 字符串 → `PermissionMode`。
@@ -557,6 +558,11 @@ impl SessionManager {
                     "snapshot has no persisted permission_mode (pre-v3 snapshot); \
                      falling back to server default"
                 );
+            }
+            if let Some(compacted_id) = &sec.compacted_through_message_id {
+                session
+                    .runtime
+                    .set_compacted_through_message_id(Some(compacted_id.clone()));
             }
             if let Some(preset) = &sec.sandbox_preset {
                 let current = params.sandbox_policy.preset_tag();

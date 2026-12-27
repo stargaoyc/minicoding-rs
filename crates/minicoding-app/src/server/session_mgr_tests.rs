@@ -211,6 +211,7 @@ async fn get_or_load_restores_permission_mode_from_snapshot() {
         messages: vec![Message::user_text("快照内消息")],
         permission_mode: Some("plan".to_string()),
         sandbox_preset: Some("workspace-write".to_string()),
+        compacted_through_message_id: Some("msg-before-compact".to_string()),
     };
     let snap = SessionSnapshot::new(1, state);
     let bundle = StorageBundle::open_sqlite(&home.join("state.db")).expect("open sqlite");
@@ -229,10 +230,14 @@ async fn get_or_load_restores_permission_mode_from_snapshot() {
         PermissionMode::Plan,
         "恢复后权限模式应来自快照而非 server 默认"
     );
-    // 快照内消息同样已回填至 ContextManager
+    // 快照内消息同样已回填至 ContextManager，压缩分割线锚点跨重启保留
     let ctx_snap = session.runtime.context().snapshot().await;
     assert_eq!(ctx_snap.messages.len(), 1);
     assert_eq!(ctx_snap.messages[0].text(), "快照内消息");
+    assert_eq!(
+        session.runtime.compacted_through_message_id().as_deref(),
+        Some("msg-before-compact")
+    );
 }
 
 #[tokio::test]
@@ -313,6 +318,7 @@ async fn get_or_load_snapshot_plus_events_no_duplication_and_tracks_latest_mode(
             messages: vec![m1, m2],
             permission_mode: Some("plan".to_string()),
             sandbox_preset: Some("workspace-write".to_string()),
+            compacted_through_message_id: None,
         },
     );
     bundle

@@ -140,4 +140,17 @@ mod ts_export {
         crate::sandbox::SandboxDenyKind::export_all_to(&out_dir)?;
         Ok(())
     }
+
+    /// `ts-rs` 零漂移守卫：确保仓库内 `SessionMeta.ts` 与 Rust 结构体导出声明精确一致。
+    #[test]
+    fn ts_bindings_match_checked_in_session_meta_dts() {
+        let decl = crate::model::SessionMeta::decl();
+        let gen_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../minicoding-web/src/api/generated/SessionMeta.ts");
+        let checked_in = std::fs::read_to_string(&gen_path).expect("read SessionMeta.ts");
+        assert!(
+            checked_in.contains(&decl),
+            "SessionMeta.ts drifted from ts-rs decl:\nexpected:\n{decl}\nactual:\n{checked_in}"
+        );
+    }
 }

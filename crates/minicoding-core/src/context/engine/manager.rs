@@ -910,6 +910,13 @@ impl ContextManager for ContextManagerImpl {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
+
+    fn set_compacted_through_message_id(&self, id: Option<String>) {
+        *self
+            .compacted_through_message_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = id;
+    }
 }
 
 #[path = "manager_helpers.rs"]

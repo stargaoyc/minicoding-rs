@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 134,
-    "total": 134,
+    "passed": 136,
+    "total": 136,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -557,6 +557,14 @@
       "twenty_fifth_pass_loopback_key_guard_sandbox_spawn_fallback_sse_cursor_and_compaction_divider": {
         "passed": true,
         "detail": "Invariant #134 failed: must strip cloud OPENAI_API_KEY on loopback overrides in http.rs/sdk/builder.rs, match sandbox spawn failed + cancel-select prompters in denial.rs/workdir.rs, escape </verification_failed> & skip verify in Plan/ReadOnly, use read_pos cursor in sse.rs, and surface compacted_through_message_id visual divider in MessageList.tsx"
+      },
+      "twenty_sixth_pass_persistent_compaction_anchor_model_switch_invalidation_and_ts_parity": {
+        "passed": true,
+        "detail": "Invariant #135 failed: must persist & restore compacted_through_message_id via SessionState/persist_snapshot_now, invalidate messages/context on useSetSessionModel, guard SessionMeta.ts & GetSessionResponse.ts against ts-rs drift, and support loopback real runs without repo.symbol wording in eval/ablation.py"
+      },
+      "twenty_seventh_pass_responses_refusal_inline_args_shared_context_len_and_stream_doc_hygiene": {
+        "passed": true,
+        "detail": "Invariant #136 failed: must share case-insensitive is_context_length_error_body & is_reasoning_model_name across openai.rs/openai_responses.rs, handle refusal/content_filter/inline arguments in ResponsesSseParser, and remove legacy provider wording in stream_runner.rs"
       }
     }
   }

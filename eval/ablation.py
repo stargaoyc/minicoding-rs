@@ -4,7 +4,7 @@
 Compares harness profiles on the benchmark suite (`eval/tasks/`, 10 cross-language tasks):
   - `baseline`: minimal 6-tool profile, compression disabled, no verification gate
   - `v2-standard`: balanced standard profile + V2 compaction + stale-read mask + auto language Verification Gate
-  - `v2-full`: full harness (Hashline + repo.map + repo.symbol + LSP + V2 compaction + stale-read mask
+  - `v2-full`: full harness (Hashline + unified repo.map + LSP + V2 compaction + stale-read mask
     + cross-language Verification Gate: `cargo test --quiet` / `python -m unittest` / `node --test`)
 
 Usage:
@@ -43,7 +43,7 @@ PROFILES: dict[str, dict] = {
         "config_toml": '[tools]\nprofile = "standard"\n[context]\ncompress = true\n[storage]\nbackend = "sqlite"\n',
     },
     "v2-full": {
-        "description": "Full harness (Hashline + repo.map + repo.symbol + V2 compaction + stale-read mask + cross-language Verification Gate)",
+        "description": "Full harness (Hashline + unified repo.map + V2 compaction + stale-read mask + cross-language Verification Gate)",
         "extra_args": [],
         "verify_auto": True,
         "config_toml": '[tools]\nprofile = "full"\n[context]\ncompress = true\n[storage]\nbackend = "sqlite"\n',
@@ -274,8 +274,13 @@ def main() -> None:
     if not args.dry_run:
         eval_runner.build_minicoding()
         if args.real:
-            if not os.environ.get("OPENAI_API_KEY"):
-                print("Error: --real requires OPENAI_API_KEY")
+            effective_base = args.api_base or os.environ.get("OPENAI_API_BASE", "")
+            is_loopback = any(
+                h in effective_base.lower()
+                for h in ("://127.0.0.1", "://localhost", "://[::1]")
+            )
+            if not os.environ.get("OPENAI_API_KEY") and not is_loopback:
+                print("Error: --real requires OPENAI_API_KEY (unless --api-base is a loopback endpoint)")
                 sys.exit(1)
             if args.provider:
                 base_extra += ["--provider", args.provider]

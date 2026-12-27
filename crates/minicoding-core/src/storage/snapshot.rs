@@ -66,6 +66,9 @@ pub struct SessionState {
     /// 对比告警不做热切换。旧快照兼容读 `None`。
     #[serde(default)]
     pub sandbox_preset: Option<String>,
+    /// 最近一次 L2/L3 压缩覆盖到的最后一条原始消息 ID（跨重启/驱逐恢复 Web UI 压缩分割线）。
+    #[serde(default)]
+    pub compacted_through_message_id: Option<String>,
 }
 
 impl SessionSnapshot {
@@ -155,6 +158,7 @@ mod tests {
             ],
             permission_mode: Some("plan".to_string()),
             sandbox_preset: Some("workspace-write".to_string()),
+            compacted_through_message_id: Some("msg-compacted-1".to_string()),
         };
         let snap = SessionSnapshot::new(42, state);
         let json = serde_json::to_string(&snap).unwrap();
@@ -162,6 +166,10 @@ mod tests {
         assert_eq!(back.seq, 42);
         assert_eq!(back.session_id, "01TEST");
         assert_eq!(back.state.messages.len(), 2);
+        assert_eq!(
+            back.state.compacted_through_message_id.as_deref(),
+            Some("msg-compacted-1")
+        );
         assert_eq!(back.schema_version, crate::storage::event::SCHEMA_VERSION);
     }
 
@@ -176,6 +184,7 @@ mod tests {
             messages: Vec::new(),
             permission_mode: Some("accept_edits".to_string()),
             sandbox_preset: Some("danger-full-access".to_string()),
+            compacted_through_message_id: None,
         };
         let snap = SessionSnapshot::new(7, state);
         let json = serde_json::to_string(&snap).unwrap();
@@ -239,6 +248,7 @@ mod tests {
             messages: Vec::new(),
             permission_mode: None,
             sandbox_preset: None,
+            compacted_through_message_id: None,
         };
         let snap = SessionSnapshot::new(1, state);
         store.save(snap).await.unwrap();

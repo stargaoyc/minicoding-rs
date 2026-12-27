@@ -180,4 +180,7 @@ pub trait ContextManager: Send + Sync {
     fn compacted_through_message_id(&self) -> Option<String> {
         None
     }
+
+    /// 恢复持久化快照中记录的压缩分割线锚点 ID（跨重启/驱逐保留 Web UI 压缩分割线）。
+    fn set_compacted_through_message_id(&self, _id: Option<String>) {}
 }

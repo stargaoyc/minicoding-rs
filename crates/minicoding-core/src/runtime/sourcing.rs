@@ -252,6 +252,15 @@ impl Runtime {
         }
     }
 
+    /// 立即落盘一次会话快照（供 L2/L3 压缩后即时持久化 `compacted_through_message_id` 与压缩上下文）。
+    pub(crate) async fn persist_snapshot_now(&self) {
+        let seq = *self.durable_seq.lock().await;
+        if seq > 0 {
+            self.create_snapshot(seq).await;
+            self.message_since_snapshot.store(0, Ordering::SeqCst);
+        }
+    }
+
     /// 创建并落盘当前会话状态的 snapshot（见 `design.md` §25.3）。
     ///
     /// 从 `ContextManager::snapshot` 获取当前消息列表，构造 `SessionState` +
@@ -280,6 +289,7 @@ impl Runtime {
             messages: ctx_snap.messages,
             permission_mode,
             sandbox_preset: Some(sandbox_preset),
+            compacted_through_message_id: self.ctx.compacted_through_message_id(),
         };
         let snapshot = SessionSnapshot::new(seq, state);
         if let Err(e) = self.snapshot_store.save(snapshot).await {

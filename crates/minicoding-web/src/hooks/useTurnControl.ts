@@ -91,6 +91,9 @@ export function useSetSessionModel() {
     async (sessionId: string, model: string) => {
       const r = await setSessionModel(sessionId, model);
       qc.setQueryData<string>(["session-model", sessionId], r.model);
+      // 切到更小窗口模型可能触发后端 ModelSwitch 预压缩，同步刷新消息（含压缩分割线）与上下文水位
+      void qc.invalidateQueries({ queryKey: ["messages", sessionId] });
+      void qc.invalidateQueries({ queryKey: ["context", sessionId] });
       void qc.invalidateQueries({ queryKey: ["sessions"] });
       return r;
     },

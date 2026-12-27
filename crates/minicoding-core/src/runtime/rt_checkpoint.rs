@@ -12,13 +12,22 @@ impl Runtime {
         &self,
         focus: Option<String>,
     ) -> Result<crate::context::CompactionSummary, RuntimeError> {
-        self.ctx.compact_with_focus(focus).await
+        let summary = self.ctx.compact_with_focus(focus).await?;
+        if summary.summarized_count > 0 || summary.truncated_count > 0 {
+            self.persist_snapshot_now().await;
+        }
+        Ok(summary)
     }
 
     /// 返回最近一次 L2/L3 压缩覆盖到的最后一条原始消息 ID（供 Web UI 渲染上下文压缩分割线）。
     #[must_use]
     pub fn compacted_through_message_id(&self) -> Option<String> {
         self.ctx.compacted_through_message_id()
+    }
+
+    /// 恢复快照中持久化的压缩分割线锚点 ID（跨重启/驱逐保持 Web UI 视觉分割线不丢失）。
+    pub fn set_compacted_through_message_id(&self, id: Option<String>) {
+        self.ctx.set_compacted_through_message_id(id);
     }
 
     /// 获取当前上下文各部分 token 占用透视（`/context`，与 `config.tools.profile` 与 `deferred_tools` 实际下发口径一致）。

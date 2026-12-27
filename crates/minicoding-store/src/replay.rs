@@ -291,6 +291,7 @@ mod tests {
             messages: vec![Message::user_text("snapshot-msg")],
             permission_mode: None,
             sandbox_preset: None,
+            compacted_through_message_id: None,
         };
         let snapshot = SessionSnapshot::new(1, state);
         // snapshot.seq=1，后续事件从 seq=2 开始
@@ -414,6 +415,7 @@ mod tests {
             messages: vec![Message::user_text("snap")],
             permission_mode: None,
             sandbox_preset: None,
+            compacted_through_message_id: None,
         };
         let snapshot = SessionSnapshot::new(5, state);
         let result = replay_session_state(Some(&snapshot), Vec::new()).unwrap();
@@ -448,6 +450,7 @@ mod tests {
             messages: vec![Message::user_text("m1"), Message::assistant_text("m2")],
             permission_mode: Some("plan".to_string()),
             sandbox_preset: Some("workspace-write".to_string()),
+            compacted_through_message_id: None,
         };
         let snapshot = SessionSnapshot::new(3, state);
         // 模拟调用方传入全量事件流（含已被 snapshot 覆盖的 seq 1..=3，以及快照之后的 seq 4..=5）

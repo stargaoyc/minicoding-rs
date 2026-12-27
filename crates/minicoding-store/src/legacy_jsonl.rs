@@ -240,6 +240,7 @@ mod tests {
                 messages: vec![],
                 permission_mode: Some("plan".into()),
                 sandbox_preset: None,
+                compacted_through_message_id: None,
             },
         );
         std::fs::write(

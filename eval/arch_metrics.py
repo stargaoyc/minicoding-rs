@@ -2637,6 +2637,57 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #134 failed: must strip cloud OPENAI_API_KEY on loopback overrides in http.rs/sdk/builder.rs, match sandbox spawn failed + cancel-select prompters in denial.rs/workdir.rs, escape </verification_failed> & skip verify in Plan/ReadOnly, use read_pos cursor in sse.rs, and surface compacted_through_message_id visual divider in MessageList.tsx",
     )
 
+    # 135. Twenty-Sixth-Pass Persistent Compaction Anchor Across Restarts, Model-Switch UI Refresh,
+    # ts-rs SessionMeta/GetSessionResponse Parity Guards & Loopback Real Ablation Support:
+    # - Persist `compacted_through_message_id` inside `SessionState` (`snapshot.rs`) via `persist_snapshot_now()`
+    #   on L2/L3 compaction (`rt_checkpoint.rs`/`rt.rs`/`rt_turn.rs`) and restore it in `session_mgr.rs`/`session_restore.rs`;
+    # - Invalidate `["messages", sessionId]` and `["context", sessionId]` in `useTurnControl.ts::useSetSessionModel`;
+    # - Guard `SessionMeta.ts` & `GetSessionResponse.ts` against ts-rs drift in `minicoding-core/src/lib.rs` & `http.rs`;
+    # - Support keyless loopback endpoints and unified `repo.map` wording in `eval/ablation.py`.
+    snapshot_rs = strip_test_module(read_text("crates/minicoding-core/src/storage/snapshot.rs"))
+    sourcing_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/sourcing.rs"))
+    session_mgr_rs_latest = strip_test_module(read_text("crates/minicoding-app/src/server/session_mgr.rs"))
+    turn_ctrl_ts = read_text("crates/minicoding-web/src/hooks/useTurnControl.ts")
+    core_lib_raw = read_text("crates/minicoding-core/src/lib.rs")
+    http_raw = read_text("crates/minicoding-app/src/server/http.rs")
+    ablation_py = read_text("eval/ablation.py")
+    record(
+        "twenty_sixth_pass_persistent_compaction_anchor_model_switch_invalidation_and_ts_parity",
+        "pub compacted_through_message_id: Option<String>" in snapshot_rs
+        and "async fn persist_snapshot_now(" in sourcing_rs
+        and "set_compacted_through_message_id(" in session_mgr_rs_latest
+        and 'queryKey: ["messages", sessionId]' in turn_ctrl_ts
+        and 'queryKey: ["context", sessionId]' in turn_ctrl_ts
+        and "ts_bindings_match_checked_in_session_meta_dts" in core_lib_raw
+        and "ts_bindings_match_checked_in_get_session_response_dts" in http_raw
+        and "is_loopback" in ablation_py
+        and "repo.symbol" not in ablation_py,
+        "Invariant #135 failed: must persist & restore compacted_through_message_id via SessionState/persist_snapshot_now, invalidate messages/context on useSetSessionModel, guard SessionMeta.ts & GetSessionResponse.ts against ts-rs drift, and support loopback real runs without repo.symbol wording in eval/ablation.py",
+    )
+
+    # 136. Twenty-Seventh-Pass Responses API Refusal/ContentFilter/InlineArgs & Unified ContextLength/Reasoning Helpers:
+    # - Share case-insensitive `is_context_length_error_body` across `openai.rs` & `openai_responses.rs`
+    #   and delegate `uses_max_completion_tokens` to `crate::common::is_reasoning_model_name`;
+    # - Handle `response.refusal.delta`/`done`, `incomplete_details.reason == "content_filter"`,
+    #   and inline `item.arguments` in `openai_responses.rs::ResponsesSseParser`;
+    # - Keep `common/stream_runner.rs` docs aligned with pure OpenAI stack.
+    providers_common_rs = strip_test_module(read_text("crates/minicoding-providers/src/common/mod.rs"))
+    openai_rs_latest = strip_test_module(read_text("crates/minicoding-providers/src/openai.rs"))
+    openai_resp_rs = strip_test_module(read_text("crates/minicoding-providers/src/openai_responses.rs"))
+    stream_runner_rs = read_text("crates/minicoding-providers/src/common/stream_runner.rs")
+    record(
+        "twenty_seventh_pass_responses_refusal_inline_args_shared_context_len_and_stream_doc_hygiene",
+        "pub(crate) fn is_context_length_error_body(" in providers_common_rs
+        and "crate::common::is_context_length_error_body(" in openai_rs_latest
+        and "crate::common::is_reasoning_model_name(model)" in openai_rs_latest
+        and '"response.refusal.delta"' in openai_resp_rs
+        and '"response.refusal.done"' in openai_resp_rs
+        and 'incomplete_reason == Some("content_filter")' in openai_resp_rs
+        and '.get("arguments")' in openai_resp_rs
+        and "OpenAI/Anthropic/Ollama" not in stream_runner_rs,
+        "Invariant #136 failed: must share case-insensitive is_context_length_error_body & is_reasoning_model_name across openai.rs/openai_responses.rs, handle refusal/content_filter/inline arguments in ResponsesSseParser, and remove legacy provider wording in stream_runner.rs",
+    )
+
     return checks
 
 

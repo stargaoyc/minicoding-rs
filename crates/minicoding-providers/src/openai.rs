@@ -479,10 +479,9 @@ fn map_status_error(status: u16, body: String, retry_after_ms: Option<u64>) -> L
     }
 }
 
-/// 响应体是否为上下文超长错误（OpenAI `context_length_exceeded`
-/// 错误码 / 兼容网关的 `maximum context length` 文案）。
+/// 响应体是否为上下文超长错误（委托共享大小写不敏感判定，兼容 `OpenAI` / `OpenRouter` / vLLM / `DeepSeek`）。
 fn is_context_length_body(body: &str) -> bool {
-    body.contains("context_length_exceeded") || body.contains("maximum context length")
+    crate::common::is_context_length_error_body(body)
 }
 
 /// 从限流响应头解析重试毫秒数（支持 `retry-after-ms`、`Retry-After` 秒/浮点/HTTP-Date 与 `x-ratelimit-reset-*`）。
@@ -509,9 +508,8 @@ fn parse_chunk_fallible(chunk: &Value) -> Vec<Result<Delta, LlmError>> {
             .to_string();
         let lower_code = code.to_ascii_lowercase();
         let lower_msg = msg.to_ascii_lowercase();
-        let mapped = if lower_code.contains("context_length")
-            || lower_msg.contains("context_length")
-            || lower_msg.contains("maximum context length")
+        let mapped = if crate::common::is_context_length_error_body(code)
+            || crate::common::is_context_length_error_body(&msg)
         {
             LlmError::ContextLength(msg)
         } else if lower_code.contains("rate_limit") || lower_msg.contains("rate limit") {
@@ -623,12 +621,7 @@ fn parse_chunk(chunk: &Value) -> Vec<Delta> {
 /// `o200k` 词表但**不是**推理系（接受 `max_tokens` 与 `temperature`）——两者
 /// 语义不同，不可合并为单一判定（曾尝试合并，回归测试拦截）。
 fn uses_max_completion_tokens(model: &str) -> bool {
-    let lower = model.to_ascii_lowercase();
-    // 剥离兼容网关命名空间前缀（如 `openai/o3-mini`、`deepseek/deepseek-r1`），与 transform.rs 口径一致。
-    let base = lower.rsplit('/').next().unwrap_or(&lower);
-    ["o1", "o3", "o4", "o5", "gpt-5", "deepseek-r"]
-        .iter()
-        .any(|prefix| base.starts_with(prefix))
+    crate::common::is_reasoning_model_name(model)
 }
 
 /// 按模型前缀估算上下文窗口。

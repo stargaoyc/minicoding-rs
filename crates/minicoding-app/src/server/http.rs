@@ -848,6 +848,19 @@ mod ts_export {
         ListSessionsResponse::export_all_to(&out_dir)?;
         Ok(())
     }
+
+    /// `ts-rs` 零漂移守卫：确保仓库内 `GetSessionResponse.ts` 与 Rust 响应体声明精确一致。
+    #[test]
+    fn ts_bindings_match_checked_in_get_session_response_dts() {
+        let decl = GetSessionResponse::decl();
+        let gen_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../minicoding-web/src/api/generated/GetSessionResponse.ts");
+        let checked_in = std::fs::read_to_string(&gen_path).expect("read GetSessionResponse.ts");
+        assert!(
+            checked_in.contains(&decl),
+            "GetSessionResponse.ts drifted from ts-rs decl:\nexpected:\n{decl}\nactual:\n{checked_in}"
+        );
+    }
 }
 
 #[cfg(test)]

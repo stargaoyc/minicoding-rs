@@ -182,7 +182,8 @@ impl Runtime {
                             return Ok(TurnOutcome::Finished(Message::assistant_text(notice)));
                         }
                     }
-                    // 2. 构建请求（system + tools + 压缩后的历史）
+                    // 2. 构建请求（system + tools + 压缩后的历史）；若自动触发了 L2/L3 压缩则即时落盘快照保存分割线锚点
+                    let compacted_before = self.ctx.compacted_through_message_id();
                     let mut req = match self
                         .ctx
                         .build_chat_request(&self.tools, &config_snapshot)
@@ -194,6 +195,9 @@ impl Runtime {
                             return Err(e);
                         }
                     };
+                    if self.ctx.compacted_through_message_id() != compacted_before {
+                        self.persist_snapshot_now().await;
+                    }
 
                     // 3. 流式调用 LLM（保留本步排空的 hook 上下文，避免紧急压缩丢失）
                     let mut step_hook_contexts =
@@ -228,6 +232,9 @@ impl Runtime {
                                 if let Err(ce) = compress_res {
                                     metrics::record_error("context");
                                     return Ok(TurnOutcome::Failed(ce));
+                                }
+                                if self.ctx.compacted_through_message_id() != compacted_before {
+                                    self.persist_snapshot_now().await;
                                 }
                                 match self
                                     .ctx

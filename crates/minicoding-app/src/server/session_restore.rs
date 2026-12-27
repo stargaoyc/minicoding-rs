@@ -205,6 +205,7 @@ impl SessionManager {
                 parsed
             }),
             sandbox_preset: s.state.sandbox_preset.clone(),
+            compacted_through_message_id: s.state.compacted_through_message_id.clone(),
         });
         let events = if let Some(snap) = snapshot.as_ref() {
             bundle
@@ -237,6 +238,7 @@ impl SessionManager {
                         (None, true) => Some(RestoredSecurityContext {
                             permission_mode: Some(replayed.final_permission_mode),
                             sandbox_preset: None,
+                            compacted_through_message_id: None,
                         }),
                         (None, false) => None,
                     };

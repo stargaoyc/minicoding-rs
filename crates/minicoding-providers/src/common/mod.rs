@@ -85,6 +85,20 @@ pub fn tool_call_id_of(m: &minicoding_core::model::Message) -> Option<String> {
     })
 }
 
+/// 判定上游错误体是否属于上下文超窗错误（大小写不敏感，覆盖 `OpenAI` / `OpenRouter` / vLLM / `DeepSeek` 兼容网关）。
+///
+/// 命中后映射为 [`minicoding_core::model::LlmError::ContextLength`]，触发 `Runtime` 紧急压缩与重试。
+#[must_use]
+pub(crate) fn is_context_length_error_body(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+        || lower.contains("exceeds the context window")
+        || lower.contains("too many tokens")
+}
+
 /// 从 HTTP 响应头解析限流建议等待时长（毫秒）。
 ///
 /// 按优先级依次解析：

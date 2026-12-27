@@ -354,12 +354,15 @@ fn append_message_items(m: &Message, supports_vision: bool, out: &mut Vec<Value>
     }
 }
 
-/// 有状态 Responses API SSE 事件解析器（跟踪 `item_id -> tool_call index` 映射）。
+/// 有状态 Responses API SSE 事件解析器（跟踪 `item_id -> tool_call index` 与 refusal 状态）。
 #[derive(Default)]
 struct ResponsesSseParser {
     next_tool_index: u32,
     item_to_index: HashMap<String, u32>,
     saw_tool_calls: bool,
+    saw_refusal: bool,
+    refusal_emitted: bool,
+    refusal_buf: String,
 }
 
 impl ResponsesSseParser {
@@ -383,9 +386,13 @@ impl ResponsesSseParser {
                 .and_then(Value::as_str)
                 .unwrap_or("responses stream failed")
                 .to_string();
-            let mapped = if code.contains("context_length") || msg.contains("context_length") {
+            let lower_code = code.to_ascii_lowercase();
+            let lower_msg = msg.to_ascii_lowercase();
+            let mapped = if crate::common::is_context_length_error_body(code)
+                || crate::common::is_context_length_error_body(&msg)
+            {
                 LlmError::ContextLength(msg)
-            } else if code.contains("rate_limit") {
+            } else if lower_code.contains("rate_limit") || lower_msg.contains("rate limit") {
                 LlmError::RateLimited {
                     retry_after_ms: None,
                 }
@@ -402,6 +409,69 @@ impl ResponsesSseParser {
             return vec![Err(mapped)];
         }
         self.parse(event).into_iter().map(Ok).collect()
+    }
+
+    fn fallback_refusal_reason(&self) -> String {
+        if self.refusal_buf.is_empty() {
+            "content_filter".to_string()
+        } else {
+            self.refusal_buf.clone()
+        }
+    }
+
+    fn parse_output_item_added(&mut self, item: &Value, deltas: &mut Vec<Delta>) {
+        if item.get("type").and_then(Value::as_str) != Some("function_call") {
+            return;
+        }
+        let idx = self.next_tool_index;
+        self.next_tool_index = self.next_tool_index.saturating_add(1);
+        self.saw_tool_calls = true;
+        if let Some(item_id) = item.get("id").and_then(Value::as_str) {
+            self.item_to_index.insert(item_id.to_string(), idx);
+        }
+        let call_id = item
+            .get("call_id")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .map(String::from);
+        let name = item.get("name").and_then(Value::as_str).map(String::from);
+        let args_chunk = item
+            .get("arguments")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        deltas.push(Delta::ToolCall(ToolCallDelta {
+            index: idx,
+            id: call_id,
+            name,
+            args_chunk,
+        }));
+    }
+
+    fn parse_terminal_event(&mut self, ty: &str, resp: &Value, deltas: &mut Vec<Delta>) {
+        if let Some(usage) = resp.get("usage") {
+            deltas.push(Delta::Usage(parse_responses_usage(usage)));
+        }
+        if self.refusal_emitted {
+            return;
+        }
+        let incomplete_reason = resp
+            .get("incomplete_details")
+            .and_then(|d| d.get("reason"))
+            .and_then(Value::as_str);
+        let stop = if self.saw_refusal || incomplete_reason == Some("content_filter") {
+            self.refusal_emitted = true;
+            StopReason::Filtered {
+                reason: self.fallback_refusal_reason(),
+            }
+        } else if ty == "response.incomplete" {
+            StopReason::MaxTokens
+        } else if self.saw_tool_calls {
+            StopReason::ToolUse
+        } else {
+            StopReason::EndTurn
+        };
+        deltas.push(Delta::Stop(stop));
     }
 
     fn parse(&mut self, event: &Value) -> Vec<Delta> {
@@ -422,28 +492,29 @@ impl ResponsesSseParser {
                     deltas.push(Delta::Reasoning(text.to_string()));
                 }
             }
-            "response.output_item.added" => {
-                if let Some(item) = event.get("item")
-                    && item.get("type").and_then(Value::as_str) == Some("function_call")
+            "response.refusal.delta" => {
+                if let Some(text) = event.get("delta").and_then(Value::as_str)
+                    && !text.is_empty()
                 {
-                    let idx = self.next_tool_index;
-                    self.next_tool_index = self.next_tool_index.saturating_add(1);
-                    self.saw_tool_calls = true;
-                    if let Some(item_id) = item.get("id").and_then(Value::as_str) {
-                        self.item_to_index.insert(item_id.to_string(), idx);
-                    }
-                    let call_id = item
-                        .get("call_id")
-                        .or_else(|| item.get("id"))
-                        .and_then(Value::as_str)
-                        .map(String::from);
-                    let name = item.get("name").and_then(Value::as_str).map(String::from);
-                    deltas.push(Delta::ToolCall(ToolCallDelta {
-                        index: idx,
-                        id: call_id,
-                        name,
-                        args_chunk: None,
-                    }));
+                    self.saw_refusal = true;
+                    self.refusal_buf.push_str(text);
+                }
+            }
+            "response.refusal.done" => {
+                let reason = event
+                    .get("refusal")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| self.fallback_refusal_reason(), String::from);
+                self.saw_refusal = true;
+                if !self.refusal_emitted {
+                    self.refusal_emitted = true;
+                    deltas.push(Delta::Stop(StopReason::Filtered { reason }));
+                }
+            }
+            "response.output_item.added" => {
+                if let Some(item) = event.get("item") {
+                    self.parse_output_item_added(item, &mut deltas);
                 }
             }
             "response.function_call_arguments.delta" => {
@@ -463,17 +534,7 @@ impl ResponsesSseParser {
             }
             "response.completed" | "response.incomplete" => {
                 if let Some(resp) = event.get("response") {
-                    if let Some(usage) = resp.get("usage") {
-                        deltas.push(Delta::Usage(parse_responses_usage(usage)));
-                    }
-                    let stop = if ty == "response.incomplete" {
-                        StopReason::MaxTokens
-                    } else if self.saw_tool_calls {
-                        StopReason::ToolUse
-                    } else {
-                        StopReason::EndTurn
-                    };
-                    deltas.push(Delta::Stop(stop));
+                    self.parse_terminal_event(ty, resp, &mut deltas);
                 }
             }
             _ => {}
@@ -536,11 +597,7 @@ fn map_status_error(status: u16, body: String, retry_after_ms: Option<u64>) -> L
         429 => LlmError::RateLimited { retry_after_ms },
         401 | 403 => LlmError::AuthInvalid(body),
         s if (500..600).contains(&s) => LlmError::Server { status: s, body },
-        400 if body.contains("context_length_exceeded")
-            || body.contains("maximum context length") =>
-        {
-            LlmError::ContextLength(body)
-        }
+        400 if crate::common::is_context_length_error_body(&body) => LlmError::ContextLength(body),
         s => LlmError::Client { status: s, body },
     }
 }
@@ -669,6 +726,55 @@ mod tests {
         assert!(matches!(
             rate_err.as_slice(),
             [Err(LlmError::RateLimited { .. })]
+        ));
+    }
+
+    #[test]
+    fn responses_sse_parser_handles_refusal_content_filter_and_inline_args() {
+        let mut p1 = ResponsesSseParser::default();
+        assert!(
+            p1.parse(&json!({ "type": "response.refusal.delta", "delta": "cannot comply" }))
+                .is_empty()
+        );
+        let done =
+            p1.parse(&json!({ "type": "response.refusal.done", "refusal": "cannot comply" }));
+        assert!(matches!(
+            done.as_slice(),
+            [Delta::Stop(StopReason::Filtered { reason })] if reason == "cannot comply"
+        ));
+        // Completed after refusal must not emit a second conflicting Stop
+        let after = p1.parse(&json!({ "type": "response.completed", "response": {} }));
+        assert!(after.is_empty());
+
+        let mut p2 = ResponsesSseParser::default();
+        let filtered_incomplete = p2.parse(&json!({
+            "type": "response.incomplete",
+            "response": { "incomplete_details": { "reason": "content_filter" } }
+        }));
+        assert!(matches!(
+            filtered_incomplete.as_slice(),
+            [Delta::Stop(StopReason::Filtered { reason })] if reason == "content_filter"
+        ));
+
+        let mut p3 = ResponsesSseParser::default();
+        let inline = p3.parse(&json!({
+            "type": "response.output_item.added",
+            "item": {
+                "type": "function_call",
+                "id": "fc_inline",
+                "call_id": "call_inline",
+                "name": "fs.read",
+                "arguments": "{\"path\":\"README.md\"}"
+            }
+        }));
+        assert!(matches!(
+            inline.as_slice(),
+            [Delta::ToolCall(tc)] if tc.args_chunk.as_deref() == Some("{\"path\":\"README.md\"}")
+        ));
+
+        assert!(matches!(
+            map_status_error(400, "Prompt is too long for model".to_string(), None),
+            LlmError::ContextLength(_)
         ));
     }
 }

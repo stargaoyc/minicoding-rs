@@ -692,6 +692,7 @@ mod tests {
                 messages: vec![Message::user_text("hi")],
                 permission_mode: Some("plan".into()),
                 sandbox_preset: Some("workspace-write".into()),
+                compacted_through_message_id: None,
             },
         );
         SnapshotStore::save(&store, snap).await.unwrap();
