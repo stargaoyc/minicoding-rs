@@ -227,6 +227,11 @@ fn inner_build_runtime(
             "API key 未配置：请设置 OPENAI_API_KEY 环境变量、运行 `minicoding init` 或配置本机环回 OpenAI 兼容端点"
         );
     }
+    if config.provider.model.trim().is_empty() {
+        anyhow::bail!(
+            "未指定模型 ID：请通过 `--model <id>`、设置 `OPENAI_MODEL` 环境变量、在 `~/.minicoding/config.toml` 配置 `model`，或运行 `minicoding init` / `minicoding models list`"
+        );
+    }
 
     // 2b. 提前创建会话级 EventBus，供 RetryProvider（广播实时 429 重试倒计时）、TaskStore 与 Runtime 共享。
     let event_bus = minicoding_core::runtime::EventBus::new();
@@ -445,6 +450,9 @@ fn inner_build_runtime(
     mgr.set_audit(audit.clone());
     let mgr = if let Some((pipeline, ctx_template)) = prompt_pipeline {
         mgr.with_prompt_pipeline(pipeline, ctx_template)
+            .with_project_doc_loader(Arc::new(|wd| {
+                crate::sdk::provider_setup::load_project_doc_sync(&wd.to_owned())
+            }))
     } else {
         mgr
     };
@@ -646,6 +654,23 @@ fn inner_build_runtime(
         builder = builder.session(s);
     }
     let mut rt = builder.build().map_err(anyhow::Error::msg)?;
+
+    // 11e. 绑定会话级 SQLite 持久化任务存储（`state.db::session_tasks`，跨进程重启保留 task.* 状态）。
+    if let Some(sqlite) = storage_bundle.sqlite_store() {
+        let task_store: Arc<dyn minicoding_core::storage::TaskStore> =
+            Arc::new(minicoding_store::SqliteTaskStore::with_events(
+                sqlite,
+                rt.session().id.clone(),
+                rt.events().clone(),
+            ));
+        rt.register_dynamic_tool(Arc::new(minicoding_tools::TaskCreate::new(
+            task_store.clone(),
+        )));
+        rt.register_dynamic_tool(Arc::new(minicoding_tools::TaskUpdate::new(
+            task_store.clone(),
+        )));
+        rt.register_dynamic_tool(Arc::new(minicoding_tools::TaskList::new(task_store)));
+    }
 
     // 12. 补注册依赖 Runtime 自身引用的工具
     //     `plan.exit` 与 `task.spawn` 需 `plan_controller()`/`subagent_runner()`，

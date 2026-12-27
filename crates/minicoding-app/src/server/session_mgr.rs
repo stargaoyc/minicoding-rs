@@ -523,8 +523,21 @@ impl SessionManager {
             .init_event_stream()
             .await
             .map_err(|e| SessionManagerError::BuildFailed(e.to_string()))?;
-        // 4. 注册（insert_session 内部查重，并发恢复安全）
+        // 4. 注册（insert_session 内部查重，并发恢复安全）并回填持久化任务列表
         let session = self.insert_session(runtime, pending);
+        if let Some(sqlite) = disk.bundle.sqlite_store()
+            && let Ok(persisted_tasks) =
+                sqlite.load_tasks_for_session(&session_id.to_string()).await
+            && !persisted_tasks.is_empty()
+        {
+            let mut state = session
+                .task_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.is_empty() {
+                *state = persisted_tasks;
+            }
+        }
         // 5. ：还原快照持久化的安全上下文。在 insert 之后应用——并发竞争时
         //    `insert_session` 可能返回已注册实例，对注册实例操作才有效；在
         //    seed_cursor 之前应用——set_mode 触发的 `PermissionModeChanged` 已

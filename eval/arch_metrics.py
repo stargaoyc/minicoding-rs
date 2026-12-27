@@ -405,7 +405,7 @@ def evaluate_invariants() -> dict[str, dict]:
         "workdir_switch_syncs_all_anchors",
         "sandbox_policy" in workdir_rs
         and "policy_persist" in workdir_rs
-        and "ctx.set_workdir_hint(" in workdir_rs
+        and ("ctx.set_workdir_hint(" in workdir_rs or "ctx.set_workdir_hint_async(" in workdir_rs)
         and "skill_store.set_workdir(" in workdir_rs,
         "Runtime::switch_workdir must synchronize sandbox_policy, policy_persist, ctx, and skill_store",
     )
@@ -2009,7 +2009,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and "MAX_PATCH_BYTES" in git_apply
         and "read_pipe_capped(" in git_diff_rs
         and "canceller.cancelled()" in git_diff_rs
-        and "is_aws_imds_v6" in catalog_sync_rs
+        and ("is_aws_imds_v6" in catalog_sync_rs or "is_blocked_gateway_ip(" in catalog_sync_rs)
         and "fn into_user_input(" in acp_wire_rs
         and "<embedded_context" in acp_wire_rs
         and "send_user_input_boxed(" in acp_rs
@@ -2513,6 +2513,65 @@ def evaluate_invariants() -> dict[str, dict]:
         and "current.len() > 2048" in web_search_rs
         and "use_get = true;" in web_search_rs,
         "Invariant #130 failed: must guard Windows backslash paths in both analyzer.rs & analyzer_allow.rs, share SSRF IPv6-tunnel logic via core::util::net, use unique_tmp_path + symlink/16KiB cred guard + CREATE_NO_WINDOW in desktop, and use RFC 7231 GET redirect + 2048 URL cap in web/search.rs",
+    )
+
+    # 131. Twenty-Second-Pass Cancel-Safe Prompter Await, Empty-Model Fail-Fast,
+    # Hot-Config Mtime Fast-Path, Workspace Switch AGENTS.md Reload & Unified Catalog/UI SSRF:
+    # - Wrap `prompter.prompt(...)` in `tokio::select!` with cancellation across `permission.rs`, `dispatch.rs`, and `ui.rs`;
+    # - Fail fast with actionable guidance when `config.provider.model` is empty in `sdk/builder.rs` & `server/runtime_builder.rs`;
+    # - Add symlink/256 KiB guard, O(1) `(mtime, len)` fast-path (`last_config_stamp`), and `set_context_window` sync in `hot_config.rs`;
+    # - Wire `with_project_doc_loader` in `ContextManagerImpl` + SDK/Server builders so `switch_workdir` reloads new workspace `AGENTS.md`;
+    # - Deduplicate `catalog_sync.rs` & harden `ui.rs` URL elicitation onto `minicoding_core::util::net`.
+    hot_config_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/hot_config.rs"))
+    ui_tool_rs = strip_test_module(read_text("crates/minicoding-tools/src/ui.rs"))
+    catalog_sync_rs = strip_test_module(read_text("crates/minicoding-providers/src/catalog_sync.rs"))
+    record(
+        "twenty_second_pass_prompt_cancel_empty_model_guard_hot_config_stamp_and_workdir_doc_reload",
+        "() = cancel.cancelled()" in perm_rs
+        and "() = ctx.canceller.cancelled()" in dispatch_rs
+        and "() = canceller.cancelled()" in ui_tool_rs
+        and "is_blocked_gateway_ip" in ui_tool_rs
+        and "is_blocked_gateway_ip(" in catalog_sync_rs
+        and "MAX_HOT_CONFIG_BYTES" in hot_config_rs
+        and "last_config_stamp" in hot_config_rs
+        and "set_context_window(" in hot_config_rs
+        and "pub fn with_project_doc_loader(" in ctx_mgr_latest
+        and "with_project_doc_loader(" in sdk_builder
+        and "with_project_doc_loader(" in server_builder
+        and "config.provider.model.trim().is_empty()" in sdk_builder
+        and "config.provider.model.trim().is_empty()" in server_builder,
+        "Invariant #131 failed: must cancel-select prompter awaits in permission.rs/dispatch.rs/ui.rs, fail fast on empty model in sdk/server builders, add mtime/len + symlink/size guard + context_window sync in hot_config.rs, reload project_rules via with_project_doc_loader on switch_workdir, and share core::util::net SSRF checks in catalog_sync.rs & ui.rs",
+    )
+
+    # 132. Twenty-Third-Pass Persistent SQLite Task Store, End-to-End Arc<str> EventKind,
+    # Async Workdir Rule Reload & Independent ConversationOnly Rewind Anchors:
+    # - Sink `TaskStore`/`TaskPatch`/`apply_task_patch` into `minicoding-core::storage::task` and persist
+    #   session tasks in `state.db::session_tasks` via `SqliteTaskStore` (with cascade delete + batch restore);
+    # - Switch `EventKind::Token`/`ReasoningDelta` to `Arc<str>` (`serde/rc`) for zero-copy multi-SSE fanout;
+    # - Offload `switch_workdir` `AGENTS.md` reload to `spawn_blocking` via `set_workdir_hint_async`;
+    # - Track independent `turn_msg_anchors` + `redo_conv_only_stack` so `RewindMode::ConversationOnly`
+    #   and `/redo-rewind` work accurately on pure Q&A turns even with lazy Shadow Git checkpoints.
+    core_task_store_rs = strip_test_module(read_text("crates/minicoding-core/src/storage/task.rs"))
+    sqlite_tasks_rs = strip_test_module(read_text("crates/minicoding-store/src/sqlite/tasks.rs"))
+    proto_event_latest = strip_test_module(read_text("crates/minicoding-protocol/src/event.rs"))
+    workdir_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/workdir.rs"))
+    rt_cp_rs = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt_checkpoint.rs"))
+    sess_restore_rs = strip_test_module(read_text("crates/minicoding-app/src/server/session_restore.rs"))
+    record(
+        "twenty_third_pass_sqlite_task_store_arc_eventkind_async_workdir_and_conv_rewind_anchors",
+        "pub trait TaskStore:" in core_task_store_rs
+        and "pub fn apply_task_patch(" in core_task_store_rs
+        and "pub struct SqliteTaskStore" in sqlite_tasks_rs
+        and "CREATE TABLE IF NOT EXISTS session_tasks" in sqlite_mod_latest
+        and "DELETE FROM session_tasks WHERE session_id = ?1" in sqlite_mod_latest
+        and "SqliteTaskStore::with_events(" in sdk_builder
+        and "SqliteTaskStore::with_events(" in server_builder
+        and "load_all_tasks_map" in sess_restore_rs
+        and "text: Arc<str>" in proto_event_latest
+        and "set_workdir_hint_async(" in workdir_rs
+        and "turn_msg_anchors" in rt_turn_rs
+        and "redo_conv_only_stack" in rt_cp_rs,
+        "Invariant #132 failed: must sink TaskStore to core & persist tasks via SqliteTaskStore (session_tasks + cascade delete + session restore), use Arc<str> in EventKind::Token/ReasoningDelta, reload AGENTS.md off-thread via set_workdir_hint_async, and track turn_msg_anchors/redo_conv_only_stack for ConversationOnly rewind",
     )
 
     return checks

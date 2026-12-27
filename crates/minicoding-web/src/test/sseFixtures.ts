@@ -43,6 +43,7 @@ export const permissionFlow: EventDto[] = [
     tool: "fs.write",
     summary: "写入文件 src/main.rs",
     risk: "medium",
+    options: [],
   }),
   ev({ type: "permission_resolved", id: "perm-1", decision: "allow" }),
   ev({

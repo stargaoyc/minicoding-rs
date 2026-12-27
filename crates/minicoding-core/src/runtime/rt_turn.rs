@@ -96,19 +96,34 @@ impl Runtime {
                 return Ok(TurnOutcome::Finished(Message::assistant_text(notice)));
             }
 
-            // 0. 新回合推进对话时间线：先清空已失效的对话 Redo 栈，并重置懒 Shadow Git 检查点标志；
+            // 0. 新回合推进对话时间线：先清空已失效的对话 Redo 栈，记录本回合对话锚点，并重置懒 Shadow Git 检查点标志；
             //    不再在首轮 LLM 请求前同步执行 `git add -A + write-tree`，推迟至首个获 `Allow` 的
             //    变更类工具执行前单次捕获，让纯问答与只读探索回合零 TTFT 阻塞。
             self.redo_messages_stack
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
+            self.redo_conv_only_stack
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            let start_msg_count = self.ctx.message_count();
+            {
+                const MAX_TURN_MSG_ANCHORS: usize = 64;
+                let mut anchors = self
+                    .turn_msg_anchors
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                anchors.push(start_msg_count);
+                if anchors.len() > MAX_TURN_MSG_ANCHORS {
+                    let overflow = anchors.len() - MAX_TURN_MSG_ANCHORS;
+                    anchors.drain(..overflow);
+                }
+            }
             self.turn_checkpoint_captured
                 .store(false, std::sync::atomic::Ordering::SeqCst);
-            self.turn_start_msg_count.store(
-                self.ctx.message_count(),
-                std::sync::atomic::Ordering::SeqCst,
-            );
+            self.turn_start_msg_count
+                .store(start_msg_count, std::sync::atomic::Ordering::SeqCst);
 
             // 1. 构造用户消息并入库（含附件时移入阻塞线程池，避免同步文件读取阻塞 Tokio worker）
             let ws_dir_for_input = self.workspace_snapshot().workdir;

@@ -9,6 +9,47 @@ use super::rt::Runtime;
 use crate::config::RuntimeConfig;
 
 impl Runtime {
+    /// 热更新最大允许配置文件体积（256 KiB，防符号链接或超大异常文件）。
+    const MAX_HOT_CONFIG_BYTES: u64 = 256 * 1024;
+
+    /// O(1) `(mtime, len)` 快路径读取并解析配置；符号链接、超大文件或未变更时返回 `None`。
+    async fn read_config_if_changed(
+        &self,
+        path: &camino::Utf8PathBuf,
+    ) -> Option<(toml::Value, RuntimeConfig)> {
+        let meta = tokio::fs::symlink_metadata(path).await.ok()?;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.len() > Self::MAX_HOT_CONFIG_BYTES
+        {
+            tracing::warn!(
+                path = %path,
+                len = meta.len(),
+                "config reload: skipped symlink, non-regular or oversized config file"
+            );
+            return None;
+        }
+        let stamp = meta.modified().ok().map(|mtime| (mtime, meta.len()));
+        if let Some(cur_stamp) = stamp {
+            let last_stamp = *self
+                .last_config_stamp
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if last_stamp == Some(cur_stamp) {
+                return None;
+            }
+        }
+        let raw = tokio::fs::read_to_string(path).await.ok()?;
+        let parsed = Self::parse_config_file(&raw, path)?;
+        if let Some(cur_stamp) = stamp {
+            *self
+                .last_config_stamp
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cur_stamp);
+        }
+        Some(parsed)
+    }
+
     /// turn 边界白名单配置热更新。
     ///
     /// [`crate::config::ConfigWatcher`]（`paths::config_path()` 监听）仅广播
@@ -26,10 +67,7 @@ impl Runtime {
         let Some(path) = &self.config_path else {
             return;
         };
-        let Ok(raw) = tokio::fs::read_to_string(path).await else {
-            return; // 无配置文件：CLI 未配置时的正常路径，静默跳过
-        };
-        let Some((file_val, fresh)) = Self::parse_config_file(&raw, path) else {
+        let Some((file_val, fresh)) = self.read_config_if_changed(path).await else {
             return;
         };
 
@@ -57,10 +95,14 @@ impl Runtime {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut applied: Vec<&'static str> = Vec::new();
+        let mut reloaded_model: Option<String> = None;
         if Self::toml_has(&file_val, &["provider", "model"])
             && !overridden.contains("provider.model")
+            && cfg.provider.model != fresh.provider.model
+            && !fresh.provider.model.trim().is_empty()
         {
             cfg.provider.model.clone_from(&fresh.provider.model);
+            reloaded_model = Some(fresh.provider.model.clone());
             applied.push("provider.model");
         }
         if Self::toml_has(&file_val, &["context", "turn_timeout_sec"])
@@ -76,6 +118,13 @@ impl Runtime {
             applied.push("tools.parallel_reads");
         }
         drop(cfg);
+
+        if let Some(ref model_name) = reloaded_model
+            && let Some(spec) = crate::provider::lookup_model(model_name)
+        {
+            self.ctx
+                .set_context_window(spec.context_window, Some(spec.max_output));
+        }
 
         if !applied.is_empty() {
             tracing::info!(

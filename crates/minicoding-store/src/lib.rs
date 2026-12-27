@@ -24,4 +24,6 @@ pub use memory::{
     inject_project_doc_sync, project_doc, retrieval, skills,
 };
 pub use replay::{ReplayError, ReplayedSession, replay_session_state, session_from_messages};
-pub use sqlite::{MemoryHit, MigrationReport, SqliteStore, migrate_jsonl_to_sqlite};
+pub use sqlite::{
+    MemoryHit, MigrationReport, SqliteStore, SqliteTaskStore, migrate_jsonl_to_sqlite,
+};

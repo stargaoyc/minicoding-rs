@@ -107,7 +107,7 @@ fn load_identity_content_sync() -> String {
     }
 }
 
-fn load_project_doc_sync(workdir: &Utf8PathBuf) -> minicoding_core::prompt::ProjectDoc {
+pub(crate) fn load_project_doc_sync(workdir: &Utf8PathBuf) -> minicoding_core::prompt::ProjectDoc {
     let repo_root = minicoding_store::find_repo_root(workdir).unwrap_or_else(|| workdir.clone());
     let loader = ProjectDocLoaderImpl::new(repo_root, workdir.clone());
     match loader.load_sync() {

@@ -5,9 +5,11 @@
 
 mod memory;
 mod migrate;
+mod tasks;
 mod traits;
 
 pub use migrate::{MigrationReport, migrate_jsonl_to_sqlite};
+pub use tasks::SqliteTaskStore;
 
 use camino::Utf8Path;
 use minicoding_core::model::{Message, Role, SessionId};
@@ -97,6 +99,17 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
     topic,
     content
 );
+
+CREATE TABLE IF NOT EXISTS session_tasks (
+    session_id   TEXT NOT NULL,
+    task_id      TEXT NOT NULL,
+    status       TEXT NOT NULL,
+    created_ns   INTEGER NOT NULL,
+    updated_ns   INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (session_id, task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_session_tasks_session ON session_tasks (session_id, created_ns ASC);
 ";
 
 /// FTS5 记忆全文检索命中项。
@@ -425,11 +438,17 @@ impl SqliteStore {
                 params![session],
             )
             .map_err(sqlite_io_err)?;
+        let deleted_tasks = tx
+            .execute(
+                "DELETE FROM session_tasks WHERE session_id = ?1",
+                params![session],
+            )
+            .map_err(sqlite_io_err)?;
         let deleted_sess = tx
             .execute("DELETE FROM sessions WHERE id = ?1", params![session])
             .map_err(sqlite_io_err)?;
         tx.commit().map_err(sqlite_io_err)?;
-        Ok(deleted_sess + deleted_msgs + deleted_ev + deleted_snap > 0)
+        Ok(deleted_sess + deleted_msgs + deleted_ev + deleted_snap + deleted_tasks > 0)
     }
 
     /// 清理早于 `days` 天无活动的过期会话（支持 `dry_run` 仅预览不删除；单事务原子清理消息/事件/快照/会话）。
@@ -474,6 +493,11 @@ impl SqliteStore {
                 .map_err(sqlite_io_err)?;
             tx.execute("DELETE FROM snapshots WHERE session_id = ?1", params![sid])
                 .map_err(sqlite_io_err)?;
+            tx.execute(
+                "DELETE FROM session_tasks WHERE session_id = ?1",
+                params![sid],
+            )
+            .map_err(sqlite_io_err)?;
             tx.execute("DELETE FROM sessions WHERE id = ?1", params![sid])
                 .map_err(sqlite_io_err)?;
         }

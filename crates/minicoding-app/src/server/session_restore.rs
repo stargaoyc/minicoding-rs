@@ -80,7 +80,13 @@ impl SessionManager {
             .as_ref()
             .and_then(|d| d.bundle.list_sessions_sync().ok())
             .unwrap_or_default();
-        self.merge_session_metas(disk_metas)
+        let disk_tasks = self
+            .disk
+            .as_ref()
+            .and_then(|d| d.bundle.sqlite_store())
+            .and_then(|s| s.load_all_tasks_map_sync().ok())
+            .unwrap_or_default();
+        self.merge_session_metas(disk_metas, disk_tasks)
     }
 
     /// 异步列出所有会话（HTTP handler / ACP `session/list` 专用：避免在 Tokio async worker 线程上同步阻塞 SQLite）。
@@ -90,13 +96,18 @@ impl SessionManager {
             Some(d) => d.bundle.storage().list_sessions().await.unwrap_or_default(),
             None => Vec::new(),
         };
-        self.merge_session_metas(disk_metas)
+        let disk_tasks = match self.disk.as_ref().and_then(|d| d.bundle.sqlite_store()) {
+            Some(sqlite) => sqlite.load_all_tasks_map().await.unwrap_or_default(),
+            None => HashMap::new(),
+        };
+        self.merge_session_metas(disk_metas, disk_tasks)
     }
 
-    /// 以 O(N + M) `HashMap` 合并内存活跃会话与磁盘历史会话元数据。
+    /// 以 O(N + M) `HashMap` 合并内存活跃会话与磁盘历史会话元数据（含 SQLite 持久化任务列表）。
     fn merge_session_metas(
         &self,
         disk_metas: Vec<minicoding_core::storage::SessionListItem>,
+        mut disk_tasks: HashMap<SessionId, Vec<minicoding_core::model::Task>>,
     ) -> Vec<SessionMeta> {
         let mut disk_map: HashMap<SessionId, minicoding_core::storage::SessionListItem> =
             disk_metas.into_iter().map(|m| (m.id.clone(), m)).collect();
@@ -110,6 +121,17 @@ impl SessionManager {
             let runtime = &session.runtime;
             let session_model = runtime.session();
             let disk = disk_map.remove(&session_model.id);
+            let persisted = disk_tasks.remove(&session_model.id);
+            let live_tasks = session
+                .task_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let tasks = if live_tasks.is_empty() {
+                persisted.unwrap_or_default()
+            } else {
+                live_tasks
+            };
             metas.push(SessionMeta {
                 id: session_model.id.clone(),
                 created_at: session_model.created_at,
@@ -118,23 +140,20 @@ impl SessionManager {
                     .as_ref()
                     .map_or(session_model.created_at, |m| m.last_message_at),
                 summary: disk.and_then(|m| m.summary),
-                tasks: session
-                    .task_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone(),
+                tasks,
             });
         }
         drop(guard);
 
         for (_, m) in disk_map {
+            let tasks = disk_tasks.remove(&m.id).unwrap_or_default();
             metas.push(SessionMeta {
                 id: m.id,
                 created_at: m.created_at,
                 message_count: m.message_count,
                 last_message_at: m.last_message_at,
                 summary: m.summary,
-                tasks: Vec::new(),
+                tasks,
             });
         }
 

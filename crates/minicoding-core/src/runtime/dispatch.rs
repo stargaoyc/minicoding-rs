@@ -207,7 +207,12 @@ impl Runtime {
                                 risk: prompt.risk,
                                 options: prompt.options.clone(),
                             });
-                            let decision = prompter.prompt(prompt).await;
+                            let decision = tokio::select! {
+                                () = ctx.canceller.cancelled() => {
+                                    crate::policy::Decision::Deny("turn cancelled".to_string())
+                                }
+                                d = prompter.prompt(prompt) => d,
+                            };
                             events.emit(Event::PermissionResolved {
                                 id: pid,
                                 decision: decision.clone(),
@@ -291,7 +296,12 @@ impl Runtime {
                                         risk: prompt.risk,
                                         options: prompt.options.clone(),
                                     });
-                                    let decision = prompter.prompt(prompt).await;
+                                    let decision = tokio::select! {
+                                        () = ctx.canceller.cancelled() => {
+                                            crate::policy::Decision::Deny("turn cancelled".to_string())
+                                        }
+                                        d = prompter.prompt(prompt) => d,
+                                    };
                                     events.emit(Event::PermissionResolved {
                                         id: pid,
                                         decision: decision.clone(),

@@ -70,7 +70,7 @@ pub use symbol_index::{
 };
 pub use task::{
     InMemoryTaskStore, TaskCreate, TaskList, TaskPatch, TaskSpawn, TaskStore, TaskUpdate,
-    register_spawn_tool, register_task_tools,
+    register_spawn_tool, register_task_tools, register_task_tools_with_store,
 };
 pub use ui::{UiAsk, register_ui_tools};
 pub use util::{ensure_dir, resolve_path, truncate_output};

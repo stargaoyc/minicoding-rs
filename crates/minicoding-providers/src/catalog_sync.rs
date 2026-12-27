@@ -14,7 +14,7 @@ const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
 /// 远端目录拉取总墙钟超时（30s，防慢速流无限挂起，C-07）。
 const CATALOG_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// 校验目录同步 URL：仅放行 `http`/`https`，按解析后的 `Host`（含 IPv4-mapped IPv6）拦截云元数据地址（防 SSRF）。
+/// 校验目录同步 URL：仅放行 `http`/`https`，复用 `minicoding_core::util::net` 单一事实源拦截云元数据、链路本地/未指定/多播及 IPv6 隧道封装（防 SSRF）。
 fn validate_catalog_url(raw: &str) -> Result<reqwest::Url, LlmError> {
     let parsed = reqwest::Url::parse(raw)
         .map_err(|e| LlmError::Config(format!("invalid catalog URL `{raw}`: {e}")))?;
@@ -32,27 +32,12 @@ fn validate_catalog_url(raw: &str) -> Result<reqwest::Url, LlmError> {
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host_raw);
     let restricted = if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>() {
-        match ip {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_link_local() || v4.is_unspecified() || v4.octets()[0] == 0
-            }
-            std::net::IpAddr::V6(v6) => {
-                if let Some(v4) = v6.to_ipv4_mapped() {
-                    v4.is_link_local() || v4.is_unspecified() || v4.octets()[0] == 0
-                } else {
-                    let segs = v6.segments();
-                    let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
-                    v6.is_unspecified() || (segs[0] & 0xffc0) == 0xfe80 || is_aws_imds_v6
-                }
-            }
-        }
+        minicoding_core::util::is_blocked_gateway_ip(ip)
     } else {
         let d = host_raw.trim_end_matches('.');
         d.is_empty()
-            || d.eq_ignore_ascii_case("metadata.google.internal")
-            || d.eq_ignore_ascii_case("metadata.goog")
             || d.eq_ignore_ascii_case("metadata")
-            || d.eq_ignore_ascii_case("instance-data")
+            || minicoding_core::util::is_cloud_metadata_host(d)
     };
     if restricted {
         return Err(LlmError::Config(format!(
@@ -346,6 +331,10 @@ mod tests {
         assert!(validate_catalog_url("file:///etc/passwd").is_err());
         assert!(validate_catalog_url("http://169.254.169.254/latest/meta-data").is_err());
         assert!(validate_catalog_url("http://[::ffff:169.254.169.254]/").is_err());
+        assert!(validate_catalog_url("http://[64:ff9b::169.254.169.254]/").is_err());
+        assert!(validate_catalog_url("http://[2002:a9fe:a9fe::1]/").is_err());
+        assert!(validate_catalog_url("http://224.0.0.1/").is_err());
         assert!(validate_catalog_url("http://metadata.google.internal/").is_err());
+        assert!(validate_catalog_url("http://sub.metadata.google.internal/").is_err());
     }
 }

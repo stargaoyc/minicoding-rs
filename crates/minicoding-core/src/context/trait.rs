@@ -72,6 +72,14 @@ pub trait ContextManager: Send + Sync {
     /// 工作目录提示：供 `Runtime::switch_workdir` 同步动态 system prompt 与 Hook cwd。
     fn set_workdir_hint(&self, _workdir: &camino::Utf8Path) {}
 
+    /// 异步工作目录切换提示：将新目录 `AGENTS.md`/`CLAUDE.md` 磁盘加载移入阻塞线程池，
+    /// 避免在 Tokio async worker 线程上同步读盘。默认回退同步 [`Self::set_workdir_hint`]。
+    fn set_workdir_hint_async(&self, workdir: camino::Utf8PathBuf) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.set_workdir_hint(&workdir);
+        })
+    }
+
     /// 使动态 system prompt 增量缓存失效（当记忆、任务进度或规则文件变更后调用）。
     fn invalidate_system_prompt_cache(&self) {}
 

@@ -56,6 +56,50 @@ impl Default for UiAsk {
     }
 }
 
+/// 校验 `ui.ask` 可选 `url` 参数（仅允许 http/https，拒绝控制字符、内嵌凭证与云元数据/链路本地 SSRF）。
+fn parse_validated_ask_url(params: &serde_json::Value) -> Result<Option<String>, ToolError> {
+    let Some(u) = params.get("url").and_then(|v| v.as_str()).map(str::trim) else {
+        return Ok(None);
+    };
+    if u.is_empty() {
+        return Ok(None);
+    }
+    if u.len() > 2048 || u.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ToolError::InvalidInput(
+            "ui.ask url must not contain whitespace/control chars or exceed 2048 bytes".into(),
+        ));
+    }
+    let after_scheme = u
+        .strip_prefix("https://")
+        .or_else(|| u.strip_prefix("http://"));
+    let Some(rest) = after_scheme else {
+        return Err(ToolError::InvalidInput(
+            "ui.ask url must start with http:// or https://".into(),
+        ));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(ToolError::InvalidInput(
+            "ui.ask url must contain a valid host without embedded credentials".into(),
+        ));
+    }
+    let host = if let Some(inner) = authority.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host_blocked = minicoding_core::util::is_cloud_metadata_host(host)
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(minicoding_core::util::is_blocked_gateway_ip);
+    if host.is_empty() || host_blocked {
+        return Err(ToolError::InvalidInput(
+            "ui.ask url host rejected by SSRF guard".into(),
+        ));
+    }
+    Ok(Some(u.to_string()))
+}
+
 impl Tool for UiAsk {
     fn name(&self) -> &str {
         &self.schema.name
@@ -83,30 +127,9 @@ impl Tool for UiAsk {
                 return Box::pin(async { Err(ToolError::InvalidInput("question 缺失".into())) });
             }
         };
-        let url_preview = match params.get("url").and_then(|v| v.as_str()).map(str::trim) {
-            Some(u) if !u.is_empty() => {
-                let after_scheme = u
-                    .strip_prefix("https://")
-                    .or_else(|| u.strip_prefix("http://"));
-                let Some(rest) = after_scheme else {
-                    return Box::pin(async {
-                        Err(ToolError::InvalidInput(
-                            "ui.ask url must start with http:// or https://".into(),
-                        ))
-                    });
-                };
-                let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-                if authority.is_empty() || authority.contains('@') {
-                    return Box::pin(async {
-                        Err(ToolError::InvalidInput(
-                            "ui.ask url must contain a valid host without embedded credentials"
-                                .into(),
-                        ))
-                    });
-                }
-                Some(u.to_string())
-            }
-            _ => None,
+        let url_preview = match parse_validated_ask_url(&params) {
+            Ok(url) => url,
+            Err(err) => return Box::pin(async move { Err(err) }),
         };
         let Some(prompter) = ctx.prompter.clone() else {
             return Box::pin(async {
@@ -118,6 +141,7 @@ impl Tool for UiAsk {
         let events = ctx.events.clone();
         let audit = ctx.audit.clone();
         let session_id = ctx.session_id.clone();
+        let canceller = ctx.canceller.clone();
         let question_for_audit = question.clone();
         Box::pin(async move {
             let prompt = PermissionPrompt {
@@ -139,7 +163,20 @@ impl Tool for UiAsk {
                     options: prompt.options.clone(),
                 },
             );
-            let decision = prompter.prompt(prompt.clone()).await;
+            let decision = tokio::select! {
+                () = canceller.cancelled() => {
+                    let deny_decision = Decision::Deny("turn cancelled".to_string());
+                    Self::emit(
+                        events.as_ref(),
+                        Event::PermissionResolved {
+                            id: prompt.id.clone(),
+                            decision: deny_decision,
+                        },
+                    );
+                    return Err(ToolError::Cancelled);
+                }
+                d = prompter.prompt(prompt.clone()) => d,
+            };
             Self::emit(
                 events.as_ref(),
                 Event::PermissionResolved {

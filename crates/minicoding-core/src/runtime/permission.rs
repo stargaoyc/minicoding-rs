@@ -676,7 +676,11 @@ impl Runtime {
                             risk: prompt_with_preview.risk,
                             options: prompt_with_preview.options.clone(),
                         });
-                        let mut d = self.prompter.prompt(prompt_with_preview).await;
+                        let cancel = self.cancel_token();
+                        let mut d = tokio::select! {
+                            () = cancel.cancelled() => Decision::Deny("turn cancelled".to_string()),
+                            decision = self.prompter.prompt(prompt_with_preview) => decision,
+                        };
                         // Collapse any unoffered AllowAlways/DenyAlways decision to one-shot semantics.
                         let allow_always_offered = prompt
                             .options

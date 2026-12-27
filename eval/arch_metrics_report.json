@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 343,
-    "total_rust_loc": 104148,
+    "rust_file_count": 345,
+    "total_rust_loc": 104898,
     "god_files_gt_1000_loc": 0,
     "prod_god_files_gt_1000_loc": 0,
     "prod_god_files_list": [],
-    "large_files_501_1000_loc": 70,
+    "large_files_501_1000_loc": 69,
     "max_file": {
-      "path": "crates/minicoding-core/src/policy/engine/builtin_tests.rs",
-      "loc": 969
+      "path": "crates/minicoding-core/src/context/engine/manager.rs",
+      "loc": 970
     },
     "ai_diary_comment_lines": 0,
     "top_ai_diary_files": [],
@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 130,
-    "total": 130,
+    "passed": 132,
+    "total": 132,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -436,7 +436,7 @@
       },
       "rfc0010_legacy_jsonl_consolidation_god_file_split_sse_sync_and_unwrap_hygiene": {
         "passed": true,
-        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (624 LOC) and sqlite/mod.rs (724 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 0: [])"
+        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (631 LOC) and sqlite/mod.rs (748 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 0: [])"
       },
       "production_hardening_retry_countdown_symbol_index_micro_compact_and_unified_memory": {
         "passed": true,
@@ -541,6 +541,14 @@
       "twenty_first_pass_win_backslash_allowlist_shared_ssrf_net_desktop_atomic_and_search_redirect": {
         "passed": true,
         "detail": "Invariant #130 failed: must guard Windows backslash paths in both analyzer.rs & analyzer_allow.rs, share SSRF IPv6-tunnel logic via core::util::net, use unique_tmp_path + symlink/16KiB cred guard + CREATE_NO_WINDOW in desktop, and use RFC 7231 GET redirect + 2048 URL cap in web/search.rs"
+      },
+      "twenty_second_pass_prompt_cancel_empty_model_guard_hot_config_stamp_and_workdir_doc_reload": {
+        "passed": true,
+        "detail": "Invariant #131 failed: must cancel-select prompter awaits in permission.rs/dispatch.rs/ui.rs, fail fast on empty model in sdk/server builders, add mtime/len + symlink/size guard + context_window sync in hot_config.rs, reload project_rules via with_project_doc_loader on switch_workdir, and share core::util::net SSRF checks in catalog_sync.rs & ui.rs"
+      },
+      "twenty_third_pass_sqlite_task_store_arc_eventkind_async_workdir_and_conv_rewind_anchors": {
+        "passed": true,
+        "detail": "Invariant #132 failed: must sink TaskStore to core & persist tasks via SqliteTaskStore (session_tasks + cascade delete + session restore), use Arc<str> in EventKind::Token/ReasoningDelta, reload AGENTS.md off-thread via set_workdir_hint_async, and track turn_msg_anchors/redo_conv_only_stack for ConversationOnly rewind"
       }
     }
   }

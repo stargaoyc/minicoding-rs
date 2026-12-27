@@ -8,6 +8,7 @@
 
 mod event;
 mod snapshot;
+mod task;
 mod r#trait;
 
 pub use event::{
@@ -16,6 +17,7 @@ pub use event::{
 pub use snapshot::{
     NoopSnapshotStore, SNAPSHOT_INTERVAL, SessionSnapshot, SessionState, SnapshotStore,
 };
+pub use task::{TaskPatch, TaskStore, apply_task_patch, dedup_extend, has_task_cycle};
 pub use r#trait::{
     AtomicSessionOutbox, AuditKind, AuditRecord, AuditSink, NoopAudit, SessionListItem, Storage,
     StorageError,

@@ -32,6 +32,9 @@ impl Runtime {
 
     /// 经独立 Shadow Git 检查点回溯工作区代码与/或对话历史（`/rewind [steps]`）。
     ///
+    /// 当 `mode == RewindMode::ConversationOnly` 且当前会话存在独立对话锚点（`turn_msg_anchors`）时，
+    /// 直接按轮次消息边界回溯，使纯问答/只读回合在懒 Shadow Git 未触发快照时依然支持精准对话回溯与 `/redo-rewind`。
+    ///
     /// # Errors
     /// 检查点为空、分支不匹配或 IO 失败时返回 `RuntimeError`。
     pub async fn rewind_checkpoint(
@@ -39,10 +42,55 @@ impl Runtime {
         steps: usize,
         mode: crate::journal::RewindMode,
     ) -> Result<crate::journal::RewindReport, RuntimeError> {
+        let steps = steps.max(1);
+        if mode == crate::journal::RewindMode::ConversationOnly {
+            let popped_anchor = {
+                let mut anchors = self
+                    .turn_msg_anchors
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut last = None;
+                for _ in 0..steps {
+                    match anchors.pop() {
+                        Some(a) => last = Some(a),
+                        None => break,
+                    }
+                }
+                last
+            };
+            if let Some(target_count) = popped_anchor {
+                let current_snap = self.ctx.snapshot().await;
+                let mut restored = current_snap.messages.clone();
+                if target_count < restored.len() {
+                    restored.truncate(target_count);
+                }
+                let restored_len = restored.len();
+                self.redo_conv_only_stack
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((current_snap.messages, target_count));
+                self.ctx
+                    .restore(crate::context::ContextSnapshot {
+                        messages: restored,
+                        token_count: 0,
+                    })
+                    .await;
+                let report = crate::journal::RewindReport {
+                    checkpoint_id: format!("conv-anchor-{restored_len}"),
+                    tree_sha: String::new(),
+                    restored_message_count: restored_len,
+                    mode,
+                    redo_available: true,
+                };
+                self.record_rewind_audit("rewind", steps, &report).await;
+                return Ok(report);
+            }
+        }
+
         let workdir = self.workspace_snapshot().workdir;
         let report = self
             .checkpoints
-            .rewind(&self.session.id, &workdir, steps.max(1), mode)
+            .rewind(&self.session.id, &workdir, steps, mode)
             .await
             .map_err(|e| RuntimeError::Config(format!("rewind failed: {e}")))?;
 
@@ -71,6 +119,16 @@ impl Runtime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(None);
         }
+        self.record_rewind_audit("rewind", steps, &report).await;
+        Ok(report)
+    }
+
+    async fn record_rewind_audit(
+        &self,
+        tool: &str,
+        steps: usize,
+        report: &crate::journal::RewindReport,
+    ) {
         // C-28：统一在 Runtime 层落 `FileUndone` 审计（覆盖 CLI / TUI / SDK / HTTP 全部入口）
         if let Err(e) = self
             .audit
@@ -78,11 +136,10 @@ impl Runtime {
                 ts: time::OffsetDateTime::now_utc(),
                 session: self.session.id.clone(),
                 kind: crate::storage::AuditKind::FileUndone,
-                tool: Some("rewind".to_string()),
+                tool: Some(tool.to_string()),
                 decision: Some("allow".to_string()),
                 detail: format!(
-                    "steps={} mode={:?} checkpoint={} tree_sha={} restored_messages={}",
-                    steps.max(1),
+                    "steps={steps} mode={:?} checkpoint={} tree_sha={} restored_messages={}",
                     report.mode,
                     report.checkpoint_id,
                     report.tree_sha,
@@ -91,9 +148,8 @@ impl Runtime {
             })
             .await
         {
-            tracing::warn!(error = %e, "rewind audit record failed");
+            tracing::warn!(error = %e, tool, "rewind audit record failed");
         }
-        Ok(report)
     }
 
     /// 撤销最近一次 `/rewind`，恢复回溯前的工作区代码与对话历史（`/redo-rewind`）。
@@ -103,6 +159,39 @@ impl Runtime {
     pub async fn redo_rewind_checkpoint(
         &self,
     ) -> Result<crate::journal::RewindReport, RuntimeError> {
+        let conv_redo = self
+            .redo_conv_only_stack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop();
+        if let Some((messages, anchor)) = conv_redo {
+            let restored_len = messages.len();
+            self.turn_msg_anchors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(anchor);
+            self.ctx
+                .restore(crate::context::ContextSnapshot {
+                    messages,
+                    token_count: 0,
+                })
+                .await;
+            let redo_available = !self
+                .redo_conv_only_stack
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty();
+            let report = crate::journal::RewindReport {
+                checkpoint_id: format!("conv-redo-{restored_len}"),
+                tree_sha: String::new(),
+                restored_message_count: restored_len,
+                mode: crate::journal::RewindMode::ConversationOnly,
+                redo_available,
+            };
+            self.record_rewind_audit("redo_rewind", 1, &report).await;
+            return Ok(report);
+        }
+
         let workdir = self.workspace_snapshot().workdir;
         let mut report = self
             .checkpoints
@@ -127,26 +216,7 @@ impl Runtime {
                 })
                 .await;
         }
-        if let Err(e) = self
-            .audit
-            .record(crate::storage::AuditRecord {
-                ts: time::OffsetDateTime::now_utc(),
-                session: self.session.id.clone(),
-                kind: crate::storage::AuditKind::FileUndone,
-                tool: Some("redo_rewind".to_string()),
-                decision: Some("allow".to_string()),
-                detail: format!(
-                    "mode={:?} checkpoint={} tree_sha={} restored_messages={}",
-                    report.mode,
-                    report.checkpoint_id,
-                    report.tree_sha,
-                    report.restored_message_count,
-                ),
-            })
-            .await
-        {
-            tracing::warn!(error = %e, "redo-rewind audit record failed");
-        }
+        self.record_rewind_audit("redo_rewind", 1, &report).await;
         Ok(report)
     }
 

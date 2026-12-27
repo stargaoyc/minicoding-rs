@@ -494,6 +494,7 @@ impl RuntimeBuilder {
             config: std::sync::RwLock::new(self.config),
             config_path: self.config_path,
             last_non_whitelist_sig: std::sync::Mutex::new(None),
+            last_config_stamp: std::sync::Mutex::new(None),
             explicit_overrides: std::sync::Mutex::new(self.explicit_overrides),
             policy_persist: self.policy_persist,
             session_allows: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -518,6 +519,8 @@ impl RuntimeBuilder {
                 .unwrap_or_else(|| Arc::new(crate::journal::NoopCheckpointStore)),
             turn_checkpoint_captured: std::sync::atomic::AtomicBool::new(false),
             turn_start_msg_count: std::sync::atomic::AtomicUsize::new(0),
+            turn_msg_anchors: std::sync::Mutex::new(Vec::new()),
+            redo_conv_only_stack: std::sync::Mutex::new(Vec::new()),
             redo_messages_stack: std::sync::Mutex::new(Vec::new()),
             cost_stats: Arc::new(std::sync::Mutex::new(
                 crate::provider::SessionCostStats::default(),

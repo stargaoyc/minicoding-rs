@@ -8,6 +8,7 @@ use minicoding_core::policy::{Decision, PermissionMode, PromptOption, Risk};
 use minicoding_core::runtime::Event;
 use minicoding_core::storage::PersistedEvent;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// 事件 DTO（携带 `seq`，用于 SSE cursor 恢复）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,10 +30,16 @@ pub struct EventDto {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
-    /// 流式 token 增量。
-    Token { text: String },
-    /// 思考过程增量（reasoning/thinking，瞬态：仅展示，不落盘、不入 messages）。
-    ReasoningDelta { text: String },
+    /// 流式 token 增量（`Arc<str>` 零深拷贝，贯穿 `EventBus -> sequenced_tx -> Multi-SSE`）。
+    Token {
+        #[cfg_attr(feature = "ts", ts(type = "string"))]
+        text: Arc<str>,
+    },
+    /// 思考过程增量（reasoning/thinking，瞬态：仅展示，不落盘、不入 messages；`Arc<str>` 零深拷贝）。
+    ReasoningDelta {
+        #[cfg_attr(feature = "ts", ts(type = "string"))]
+        text: Arc<str>,
+    },
     /// 一条消息已追加（落盘 + 入上下文后）。
     MessageAppended { message: Message },
     /// 流式开始。
@@ -94,10 +101,10 @@ impl From<&Event> for EventKind {
     fn from(e: &Event) -> Self {
         match e {
             Event::Token(text) => Self::Token {
-                text: text.to_string(),
+                text: Arc::clone(text),
             },
             Event::ReasoningDelta(text) => Self::ReasoningDelta {
-                text: text.to_string(),
+                text: Arc::clone(text),
             },
             Event::MessageAppended(msg) => Self::MessageAppended {
                 message: msg.clone(),
@@ -247,7 +254,7 @@ mod tests {
         let event = Event::Token("world".into());
         let dto = EventDto::from_event(7, &event);
         match dto.kind {
-            EventKind::Token { text } => assert_eq!(text, "world"),
+            EventKind::Token { text } => assert_eq!(text.as_ref(), "world"),
             _ => panic!("wrong variant"),
         }
     }
@@ -256,7 +263,7 @@ mod tests {
     fn from_core_event_reasoning_delta() {
         let dto = EventDto::from_event(8, &Event::ReasoningDelta("思考中".into()));
         match dto.kind {
-            EventKind::ReasoningDelta { text } => assert_eq!(text, "思考中"),
+            EventKind::ReasoningDelta { text } => assert_eq!(text.as_ref(), "思考中"),
             _ => panic!("expected ReasoningDelta"),
         }
     }
@@ -273,7 +280,7 @@ mod tests {
         assert!(json.contains("\"reasoning_delta\""));
         let back: EventDto = serde_json::from_str(&json).unwrap();
         match back.kind {
-            EventKind::ReasoningDelta { text } => assert_eq!(text, "逐步推导"),
+            EventKind::ReasoningDelta { text } => assert_eq!(text.as_ref(), "逐步推导"),
             _ => panic!("wrong variant"),
         }
     }
@@ -668,5 +675,39 @@ mod tests {
         let event = Event::ConfigChanged;
         let dto = EventDto::from_event(999, &event);
         assert_eq!(dto.seq, 999);
+    }
+
+    #[cfg(feature = "ts")]
+    #[test]
+    fn ts_bindings_match_checked_in_event_dts() {
+        use ts_rs::TS;
+        let kind_decl = EventKind::decl();
+        let dto_decl = EventDto::decl();
+        assert!(
+            kind_decl.contains(r#"{ "type": "token", text: string, }"#),
+            "Arc<str> Token must export as string: {kind_decl}"
+        );
+        assert!(
+            kind_decl.contains(r#"{ "type": "reasoning_delta", text: string, }"#),
+            "Arc<str> ReasoningDelta must export as string: {kind_decl}"
+        );
+        assert!(
+            dto_decl.contains(r#"{ "type": "token", text: string, }"#),
+            "EventDto Token must export as string: {dto_decl}"
+        );
+        let gen_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../minicoding-web/src/api/generated");
+        let checked_in_kind =
+            std::fs::read_to_string(gen_dir.join("EventKind.ts")).expect("read EventKind.ts");
+        let checked_in_dto =
+            std::fs::read_to_string(gen_dir.join("EventDto.ts")).expect("read EventDto.ts");
+        assert!(
+            checked_in_kind.contains(&kind_decl),
+            "EventKind.ts drifted from ts-rs decl:\nexpected:\n{kind_decl}\nactual:\n{checked_in_kind}"
+        );
+        assert!(
+            checked_in_dto.contains(&dto_decl),
+            "EventDto.ts drifted from ts-rs decl:\nexpected:\n{dto_decl}\nactual:\n{checked_in_dto}"
+        );
     }
 }

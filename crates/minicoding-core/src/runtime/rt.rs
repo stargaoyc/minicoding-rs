@@ -97,6 +97,8 @@ pub struct Runtime {
     /// 上次文件版本的非白名单签名（`reload_safe_config` 用：首次加载不告警，
     /// 检测到后续非白名单变更时 warn 提示重启）。
     pub(crate) last_non_whitelist_sig: std::sync::Mutex<Option<u64>>,
+    /// 上次热更新读取的 `config.toml` `(modified, len)` 缓存指纹，未变更时 O(1) 跳过磁盘读与双解析。
+    pub(crate) last_config_stamp: std::sync::Mutex<Option<(std::time::SystemTime, u64)>>,
     /// 显式覆盖字段集合（替代原"热更新基线"）。
     ///
     /// CLI flag/env 覆盖（builder 登记）与 `/model` 运行期切换（`set_model`
@@ -226,6 +228,11 @@ pub struct Runtime {
     pub(crate) turn_checkpoint_captured: std::sync::atomic::AtomicBool,
     /// 本回合开始前的消息计数快照（供懒触发 Shadow Git 检查点记录回溯锚点）。
     pub(crate) turn_start_msg_count: std::sync::atomic::AtomicUsize,
+    /// 每回合开始时的独立对话消息数锚点栈（最多保留 64 轮），使纯问答/只读回合在未触发
+    /// 懒 Shadow Git 检查点时依然支持精准 `/rewind --mode conversation_only` 与 `/redo-rewind`。
+    pub(crate) turn_msg_anchors: std::sync::Mutex<Vec<usize>>,
+    /// `/rewind --mode conversation_only` 专用的无 Git 对话 Redo 栈（`(回溯前完整消息, 弹出锚点)`）。
+    pub(crate) redo_conv_only_stack: std::sync::Mutex<Vec<(Vec<Message>, usize)>>,
     /// `/rewind` 前保存的对话历史快照栈（`None` 对应 `CodeOnly` 回溯，与 `checkpoints.redo_stack` 1:1 对齐）。
     pub(crate) redo_messages_stack: std::sync::Mutex<Vec<Option<Vec<Message>>>>,
     /// 会话级实时 token 用量、Prompt Cache 命中率与美元花费统计（RFC-0004 Track 2）。

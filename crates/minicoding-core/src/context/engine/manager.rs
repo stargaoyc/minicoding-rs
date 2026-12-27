@@ -40,6 +40,10 @@ const UNDERESTIMATE_TRIGGER: usize = 3;
 ///  低估判定的整数百分比阈值（实际 ≥ 估算 × 120% 视为低估）。
 const UNDERESTIMATE_RATIO_PCT: usize = 120;
 
+/// 工作区切换时按需重载项目规则（`AGENTS.md`/`CLAUDE.md`）的依赖倒置回调类型。
+pub type ProjectDocReloader =
+    Arc<dyn Fn(&camino::Utf8Path) -> minicoding_core::prompt::ProjectDoc + Send + Sync>;
+
 /// 完整上下文管理器（M3 ）。
 ///
 /// 相比 M1 的 `SimpleContextManager`：注入 `Tokenizer` 做精确 token 计数、
@@ -57,6 +61,8 @@ pub struct ContextManagerImpl {
     pipeline: Option<Arc<PromptPipeline>>,
     /// `PromptContext` 模板（pipeline 启用时使用；支持 `set_workdir_hint` 动态更新）。
     prompt_ctx_template: std::sync::Mutex<Option<PromptContext>>,
+    /// 可选项目规则重载回调（`switch_workdir` 时同步刷新新工作区的 `AGENTS.md`/`CLAUDE.md`）。
+    project_doc_loader: Option<ProjectDocReloader>,
     tokenizer: Arc<dyn Tokenizer>,
     budget: std::sync::RwLock<TokenBudget>,
     provider: Option<Arc<dyn LlmProvider>>,
@@ -105,6 +111,7 @@ impl ContextManagerImpl {
             system_prompt,
             pipeline: None,
             prompt_ctx_template: std::sync::Mutex::new(None),
+            project_doc_loader: None,
             tokenizer,
             budget: std::sync::RwLock::new(budget),
             provider,
@@ -136,6 +143,13 @@ impl ContextManagerImpl {
     ) -> Self {
         self.pipeline = Some(pipeline);
         self.prompt_ctx_template = std::sync::Mutex::new(Some(prompt_ctx_template));
+        self
+    }
+
+    /// 注入工作区项目规则重载回调（`switch_workdir` 时同步加载新目录的 `AGENTS.md`/`CLAUDE.md`）。
+    #[must_use]
+    pub fn with_project_doc_loader(mut self, loader: ProjectDocReloader) -> Self {
+        self.project_doc_loader = Some(loader);
         self
     }
 
@@ -488,6 +502,10 @@ impl ContextManager for ContextManagerImpl {
     }
 
     fn set_workdir_hint(&self, workdir: &camino::Utf8Path) {
+        let reloaded_doc = self
+            .project_doc_loader
+            .as_ref()
+            .map(|loader| loader(workdir));
         if let Some(template) = self
             .prompt_ctx_template
             .lock()
@@ -495,8 +513,37 @@ impl ContextManager for ContextManagerImpl {
             .as_mut()
         {
             template.workdir = workdir.to_owned();
+            if let Some(doc) = reloaded_doc {
+                template.project_rules = doc;
+            }
         }
         self.invalidate_system_prompt_cache();
+    }
+
+    fn set_workdir_hint_async(&self, workdir: camino::Utf8PathBuf) -> BoxFuture<'_, ()> {
+        let loader = self.project_doc_loader.clone();
+        Box::pin(async move {
+            let reloaded_doc = if let Some(loader_fn) = loader {
+                let wd_bg = workdir.clone();
+                tokio::task::spawn_blocking(move || loader_fn(&wd_bg))
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            if let Some(template) = self
+                .prompt_ctx_template
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+            {
+                template.workdir = workdir;
+                if let Some(doc) = reloaded_doc {
+                    template.project_rules = doc;
+                }
+            }
+            self.invalidate_system_prompt_cache();
+        })
     }
 
     fn invalidate_system_prompt_cache(&self) {

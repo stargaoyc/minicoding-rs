@@ -167,6 +167,11 @@ impl Storage for SqliteStore {
                     params![session_id],
                 )
                 .map_err(sqlite_io_err)?;
+                tx.execute(
+                    "DELETE FROM session_tasks WHERE session_id = ?1",
+                    params![session_id],
+                )
+                .map_err(sqlite_io_err)?;
                 tx.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])
                     .map_err(sqlite_io_err)?;
                 tx.commit().map_err(sqlite_io_err)?;

@@ -54,6 +54,7 @@ describe("chatReducer replay", () => {
       tool: "fs.write",
       summary: "写入文件 src/main.rs",
       risk: "medium",
+      options: [],
     });
 
     // resolved(allow) → 清除且无拒绝提示
@@ -116,6 +117,7 @@ describe("chatReducer replay", () => {
       tool: "shell.run",
       summary: "s",
       risk: "high",
+      options: [],
     }).state;
     s = applyChatEvent(s, { seq: 2, type: "turn_end", stop_reason: "end_turn" }).state;
     expect(s.permissionDeniedMsg).toContain("已自动拒绝");
@@ -128,6 +130,7 @@ describe("chatReducer replay", () => {
       tool: "shell.run",
       summary: "s",
       risk: "high",
+      options: [],
     }).state;
     s2 = applyChatEvent(s2, { seq: 2, type: "turn_end", stop_reason: "interrupted" }).state;
     expect(s2.permissionDeniedMsg).toBeNull();
