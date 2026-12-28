@@ -485,6 +485,36 @@ pub fn resolve_env_vars(config: &mut RuntimeConfig) {
     }
 }
 
+/// 配置文件最大允许体积（256 KiB，与 `hot_config.rs` 同口径，防符号链接或巨型文件 OOM，C-03/C-07）。
+const MAX_CONFIG_FILE_BYTES: u64 = 256 * 1024;
+
+fn read_config_file_safe(path: &std::path::Path) -> Result<Option<String>, RuntimeError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(RuntimeError::Config(e.to_string())),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(RuntimeError::Config(format!(
+            "refusing to read symlink or non-regular config file: {}",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(RuntimeError::Config(format!(
+            "config file exceeds {MAX_CONFIG_FILE_BYTES} bytes limit ({} bytes): {}",
+            meta.len(),
+            path.display()
+        )));
+    }
+    let raw = crate::util::read_file_bounded_utf8(
+        path,
+        usize::try_from(MAX_CONFIG_FILE_BYTES).unwrap_or(256 * 1024),
+    )
+    .map_err(|e| RuntimeError::Config(e.to_string()))?;
+    Ok(Some(raw))
+}
+
 /// 加载配置（分层：config.toml > last-known-good > 默认）。
 ///
 /// 解析成功时原子写入 last-known-good；失败时回退。
@@ -493,15 +523,13 @@ pub fn resolve_env_vars(config: &mut RuntimeConfig) {
 /// 文件以 0600 权限写入。
 ///
 /// # Errors
-/// 仅当配置文件存在但解析失败 **且** last-known-good 也不可用时返回错误。
+/// 仅当配置文件为符号链接/超限、或存在但解析失败 **且** last-known-good 也不可用时返回错误。
 pub fn load_config() -> Result<RuntimeConfig, RuntimeError> {
     // 错误类型收敛为 `RuntimeError::Config`——
     // 库 crate 边界不再返回裸 `String`（AGENTS §2.3 thiserror 约定）。
     let config_path = paths::config_path().map_err(|e| RuntimeError::Config(e.to_string()))?;
 
-    if config_path.exists() {
-        let raw = std::fs::read_to_string(&config_path)
-            .map_err(|e| RuntimeError::Config(e.to_string()))?;
+    if let Some(raw) = read_config_file_safe(config_path.as_std_path())? {
         match toml::from_str::<RuntimeConfig>(&raw) {
             Ok(mut cfg) => {
                 //  明文 key 兼容但告警——C-04 要求凭证不落盘可被读取的
@@ -515,25 +543,25 @@ pub fn load_config() -> Result<RuntimeConfig, RuntimeError> {
                         "config.toml 中 api_key 为明文，建议改用 env:VAR 引用（凭证更安全，C-04）"
                     );
                 }
-                // 解析前快照写 LKG（保留 env: 引用、剥离明文 key、0600）
+                // 解析前快照写 LKG（保留 env: 引用、剥离明文 key、0600，拒绝覆写符号链接）
                 let lkg_snapshot = scrubbed_for_lkg(&cfg);
                 resolve_env_vars(&mut cfg);
                 if let (Ok(lkg_path), Ok(serialized)) = (
                     paths::last_known_good_path(),
                     toml::to_string(&lkg_snapshot),
-                ) {
+                ) && !std::fs::symlink_metadata(lkg_path.as_std_path())
+                    .is_ok_and(|m| m.file_type().is_symlink())
+                {
                     let _ =
                         crate::util::write_private(lkg_path.as_std_path(), serialized.as_bytes());
                 }
                 return Ok(cfg);
             }
             Err(e) => {
-                // 解析失败，尝试 last-known-good 回退（let chains 合并嵌套 if）
+                // 解析失败，尝试 last-known-good 回退（同样拒绝符号链接与超限文件）
                 if let Ok(lkg_path) = paths::last_known_good_path()
-                    && lkg_path.exists()
-                    && let Some(mut lkg_cfg) = std::fs::read_to_string(&lkg_path)
-                        .ok()
-                        .and_then(|raw| toml::from_str::<RuntimeConfig>(&raw).ok())
+                    && let Ok(Some(lkg_raw)) = read_config_file_safe(lkg_path.as_std_path())
+                    && let Ok(mut lkg_cfg) = toml::from_str::<RuntimeConfig>(&lkg_raw)
                 {
                     tracing::warn!("config.toml 解析失败 ({e})，回退到 last-known-good");
                     resolve_env_vars(&mut lkg_cfg);

@@ -262,6 +262,24 @@ impl Storage for SqliteStore {
             .map_err(join_io_err)?
         })
     }
+
+    fn set_title(
+        &self,
+        session: &SessionId,
+        title: &str,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        let store = self.clone();
+        let session_id = session.clone();
+        let title = title.to_string();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let _ = store.set_session_title_sync(&session_id, &title, true)?;
+                Ok(())
+            })
+            .await
+            .map_err(join_io_err)?
+        })
+    }
 }
 
 impl EventStore for SqliteStore {

@@ -263,6 +263,20 @@ async fn run_interactive_inner(rt: &Runtime) -> i32 {
                 handle_mode_command(rt, Some("auto")).await;
                 continue;
             }
+            if name == "rename" {
+                let raw_title = cmd.strip_prefix("rename").map_or("", str::trim);
+                if raw_title.is_empty() {
+                    anstream::eprintln!("{DIM}用法: /rename <新会话标题>{DIM:#}");
+                } else {
+                    match rt.set_session_title(raw_title).await {
+                        Ok(title) => {
+                            anstream::eprintln!("{GREEN}会话已重命名并锁定：{title}{GREEN:#}");
+                        }
+                        Err(e) => anstream::eprintln!("{RED}/rename 失败: {e}{RED:#}"),
+                    }
+                }
+                continue;
+            }
             match slash::parse(trimmed) {
                 Some(SlashCommand::Help) => print_help(),
                 Some(SlashCommand::Model(Some(m))) => {

@@ -435,8 +435,8 @@ async fn acp_v1_ndjson_session_load_replays_history_chunks() {
         .collect();
     assert_eq!(
         lines.len(),
-        3,
-        "expected 2 replay updates + 1 response, got: {raw}"
+        4,
+        "expected 2 replay updates + 1 usage_update + 1 response, got: {raw}"
     );
     assert_eq!(lines[0]["method"], "session/update");
     assert_eq!(
@@ -449,8 +449,13 @@ async fn acp_v1_ndjson_session_load_replays_history_chunks() {
         "agent_message_chunk"
     );
     assert_eq!(lines[1]["params"]["update"]["content"]["text"], "hi editor");
-    assert_eq!(lines[2]["id"], 99);
-    assert_eq!(lines[2]["result"]["sessionId"], sid);
+    assert_eq!(lines[2]["method"], "session/update");
+    assert_eq!(
+        lines[2]["params"]["update"]["sessionUpdate"],
+        "usage_update"
+    );
+    assert_eq!(lines[3]["id"], 99);
+    assert_eq!(lines[3]["result"]["sessionId"], sid);
 }
 
 #[test]

@@ -2901,8 +2901,10 @@ def evaluate_invariants() -> dict[str, dict]:
         and "docker.sock" in shell_ast_33
         and "/var/run/docker.sock" in macos_sb_33
         and '".claude"' in macos_sb_33
-        and "resolved_is_loopback" in serve_cmd_33
-        and "is_loopback_api_base(" in serve_cmd_33
+        and (
+            ("resolved_is_loopback" in serve_cmd_33 and "is_loopback_api_base(" in serve_cmd_33)
+            or "sdk::cred::resolve_effective_api_key(" in serve_cmd_33
+        )
         and "creation_flags(0x0800_0000)" in review_cmd_33
         and "redact(stderr.trim())" in review_cmd_33,
         "Invariant #142 failed: must guard .mcp.json/.claude/.cursor/.idea/.venv/bin/node_modules/.bin in patch_rules.rs, block Docker/Podman escapes & venv/node_modules/.bin shell tampering in shell_ast/analyzer.rs, deny docker.sock & .claude/.cursor in macos.rs Seatbelt, strip cloud keys on loopback serve.rs overrides, and set CREATE_NO_WINDOW + redact stderr in review.rs",
@@ -3165,6 +3167,45 @@ def evaluate_invariants() -> dict[str, dict]:
         and (REPO_ROOT / "crates/minicoding-tools/src/shell/background_tests.rs").is_file()
         and bg_loc_40 < 650,
         "Invariant #149 failed: must combine CREATE_SUSPENDED | CREATE_NO_WINDOW in windows.rs, fix post-apply creation_flags overwrite & wire spawn_sandboxed in script.rs, map post-compact rewind to 409 in control_api.rs, probe live /models in init.rs, validate SKILL.md byte len in list_skills, and split shell/background.rs tests into background_tests.rs",
+    )
+
+    # 150. Forty-First-Pass Safe Config Loading, Single-Source Loopback Key Resolver, Session Rename Parity
+    # (Storage/Runtime/HTTP/CLI `/rename`), Same-Origin `POST /config/probe-models` + Web `SetupDialog` Probe,
+    # Single-Thread AppContainer Pipe Reader & ACP `session/load` Test Alignment:
+    # - Enforce symlink + 256 KiB cap (`read_config_file_safe`) and LKG symlink refusal in `core/src/config.rs::load_config`;
+    # - Centralize loopback cloud-key & keyring isolation in `sdk/cred.rs::resolve_effective_api_key` used by `serve.rs`,
+    #   `models.rs`, and `server/control_api.rs`;
+    # - Wire `Storage::set_title` -> `SqliteStore::set_title` -> `Runtime::set_session_title` -> CLI `/rename` & HTTP `POST /sessions/{id}/title`;
+    # - Expose `POST /config/probe-models` with strict `same_url_origin` credential guard and wire into Web `SetupDialog.tsx`;
+    # - Replace per-chunk `tokio::fs::File::from_std` with single `spawn_blocking` `read_std_capped_to_buffer` in `shell/background.rs`.
+    core_cfg_41 = strip_test_module(read_text("crates/minicoding-core/src/config.rs"))
+    sdk_cred_41 = strip_test_module(read_text("crates/minicoding-app/src/sdk/cred.rs"))
+    serve_41 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/serve.rs"))
+    models_41 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/models.rs"))
+    ctrl_41 = strip_test_module(read_text("crates/minicoding-app/src/server/control_api.rs"))
+    http_41 = strip_test_module(read_text("crates/minicoding-app/src/server/http.rs"))
+    rt_41 = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt.rs"))
+    interactive_41 = strip_test_module(read_text("crates/minicoding-app/src/cli/session/interactive.rs"))
+    shell_bg_41 = strip_test_module(read_text("crates/minicoding-tools/src/shell/background.rs"))
+    setup_tsx_41 = read_text("crates/minicoding-web/src/components/setup/SetupDialog.tsx")
+    record(
+        "forty_first_pass_safe_config_load_single_loopback_key_rename_http_probe_models_and_bg_pipe_opt",
+        "fn read_config_file_safe(" in core_cfg_41
+        and "MAX_CONFIG_FILE_BYTES" in core_cfg_41
+        and "pub fn resolve_effective_api_key(" in sdk_cred_41
+        and "sdk::cred::resolve_effective_api_key(" in serve_41
+        and "sdk::cred::resolve_effective_api_key(" in models_41
+        and "fn same_url_origin(" in ctrl_41
+        and "pub async fn set_session_title(" in ctrl_41
+        and "pub async fn probe_models(" in ctrl_41
+        and '"/sessions/{id}/title"' in http_41
+        and '"/config/probe-models"' in http_41
+        and "pub async fn set_session_title(" in rt_41
+        and 'if name == "rename"' in interactive_41
+        and "fn read_std_capped_to_buffer<" in shell_bg_41
+        and "tokio::fs::File::from_std(" not in shell_bg_41
+        and "useProbeModels" in setup_tsx_41,
+        "Invariant #150 failed: must guard config.toml/LKG symlinks & size cap in config.rs, centralize resolve_effective_api_key in sdk/cred.rs, wire session title rename across Runtime/HTTP/CLI, expose same-origin-guarded POST /config/probe-models into Web SetupDialog, and use single spawn_blocking read_std_capped_to_buffer in shell/background.rs",
     )
 
     return checks

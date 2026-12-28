@@ -125,24 +125,14 @@ impl InMemoryBackgroundShellStore {
 
         if let Some(stdout) = proc.stdout.take() {
             let buf_clone = Arc::clone(&stdout_buf);
-            tokio::spawn(async move {
-                read_capped_to_buffer(
-                    tokio::fs::File::from_std(stdout),
-                    buf_clone,
-                    max_output_bytes,
-                )
-                .await;
+            tokio::task::spawn_blocking(move || {
+                read_std_capped_to_buffer(stdout, &buf_clone, max_output_bytes);
             });
         }
         if let Some(stderr) = proc.stderr.take() {
             let buf_clone = Arc::clone(&stderr_buf);
-            tokio::spawn(async move {
-                read_capped_to_buffer(
-                    tokio::fs::File::from_std(stderr),
-                    buf_clone,
-                    max_output_bytes,
-                )
-                .await;
+            tokio::task::spawn_blocking(move || {
+                read_std_capped_to_buffer(stderr, &buf_clone, max_output_bytes);
             });
         }
 
@@ -442,6 +432,90 @@ fn evict_oldest(shells: &mut HashMap<String, ShellEntry>) {
     }
 }
 
+/// 同步在单条 `spawn_blocking` 线程内流式读取 `AppContainer` 匿名管道，避免 `tokio::fs::File` 逐 4 KiB 派发池调度开销，
+/// 并保持与 `read_capped_to_buffer` 完全一致的跨 chunk UTF-8 保留与有界排空语义（C-07）。
+fn read_std_capped_to_buffer<R: std::io::Read>(
+    mut reader: R,
+    buf: &Arc<Mutex<String>>,
+    cap: usize,
+) {
+    let mut chunk = [0u8; 4096];
+    let mut pending_utf8: Vec<u8> = Vec::with_capacity(4);
+    let mut total = 0usize;
+    let mut marked = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => {
+                if !pending_utf8.is_empty() && !marked {
+                    let tail = String::from_utf8_lossy(&pending_utf8);
+                    buf.blocking_lock().push_str(&tail);
+                    pending_utf8.clear();
+                }
+                break;
+            }
+            Ok(n) => {
+                if marked {
+                    continue;
+                }
+                let remain = cap.saturating_sub(total);
+                let take = n.min(remain);
+                if take > 0 {
+                    total = total.saturating_add(take);
+                    let decoded = decode_chunk_preserving_utf8(&mut pending_utf8, &chunk[..take]);
+                    if !decoded.is_empty() {
+                        buf.blocking_lock().push_str(&decoded);
+                    }
+                }
+                if take < n {
+                    if !pending_utf8.is_empty() {
+                        let tail = String::from_utf8_lossy(&pending_utf8);
+                        buf.blocking_lock().push_str(&tail);
+                        pending_utf8.clear();
+                    }
+                    marked = true;
+                    buf.blocking_lock()
+                        .push_str("\n...[output truncated: 超过后台输出上限，进程继续运行]");
+                }
+            }
+        }
+    }
+}
+
+/// 跨 chunk UTF-8 解码辅助：保留末尾 1..=3 字节不完整多字节序列至下一块拼接，消除中文/Emoji 跨 4 KiB 边界乱码。
+fn decode_chunk_preserving_utf8(pending_utf8: &mut Vec<u8>, incoming: &[u8]) -> String {
+    let mut combined = Vec::with_capacity(pending_utf8.len() + incoming.len());
+    combined.extend_from_slice(pending_utf8);
+    combined.extend_from_slice(incoming);
+    pending_utf8.clear();
+
+    let mut decoded = String::new();
+    let mut slice = combined.as_slice();
+    loop {
+        match std::str::from_utf8(slice) {
+            Ok(valid) => {
+                decoded.push_str(valid);
+                break;
+            }
+            Err(e) => {
+                let valid_up_to = e.valid_up_to();
+                if valid_up_to > 0
+                    && let Ok(prefix) = std::str::from_utf8(&slice[..valid_up_to])
+                {
+                    decoded.push_str(prefix);
+                }
+                if let Some(err_len) = e.error_len() {
+                    decoded.push('\u{FFFD}');
+                    slice = &slice[valid_up_to + err_len..];
+                } else {
+                    pending_utf8.extend_from_slice(&slice[valid_up_to..]);
+                    break;
+                }
+            }
+        }
+    }
+    decoded
+}
+
 /// 持续读取 `AsyncRead` 到共享缓冲区，跨 chunk 保留末尾不完整 UTF-8 字节序列（避免中文/Emoji 跨 4 KiB 边界产生 U+FFFD 乱码），
 /// 超过 `cap` 字节后追加一次性截断标记，并继续排空管道至 EOF 以避免长驻子进程因管道写端阻塞或 SIGPIPE 异常退出。
 async fn read_capped_to_buffer<R: tokio::io::AsyncRead + Unpin>(
@@ -471,37 +545,7 @@ async fn read_capped_to_buffer<R: tokio::io::AsyncRead + Unpin>(
                 let take = n.min(remain);
                 if take > 0 {
                     total = total.saturating_add(take);
-                    let mut combined = Vec::with_capacity(pending_utf8.len() + take);
-                    combined.extend_from_slice(&pending_utf8);
-                    combined.extend_from_slice(&chunk[..take]);
-                    pending_utf8.clear();
-
-                    let mut decoded = String::new();
-                    let mut slice = combined.as_slice();
-                    loop {
-                        match std::str::from_utf8(slice) {
-                            Ok(valid) => {
-                                decoded.push_str(valid);
-                                break;
-                            }
-                            Err(e) => {
-                                let valid_up_to = e.valid_up_to();
-                                if valid_up_to > 0
-                                    && let Ok(prefix) = std::str::from_utf8(&slice[..valid_up_to])
-                                {
-                                    decoded.push_str(prefix);
-                                }
-                                if let Some(err_len) = e.error_len() {
-                                    decoded.push('\u{FFFD}');
-                                    slice = &slice[valid_up_to + err_len..];
-                                } else {
-                                    // 末尾是不完整的多字节 UTF-8 前缀，暂存待下一个 chunk 拼接
-                                    pending_utf8.extend_from_slice(&slice[valid_up_to..]);
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    let decoded = decode_chunk_preserving_utf8(&mut pending_utf8, &chunk[..take]);
                     if !decoded.is_empty() {
                         buf.lock().await.push_str(&decoded);
                     }

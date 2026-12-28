@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 149,
-    "total": 149,
+    "passed": 150,
+    "total": 150,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -617,6 +617,10 @@
       "fortieth_pass_win_suspended_no_window_script_appcontainer_init_probe_409_rewind_skill_len_and_bg_split": {
         "passed": true,
         "detail": "Invariant #149 failed: must combine CREATE_SUSPENDED | CREATE_NO_WINDOW in windows.rs, fix post-apply creation_flags overwrite & wire spawn_sandboxed in script.rs, map post-compact rewind to 409 in control_api.rs, probe live /models in init.rs, validate SKILL.md byte len in list_skills, and split shell/background.rs tests into background_tests.rs"
+      },
+      "forty_first_pass_safe_config_load_single_loopback_key_rename_http_probe_models_and_bg_pipe_opt": {
+        "passed": true,
+        "detail": "Invariant #150 failed: must guard config.toml/LKG symlinks & size cap in config.rs, centralize resolve_effective_api_key in sdk/cred.rs, wire session title rename across Runtime/HTTP/CLI, expose same-origin-guarded POST /config/probe-models into Web SetupDialog, and use single spawn_blocking read_std_capped_to_buffer in shell/background.rs"
       }
     }
   }

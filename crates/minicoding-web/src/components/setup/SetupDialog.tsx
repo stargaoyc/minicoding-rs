@@ -11,7 +11,7 @@ import {
   isTauri,
   restartApp,
 } from "../../api/tauri";
-import { useServerConfig, useSetApiToken } from "../../hooks/useTurnControl";
+import { useProbeModels, useServerConfig, useSetApiToken } from "../../hooks/useTurnControl";
 import {
   loadSavedWebSettings,
   loadServerToken,
@@ -49,6 +49,7 @@ import { SectionTitle } from "./SectionTitle";
 
 export function SetupDialog() {
   const fetchServerConfig = useServerConfig();
+  const probeGatewayModels = useProbeModels();
   const setApiTokenClient = useSetApiToken();
   const phase = useDesktopStore((s) => s.phase);
   const saveConfig = useDesktopStore((s) => s.saveConfig);
@@ -61,6 +62,9 @@ export function SetupDialog() {
   const [formError, setFormError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [restarting, setRestarting] = useState(false);
+  const [probingModels, setProbingModels] = useState(false);
+  const [probedModels, setProbedModels] = useState<string[]>([]);
+  const [probeHint, setProbeHint] = useState<string | null>(null);
 
   const [provider, setProvider] = useState(DEFAULTS.value);
   const [apiBase, setApiBase] = useState(DEFAULTS.api_base);
@@ -88,6 +92,30 @@ export function SetupDialog() {
       // restartApp 成功时进程已退出，catch 仅在出错时触发
       setRestarting(false);
       setFormError("重启失败，请手动关闭并重新打开应用");
+    }
+  };
+
+  const handleProbeModels = async () => {
+    setProbingModels(true);
+    setProbeHint(null);
+    if (webMode && serverToken.trim()) {
+      setApiTokenClient(serverToken.trim());
+    }
+    try {
+      const res = await probeGatewayModels(apiBase.trim() || undefined);
+      setProbedModels(res.models);
+      setProbeHint(
+        res.models.length > 0
+          ? `已发现 ${res.models.length} 个可用模型，可在下拉列表直接选择`
+          : "网关返回空模型列表，请手动输入模型 ID",
+      );
+      if (!model.trim() && res.models.length > 0) {
+        setModel(res.models[0]);
+      }
+    } catch (e) {
+      setProbeHint(`探测失败: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setProbingModels(false);
     }
   };
 
@@ -360,15 +388,34 @@ export function SetupDialog() {
                   )}
 
                   {/* Model */}
-                  <Field label="模型">
-                    <input
-                      type="text"
-                      value={model}
-                      onChange={(e) => setModel(e.target.value)}
-                      disabled={saving}
-                      placeholder="输入目标模型 ID"
-                      className={INPUT_CLASS}
-                    />
+                  <Field label="模型" hint={probeHint ?? undefined}>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        list="minicoding-probed-models"
+                        value={model}
+                        onChange={(e) => setModel(e.target.value)}
+                        disabled={saving}
+                        placeholder="输入目标模型 ID 或点击右侧探测"
+                        className={cn(INPUT_CLASS, "flex-1")}
+                      />
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        onClick={handleProbeModels}
+                        disabled={saving || probingModels}
+                        className="shrink-0 px-3 text-xs"
+                      >
+                        {probingModels ? "探测中…" : "探测模型"}
+                      </Button>
+                    </div>
+                    {probedModels.length > 0 && (
+                      <datalist id="minicoding-probed-models">
+                        {probedModels.map((id) => (
+                          <option key={id} value={id} />
+                        ))}
+                      </datalist>
+                    )}
                   </Field>
 
                   {/* API Key（Web 模式不显示：API key 由 server 端持有，C-04） */}

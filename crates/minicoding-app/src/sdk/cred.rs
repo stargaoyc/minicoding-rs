@@ -102,3 +102,142 @@ fn credentials_file_path() -> Result<Utf8PathBuf> {
 fn try_keyring_get() -> Result<Option<String>> {
     Ok(None)
 }
+
+/// 统一解析当前请求/子命令应使用的有效 API Key（单一事实源，C-04 环回防泄密）：
+///
+/// - 当 `effective_base` 为本机环回端点（如本地 Ollama/vLLM）时：
+///   - 绝不继承远端 `config.toml` 密钥；
+///   - 绝不继承未指向环回的宿主环境变量 `OPENAI_API_KEY`（`clap` `env = "OPENAI_API_KEY"` 自动回填场景）；
+///   - 绝不回退读取 OS Keyring / `~/.minicoding/credentials`；
+///   - 仅保留用户显式传入且异于宿主云端 `OPENAI_API_KEY` 的 CLI `--api-key`。
+/// - 非环回远端端点按 `explicit_override > file_key > (allow_keyring ? load_api_key() : "")` 解析，
+///   并自动展开可能残留的 `env:<VAR>` 引用。
+#[must_use]
+pub fn resolve_effective_api_key(
+    explicit_override: Option<&str>,
+    effective_base: &str,
+    file_base: &str,
+    file_key: &str,
+    allow_keyring: bool,
+) -> String {
+    let env_api_key = std::env::var("OPENAI_API_KEY").ok();
+    let env_base_is_loopback = std::env::var("OPENAI_API_BASE")
+        .is_ok_and(|b| minicoding_providers::is_loopback_api_base(&b));
+    resolve_effective_api_key_with(
+        explicit_override,
+        effective_base,
+        file_base,
+        file_key,
+        env_api_key.as_deref(),
+        env_base_is_loopback,
+        || {
+            if allow_keyring {
+                load_api_key().ok().flatten().unwrap_or_default()
+            } else {
+                String::new()
+            }
+        },
+    )
+}
+
+fn expand_env_key_ref(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(var) = trimmed.strip_prefix("env:") {
+        return std::env::var(var.trim()).unwrap_or_default();
+    }
+    trimmed.to_string()
+}
+
+fn resolve_effective_api_key_with<F>(
+    explicit_override: Option<&str>,
+    effective_base: &str,
+    file_base: &str,
+    file_key: &str,
+    env_api_key: Option<&str>,
+    env_base_is_loopback: bool,
+    keyring_loader: F,
+) -> String
+where
+    F: FnOnce() -> String,
+{
+    let target_is_loopback = minicoding_providers::is_loopback_api_base(effective_base);
+    let file_was_remote = !minicoding_providers::is_loopback_api_base(file_base);
+    match explicit_override.filter(|k| !k.trim().is_empty()) {
+        Some(k) if target_is_loopback && !env_base_is_loopback && env_api_key == Some(k) => {
+            String::new()
+        }
+        Some(k) => expand_env_key_ref(k),
+        None if target_is_loopback => {
+            if file_was_remote {
+                String::new()
+            } else {
+                expand_env_key_ref(file_key)
+            }
+        }
+        None if !file_key.trim().is_empty() => expand_env_key_ref(file_key),
+        None => keyring_loader(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::pedantic)]
+    use super::*;
+
+    #[test]
+    fn resolve_effective_api_key_blocks_cloud_env_and_keyring_on_loopback() {
+        // 1. CLI clap inherited cloud OPENAI_API_KEY while targeting local Ollama -> stripped
+        let k = resolve_effective_api_key_with(
+            Some("sk-cloud-123"),
+            "http://127.0.0.1:11434/v1",
+            "https://api.openai.com/v1",
+            "sk-file-cloud",
+            Some("sk-cloud-123"),
+            false,
+            || "sk-keyring-cloud".to_string(),
+        );
+        assert!(
+            k.is_empty(),
+            "must strip inherited cloud key on loopback: {k}"
+        );
+
+        // 2. Local config with empty key + cloud key in keyring -> must NOT hit keyring
+        let k2 = resolve_effective_api_key_with(
+            None,
+            "http://localhost:11434/v1",
+            "http://localhost:11434/v1",
+            "",
+            None,
+            false,
+            || "sk-keyring-cloud".to_string(),
+        );
+        assert!(
+            k2.is_empty(),
+            "must not load keyring key for loopback: {k2}"
+        );
+
+        // 3. Explicit CLI key distinct from cloud env key on loopback -> preserved
+        let k3 = resolve_effective_api_key_with(
+            Some("local-vllm-token"),
+            "http://127.0.0.1:8000/v1",
+            "https://api.openai.com/v1",
+            "",
+            Some("sk-cloud-123"),
+            false,
+            || "sk-keyring-cloud".to_string(),
+        );
+        assert_eq!(k3, "local-vllm-token");
+
+        // 4. Remote target falls back to file key, then keyring
+        let k4 = resolve_effective_api_key_with(
+            None,
+            "https://api.openai.com/v1",
+            "https://api.openai.com/v1",
+            "",
+            None,
+            false,
+            || "sk-keyring-cloud".to_string(),
+        );
+        assert_eq!(k4, "sk-keyring-cloud");
+    }
+}

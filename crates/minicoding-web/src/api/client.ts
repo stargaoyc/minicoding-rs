@@ -517,6 +517,27 @@ export async function setSessionModel(
   });
 }
 
+/** `POST /sessions/{id}/title` — 重命名并锁定会话标题（对齐 ACP `session/set_title`）。 */
+export async function setSessionTitle(
+  sessionId: string,
+  title: string,
+): Promise<{ ok: boolean; title: string }> {
+  return http<{ ok: boolean; title: string }>(`/sessions/${encodeURIComponent(sessionId)}/title`, {
+    method: "POST",
+    body: JSON.stringify({ title }),
+  });
+}
+
+/** `POST /config/probe-models` — 短超时探测 OpenAI 兼容网关可用模型列表。 */
+export async function probeModels(
+  apiBase?: string,
+): Promise<{ api_base: string; models: string[] }> {
+  return http<{ api_base: string; models: string[] }>("/config/probe-models", {
+    method: "POST",
+    body: JSON.stringify(apiBase ? { api_base: apiBase } : {}),
+  });
+}
+
 // Re-export types for convenience
 export type {
   SessionMeta,

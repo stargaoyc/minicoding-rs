@@ -147,6 +147,10 @@ fn build_router(
             "/sessions/{id}/model",
             post(crate::server::control_api::set_session_model),
         )
+        .route(
+            "/sessions/{id}/title",
+            post(crate::server::control_api::set_session_title),
+        )
         .route("/sessions/{id}/cancel", post(cancel_turn))
         .route("/sessions/{id}/undo", post(undo_session))
         .route("/sessions/{id}/permission-mode", post(set_permission_mode))
@@ -175,6 +179,10 @@ fn build_router(
             get(crate::server::workspace::workspace_diff),
         )
         .route("/config", get(server_config))
+        .route(
+            "/config/probe-models",
+            post(crate::server::control_api::probe_models),
+        )
         .route("/metrics", get(prometheus_metrics))
         .route("/health", get(health));
 

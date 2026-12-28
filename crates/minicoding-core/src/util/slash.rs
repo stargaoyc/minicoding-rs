@@ -148,6 +148,7 @@ pub fn help_lines() -> Vec<String> {
             .to_string(),
         "  /rewind [steps]    经 Shadow Git 检查点回溯代码与对话".to_string(),
         "  /redo-rewind       撤销最近一次 /rewind".to_string(),
+        "  /rename <标题>     重命名并锁定当前会话标题（防止自动摘要覆盖）".to_string(),
         "  /summary           生成会话摘要".to_string(),
         "其他输入作为提问发送给助手。Ctrl-C 中断/退出，Ctrl-D 退出。".to_string(),
     ]

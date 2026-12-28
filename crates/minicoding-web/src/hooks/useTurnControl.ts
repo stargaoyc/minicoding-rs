@@ -6,12 +6,14 @@ import {
   getContextBreakdown,
   getServerConfig,
   getSessionCost,
+  probeModels,
   redoRewindSession,
   rewindSession,
   setApiBase,
   setApiToken,
   setPermissionMode,
   setSessionModel,
+  setSessionTitle,
   steerSession,
   undoSession,
 } from "../api/client";
@@ -64,6 +66,24 @@ export function useUndoSession() {
  * 失败抛出由调用方处理（Setup 对话框自行降级默认值）。 */
 export function useServerConfig() {
   return useCallback(() => getServerConfig(), []);
+}
+
+/** 短超时探测 OpenAI 兼容网关可用模型列表（SetupDialog 一键发现用）。 */
+export function useProbeModels() {
+  return useCallback((apiBase?: string) => probeModels(apiBase), []);
+}
+
+/** 重命名并锁定会话标题（`POST /sessions/{id}/title`），成功后刷新侧栏会话列表。 */
+export function useSetSessionTitle() {
+  const qc = useQueryClient();
+  return useCallback(
+    async (sessionId: string, title: string) => {
+      const r = await setSessionTitle(sessionId, title);
+      void qc.invalidateQueries({ queryKey: ["sessions"] });
+      return r;
+    },
+    [qc],
+  );
 }
 
 /** 运行时切换会话权限模式（`POST /sessions/{id}/permission-mode`）。

@@ -51,6 +51,15 @@ pub trait Storage: Send + Sync {
         session: &SessionId,
         summary: &str,
     ) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    /// 显式设置并锁定用户/客户端指定的会话标题（默认回退 `update_summary`；`SqliteStore` 额外置位 `title_locked = 1`）。
+    fn set_title(
+        &self,
+        session: &SessionId,
+        title: &str,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        self.update_summary(session, title)
+    }
 }
 
 /// 单事务原子消息 + 事件持久化抽象（`OpenCode` `Database.effect` 模式）。

@@ -5,8 +5,8 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use minicoding_core::provider::ModelSpec;
 use minicoding_providers::{
-    DEFAULT_MODELS_CATALOG_URL, fetch_remote_catalog, is_loopback_api_base,
-    merge_and_save_local_models, probe_openai_models,
+    DEFAULT_MODELS_CATALOG_URL, fetch_remote_catalog, merge_and_save_local_models,
+    probe_openai_models,
 };
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -227,23 +227,15 @@ async fn run_probe(
         .filter(|s| !s.is_empty())
         .unwrap_or(file_base);
 
-    // C-04：探测本机环回端点时绝不外发云端配置或宿主 OPENAI_API_KEY。
-    let target_is_loopback = is_loopback_api_base(effective_base);
-    let env_key = std::env::var("OPENAI_API_KEY").ok();
-    let env_base_is_loopback =
-        std::env::var("OPENAI_API_BASE").is_ok_and(|b| is_loopback_api_base(&b));
-    let effective_key = match api_key_override {
-        Some(k) if target_is_loopback && !env_base_is_loopback && env_key.as_deref() == Some(k) => {
-            String::new()
-        }
-        Some(k) => k.to_string(),
-        None if target_is_loopback => String::new(),
-        None if !cfg.provider.api_key.is_empty() => cfg.provider.api_key.clone(),
-        None => crate::cli::cred::load_api_key()
-            .ok()
-            .flatten()
-            .unwrap_or_default(),
-    };
+    // C-04（委托 `sdk::cred::resolve_effective_api_key` 单一事实源）：
+    // 探测本机环回端点时绝不外发云端配置、Keyring 或宿主 OPENAI_API_KEY。
+    let effective_key = crate::sdk::cred::resolve_effective_api_key(
+        api_key_override,
+        effective_base,
+        file_base,
+        &cfg.provider.api_key,
+        true,
+    );
 
     let models = probe_openai_models(effective_base, &effective_key, timeout)
         .await

@@ -160,26 +160,15 @@ pub fn resolve_serve_provider_config(
     };
     let resolved_api_base = api_base.map_or_else(|| file_api_base.clone(), str::to_owned);
 
-    // C-04 防护：当最终 api_base 为本机环回端点（如本地 Ollama/vLLM）时，
-    // 绝不将 config.toml 的云端密钥或宿主环境 OPENAI_API_KEY 自动外发至本机服务；
-    // 仅保留显式传入且与环境云端密钥不同的 CLI --api-key。
-    let resolved_is_loopback = minicoding_providers::is_loopback_api_base(&resolved_api_base);
-    let file_was_remote = !minicoding_providers::is_loopback_api_base(&file_api_base);
-    let env_api_key = std::env::var("OPENAI_API_KEY").ok();
-    let env_base_is_loopback = std::env::var("OPENAI_API_BASE")
-        .is_ok_and(|b| minicoding_providers::is_loopback_api_base(&b));
-    let api_key = match api_key {
-        Some(k)
-            if resolved_is_loopback
-                && !env_base_is_loopback
-                && env_api_key.as_deref() == Some(k) =>
-        {
-            String::new()
-        }
-        Some(k) => k.to_owned(),
-        None if resolved_is_loopback && file_was_remote => String::new(),
-        None => file_provider.api_key.clone(),
-    };
+    // C-04 防护（委托 `sdk::cred::resolve_effective_api_key` 单一事实源）：
+    // 当最终 api_base 为本机环回端点时，绝不将 config.toml 云端密钥或宿主环境 OPENAI_API_KEY 自动外发至本机服务。
+    let api_key = crate::sdk::cred::resolve_effective_api_key(
+        api_key,
+        &resolved_api_base,
+        &file_api_base,
+        &file_provider.api_key,
+        false,
+    );
 
     ResolvedServeConfig {
         provider_kind,

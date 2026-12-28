@@ -628,6 +628,30 @@ impl Runtime {
         );
         Ok(Some(summary))
     }
+
+    /// 显式设置并锁定当前会话标题（供 CLI `/rename <标题>` 等前端调用，规范化空白与控制字符并限长 120 字符）。
+    ///
+    /// # Errors
+    /// 标题规范化后为空返回 `RuntimeError::Config`，存储落盘失败返回 `RuntimeError::Storage`。
+    pub async fn set_session_title(&self, title: &str) -> Result<String, RuntimeError> {
+        const MAX_TITLE_CHARS: usize = 120;
+        let normalized: String = title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_TITLE_CHARS)
+            .collect();
+        if normalized.is_empty() {
+            return Err(RuntimeError::Config("会话标题不能为空".to_string()));
+        }
+        self.storage
+            .set_title(&self.session.id, &normalized)
+            .await
+            .map_err(RuntimeError::Storage)?;
+        Ok(normalized)
+    }
 }
 
 impl std::fmt::Debug for Runtime {
