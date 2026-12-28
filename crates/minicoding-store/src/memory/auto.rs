@@ -87,6 +87,31 @@ pub struct AutoEntry {
     pub source: Option<String>,
 }
 
+/// 历史 `auto.index.json` / `long_term.md` 一次性迁移最大读取字节数（512 KiB，拒绝符号链接防越界/OOM，C-03/C-07）。
+const MAX_LEGACY_MEMORY_BYTES: u64 = 512 * 1024;
+
+async fn read_legacy_memory_file_safe(path: &Utf8Path) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path.as_std_path()).await.ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_LEGACY_MEMORY_BYTES {
+        tracing::warn!(
+            path = %path,
+            len = meta.len(),
+            "skipped legacy memory migration source (symlink, non-regular, or exceeds cap)"
+        );
+        return None;
+    }
+    let path_owned = path.as_std_path().to_path_buf();
+    let cap = usize::try_from(MAX_LEGACY_MEMORY_BYTES).unwrap_or(512 * 1024);
+    tokio::task::spawn_blocking(move || {
+        let mut f = std::fs::File::open(path_owned).ok()?;
+        let (bytes, truncated) = minicoding_core::util::read_std_pipe_capped(&mut f, cap);
+        (!truncated).then_some(bytes)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Auto memory 存储（必选 SQLite `auto_memories` 单一真相源，零磁盘 `auto.md` 双写）。
 ///
 /// 条目主存储恒为 SQLite（持久化 `state.db` 或隔离测试用内存 SQLite）；首次空表若发现历史
@@ -159,15 +184,14 @@ impl AutoMemory {
             .map_err(|e| MemoryError::Io(std::io::Error::other(e.to_string())))?;
         if entries.is_empty() {
             let mut imported: Vec<AutoEntry> = Vec::new();
-            if self.index_path.as_std_path().is_file()
-                && let Ok(bytes) = fs::read(&self.index_path).await
+            if let Some(bytes) = read_legacy_memory_file_safe(&self.index_path).await
                 && let Ok(legacy) = serde_json::from_slice::<Vec<AutoEntry>>(&bytes)
             {
                 imported.extend(legacy);
             }
             let mut imported_legacy_long_term = false;
-            if self.legacy_long_term_path.as_std_path().is_file()
-                && let Ok(raw) = fs::read_to_string(&self.legacy_long_term_path).await
+            if let Some(bytes) = read_legacy_memory_file_safe(&self.legacy_long_term_path).await
+                && let Ok(raw) = String::from_utf8(bytes)
             {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() && !imported.iter().any(|e| e.topic == "long-term-legacy") {

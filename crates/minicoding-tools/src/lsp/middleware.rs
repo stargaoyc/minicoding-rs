@@ -85,8 +85,9 @@ impl ToolMiddleware for LspDiagnosticsMiddleware {
             let redacted = minicoding_core::policy::redact(&summary);
             let safe_summary =
                 minicoding_core::util::escape_closing_tag_ci(&redacted, "</lsp_diagnostics>");
+            let safe_path = minicoding_core::util::sanitize_xml_attr(&path_str);
             let block = format!(
-                "\n\n<lsp_diagnostics path=\"{path_str}\">\n{safe_summary}</lsp_diagnostics>"
+                "\n\n<lsp_diagnostics path=\"{safe_path}\">\n{safe_summary}</lsp_diagnostics>"
             );
             if let ToolContent::Text(ref mut text) = result.content {
                 text.push_str(&block);

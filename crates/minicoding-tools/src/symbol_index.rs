@@ -1,10 +1,10 @@
-//! 增量大仓库代码符号索引与跨文件跳转闭环（`repo.symbol` + LSP 零依赖回退，RFC-0011）。
+//! 增量大仓库代码符号索引与跨文件跳转闭环（统一 `repo.map` 后端 + LSP 零依赖回退，RFC-0011）。
 //!
 //! 解决大仓库下“未安装外部语言服务器 / 冷启动慢 / `fs.grep` 无法区分定义与引用”的痛点：
 //! - 纯 Rust、零 C 编译器 / `tree-sitter` 依赖，复用 `ignore` + `regex` 扫描最多 2,000 个受 `.gitignore` 约束的源码文件；
 //! - 按 `(path, mtime, len)` 做工作区级增量缓存，二次查询大仓库符号耗时 `< 5ms`；
 //! - 支持 Rust / TypeScript / JavaScript / Python / Go，记录精确 1-based `line:column`、作用域（如 `impl Runtime` / `class Foo`）与声明签名；
-//! - 提供 `repo.symbol` 只读工具（`search` / `definition` / `references` / `outline`），并作为 `lsp.definition` / `lsp.references` / `lsp.symbols` 在外部 LSP 不可用时的无缝回退引擎。
+//! - 作为 `repo.map`（`action=search|definition|references|outline`）及 `lsp.definition`/`lsp.references`/`lsp.symbols` 在外部 LSP 不可用时的无缝回退引擎。
 
 use camino::Utf8Path;
 use ignore::WalkBuilder;
@@ -82,7 +82,12 @@ fn parse_cached_file(
     mtime_ns: u128,
     len: u64,
 ) -> Option<(String, CachedFile)> {
-    let raw = std::fs::read_to_string(abs_path).ok()?;
+    // 使用有界读取关闭“扫描元数据 vs 解析读取”之间的 TOCTOU OOM 窗口（C-07）。
+    let raw = minicoding_core::util::read_file_bounded_utf8(
+        abs_path,
+        usize::try_from(MAX_INDEX_FILE_BYTES).unwrap_or(512 * 1024),
+    )
+    .ok()?;
     let sensitive = crate::fs::is_sensitive_path(Utf8Path::new(&rel))
         || abs_path
             .to_str()

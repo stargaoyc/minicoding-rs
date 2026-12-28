@@ -63,20 +63,41 @@ pub struct ProjectPermissions {
 impl ProjectPermissions {
     /// 从 `<workdir>/.minicoding/permissions.toml` 加载项目级声明式权限规则（带 `(mtime, len)` 缓存）。
     ///
-    /// 文件缺失、为符号链接、超 64 KiB 或解析失败时返回 `None`（fail-safe 回退交互式询问）。
+    /// 目录或文件缺失、为符号链接、超 64 KiB 或解析失败时返回 `None`（fail-safe 回退交互式询问），
+    /// 并同步失效该路径在内存缓存中的旧条目。
     #[must_use]
     pub fn load_from_workdir(workdir: &Utf8Path) -> Option<Self> {
-        let path = workdir.join(".minicoding").join("permissions.toml");
-        let meta = std::fs::symlink_metadata(path.as_std_path()).ok()?;
+        let minicoding_dir = workdir.join(".minicoding");
+        let path = minicoding_dir.join("permissions.toml");
+        let cache_key = path.as_str();
+        let evict_cached = || {
+            rules_cache()
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(cache_key);
+        };
+        // C-03：先校验 `.minicoding` 父目录本身非符号链接，防止恶意仓库借目录符号链接读取工作区外规则。
+        let Ok(dir_meta) = std::fs::symlink_metadata(minicoding_dir.as_std_path()) else {
+            evict_cached();
+            return None;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            evict_cached();
+            return None;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path.as_std_path()) else {
+            evict_cached();
+            return None;
+        };
         if meta.file_type().is_symlink()
             || !meta.is_file()
             || meta.len() > MAX_PERMISSIONS_FILE_BYTES
         {
+            evict_cached();
             return None;
         }
         let mtime = meta.modified().ok();
         let len = meta.len();
-        let cache_key = path.as_str();
         if let Some(hit) = rules_cache()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -85,7 +106,13 @@ impl ProjectPermissions {
         {
             return hit.rules.clone();
         }
-        let raw = std::fs::read_to_string(path.as_std_path()).ok()?;
+        let Ok(raw) = crate::util::read_file_bounded_utf8(
+            path.as_std_path(),
+            usize::try_from(MAX_PERMISSIONS_FILE_BYTES).unwrap_or(64 * 1024),
+        ) else {
+            evict_cached();
+            return None;
+        };
         let parsed = match toml::from_str::<Self>(&raw) {
             Ok(rules) => Some(rules),
             Err(e) => {
@@ -351,5 +378,34 @@ mod tests {
                 "wildcard deny `*` must still block `{tool}`"
             );
         }
+    }
+
+    #[test]
+    fn load_from_workdir_evicts_cache_when_file_deleted() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wd = camino::Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8");
+        let dir = wd.join(".minicoding");
+        let file = dir.join("permissions.toml");
+        std::fs::create_dir_all(dir.as_std_path()).expect("mkdir");
+        std::fs::write(file.as_std_path(), "allow = [\"shell.run:cargo test\"]\n").expect("write");
+
+        let loaded = ProjectPermissions::load_from_workdir(&wd).expect("initial load");
+        assert_eq!(loaded.allow, vec!["shell.run:cargo test"]);
+        assert!(
+            rules_cache()
+                .read()
+                .expect("read cache")
+                .contains_key(file.as_str())
+        );
+
+        std::fs::remove_file(file.as_std_path()).expect("remove");
+        assert!(ProjectPermissions::load_from_workdir(&wd).is_none());
+        assert!(
+            !rules_cache()
+                .read()
+                .expect("read cache")
+                .contains_key(file.as_str()),
+            "deleted permissions.toml must evict stale cache entry"
+        );
     }
 }

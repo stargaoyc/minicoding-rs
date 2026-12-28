@@ -102,10 +102,21 @@ impl PolicyPersist {
         }
     }
 
-    /// 读取并按 `(mtime, len)` 缓存 `policy.toml`，文件未变化时直接命中内存副本。
+    /// 读取并按 `(mtime, len)` 缓存 `policy.toml`，文件未变化时直接命中内存副本；
+    /// 文件删除、变为符号链接或超限时同步清空缓存避免残留过期副本。
     fn load_cached_file(&self) -> Option<std::sync::Arc<PolicyFile>> {
-        let meta = std::fs::symlink_metadata(self.path.as_std_path()).ok()?;
+        let clear_cache = || {
+            *self
+                .cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(self.path.as_std_path()) else {
+            clear_cache();
+            return None;
+        };
         if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_POLICY_FILE_BYTES {
+            clear_cache();
             return None;
         }
         let mtime = meta.modified().ok();
@@ -119,8 +130,18 @@ impl PolicyPersist {
         {
             return Some(std::sync::Arc::clone(&hit.file));
         }
-        let text = std::fs::read_to_string(&self.path).ok()?;
-        let parsed = std::sync::Arc::new(toml::from_str::<PolicyFile>(&text).ok()?);
+        let Ok(text) = crate::util::read_file_bounded_utf8(
+            self.path.as_std_path(),
+            usize::try_from(MAX_POLICY_FILE_BYTES).unwrap_or(512 * 1024),
+        ) else {
+            clear_cache();
+            return None;
+        };
+        let Ok(parsed_raw) = toml::from_str::<PolicyFile>(&text) else {
+            clear_cache();
+            return None;
+        };
+        let parsed = std::sync::Arc::new(parsed_raw);
         *self
             .cache
             .write()

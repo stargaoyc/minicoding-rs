@@ -788,6 +788,7 @@ fn expand_at_refs(line: &str, workdir: &camino::Utf8PathBuf) -> String {
                 out.push('@');
                 continue;
             }
+            let safe_path_attr = minicoding_core::util::sanitize_xml_attr(&path_ref);
             match resolve_under(workdir, &path_ref) {
                 Ok(abs) => match read_at_ref_bounded(abs.as_std_path(), MAX_FILE_BYTES) {
                     Ok((raw_text, total_bytes, truncated)) => {
@@ -807,20 +808,22 @@ fn expand_at_refs(line: &str, workdir: &camino::Utf8PathBuf) -> String {
                             minicoding_core::util::escape_closing_tag_ci(&content, "</file_ref>");
                         let _ = write!(
                             attachments,
-                            "\n<file_ref path=\"{path_ref}\">\n{bounded_content}\n</file_ref>"
+                            "\n<file_ref path=\"{safe_path_attr}\">\n{bounded_content}\n</file_ref>"
                         );
                     }
                     Err(e) => {
+                        let safe_err = minicoding_core::util::sanitize_xml_attr(&e.to_string());
                         let _ = write!(
                             attachments,
-                            "\n<file_ref path=\"{path_ref}\" error=\"读取失败: {e}\" />"
+                            "\n<file_ref path=\"{safe_path_attr}\" error=\"读取失败: {safe_err}\" />"
                         );
                     }
                 },
                 Err(e) => {
+                    let safe_err = minicoding_core::util::sanitize_xml_attr(&e.to_string());
                     let _ = write!(
                         attachments,
-                        "\n<file_ref path=\"{path_ref}\" error=\"路径越界或不存在: {e}\" />"
+                        "\n<file_ref path=\"{safe_path_attr}\" error=\"路径越界或不存在: {safe_err}\" />"
                     );
                 }
             }

@@ -3024,6 +3024,47 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #145 failed: must share sanitize_xml_attr across acp_wire/harness/rt_stream, escape </embedded_context>, preserve attachments in steering & http steer_session, use O(N) call_order in dispatch.rs, normalize fs.glob backslash patterns, redact lsp.diagnostics, clean /undo help text, and invalidate cost/context queries on turn_end & compact",
     )
 
+    # 146. Thirty-Seventh-Pass ProjectRules Parent-Dir Symlink + Cache Eviction, PolicyPersist Cache Eviction,
+    # Remaining XML Attr Escaping, Bounded SymbolIndex & Legacy AutoMemory Reads & `actor.rs` Split:
+    # - Check `.minicoding` parent dir `symlink_metadata`, use bounded reads, and evict stale caches on delete/invalid
+    #   in `policy/project_rules.rs` and `policy/persist.rs`;
+    # - Apply `sanitize_xml_attr` in `lsp/middleware.rs` (`<lsp_diagnostics>`) and `cli/session/interactive.rs` (`<file_ref>`);
+    # - Use `read_file_bounded_utf8` in `symbol_index.rs::parse_cached_file` and clean stale `repo.symbol` doc wording;
+    # - Enforce symlink + 512 KiB cap (`read_legacy_memory_file_safe`) on one-time legacy memory migration in `memory/auto.rs`;
+    # - Split `runtime/actor.rs` tests into `runtime/actor_tests.rs` so every production `.rs` file stays under 880 LOC.
+    proj_rules_37 = strip_test_module(read_text("crates/minicoding-core/src/policy/project_rules.rs"))
+    persist_37 = strip_test_module(read_text("crates/minicoding-core/src/policy/persist.rs"))
+    lsp_mw_37 = strip_test_module(read_text("crates/minicoding-tools/src/lsp/middleware.rs"))
+    interactive_37 = strip_test_module(read_text("crates/minicoding-app/src/cli/session/interactive.rs"))
+    sym_idx_37 = strip_test_module(read_text("crates/minicoding-tools/src/symbol_index.rs"))
+    auto_mem_37 = strip_test_module(read_text("crates/minicoding-store/src/memory/auto.rs"))
+    mem_inj_37 = strip_test_module(read_text("crates/minicoding-store/src/memory/inject.rs"))
+    pdoc_inj_37 = strip_test_module(read_text("crates/minicoding-store/src/memory/project_doc/inject.rs"))
+    worktree_37 = strip_test_module(read_text("crates/minicoding-tools/src/worktree.rs"))
+    actor_loc_37 = len(read_text("crates/minicoding-core/src/runtime/actor.rs").splitlines())
+    record(
+        "thirty_seventh_pass_project_rules_parent_symlink_cache_evict_xml_attrs_bounded_index_legacy_mem_and_actor_split",
+        "symlink_metadata(minicoding_dir.as_std_path())" in proj_rules_37
+        and "evict_cached();" in proj_rules_37
+        and "read_file_bounded_utf8(" in proj_rules_37
+        and "clear_cache();" in persist_37
+        and "read_file_bounded_utf8(" in persist_37
+        and "util::sanitize_xml_attr(&path_str)" in lsp_mw_37
+        and "util::sanitize_xml_attr(&path_ref)" in interactive_37
+        and "util::read_file_bounded_utf8(" in sym_idx_37
+        and "repo.symbol" not in sym_idx_37
+        and "MAX_LEGACY_MEMORY_BYTES" in auto_mem_37
+        and "async fn read_legacy_memory_file_safe(" in auto_mem_37
+        and "util::escape_closing_tag_ci(" in mem_inj_37
+        and "util::escape_closing_tag_ci(" in pdoc_inj_37
+        and "symlink_metadata(minicoding_dir.as_std_path())" in worktree_37
+        and "util::read_pipe_capped(" in worktree_37
+        and "policy::redact(" in worktree_37
+        and (REPO_ROOT / "crates/minicoding-core/src/runtime/actor_tests.rs").is_file()
+        and actor_loc_37 < 800,
+        "Invariant #146 failed: must guard .minicoding parent dir symlink & evict stale caches in project_rules.rs/persist.rs, sanitize XML attrs in lsp/middleware.rs & interactive.rs, bound symbol_index.rs & legacy auto.rs reads, use escape_closing_tag_ci in memory/project_doc inject.rs, harden worktree setup hook (parent symlink/bounded read/CREATE_NO_WINDOW/read_pipe_capped/redact), clean repo.symbol docs, and split actor.rs tests into actor_tests.rs",
+    )
+
     return checks
 
 
