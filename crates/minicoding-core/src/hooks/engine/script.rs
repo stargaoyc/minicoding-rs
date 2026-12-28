@@ -262,10 +262,12 @@ async fn run_script_hook(
         .stderr
         .take()
         .ok_or_else(|| HookError::Internal(format!("hook `{name}` stderr pipe missing")))?;
-    let stdout_task =
-        tokio::spawn(async move { read_pipe_capped(&mut stdout_pipe, MAX_STDOUT_BYTES).await });
-    let stderr_task =
-        tokio::spawn(async move { read_pipe_capped(&mut stderr_pipe, MAX_STDOUT_BYTES).await });
+    let stdout_task = tokio::spawn(async move {
+        minicoding_core::util::read_pipe_capped(&mut stdout_pipe, MAX_STDOUT_BYTES).await
+    });
+    let stderr_task = tokio::spawn(async move {
+        minicoding_core::util::read_pipe_capped(&mut stderr_pipe, MAX_STDOUT_BYTES).await
+    });
 
     #[cfg(unix)]
     let child_pid = child.id();
@@ -347,34 +349,6 @@ async fn run_script_hook(
     // 7. 退出码映射（0=正常解析、2=deny、其他=错误）。
     let code = wait_status.code().unwrap_or(-1);
     protocol::map_exit_code(code, &stdout, &stderr, name)
-}
-
-/// Read up to `cap` bytes from an async pipe, draining any remainder to avoid SIGPIPE.
-async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(
-    reader: &mut R,
-    cap: usize,
-) -> (Vec<u8>, bool) {
-    use tokio::io::AsyncReadExt;
-    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
-    let mut chunk = [0u8; 8192];
-    let mut truncated = false;
-    loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if buf.len() < cap {
-                    let take = n.min(cap - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
-                } else {
-                    truncated = true;
-                }
-            }
-        }
-    }
-    (buf, truncated)
 }
 
 /// 展开 `${TOOL_INPUT_<KEY>}` 占位符（经 shell 转义防注入）。

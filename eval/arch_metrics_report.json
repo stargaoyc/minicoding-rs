@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 138,
-    "total": 138,
+    "passed": 139,
+    "total": 139,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -573,6 +573,10 @@
       "twenty_ninth_pass_tool_summary_dedup_lifo_redo_prompt_lock_grep_glob_no_window_and_sse_lagged": {
         "passed": true,
         "detail": "Invariant #138 failed: must deduplicate enabled tools from ToolSummaryContributor, add LIFO redo_order + snapshot persistence & anchor pruning in rt_checkpoint.rs, add PROMPT_LOCK in cli/prompter.rs, support relative path globs in fs/grep.rs, set Windows CREATE_NO_WINDOW across shell/git/worktree/script hooks, abort timed-out hook pipe tasks & redact stderr in script.rs, extract build_git_diff_command in git/diff.rs, close SSE after Lagged RehydrateRequired, guard workspace_switch with session.is_closed() & sort-before-truncate in workspace.rs, and keep manager.rs split"
+      },
+      "thirtieth_pass_bounded_lsp_header_desktop_redact_kill_mcp_no_window_image_cap_lpac_gate_and_shared_pipe": {
+        "passed": true,
+        "detail": "Invariant #139 failed: must bound LSP header reads, redact full SERVER_TOKEN lines & kill timed-out sidecar in desktop, set CREATE_NO_WINDOW in rmcp.rs, replace oversized MCP images with placeholder, gate doctor LPAC on appcontainer_available, drop description.len() from prompt cache hash, and share util::read_pipe_capped"
       }
     }
   }

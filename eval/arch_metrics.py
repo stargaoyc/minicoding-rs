@@ -458,7 +458,7 @@ def evaluate_invariants() -> dict[str, dict]:
     legacy_jsonl_rs = strip_test_module(read_text("crates/minicoding-store/src/legacy_jsonl.rs"))
     record(
         "hook_script_bounded_pipe_and_no_flock_unlink",
-        "fn read_pipe_capped" in hook_script
+        ("fn read_pipe_capped" in hook_script or "util::read_pipe_capped(" in hook_script)
         and "remove_file(" not in legacy_jsonl_rs
         and not (REPO_ROOT / "crates/minicoding-store/src/jsonl.rs").exists(),
         "hooks/script.rs must use bounded streaming pipe capture and legacy_jsonl.rs must be strictly read-only with no lock unlink",
@@ -2765,6 +2765,40 @@ def evaluate_invariants() -> dict[str, dict]:
         and "fn build_git_diff_command(" in git_diff_29
         and "MAX_SCAN_ENTRIES" in workspace_29,
         "Invariant #138 failed: must deduplicate enabled tools from ToolSummaryContributor, add LIFO redo_order + snapshot persistence & anchor pruning in rt_checkpoint.rs, add PROMPT_LOCK in cli/prompter.rs, support relative path globs in fs/grep.rs, set Windows CREATE_NO_WINDOW across shell/git/worktree/script hooks, abort timed-out hook pipe tasks & redact stderr in script.rs, extract build_git_diff_command in git/diff.rs, close SSE after Lagged RehydrateRequired, guard workspace_switch with session.is_closed() & sort-before-truncate in workspace.rs, and keep manager.rs split",
+    )
+
+    # 139. Thirtieth-Pass Bounded LSP Header Reader, Desktop Mixed-Line Redaction & Sidecar Timeout Kill,
+    # MCP Stdio CREATE_NO_WINDOW & Image Cap Placeholder, Doctor LPAC Gate, Prompt Cache Fingerprint Trim
+    # & Shared `util::read_pipe_capped`:
+    # - Bound LSP header line reads via `fill_buf`/`consume` (`read_header_line_bounded`) in `lsp/transport.rs`;
+    # - Redact prefix & tail alongside `SERVER_TOKEN=`, kill timed-out Tauri sidecar, and null taskkill stdio in `desktop/sidecar.rs`;
+    # - Add Windows `CREATE_NO_WINDOW` in `mcp/client/rmcp.rs` and replace oversized MCP images with placeholder in `mcp/client/wrapper.rs`;
+    # - Gate Windows LPAC doctor status on `win_caps.appcontainer_available` in `cli/commands/doctor.rs`;
+    # - Remove unused `t.description.len()` from system prompt cache fingerprint in `manager_helpers.rs`;
+    # - Deduplicate `read_pipe_capped` into `minicoding_core::util::read_pipe_capped`.
+    lsp_transport_30 = strip_test_module(read_text("crates/minicoding-tools/src/lsp/transport.rs"))
+    desktop_sidecar_30 = strip_test_module(read_text("crates/minicoding-desktop/src/sidecar.rs"))
+    rmcp_30 = strip_test_module(read_text("crates/minicoding-tools/src/mcp/client/rmcp.rs"))
+    mcp_wrap_30 = strip_test_module(read_text("crates/minicoding-tools/src/mcp/client/wrapper.rs"))
+    doctor_30 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/doctor.rs"))
+    util_mod_30 = strip_test_module(read_text("crates/minicoding-core/src/util/mod.rs"))
+    mgr_build_sys_30 = mgr_helpers_29[mgr_helpers_29.index("fn build_base_system_prompt") :]
+    record(
+        "thirtieth_pass_bounded_lsp_header_desktop_redact_kill_mcp_no_window_image_cap_lpac_gate_and_shared_pipe",
+        "async fn read_header_line_bounded" in lsp_transport_30
+        and "reader.read_line(" not in lsp_transport_30
+        and "minicoding_core::policy::redact(&line[..pos])" in desktop_sidecar_30
+        and "minicoding_core::policy::redact(&rest[token.len()..])" in desktop_sidecar_30
+        and "kill_sidecar(app);" in desktop_sidecar_30
+        and "creation_flags(0x0800_0000)" in rmcp_30
+        and "[image omitted: exceeds output cap]" in mcp_wrap_30
+        and "if !win_caps.appcontainer_available" in doctor_30
+        and "t.description.len().hash(" not in mgr_build_sys_30
+        and "pub async fn read_pipe_capped" in util_mod_30
+        and "util::read_pipe_capped(" in script_29
+        and "util::read_pipe_capped(" in git_diff_29
+        and "util::read_pipe_capped(" in git_apply_29,
+        "Invariant #139 failed: must bound LSP header reads, redact full SERVER_TOKEN lines & kill timed-out sidecar in desktop, set CREATE_NO_WINDOW in rmcp.rs, replace oversized MCP images with placeholder, gate doctor LPAC on appcontainer_available, drop description.len() from prompt cache hash, and share util::read_pipe_capped",
     )
 
     return checks

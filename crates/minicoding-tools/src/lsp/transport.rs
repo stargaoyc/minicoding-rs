@@ -24,6 +24,45 @@ pub async fn write_lsp_frame<W: AsyncWrite + Unpin>(
     writer.flush().await
 }
 
+/// 有界读取单行 LSP 帧头（基于 `fill_buf`/`consume`，超过 `max_bytes` 立即报错中止，防无换行超长头触发 OOM，C-07）。
+async fn read_header_line_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    out.clear();
+    let mut total = 0usize;
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            return Ok(total);
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total.saturating_add(take) > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "LSP header line exceeds limit",
+                ));
+            }
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            total = total.saturating_add(take);
+            return Ok(total);
+        }
+        let len = buf.len();
+        if total.saturating_add(len) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "LSP header line exceeds limit",
+            ));
+        }
+        out.extend_from_slice(buf);
+        reader.consume(len);
+        total = total.saturating_add(len);
+    }
+}
+
 /// 从 LSP 子进程 stdout 读取下一条有界 `Content-Length` 帧；EOF 返回 `Ok(None)`。
 ///
 /// # Errors
@@ -32,19 +71,18 @@ pub async fn read_lsp_frame<R: AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> std::io::Result<Option<Value>> {
     let mut content_length: Option<usize> = None;
-    let mut header_line = String::new();
+    let mut header_bytes = Vec::with_capacity(128);
     loop {
-        header_line.clear();
-        let n = reader.read_line(&mut header_line).await?;
+        let n = read_header_line_bounded(reader, &mut header_bytes, MAX_HEADER_LINE_BYTES).await?;
         if n == 0 {
             return Ok(None);
         }
-        if header_line.len() > MAX_HEADER_LINE_BYTES {
-            return Err(std::io::Error::new(
+        let header_line = std::str::from_utf8(&header_bytes).map_err(|e| {
+            std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "LSP header line exceeds limit",
-            ));
-        }
+                format!("non-UTF-8 LSP header: {e}"),
+            )
+        })?;
         let trimmed = header_line.trim();
         if trimmed.is_empty() {
             break;
@@ -100,5 +138,11 @@ mod tests {
         let oversized = format!("Content-Length: {}\r\n\r\n", MAX_LSP_FRAME_BYTES + 1);
         let mut bad = tokio::io::BufReader::new(oversized.as_bytes());
         assert!(read_lsp_frame(&mut bad).await.is_err());
+
+        // 无换行符超长帧头必须在读满 MAX_HEADER_LINE_BYTES 时立即报错拒绝（C-07 防 OOM）
+        let huge_no_newline = vec![b'A'; MAX_HEADER_LINE_BYTES + 256];
+        let mut bad_hdr = tokio::io::BufReader::new(huge_no_newline.as_slice());
+        let err = read_lsp_frame(&mut bad_hdr).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

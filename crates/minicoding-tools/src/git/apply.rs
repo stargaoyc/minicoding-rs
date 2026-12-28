@@ -20,6 +20,28 @@ fn validate_patch_paths(patch: &str) -> Result<(), ToolError> {
     extract_and_validate_patch_targets(patch).map(|_| ())
 }
 
+/// 解析 unified diff hunk 头部 `@@ -old_start[,old_count] +new_start[,new_count] @@`，
+/// 返回 `(old_count, new_count)`（省略 count 时按标准 diff 语义默认为 1）。
+fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let end = rest.find(" @@")?;
+    let range_spec = &rest[..end];
+    let (old_part, new_part) = range_spec.split_once(" +")?;
+    let parse_count = |part: &str| -> Option<usize> {
+        match part.split_once(',') {
+            Some((start, count)) => {
+                let _ = start.parse::<usize>().ok()?;
+                count.parse::<usize>().ok()
+            }
+            None => {
+                let _ = part.parse::<usize>().ok()?;
+                Some(1)
+            }
+        }
+    };
+    Some((parse_count(old_part)?, parse_count(new_part)?))
+}
+
 fn extract_and_validate_patch_targets(patch: &str) -> Result<Vec<String>, ToolError> {
     if patch.len() > MAX_PATCH_BYTES {
         return Err(ToolError::InvalidInput(format!(
@@ -30,7 +52,43 @@ fn extract_and_validate_patch_targets(patch: &str) -> Result<Vec<String>, ToolEr
     }
     let mut bad: Option<String> = None;
     let mut targets: Vec<String> = Vec::new();
+    let mut saw_file_header = false;
+    let mut old_rem = 0usize;
+    let mut new_rem = 0usize;
     'outer: for line in patch.lines() {
+        // Hunk 正文内按精确剩余行数消费 context/delete/add，避免将合法删除的 Markdown/YAML/SQL
+        // `-- ` 行（呈现为 `--- ...`）或新增的 `++ ` 行误判为文件头；
+        // 遇到非 hunk 前缀行或剩余行数耗尽时立即退出 hunk 状态并按文件头 fail-closed 校验，杜绝偷渡攻击。
+        if old_rem > 0 || new_rem > 0 {
+            if line.starts_with(' ') && old_rem > 0 && new_rem > 0 {
+                old_rem -= 1;
+                new_rem -= 1;
+                continue;
+            }
+            if line.is_empty() && old_rem > 0 && new_rem > 0 {
+                old_rem -= 1;
+                new_rem -= 1;
+                continue;
+            }
+            if line.starts_with('-') && old_rem > 0 {
+                old_rem -= 1;
+                continue;
+            }
+            if line.starts_with('+') && new_rem > 0 {
+                new_rem -= 1;
+                continue;
+            }
+            if line.starts_with("\\ ") {
+                continue;
+            }
+            old_rem = 0;
+            new_rem = 0;
+        }
+        if saw_file_header && let Some((oc, nc)) = parse_hunk_header(line) {
+            old_rem = oc;
+            new_rem = nc;
+            continue;
+        }
         let trimmed = line.trim();
         if matches!(
             trimmed,
@@ -69,6 +127,7 @@ fn extract_and_validate_patch_targets(patch: &str) -> Result<Vec<String>, ToolEr
                     targets.push(rel);
                 }
             }
+            saw_file_header = true;
             continue;
         } else {
             continue;
@@ -79,6 +138,7 @@ fn extract_and_validate_patch_targets(patch: &str) -> Result<Vec<String>, ToolEr
             bad = Some(raw.to_string());
             break 'outer;
         }
+        saw_file_header = true;
         if let Some(rel) = normalize_patch_target(raw) {
             targets.push(rel);
         }
@@ -483,26 +543,12 @@ fn read_std_pipe_capped(pipe: Option<std::fs::File>, cap: usize) -> Vec<u8> {
     buf
 }
 
-/// 带字节上限的异步管道读取（达上限后持续消费防 SIGPIPE，不累积 OOM，C-07）。
+/// 带字节上限的异步管道读取（委托 `minicoding_core::util::read_pipe_capped` 单一事实源，C-07）。
 async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>, cap: usize) -> Vec<u8> {
-    use tokio::io::AsyncReadExt;
     let Some(mut r) = pipe else {
         return Vec::new();
     };
-    let mut buf = Vec::with_capacity(cap.min(16 * 1024));
-    let mut chunk = [0u8; 4096];
-    loop {
-        match r.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if buf.len() < cap {
-                    let take = n.min(cap - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                }
-            }
-        }
-    }
-    buf
+    minicoding_core::util::read_pipe_capped(&mut r, cap).await.0
 }
 
 #[cfg(test)]
@@ -733,5 +779,47 @@ diff --git a/src/main.rs b/src/main.rs
         assert!(
             validate_patch_paths("--- a/C:/Windows/win.ini\n+++ b/C:/Windows/win.ini\n").is_err()
         );
+    }
+
+    #[test]
+    fn patch_hunk_tracking_allows_markdown_sql_dashes_and_blocks_smuggled_headers() {
+        // 合法 unified diff 删除 Markdown/SQL `-- ` 行（渲染为 `--- ...`）与新增 `++ ` 行不应误报
+        let legitimate = "\
+diff --git a/docs/guide.md b/docs/guide.md
+--- a/docs/guide.md
++++ b/docs/guide.md
+@@ -1,3 +1,3 @@
+ title
+--- -- old sql comment / markdown divider
++++ ++ new heading
+ footer
+";
+        let targets = extract_and_validate_patch_targets(legitimate).expect("legitimate hunk");
+        assert!(targets.iter().all(|t| t == "docs/guide.md"));
+
+        // 恶意膨胀 hunk 计数后偷渡 diff --git / mode 120000 必须 fail-closed 拦截
+        let smuggled = "\
+diff --git a/ok.txt b/ok.txt
+--- a/ok.txt
++++ b/ok.txt
+@@ -1,50 +1,50 @@
+-line
+diff --git a/../escape.txt b/../escape.txt
+--- a/../escape.txt
++++ b/../escape.txt
+";
+        assert!(extract_and_validate_patch_targets(smuggled).is_err());
+
+        // hunk 旧行数耗尽后的 `--- /etc/passwd` 必须作为文件头拦截
+        let exhausted = "\
+--- a/ok.txt
++++ b/ok.txt
+@@ -1,1 +1,1 @@
+-a
++b
+--- /etc/passwd
++++ /etc/passwd
+";
+        assert!(extract_and_validate_patch_targets(exhausted).is_err());
     }
 }

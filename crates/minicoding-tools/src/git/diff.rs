@@ -124,10 +124,12 @@ impl Tool for GitDiff {
             let read_cap = max_bytes
                 .saturating_add(4096)
                 .clamp(64 * 1024, 4 * 1024 * 1024);
-            let out_task =
-                tokio::spawn(async move { read_pipe_capped(&mut stdout_pipe, read_cap).await });
-            let err_task =
-                tokio::spawn(async move { read_pipe_capped(&mut stderr_pipe, 64 * 1024).await });
+            let out_task = tokio::spawn(async move {
+                minicoding_core::util::read_pipe_capped(&mut stdout_pipe, read_cap).await
+            });
+            let err_task = tokio::spawn(async move {
+                minicoding_core::util::read_pipe_capped(&mut stderr_pipe, 64 * 1024).await
+            });
 
             let status = tokio::select! {
                 () = canceller.cancelled() => {
@@ -226,34 +228,6 @@ fn build_git_diff_command(
     cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
     Ok(cmd)
-}
-
-/// 有界流式消费管道（超限后继续丢弃直至 EOF 防 SIGPIPE，不再累积内存，C-07）。
-async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(
-    r: &mut R,
-    cap: usize,
-) -> (Vec<u8>, bool) {
-    use tokio::io::AsyncReadExt;
-    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
-    let mut chunk = [0u8; 8192];
-    let mut truncated = false;
-    loop {
-        match r.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if buf.len() < cap {
-                    let take = n.min(cap - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
-                } else {
-                    truncated = true;
-                }
-            }
-        }
-    }
-    (buf, truncated)
 }
 
 #[cfg(test)]

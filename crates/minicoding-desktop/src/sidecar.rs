@@ -204,14 +204,14 @@ fn parse_port(line: &str) -> Option<u16> {
     (1024..=65535).contains(&p).then_some(p)
 }
 
-/// 日志脱敏：清洗 `SERVER_TOKEN=<token>` 及其他凭证模式，避免鉴权 token 或密钥落盘（C-04）。
+/// 日志脱敏：清洗 `SERVER_TOKEN=<token>` 及同行其余凭证模式，避免混合日志泄露第二枚密钥（C-04）。
 #[must_use]
 fn redact_token_line(line: &str) -> String {
     if let Some(pos) = line.find("SERVER_TOKEN=") {
-        let prefix = &line[..pos];
+        let prefix = minicoding_core::policy::redact(&line[..pos]);
         let rest = &line[pos + "SERVER_TOKEN=".len()..];
         let token = rest.split_whitespace().next().unwrap_or("");
-        let tail = &rest[token.len()..];
+        let tail = minicoding_core::policy::redact(&rest[token.len()..]);
         return format!(
             "{prefix}SERVER_TOKEN={}{tail}",
             minicoding_core::util::mask_token(token)
@@ -276,12 +276,18 @@ fn force_kill_by_pid(pid: u32) {
         let _ = std::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .creation_flags(0x0800_0000)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
     }
     #[cfg(not(windows))]
     {
         let _ = std::process::Command::new("kill")
             .args(["-9", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
     }
 }
@@ -354,7 +360,7 @@ pub async fn spawn_sidecar(app: &tauri::AppHandle) -> Result<SessionInfo> {
         *guard = Some(child);
     }
 
-    let port = tokio::time::timeout(SIDECAR_TIMEOUT, async {
+    let port = match tokio::time::timeout(SIDECAR_TIMEOUT, async {
         while let Some(event) = rx.recv().await {
             match event {
                 CommandEvent::Stdout(line_bytes) => {
@@ -374,7 +380,15 @@ pub async fn spawn_sidecar(app: &tauri::AppHandle) -> Result<SessionInfo> {
         anyhow::bail!("sidecar 未输出端口信息")
     })
     .await
-    .context("sidecar 启动超时")??;
+    .context("sidecar 启动超时")
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) | Err(e) => {
+            // 超时或启动异常时立即清理已登记的半启动 sidecar，避免残留孤儿进程。
+            kill_sidecar(app);
+            return Err(e);
+        }
+    };
 
     // 端口解析后继续捕获 sidecar 日志（后台 task，避免服务器错误不可）。
     // 通道关闭 = sidecar 进程退出/崩溃——此前
@@ -420,5 +434,15 @@ mod tests {
         assert_eq!(parse_port("no port here"), None);
         assert_eq!(parse_port("port: 80"), None);
         assert_eq!(parse_port("port: 99999"), None);
+    }
+
+    #[test]
+    fn redact_token_line_redacts_mixed_credentials_on_same_line() {
+        let line = "Bearer secret-top-123 SERVER_TOKEN=01ABCDEF9999999999 OPENAI_API_KEY=sk-proj-1234567890abcdef";
+        let out = redact_token_line(line);
+        assert!(!out.contains("secret-top-123"), "{out}");
+        assert!(!out.contains("01ABCDEF9999999999"), "{out}");
+        assert!(!out.contains("sk-proj-1234567890abcdef"), "{out}");
+        assert!(out.contains("SERVER_TOKEN=01AB***"), "{out}");
     }
 }

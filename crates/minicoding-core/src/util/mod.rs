@@ -350,6 +350,36 @@ pub fn escape_closing_tag_ci(content: &str, closing_tag_lower: &str) -> String {
     out
 }
 
+/// 有界异步流式读取管道（上限 `cap` 字节；超限后继续消费至 EOF 防止子进程阻塞或触发 `SIGPIPE`，单一事实源，C-07）。
+///
+/// 返回 `(已收集字节, 是否发生截断)`。
+pub async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    cap: usize,
+) -> (Vec<u8>, bool) {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = n.min(cap - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    (buf, truncated)
+}
+
 #[cfg(test)]
 mod path_tests {
     use super::normalize_lexical_rel_path as norm;
@@ -422,5 +452,19 @@ mod path_tests {
         assert!(!escaped.to_ascii_lowercase().contains("</project_doc>"));
         assert!(escaped.contains("</PROJECT_DOC\u{200B}>"));
         assert!(escaped.contains("</project_doc\u{200B}>"));
+    }
+
+    #[tokio::test]
+    async fn read_pipe_capped_drains_and_marks_truncation() {
+        let mut short_reader = std::io::Cursor::new(b"hello".to_vec());
+        let (buf, trunc) = super::read_pipe_capped(&mut short_reader, 16).await;
+        assert_eq!(buf, b"hello");
+        assert!(!trunc);
+
+        let mut long_reader = std::io::Cursor::new(b"0123456789abcdef".to_vec());
+        let (buf2, trunc2) = super::read_pipe_capped(&mut long_reader, 6).await;
+        assert_eq!(buf2, b"012345");
+        assert!(trunc2);
+        assert_eq!(long_reader.position(), 16, "must drain pipe to EOF");
     }
 }

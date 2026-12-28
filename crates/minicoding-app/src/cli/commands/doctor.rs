@@ -167,7 +167,9 @@ fn print_windows_security_report(hardened: bool) {
         } else {
             "no"
         },
-        if minicoding_sandbox::windows_appcontainer::lpac_opt_in_enabled() {
+        if !win_caps.appcontainer_available {
+            "no"
+        } else if minicoding_sandbox::windows_appcontainer::lpac_opt_in_enabled() {
             "active (MINICODING_WINDOWS_LPAC=1)"
         } else {
             "available (set MINICODING_WINDOWS_LPAC=1)"

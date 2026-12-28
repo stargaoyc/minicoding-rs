@@ -404,7 +404,6 @@ impl ContextManagerImpl {
         enabled_tools.len().hash(&mut hasher);
         for t in enabled_tools {
             t.name.hash(&mut hasher);
-            t.description.len().hash(&mut hasher);
         }
         deferred_tools.hash(&mut hasher);
         let fingerprint = hasher.finish();

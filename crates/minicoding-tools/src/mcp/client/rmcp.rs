@@ -193,6 +193,8 @@ impl RmcpClient {
         cmd.stdout(Stdio::piped());
         // Discard child stderr so untrusted MCP servers cannot write terminal escape sequences.
         cmd.stderr(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         cmd.env_clear();
         for key in ENV_WHITELIST {
             if let Ok(v) = std::env::var(key) {

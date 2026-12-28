@@ -219,14 +219,16 @@ fn cap_result_output(mut result: ToolResult, cap: usize) -> ToolResult {
                 did
             }
             ToolContent::Image { data, .. } => {
-                let did = if data.len() > *remaining {
-                    data.truncate(*remaining);
+                if data.len() > *remaining {
+                    // 截断原始图片字节会产出损坏无法解码的二进制载荷，改为显式文本占位（C-07）。
+                    let placeholder = "[image omitted: exceeds output cap]".to_string();
+                    *remaining = remaining.saturating_sub(placeholder.len());
+                    *content = ToolContent::Text(placeholder);
                     true
                 } else {
+                    *remaining = remaining.saturating_sub(data.len());
                     false
-                };
-                *remaining = remaining.saturating_sub(data.len());
-                did
+                }
             }
             ToolContent::Mixed(parts) => {
                 let mut did = false;
@@ -493,5 +495,23 @@ mod tests {
         let schemas = registry.schemas();
         assert_eq!(schemas.len(), 1);
         assert_eq!(schemas[0].name, "mcp__github__list_prs");
+    }
+
+    #[test]
+    fn cap_result_output_replaces_oversized_image_with_placeholder() {
+        let oversized = ToolResult {
+            content: ToolContent::Image {
+                mime: "image/png".into(),
+                data: vec![0x89; 256],
+            },
+            is_error: false,
+            metadata: minicoding_core::model::ToolResultMeta::default(),
+        };
+        let capped = cap_result_output(oversized, 64);
+        assert!(capped.metadata.truncated);
+        match capped.content {
+            ToolContent::Text(s) => assert!(s.contains("image omitted"), "{s}"),
+            other => panic!("expected text placeholder for oversized image, got {other:?}"),
+        }
     }
 }
