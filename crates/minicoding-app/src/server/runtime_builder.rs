@@ -330,24 +330,29 @@ pub fn build_runtime_with_storage(
     let policy: Arc<dyn PermissionPolicy> = Arc::new(BuiltinPolicy::new());
 
     // 9. 构造 SubagentRunner（含 Worktree 隔离）
-    let subagent_inner = crate::sdk::InProcessSubagentRunner::new(
-        main_provider.clone(),
-        tokenizer,
-        system_prompt,
-        storage.clone(),
-        prompter.clone(),
-        policy.clone(),
-        audit.clone(),
-        Some(sandbox_pair),
-        config.clone(),
-        workdir.clone(),
-        permission_mode,
-    )
-    .with_role_router(role_router)
-    .with_hook_registry(hook_registry.clone());
+    let subagent_inner = Arc::new(
+        crate::sdk::InProcessSubagentRunner::new(
+            main_provider.clone(),
+            tokenizer,
+            system_prompt,
+            storage.clone(),
+            prompter.clone(),
+            policy.clone(),
+            audit.clone(),
+            Some(sandbox_pair),
+            config.clone(),
+            workdir.clone(),
+            permission_mode,
+        )
+        .with_role_router(role_router)
+        .with_hook_registry(hook_registry.clone()),
+    );
     let subagent_runner: Arc<dyn minicoding_core::agent::SubagentRunner> = Arc::new(
-        minicoding_tools::WorktreeSubagentRunner::new(Arc::new(subagent_inner), workdir.clone())
-            .with_setup_hook(config.tools.allow_worktree_setup_hook),
+        minicoding_tools::WorktreeSubagentRunner::new(
+            Arc::clone(&subagent_inner) as Arc<dyn minicoding_core::agent::SubagentRunner>,
+            workdir.clone(),
+        )
+        .with_setup_hook(config.tools.allow_worktree_setup_hook),
     );
 
     // 10. 组装 RuntimeBuilder
@@ -421,6 +426,7 @@ pub fn build_runtime_with_storage(
                 rt.session().id.clone(),
                 rt.events().clone(),
             ));
+        subagent_inner.set_task_store(Arc::clone(&task_store));
         rt.register_dynamic_tool(Arc::new(minicoding_tools::TaskCreate::new(
             task_store.clone(),
         )));

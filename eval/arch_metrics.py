@@ -2801,6 +2801,43 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #139 failed: must bound LSP header reads, redact full SERVER_TOKEN lines & kill timed-out sidecar in desktop, set CREATE_NO_WINDOW in rmcp.rs, replace oversized MCP images with placeholder, gate doctor LPAC on appcontainer_available, drop description.len() from prompt cache hash, and share util::read_pipe_capped",
     )
 
+    # 140. Thirty-First-Pass Browse Audit Coalescing, Inline PEM Newline Alignment, Hunk-Aware Git Apply,
+    # Subagent ReadOnly TaskList + Bounded `.minicoding/handoff/` Context + CI Tag Escape & `web/fetch.rs` Split:
+    # - Coalesce read-only workspace browse audits (`BrowseAuditCoalescer`) in `server/workspace.rs`;
+    # - Insert newline after `BEGIN` marker before inline PEM body in `fs/read.rs::redact_streaming_pem_line`;
+    # - Track unified diff hunk line counts (`parse_hunk_header`) in `git/apply.rs` so deleted `-- ` / added `++ `
+    #   content lines inside hunks are not falsely rejected as file headers;
+    # - Bind parent `SqliteTaskStore` for read-only `task.list` (never `task.create`/`task.update`/`task.spawn`),
+    #   load bounded `.minicoding/handoff/` context (`MAX_HANDOFF_SCAN_ENTRIES`, control-char stripped, symlink-safe),
+    #   bound `append_shared_state_entry` reads, and escape closing tags case-insensitively in `sdk/subagent.rs`;
+    # - Split `web/fetch.rs` tests into `web/fetch_tests.rs` keeping all production files under 900 LOC.
+    workspace_31 = strip_test_module(read_text("crates/minicoding-app/src/server/workspace.rs"))
+    fs_read_31 = strip_test_module(read_text("crates/minicoding-tools/src/fs/read.rs"))
+    git_apply_31 = strip_test_module(read_text("crates/minicoding-tools/src/git/apply.rs"))
+    patch_rules_31 = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/patch_rules.rs"))
+    subagent_31 = strip_test_module(read_text("crates/minicoding-app/src/sdk/subagent.rs"))
+    sdk_builder_31 = strip_test_module(read_text("crates/minicoding-app/src/sdk/builder.rs"))
+    srv_builder_31 = strip_test_module(read_text("crates/minicoding-app/src/server/runtime_builder.rs"))
+    web_fetch_loc_31 = len(read_text("crates/minicoding-tools/src/web/fetch.rs").splitlines())
+    record(
+        "thirty_first_pass_browse_audit_coalescer_pem_newline_hunk_apply_subagent_handoff_and_fetch_split",
+        "struct BrowseAuditCoalescer" in workspace_31
+        and "BROWSE_AUDIT_COALESCER" in workspace_31
+        and "if rest.trim().is_empty()" in fs_read_31
+        and "fn parse_hunk_header(" in git_apply_31
+        and "fn patch_header_lines(" in patch_rules_31
+        and "fn read_handoff_context_snapshot(" in subagent_31
+        and "MAX_HANDOFF_SCAN_ENTRIES" in subagent_31
+        and 'escape_closing_tag_ci(\n                        &snapshot,\n                        "</subagent_shared_state>",' in subagent_31
+        and 'escape_closing_tag_ci(\n                        &handoff,\n                        "</subagent_handoff>",' in subagent_31
+        and "TaskList::new(store)" in subagent_31
+        and "subagent_inner.set_task_store(" in sdk_builder_31
+        and "subagent_inner.set_task_store(" in srv_builder_31
+        and (REPO_ROOT / "crates/minicoding-tools/src/web/fetch_tests.rs").is_file()
+        and web_fetch_loc_31 < 500,
+        "Invariant #140 failed: must coalesce workspace browse audits, align inline PEM newline in fs/read.rs, track hunk counts in git/apply.rs, wire read-only task.list + bounded .minicoding/handoff/ + CI closing-tag escape in sdk/subagent.rs, and split web/fetch.rs tests into fetch_tests.rs",
+    )
+
     return checks
 
 

@@ -409,9 +409,10 @@ fn redact_streaming_pem_line(line: &str, in_pem_block: &mut bool) -> String {
             out.push_str(&rest[beg_start..beg_after]);
             *in_pem_block = true;
             rest = &rest[beg_after..];
-            if rest.is_empty() {
+            if rest.trim().is_empty() {
                 break;
             }
+            out.push('\n');
         } else {
             out.push_str(&minicoding_core::policy::redact(rest));
             break;
@@ -796,5 +797,26 @@ mod tests {
         assert!(text.contains("***"), "{text}");
         assert!(text.contains("-----END RSA PRIVATE KEY-----"), "{text}");
         assert!(text.contains("after-key-plain"), "{text}");
+    }
+
+    #[test]
+    fn streaming_pem_redaction_separates_inline_body_with_newline() {
+        let mut in_pem = false;
+        let single = redact_streaming_pem_line(
+            "-----BEGIN RSA PRIVATE KEY-----INLINEKEYBODY-----END RSA PRIVATE KEY-----",
+            &mut in_pem,
+        );
+        assert!(!in_pem);
+        assert_eq!(
+            single,
+            "-----BEGIN RSA PRIVATE KEY-----\n***\n-----END RSA PRIVATE KEY-----"
+        );
+
+        let split_begin = redact_streaming_pem_line(
+            "-----BEGIN OPENSSH PRIVATE KEY-----TRAILING_SECRET_ON_BEGIN_LINE",
+            &mut in_pem,
+        );
+        assert!(in_pem);
+        assert_eq!(split_begin, "-----BEGIN OPENSSH PRIVATE KEY-----\n***");
     }
 }

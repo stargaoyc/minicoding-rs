@@ -28,18 +28,42 @@ fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
     let range_spec = &rest[..end];
     let (old_part, new_part) = range_spec.split_once(" +")?;
     let parse_count = |part: &str| -> Option<usize> {
-        match part.split_once(',') {
-            Some((start, count)) => {
-                let _ = start.parse::<usize>().ok()?;
-                count.parse::<usize>().ok()
-            }
-            None => {
-                let _ = part.parse::<usize>().ok()?;
-                Some(1)
-            }
+        if let Some((start, count)) = part.split_once(',') {
+            let _ = start.parse::<usize>().ok()?;
+            count.parse::<usize>().ok()
+        } else {
+            let _ = part.parse::<usize>().ok()?;
+            Some(1)
         }
     };
     Some((parse_count(old_part)?, parse_count(new_part)?))
+}
+
+/// 若当前处于活跃 hunk 内且 `line` 符合标准 hunk 正文前缀，扣减剩余行数并返回 `true`；
+/// 否则清零剩余计数并返回 `false`，交由文件头校验 fail-closed 处理。
+fn consume_hunk_body_line(line: &str, old_rem: &mut usize, new_rem: &mut usize) -> bool {
+    if *old_rem == 0 && *new_rem == 0 {
+        return false;
+    }
+    if (line.starts_with(' ') || line.is_empty()) && *old_rem > 0 && *new_rem > 0 {
+        *old_rem -= 1;
+        *new_rem -= 1;
+        return true;
+    }
+    if line.starts_with('-') && *old_rem > 0 {
+        *old_rem -= 1;
+        return true;
+    }
+    if line.starts_with('+') && *new_rem > 0 {
+        *new_rem -= 1;
+        return true;
+    }
+    if line.starts_with("\\ ") {
+        return true;
+    }
+    *old_rem = 0;
+    *new_rem = 0;
+    false
 }
 
 fn extract_and_validate_patch_targets(patch: &str) -> Result<Vec<String>, ToolError> {
@@ -56,33 +80,8 @@ fn extract_and_validate_patch_targets(patch: &str) -> Result<Vec<String>, ToolEr
     let mut old_rem = 0usize;
     let mut new_rem = 0usize;
     'outer: for line in patch.lines() {
-        // Hunk 正文内按精确剩余行数消费 context/delete/add，避免将合法删除的 Markdown/YAML/SQL
-        // `-- ` 行（呈现为 `--- ...`）或新增的 `++ ` 行误判为文件头；
-        // 遇到非 hunk 前缀行或剩余行数耗尽时立即退出 hunk 状态并按文件头 fail-closed 校验，杜绝偷渡攻击。
-        if old_rem > 0 || new_rem > 0 {
-            if line.starts_with(' ') && old_rem > 0 && new_rem > 0 {
-                old_rem -= 1;
-                new_rem -= 1;
-                continue;
-            }
-            if line.is_empty() && old_rem > 0 && new_rem > 0 {
-                old_rem -= 1;
-                new_rem -= 1;
-                continue;
-            }
-            if line.starts_with('-') && old_rem > 0 {
-                old_rem -= 1;
-                continue;
-            }
-            if line.starts_with('+') && new_rem > 0 {
-                new_rem -= 1;
-                continue;
-            }
-            if line.starts_with("\\ ") {
-                continue;
-            }
-            old_rem = 0;
-            new_rem = 0;
+        if consume_hunk_body_line(line, &mut old_rem, &mut new_rem) {
+            continue;
         }
         if saw_file_header && let Some((oc, nc)) = parse_hunk_header(line) {
             old_rem = oc;

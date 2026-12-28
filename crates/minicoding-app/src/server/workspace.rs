@@ -348,18 +348,182 @@ fn trim_incomplete_utf8_tail(bytes: &[u8], truncated: bool) -> usize {
     bytes.len()
 }
 
-/// 只读浏览审计（不落权限决策，仅记录轨迹，供会话审计）。
+/// 只读浏览审计同路径去重窗口（5s 内重复点击同一目录/文件跳过冗余 SQLite 写事务）。
+const BROWSE_AUDIT_DEDUP_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+/// 只读浏览审计按会话合并窗口（2s 内高频切换文件树合并为单条批量审计写入，减轻 SQLite 写锁竞争）。
+const BROWSE_AUDIT_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+/// 单次批量合并上限（到达即提前刷盘，防内存堆积）。
+const MAX_BROWSE_PENDING_PER_SESSION: usize = 16;
+/// 进程级浏览审计去重缓存条目上限（C-07 有界内存）。
+const MAX_BROWSE_DEDUP_ENTRIES: usize = 512;
+/// 进程级活跃浏览审计桶上限（C-07 有界内存）。
+const MAX_BROWSE_AUDIT_SESSIONS: usize = 128;
+
+struct BrowseSessionBucket {
+    last_flush: Option<std::time::Instant>,
+    pending: Vec<(String, String)>,
+    flush_scheduled: bool,
+}
+
+#[derive(Default)]
+struct BrowseAuditCoalescer {
+    dedup: std::collections::HashMap<(String, String, String), std::time::Instant>,
+    sessions: std::collections::HashMap<String, BrowseSessionBucket>,
+}
+
+enum BrowseAuditAction {
+    Skip,
+    FlushNow(Vec<(String, String)>),
+    ScheduleDelayed,
+}
+
+impl BrowseAuditCoalescer {
+    fn ingest(
+        &mut self,
+        session_id: &str,
+        tool: &str,
+        path: &str,
+        now: std::time::Instant,
+    ) -> BrowseAuditAction {
+        let dedup_key = (session_id.to_string(), tool.to_string(), path.to_string());
+        if self
+            .dedup
+            .get(&dedup_key)
+            .is_some_and(|t| now.saturating_duration_since(*t) < BROWSE_AUDIT_DEDUP_WINDOW)
+        {
+            return BrowseAuditAction::Skip;
+        }
+        if self.dedup.len() >= MAX_BROWSE_DEDUP_ENTRIES {
+            self.dedup
+                .retain(|_, t| now.saturating_duration_since(*t) < BROWSE_AUDIT_DEDUP_WINDOW);
+            if self.dedup.len() >= MAX_BROWSE_DEDUP_ENTRIES {
+                self.dedup.clear();
+            }
+        }
+        self.dedup.insert(dedup_key, now);
+
+        if !self.sessions.contains_key(session_id)
+            && self.sessions.len() >= MAX_BROWSE_AUDIT_SESSIONS
+        {
+            self.sessions.retain(|_, b| !b.pending.is_empty());
+            if self.sessions.len() >= MAX_BROWSE_AUDIT_SESSIONS {
+                return BrowseAuditAction::FlushNow(vec![(tool.to_string(), path.to_string())]);
+            }
+        }
+
+        let bucket = self
+            .sessions
+            .entry(session_id.to_string())
+            .or_insert_with(|| BrowseSessionBucket {
+                last_flush: None,
+                pending: Vec::new(),
+                flush_scheduled: false,
+            });
+        bucket.pending.push((tool.to_string(), path.to_string()));
+
+        let due_by_time = bucket
+            .last_flush
+            .is_none_or(|t| now.saturating_duration_since(t) >= BROWSE_AUDIT_COALESCE_WINDOW);
+        if due_by_time || bucket.pending.len() >= MAX_BROWSE_PENDING_PER_SESSION {
+            bucket.last_flush = Some(now);
+            let batch = std::mem::take(&mut bucket.pending);
+            return BrowseAuditAction::FlushNow(batch);
+        }
+
+        if !bucket.flush_scheduled {
+            bucket.flush_scheduled = true;
+            return BrowseAuditAction::ScheduleDelayed;
+        }
+        BrowseAuditAction::Skip
+    }
+
+    fn drain_scheduled(
+        &mut self,
+        session_id: &str,
+        now: std::time::Instant,
+    ) -> Vec<(String, String)> {
+        let Some(bucket) = self.sessions.get_mut(session_id) else {
+            return Vec::new();
+        };
+        bucket.flush_scheduled = false;
+        if bucket.pending.is_empty() {
+            return Vec::new();
+        }
+        bucket.last_flush = Some(now);
+        std::mem::take(&mut bucket.pending)
+    }
+}
+
+static BROWSE_AUDIT_COALESCER: std::sync::LazyLock<std::sync::Mutex<BrowseAuditCoalescer>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BrowseAuditCoalescer::default()));
+
+fn build_browse_audit_record(session_id: String, batch: &[(String, String)]) -> AuditRecord {
+    if batch.len() == 1 {
+        let (tool, path) = &batch[0];
+        AuditRecord {
+            ts: OffsetDateTime::now_utc(),
+            session: session_id,
+            kind: AuditKind::ToolCall,
+            tool: Some(tool.clone()),
+            decision: None,
+            detail: format!("workspace browse: {path}"),
+        }
+    } else {
+        let summary = batch
+            .iter()
+            .map(|(tool, path)| format!("{tool}:{path}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        AuditRecord {
+            ts: OffsetDateTime::now_utc(),
+            session: session_id,
+            kind: AuditKind::ToolCall,
+            tool: Some("workspace.browse".to_string()),
+            decision: None,
+            detail: format!("workspace browse (coalesced {}): {summary}", batch.len()),
+        }
+    }
+}
+
+/// 只读浏览审计（按路径 5s 去重 + 按会话 2s 异步批量合并，减轻高频切换文件树时的 SQLite 零碎写事务）。
 async fn record_audit(runtime: &minicoding_core::runtime::Runtime, tool: &str, path: &str) {
-    let rec = AuditRecord {
-        ts: OffsetDateTime::now_utc(),
-        session: runtime.session().id.clone(),
-        kind: AuditKind::ToolCall,
-        tool: Some(tool.to_string()),
-        decision: None,
-        detail: format!("workspace browse: {path}"),
+    let session_id = runtime.session().id.clone();
+    let action = {
+        let mut coalescer = BROWSE_AUDIT_COALESCER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        coalescer.ingest(&session_id, tool, path, std::time::Instant::now())
     };
-    if let Err(e) = runtime.audit().record(rec).await {
-        tracing::warn!(error = %e, "workspace audit record failed");
+    match action {
+        BrowseAuditAction::Skip => {}
+        BrowseAuditAction::FlushNow(batch) => {
+            if batch.is_empty() {
+                return;
+            }
+            let rec = build_browse_audit_record(session_id, &batch);
+            if let Err(e) = runtime.audit().record(rec).await {
+                tracing::warn!(error = %e, "workspace audit record failed");
+            }
+        }
+        BrowseAuditAction::ScheduleDelayed => {
+            let audit = runtime.audit().clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(BROWSE_AUDIT_COALESCE_WINDOW).await;
+                let batch = {
+                    let mut coalescer = BROWSE_AUDIT_COALESCER
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    coalescer.drain_scheduled(&session_id, std::time::Instant::now())
+                };
+                if batch.is_empty() {
+                    return;
+                }
+                let rec = build_browse_audit_record(session_id, &batch);
+                if let Err(e) = audit.record(rec).await {
+                    tracing::warn!(error = %e, "coalesced workspace audit record failed");
+                }
+            });
+        }
     }
 }
 
@@ -512,5 +676,53 @@ mod tests {
         assert_eq!(trimmed_len, 3);
         assert_eq!(String::from_utf8_lossy(&cut[..trimmed_len]), "abc");
         assert_eq!(trim_incomplete_utf8_tail(full, false), full.len());
+    }
+
+    #[test]
+    fn browse_audit_coalescer_dedups_and_batches_rapid_clicks() {
+        let mut c = BrowseAuditCoalescer::default();
+        let t0 = std::time::Instant::now();
+
+        // 首次点击立即落盘
+        assert!(matches!(
+            c.ingest("s1", "workspace.list", "src", t0),
+            BrowseAuditAction::FlushNow(ref b) if b.len() == 1
+        ));
+        // 窗口内重复点击同一路径被去重
+        assert!(matches!(
+            c.ingest(
+                "s1",
+                "workspace.list",
+                "src",
+                t0 + std::time::Duration::from_millis(500)
+            ),
+            BrowseAuditAction::Skip
+        ));
+        // 窗口内高频切换多个不同目录：首次排期延迟合并，后续静默入队
+        assert!(matches!(
+            c.ingest(
+                "s1",
+                "workspace.list",
+                "src/a",
+                t0 + std::time::Duration::from_millis(600)
+            ),
+            BrowseAuditAction::ScheduleDelayed
+        ));
+        assert!(matches!(
+            c.ingest(
+                "s1",
+                "workspace.read",
+                "src/a/lib.rs",
+                t0 + std::time::Duration::from_millis(700)
+            ),
+            BrowseAuditAction::Skip
+        ));
+        // 到期后合并为一条批量审计记录
+        let batch = c.drain_scheduled("s1", t0 + BROWSE_AUDIT_COALESCE_WINDOW);
+        assert_eq!(batch.len(), 2);
+        let rec = build_browse_audit_record("s1".to_string(), &batch);
+        assert!(rec.detail.contains("coalesced 2"), "{}", rec.detail);
+        assert!(rec.detail.contains("workspace.list:src/a"));
+        assert!(rec.detail.contains("workspace.read:src/a/lib.rs"));
     }
 }

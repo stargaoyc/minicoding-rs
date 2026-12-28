@@ -145,11 +145,79 @@ fn split_diff_git_pair(rest: &str) -> Vec<String> {
     parts
 }
 
-/// 提取 unified diff 补丁中的所有目标路径（自动剥离外层双引号与 `a/`/`b/` 前缀）。
+/// 解析 unified diff hunk 头部 `@@ -old_start[,old_count] +new_start[,new_count] @@`，
+/// 返回 `(old_count, new_count)`（省略 count 时按标准 diff 语义默认为 1）。
+fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let end = rest.find(" @@")?;
+    let range_spec = &rest[..end];
+    let (old_part, new_part) = range_spec.split_once(" +")?;
+    let parse_count = |part: &str| -> Option<usize> {
+        if let Some((start, count)) = part.split_once(',') {
+            let _ = start.parse::<usize>().ok()?;
+            count.parse::<usize>().ok()
+        } else {
+            let _ = part.parse::<usize>().ok()?;
+            Some(1)
+        }
+    };
+    Some((parse_count(old_part)?, parse_count(new_part)?))
+}
+
+/// 过滤掉 unified diff 合法 hunk 正文行，仅返回文件头/元信息行（防删除 Markdown/SQL `-- "foo"` 或 `-- .git/config` 触发策略误报）。
+///
+/// 仅在已见合法文件头后才进入 hunk 计数；遇到非 hunk 前缀行或计数耗尽立即退出 hunk 并按文件头 fail-closed 检查。
+fn patch_header_lines(patch: &str) -> Vec<&str> {
+    let mut headers = Vec::new();
+    let mut saw_file_header = false;
+    let mut old_rem = 0usize;
+    let mut new_rem = 0usize;
+    for line in patch.lines() {
+        if old_rem > 0 || new_rem > 0 {
+            if (line.starts_with(' ') || line.is_empty()) && old_rem > 0 && new_rem > 0 {
+                old_rem -= 1;
+                new_rem -= 1;
+                continue;
+            }
+            if line.starts_with('-') && old_rem > 0 {
+                old_rem -= 1;
+                continue;
+            }
+            if line.starts_with('+') && new_rem > 0 {
+                new_rem -= 1;
+                continue;
+            }
+            if line.starts_with("\\ ") {
+                continue;
+            }
+            old_rem = 0;
+            new_rem = 0;
+        }
+        if saw_file_header && let Some((oc, nc)) = parse_hunk_header(line) {
+            old_rem = oc;
+            new_rem = nc;
+            continue;
+        }
+        if line.starts_with("diff --git ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+            || line.starts_with("rename from ")
+            || line.starts_with("rename to ")
+            || line.starts_with("copy from ")
+            || line.starts_with("copy to ")
+        {
+            saw_file_header = true;
+        }
+        headers.push(line);
+    }
+    headers
+}
+
+/// 提取 unified diff 补丁中的所有目标路径（自动剥离外层双引号与 `a/`/`b/` 前缀，跳过 hunk 正文防误报）。
 #[must_use]
 pub(crate) fn extract_patch_targets(patch: &str) -> Vec<String> {
     let mut targets = Vec::new();
-    for line in patch.lines() {
+    for line in patch_header_lines(patch) {
         if let Some(rest) = line
             .strip_prefix("--- ")
             .or_else(|| line.strip_prefix("+++ "))
@@ -182,7 +250,7 @@ pub(crate) fn extract_patch_targets(patch: &str) -> Vec<String> {
 
 /// 检查补丁目标行是否包含 Git C-quoted 双引号或反斜杠转义（如 `"a/\056git/config"`），用于 L0 fail-closed 拦截。
 fn patch_has_quoted_or_escaped_target(patch: &str) -> bool {
-    for line in patch.lines() {
+    for line in patch_header_lines(patch) {
         let candidate = if let Some(rest) = line
             .strip_prefix("--- ")
             .or_else(|| line.strip_prefix("+++ "))
@@ -221,7 +289,7 @@ pub(crate) fn patch_hits_blacklist(input: &Value) -> bool {
     let Some(patch) = input.get("patch").and_then(|v| v.as_str()) else {
         return false;
     };
-    if patch.lines().any(|l| {
+    if patch_header_lines(patch).into_iter().any(|l| {
         matches!(
             l.trim(),
             "new file mode 120000"
@@ -240,4 +308,45 @@ pub(crate) fn patch_hits_blacklist(input: &Value) -> bool {
     extract_patch_targets(patch)
         .iter()
         .any(|p| in_vcs_metadata(p))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::pedantic)]
+    use super::*;
+
+    #[test]
+    fn hunk_body_dashes_do_not_trigger_false_blacklist_or_target_extraction() {
+        let patch = "\
+diff --git a/docs/notes.sql b/docs/notes.sql
+--- a/docs/notes.sql
++++ b/docs/notes.sql
+@@ -1,3 +1,3 @@
+ SELECT 1;
+--- \"C:\\temp\\.git\\config\"
++++ ++ updated comment
+ SELECT 2;
+";
+        let targets = extract_patch_targets(patch);
+        assert!(targets.iter().all(|t| t == "docs/notes.sql"), "{targets:?}");
+        assert!(
+            !patch_hits_blacklist(&serde_json::json!({ "patch": patch })),
+            "deleted SQL comment containing quotes/backslashes/.git inside hunk must not trigger L0 blacklist"
+        );
+
+        let real_attack = "\
+diff --git a/ok.txt b/ok.txt
+--- a/ok.txt
++++ b/ok.txt
+@@ -1,1 +1,1 @@
+-a
++b
+--- \"a/\\056git/config\"
++++ \"b/\\056git/config\"
+";
+        assert!(
+            patch_hits_blacklist(&serde_json::json!({ "patch": real_attack })),
+            "real C-quoted VCS header outside hunk must still be blacklisted"
+        );
+    }
 }

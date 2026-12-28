@@ -548,27 +548,29 @@ fn inner_build_runtime(
     //        注入必须在 `build()` 之前——`task.spawn` 工具经 `rt.subagent_runner()`
     //        拿到的引用即此处注入的实现（12 步）。
     //        sandbox_pair 来自 4c 步预构建（行 348），此处直接使用。
-    let subagent_inner = super::subagent::InProcessSubagentRunner::new(
-        main_provider.clone(),
-        tokenizer,
-        system_prompt.clone(),
-        storage.clone(),
-        prompter.clone(),
-        policy.clone(),
-        audit.clone(),
-        // 11b 步还需同一 driver/policy 注入父 Runtime，此处克隆（Arc 廉价）。
-        sandbox_pair.clone(),
-        child_config,
-        workdir_path.clone(),
-        // 子 Agent 继承父权限模式（Plan 模式下子级保持只读硬门）。
-        initial_mode,
-    )
-    .with_role_router(role_router)
-    .with_hook_registry(hook_registry.clone())
-    .with_sandbox_fail_closed(sandbox_fail_closed);
+    let subagent_inner = Arc::new(
+        super::subagent::InProcessSubagentRunner::new(
+            main_provider.clone(),
+            tokenizer,
+            system_prompt.clone(),
+            storage.clone(),
+            prompter.clone(),
+            policy.clone(),
+            audit.clone(),
+            // 11b 步还需同一 driver/policy 注入父 Runtime，此处克隆（Arc 廉价）。
+            sandbox_pair.clone(),
+            child_config,
+            workdir_path.clone(),
+            // 子 Agent 继承父权限模式（Plan 模式下子级保持只读硬门）。
+            initial_mode,
+        )
+        .with_role_router(role_router)
+        .with_hook_registry(hook_registry.clone())
+        .with_sandbox_fail_closed(sandbox_fail_closed),
+    );
     let subagent_runner: Arc<dyn minicoding_core::agent::SubagentRunner> = Arc::new(
         minicoding_tools::WorktreeSubagentRunner::new(
-            Arc::new(subagent_inner),
+            Arc::clone(&subagent_inner) as Arc<dyn minicoding_core::agent::SubagentRunner>,
             workdir_path.clone(),
         )
         .with_setup_hook(config.tools.allow_worktree_setup_hook),
@@ -671,6 +673,7 @@ fn inner_build_runtime(
                 rt.session().id.clone(),
                 rt.events().clone(),
             ));
+        subagent_inner.set_task_store(Arc::clone(&task_store));
         rt.register_dynamic_tool(Arc::new(minicoding_tools::TaskCreate::new(
             task_store.clone(),
         )));
