@@ -92,19 +92,60 @@ pub(crate) fn load_and_inject_project_doc(workdir: &Utf8PathBuf, base_system: &s
     }
 }
 
+/// `IDENTITY.md` 最大读取上限（64 KiB，防异常大文件或符号链接触发 OOM/越界读，C-03/C-07）。
+const MAX_IDENTITY_BYTES: usize = 64 * 1024;
+
 fn load_identity_content_sync() -> String {
     let Ok(home) = minicoding_core::paths::minicoding_home() else {
         return String::new();
     };
     let path = home.join("IDENTITY.md");
-    match std::fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+    load_identity_from_path(path.as_std_path())
+}
+
+fn load_identity_from_path(path: &std::path::Path) -> String {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return String::new(),
         Err(e) => {
-            tracing::warn!(path = %path, error = %e, "加载 IDENTITY.md 失败");
+            tracing::warn!(path = %path.display(), error = %e, "读取 IDENTITY.md 元数据失败");
+            return String::new();
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        tracing::warn!(
+            path = %path.display(),
+            "拒绝加载符号链接或非普通文件 IDENTITY.md（C-03）"
+        );
+        return String::new();
+    }
+    match minicoding_core::util::read_file_bounded_utf8(path, MAX_IDENTITY_BYTES) {
+        Ok(content) => content,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "加载 IDENTITY.md 失败");
             String::new()
         }
     }
+}
+
+/// 解析派生 provider（fallback / small / role）的有效 API key：
+/// 当未显式配置 `override_key` 且 `effective_base` 指向本机环回端点而主端点为远端云服务时，
+/// 返回空串，绝不将云端 `OPENAI_API_KEY` 外发至本机 Ollama/vLLM（C-04）。
+fn resolve_derived_api_key<'a>(
+    override_key: Option<&'a str>,
+    effective_base: &str,
+    main_base: &str,
+    main_key: &'a str,
+) -> &'a str {
+    if let Some(k) = override_key {
+        return k;
+    }
+    if minicoding_providers::is_loopback_api_base(effective_base)
+        && !minicoding_providers::is_loopback_api_base(main_base)
+    {
+        return "";
+    }
+    main_key
 }
 
 pub(crate) fn load_project_doc_sync(workdir: &Utf8PathBuf) -> minicoding_core::prompt::ProjectDoc {
@@ -179,7 +220,8 @@ pub(crate) fn build_main_provider(
     for fb in &cfg.fallbacks {
         let fb_kind = fb.kind.as_deref().unwrap_or(kind);
         let fb_base = fb.api_base.as_deref().unwrap_or(&cfg.api_base);
-        let fb_key = fb.api_key.as_deref().unwrap_or(&cfg.api_key);
+        let fb_key =
+            resolve_derived_api_key(fb.api_key.as_deref(), fb_base, &cfg.api_base, &cfg.api_key);
         match build_single_provider(
             fb_kind,
             fb.name.clone(),
@@ -213,15 +255,14 @@ pub(crate) fn build_small_provider(
     small_cfg: &SmallProviderConfig,
     main_cfg: &ProviderConfig,
 ) -> Result<OpenAiProvider, minicoding_core::model::LlmError> {
-    let api_base = small_cfg
-        .api_base
-        .clone()
-        .unwrap_or_else(|| main_cfg.api_base.clone());
-    let api_key = small_cfg
-        .api_key
-        .clone()
-        .unwrap_or_else(|| main_cfg.api_key.clone());
-    OpenAiProvider::new(&api_base, &api_key, &small_cfg.model)
+    let api_base = small_cfg.api_base.as_deref().unwrap_or(&main_cfg.api_base);
+    let api_key = resolve_derived_api_key(
+        small_cfg.api_key.as_deref(),
+        api_base,
+        &main_cfg.api_base,
+        &main_cfg.api_key,
+    );
+    OpenAiProvider::new(api_base, api_key, &small_cfg.model)
 }
 
 /// 按 `[provider.roles]` 装配 [`RoleRouter`]，未显式配置的角色自动回退至 `default_provider`。
@@ -238,7 +279,12 @@ pub(crate) fn build_role_router(
     for (&role, role_cfg) in &cfg.roles {
         let r_kind = role_cfg.kind.as_deref().unwrap_or(default_kind);
         let r_base = role_cfg.api_base.as_deref().unwrap_or(&cfg.api_base);
-        let r_key = role_cfg.api_key.as_deref().unwrap_or(&cfg.api_key);
+        let r_key = resolve_derived_api_key(
+            role_cfg.api_key.as_deref(),
+            r_base,
+            &cfg.api_base,
+            &cfg.api_key,
+        );
         match build_single_provider(
             r_kind,
             role_cfg.name.clone(),
@@ -263,4 +309,50 @@ pub(crate) fn build_role_router(
         }
     }
     router
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::pedantic)]
+    use super::*;
+
+    #[test]
+    fn resolve_derived_api_key_strips_cloud_key_for_loopback_override() {
+        assert_eq!(
+            resolve_derived_api_key(
+                None,
+                "http://127.0.0.1:11434/v1",
+                "https://api.openai.com/v1",
+                "sk-cloud-secret"
+            ),
+            ""
+        );
+        assert_eq!(
+            resolve_derived_api_key(
+                None,
+                "https://api.openai.com/v1",
+                "https://api.openai.com/v1",
+                "sk-cloud-secret"
+            ),
+            "sk-cloud-secret"
+        );
+        assert_eq!(
+            resolve_derived_api_key(
+                Some("sk-local-explicit"),
+                "http://127.0.0.1:11434/v1",
+                "https://api.openai.com/v1",
+                "sk-cloud-secret"
+            ),
+            "sk-local-explicit"
+        );
+    }
+
+    #[test]
+    fn load_identity_from_path_caps_size_safely() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let p = tmp.path().join("IDENTITY.md");
+        std::fs::write(&p, "A".repeat(MAX_IDENTITY_BYTES + 1024)).expect("write");
+        let loaded = load_identity_from_path(&p);
+        assert_eq!(loaded.len(), MAX_IDENTITY_BYTES);
+    }
 }

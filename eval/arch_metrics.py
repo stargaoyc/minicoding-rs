@@ -1972,7 +1972,9 @@ def evaluate_invariants() -> dict[str, dict]:
         and "root.clone()" not in catalog_sync_rs
         and "tokio::fs::remove_file(&tmp).await" in tools_util_rs
         and "symlink_metadata(&raw_candidate)" in fs_delete_rs
-        and 'for harness_dir in [".minicoding", ".agents"]' in bwrap_rs
+        and '".minicoding"' in bwrap_rs
+        and '".agents"' in bwrap_rs
+        and '"--ro-bind"' in bwrap_rs
         and "fn percent_decode_query_value(" in http_guard_rs
         and "req.method() != axum::http::Method::GET" in http_guard_rs
         and "no BM25 hits" in auto_contrib_rs
@@ -2904,6 +2906,42 @@ def evaluate_invariants() -> dict[str, dict]:
         and "creation_flags(0x0800_0000)" in review_cmd_33
         and "redact(stderr.trim())" in review_cmd_33,
         "Invariant #142 failed: must guard .mcp.json/.claude/.cursor/.idea/.venv/bin/node_modules/.bin in patch_rules.rs, block Docker/Podman escapes & venv/node_modules/.bin shell tampering in shell_ast/analyzer.rs, deny docker.sock & .claude/.cursor in macos.rs Seatbelt, strip cloud keys on loopback serve.rs overrides, and set CREATE_NO_WINDOW + redact stderr in review.rs",
+    )
+
+    # 143. Thirty-Fourth-Pass Derived Provider Loopback Key Isolation, Bounded IDENTITY.md,
+    # Bubblewrap Socket/Shim Parity, ACP Lifecycle & Cold-Cancel Guard, Mask Unified-Diff Parser & Post-Compact Rewind Guard:
+    # - Add `resolve_derived_api_key` in `sdk/provider_setup.rs` so loopback fallback/small/role overrides never leak cloud `api_key`,
+    #   and enforce symlink + 64 KiB cap (`MAX_IDENTITY_BYTES`) in `load_identity_from_path`;
+    # - Mask `/var/run/docker.sock` / `/run/docker.sock` / `/run/podman/podman.sock` and overlay `.claude`/`.cursor`/`.venv/bin`/`node_modules/.bin`
+    #   read-only in `minicoding-sandbox/src/bwrap.rs`;
+    # - Add RAII `AcpShutdownGuard` (`shutdown_all`), switch ACP cancel/delete to `cancel_if_loaded`, and verify `meta.is_dir()` in `acp_handlers.rs`;
+    # - Clean stale non-OpenAI comments in `providers/src/common/router.rs`;
+    # - Reuse `unified_diff_header_lines` in `compress/mask.rs::extract_patch_paths`;
+    # - Refuse stale pre-compaction `ConversationOnly` rewind fallback in `rt_checkpoint.rs`.
+    prov_setup_34 = strip_test_module(read_text("crates/minicoding-app/src/sdk/provider_setup.rs"))
+    bwrap_34 = strip_test_module(read_text("crates/minicoding-sandbox/src/bwrap.rs"))
+    acp_34 = strip_test_module(read_text("crates/minicoding-app/src/server/acp.rs"))
+    acp_h_34 = strip_test_module(read_text("crates/minicoding-app/src/server/acp_handlers.rs"))
+    router_34 = strip_test_module(read_text("crates/minicoding-providers/src/common/router.rs"))
+    mask_34 = strip_test_module(read_text("crates/minicoding-core/src/context/engine/compress/mask.rs"))
+    rt_cp_34 = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt_checkpoint.rs"))
+    record(
+        "thirty_fourth_pass_derived_loopback_key_bwrap_parity_acp_lifecycle_mask_diff_and_post_compact_rewind",
+        "fn resolve_derived_api_key<" in prov_setup_34
+        and "MAX_IDENTITY_BYTES" in prov_setup_34
+        and "read_file_bounded_utf8(" in prov_setup_34
+        and "/var/run/docker.sock" in bwrap_34
+        and '".venv/bin"' in bwrap_34
+        and '"node_modules/.bin"' in bwrap_34
+        and "struct AcpShutdownGuard" in acp_34
+        and "cancel_if_loaded(" in acp_34
+        and "mgr.cancel(" not in acp_34
+        and "meta.is_dir()" in acp_h_34
+        and "cancel_if_loaded(" in acp_h_34
+        and "Anthropic" not in router_34
+        and "crate::util::unified_diff_header_lines(" in mask_34
+        and "if self.compacted_through_message_id().is_some()" in rt_cp_34,
+        "Invariant #143 failed: must isolate loopback keys & bound IDENTITY.md in provider_setup.rs, mask sockets & protect shims/IDE dirs in bwrap.rs, guard ACP shutdown/cancel_if_loaded/is_dir, clean router.rs docs, reuse unified_diff_header_lines in mask.rs, and guard post-compaction ConversationOnly rewind in rt_checkpoint.rs",
     )
 
     return checks

@@ -125,12 +125,25 @@ fn normalize_track_path(raw: &str) -> String {
 
 fn extract_patch_paths(patch: &str) -> HashSet<String> {
     let mut paths = HashSet::new();
-    for line in patch.lines() {
-        if let Some(rest) = line.strip_prefix("+++ b/") {
-            let norm = normalize_track_path(rest);
-            if !norm.is_empty() {
-                paths.insert(norm);
-            }
+    // 复用 `util::unified_diff_header_lines` 单一事实源：跳过 hunk 正文并覆盖新增/修改/删除文件头。
+    for line in crate::util::unified_diff_header_lines(patch) {
+        let raw = line
+            .strip_prefix("+++ ")
+            .or_else(|| line.strip_prefix("--- "))
+            .map(|r| r.split('\t').next().unwrap_or(r).trim());
+        let Some(raw) = raw else {
+            continue;
+        };
+        if raw.is_empty() || raw == "/dev/null" {
+            continue;
+        }
+        let rel = raw
+            .strip_prefix("b/")
+            .or_else(|| raw.strip_prefix("a/"))
+            .unwrap_or(raw);
+        let norm = normalize_track_path(rel);
+        if !norm.is_empty() {
+            paths.insert(norm);
         }
     }
     paths

@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 142,
-    "total": 142,
+    "passed": 143,
+    "total": 143,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -589,6 +589,10 @@
       "thirty_third_pass_trust_handoff_docker_escape_seatbelt_socket_serve_loopback_key_and_review_hygiene": {
         "passed": true,
         "detail": "Invariant #142 failed: must guard .mcp.json/.claude/.cursor/.idea/.venv/bin/node_modules/.bin in patch_rules.rs, block Docker/Podman escapes & venv/node_modules/.bin shell tampering in shell_ast/analyzer.rs, deny docker.sock & .claude/.cursor in macos.rs Seatbelt, strip cloud keys on loopback serve.rs overrides, and set CREATE_NO_WINDOW + redact stderr in review.rs"
+      },
+      "thirty_fourth_pass_derived_loopback_key_bwrap_parity_acp_lifecycle_mask_diff_and_post_compact_rewind": {
+        "passed": true,
+        "detail": "Invariant #143 failed: must isolate loopback keys & bound IDENTITY.md in provider_setup.rs, mask sockets & protect shims/IDE dirs in bwrap.rs, guard ACP shutdown/cancel_if_loaded/is_dir, clean router.rs docs, reuse unified_diff_header_lines in mask.rs, and guard post-compaction ConversationOnly rewind in rt_checkpoint.rs"
       }
     }
   }

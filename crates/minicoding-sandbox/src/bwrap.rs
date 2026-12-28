@@ -63,14 +63,30 @@ pub fn build_bwrap_args(
         }
     }
 
+    // 容器 Daemon Socket 遮蔽（防 CVE-2026-73218 类特权容器逃逸，与 macOS Seatbelt 对齐）
+    for sock in [
+        "/var/run/docker.sock",
+        "/run/docker.sock",
+        "/run/podman/podman.sock",
+    ] {
+        let sock_path = Path::new(sock);
+        if let Ok(meta) = std::fs::symlink_metadata(sock_path)
+            && !meta.file_type().is_dir()
+        {
+            out.push(OsString::from("--ro-bind"));
+            out.push(OsString::from("/dev/null"));
+            out.push(OsString::from(sock));
+        }
+    }
+
     if let SandboxPolicy::WorkspaceWrite { workdir, writable } = policy {
         let wd_path = Path::new(workdir.as_str());
         if wd_path.exists() {
             out.push(OsString::from("--bind"));
             out.push(OsString::from(workdir.as_str()));
             out.push(OsString::from(workdir.as_str()));
-            // 在可写 workdir 之上将真实存在的 VCS 元数据目录及 C-23 规则目录（.minicoding / .agents）
-            // 重新覆盖为只读（OS 层纵深防御，弥补 Landlock 并集语义限制）。
+            // 在可写 workdir 之上将真实存在的 VCS 元数据目录、C-23 规则/IDE 目录及工作区可执行 shim
+            // 重新覆盖为只读（OS 层纵深防御，弥补 Landlock 并集语义限制并防御 Trust Handoff 攻击）。
             for vcs in vcs_protected_dirs(wd_path) {
                 if vcs.exists() {
                     out.push(OsString::from("--ro-bind"));
@@ -78,8 +94,16 @@ pub fn build_bwrap_args(
                     out.push(vcs.as_os_str().to_os_string());
                 }
             }
-            for harness_dir in [".minicoding", ".agents"] {
-                let p = wd_path.join(harness_dir);
+            for protected_rel in [
+                ".minicoding",
+                ".agents",
+                ".claude",
+                ".cursor",
+                ".venv/bin",
+                "venv/bin",
+                "node_modules/.bin",
+            ] {
+                let p = wd_path.join(protected_rel);
                 if p.exists() {
                     out.push(OsString::from("--ro-bind"));
                     out.push(p.as_os_str().to_os_string());
@@ -200,8 +224,14 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let git_dir = tmp.path().join(".git");
         let agents_dir = tmp.path().join(".agents");
+        let claude_dir = tmp.path().join(".claude");
+        let venv_bin = tmp.path().join(".venv").join("bin");
+        let nm_bin = tmp.path().join("node_modules").join(".bin");
         std::fs::create_dir(&git_dir).expect("mkdir .git");
         std::fs::create_dir(&agents_dir).expect("mkdir .agents");
+        std::fs::create_dir(&claude_dir).expect("mkdir .claude");
+        std::fs::create_dir_all(&venv_bin).expect("mkdir .venv/bin");
+        std::fs::create_dir_all(&nm_bin).expect("mkdir node_modules/.bin");
         let wd = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8");
 
         let policy = SandboxPolicy::WorkspaceWrite {
@@ -233,13 +263,20 @@ mod tests {
                 .any(|w| w[0] == "--ro-bind" && w[1] == git_str),
             "existing .git directory must be overlaid read-only: {rendered:?}"
         );
-        let agents_str = agents_dir.to_string_lossy().into_owned();
-        assert!(
-            rendered
-                .windows(3)
-                .any(|w| w[0] == "--ro-bind" && w[1] == agents_str),
-            "existing .agents directory must be overlaid read-only: {rendered:?}"
-        );
+        for (label, dir) in [
+            (".agents", agents_dir),
+            (".claude", claude_dir),
+            (".venv/bin", venv_bin),
+            ("node_modules/.bin", nm_bin),
+        ] {
+            let dir_str = dir.to_string_lossy().into_owned();
+            assert!(
+                rendered
+                    .windows(3)
+                    .any(|w| w[0] == "--ro-bind" && w[1] == dir_str),
+                "existing {label} directory must be overlaid read-only: {rendered:?}"
+            );
+        }
     }
 
     #[test]

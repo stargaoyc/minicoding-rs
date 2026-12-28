@@ -46,6 +46,69 @@ impl Runtime {
             .await
     }
 
+    /// 尝试按独立对话锚点执行 `RewindMode::ConversationOnly` 回溯；
+    /// 若无有效锚点且发生过 L2/L3 压缩则返回错误，防止误回退至压缩前过期消息计数。
+    async fn try_rewind_conversation_anchor(
+        &self,
+        steps: usize,
+    ) -> Result<Option<crate::journal::RewindReport>, RuntimeError> {
+        let current_snap = self.ctx.snapshot().await;
+        let current_len = current_snap.messages.len();
+        let popped_anchor = {
+            let mut anchors = self
+                .turn_msg_anchors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // 丢弃因 L2/L3 压缩导致消息变短后已失效的锚点（避免空操作回溯仍返回 Ok）。
+            anchors.retain(|&a| a < current_len);
+            let mut last = None;
+            for _ in 0..steps {
+                match anchors.pop() {
+                    Some(a) => last = Some(a),
+                    None => break,
+                }
+            }
+            last
+        };
+        if let Some(target_count) = popped_anchor {
+            let prev_compacted = self.compacted_through_message_id();
+            let mut restored = current_snap.messages.clone();
+            restored.truncate(target_count);
+            let restored_len = restored.len();
+            self.redo_conv_only_stack
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((current_snap.messages, target_count, prev_compacted));
+            self.redo_order
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(RedoKind::ConvOnly);
+            self.ctx
+                .restore(crate::context::ContextSnapshot {
+                    messages: restored,
+                    token_count: 0,
+                })
+                .await;
+            self.persist_snapshot_now().await;
+            let report = crate::journal::RewindReport {
+                checkpoint_id: format!("conv-anchor-{restored_len}"),
+                tree_sha: String::new(),
+                restored_message_count: restored_len,
+                mode: crate::journal::RewindMode::ConversationOnly,
+                redo_available: true,
+            };
+            self.record_rewind_audit("rewind", steps, &report).await;
+            return Ok(Some(report));
+        }
+        if self.compacted_through_message_id().is_some() {
+            return Err(RuntimeError::Config(
+                "rewind failed: 当前对话已发生压缩且无可用的压缩后轮次锚点，无法仅回溯至压缩前消息位置"
+                    .to_string(),
+            ));
+        }
+        Ok(None)
+    }
+
     /// 经独立 Shadow Git 检查点回溯工作区代码与/或对话历史（`/rewind [steps]`）。
     ///
     /// 当 `mode == RewindMode::ConversationOnly` 且当前会话存在独立对话锚点（`turn_msg_anchors`）时，
@@ -59,55 +122,10 @@ impl Runtime {
         mode: crate::journal::RewindMode,
     ) -> Result<crate::journal::RewindReport, RuntimeError> {
         let steps = steps.max(1);
-        if mode == crate::journal::RewindMode::ConversationOnly {
-            let current_snap = self.ctx.snapshot().await;
-            let current_len = current_snap.messages.len();
-            let popped_anchor = {
-                let mut anchors = self
-                    .turn_msg_anchors
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // 丢弃因 L2/L3 压缩导致消息变短后已失效的锚点（避免空操作回溯仍返回 Ok）。
-                anchors.retain(|&a| a < current_len);
-                let mut last = None;
-                for _ in 0..steps {
-                    match anchors.pop() {
-                        Some(a) => last = Some(a),
-                        None => break,
-                    }
-                }
-                last
-            };
-            if let Some(target_count) = popped_anchor {
-                let prev_compacted = self.compacted_through_message_id();
-                let mut restored = current_snap.messages.clone();
-                restored.truncate(target_count);
-                let restored_len = restored.len();
-                self.redo_conv_only_stack
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push((current_snap.messages, target_count, prev_compacted));
-                self.redo_order
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(RedoKind::ConvOnly);
-                self.ctx
-                    .restore(crate::context::ContextSnapshot {
-                        messages: restored,
-                        token_count: 0,
-                    })
-                    .await;
-                self.persist_snapshot_now().await;
-                let report = crate::journal::RewindReport {
-                    checkpoint_id: format!("conv-anchor-{restored_len}"),
-                    tree_sha: String::new(),
-                    restored_message_count: restored_len,
-                    mode,
-                    redo_available: true,
-                };
-                self.record_rewind_audit("rewind", steps, &report).await;
-                return Ok(report);
-            }
+        if mode == crate::journal::RewindMode::ConversationOnly
+            && let Some(report) = self.try_rewind_conversation_anchor(steps).await?
+        {
+            return Ok(report);
         }
 
         let workdir = self.workspace_snapshot().workdir;

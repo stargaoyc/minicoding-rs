@@ -137,11 +137,11 @@ impl LlmProvider for FallbackProvider {
                     break;
                 };
                 // 故障转移至备选 backend 时清空主模型名覆盖，让备选 backend 使用自身配置的模型
-                // （避免将主模型名如 `gpt-4o` 发往 Anthropic/DeepSeek 引发 400）。
+                // （避免将主模型名发往不支持该模型 ID 的备用 OpenAI 兼容网关引发 400）。
                 if idx != 0 {
                     candidate_req.params.model.clear();
                 }
-                // 探测流式首帧错误（如 Anthropic overloaded_error / Responses API response.failed），
+                // 探测流式首帧错误（如 OpenAI 兼容网关流内 error / Responses API response.failed），
                 // 确保 HTTP 200 后的立即流内故障也能触发冷却并切换至备选后端。
                 let probed = match backend.chat_stream(candidate_req).await {
                     Ok(mut stream) => match stream.next().await {

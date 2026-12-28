@@ -75,6 +75,14 @@ pub(super) async fn handle_new_session(
             .map_err(|e| {
                 AcpError::Protocol(format!("工作目录不存在或不可访问：{raw_workdir}（{e}）"))
             })?;
+        let meta = tokio::fs::metadata(&canonical).await.map_err(|e| {
+            AcpError::Protocol(format!("无法读取工作目录元数据：{raw_workdir}（{e}）"))
+        })?;
+        if !meta.is_dir() {
+            return Err(AcpError::Protocol(format!(
+                "工作目录必须是目录而非文件：{raw_workdir}"
+            )));
+        }
         camino::Utf8PathBuf::from_path_buf(canonical)
             .map_err(|_| AcpError::Protocol(format!("工作目录非 UTF-8：{raw_workdir}")))?
     };
@@ -173,6 +181,7 @@ pub(super) async fn handle_delete_session(
         session_id: String,
     }
     let p: DeleteParams = serde_json::from_value(params)?;
+    let _ = mgr.cancel_if_loaded(&p.session_id);
     let deleted = mgr.delete_persistent(&p.session_id).await;
     write_ok_response(stdout, id, serde_json::json!({ "deleted": deleted })).await
 }

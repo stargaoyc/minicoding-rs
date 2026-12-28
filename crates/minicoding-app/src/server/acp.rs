@@ -69,6 +69,15 @@ enum PendingAcpRequest {
     Elicitation { session_id: String, perm_id: String },
 }
 
+/// RAII 守卫：ACP stdio 服务无论以 `shutdown`、EOF 还是错误退出，均调用 `SessionManager::shutdown_all` 回收所有活跃 Actor。
+struct AcpShutdownGuard(Arc<SessionManager>);
+
+impl Drop for AcpShutdownGuard {
+    fn drop(&mut self) {
+        self.0.shutdown_all();
+    }
+}
+
 /// 启动标准 ACP v1 NDJSON stdio server：从 stdin 逐行读 JSON-RPC 消息，向 stdout 写出响应/通知。
 ///
 /// # Errors
@@ -76,6 +85,7 @@ enum PendingAcpRequest {
 pub async fn serve_acp(mgr: Arc<SessionManager>) -> Result<(), AcpError> {
     #[cfg(feature = "lsp-client")]
     let _lsp_guard = minicoding_tools::LspClientManager::shutdown_guard();
+    let _shutdown_guard = AcpShutdownGuard(mgr.clone());
 
     let stdout: Box<dyn AsyncWrite + Send + Unpin> = Box::new(tokio::io::stdout());
     let stdout: SharedStdout = Arc::new(Mutex::new(stdout));
@@ -239,7 +249,7 @@ async fn dispatch_message_with_caps(
             tracing::warn!(method = %method, error = %e, "request handler errored");
         }
     } else {
-        dispatch_notification(&mgr, method, params).await;
+        dispatch_notification(&mgr, method, params);
     }
     Ok(())
 }
@@ -302,14 +312,15 @@ async fn dispatch_request(
 }
 
 /// 分派标准 ACP v1 JSON-RPC Notification（无 id，不需响应）。
-async fn dispatch_notification(mgr: &Arc<SessionManager>, method: &str, params: serde_json::Value) {
+fn dispatch_notification(mgr: &Arc<SessionManager>, method: &str, params: serde_json::Value) {
     match method {
         "session/cancel" => {
             let p: CancelParams = serde_json::from_value(params).unwrap_or(CancelParams {
                 session_id: String::new(),
             });
-            if let Err(e) = mgr.cancel(&p.session_id).await {
-                tracing::warn!(session_id = %p.session_id, error = %e, "ACP cancel failed");
+            // 仅取消已加载到内存的活跃会话，避免为取消冷会话或不存在的会话触发 Runtime 懒加载。
+            if !mgr.cancel_if_loaded(&p.session_id) {
+                tracing::debug!(session_id = %p.session_id, "ACP cancel skipped: session not loaded");
             }
         }
         "initialized" => {
@@ -441,7 +452,7 @@ async fn handle_prompt(
                     handle_turn_message(mgr.clone(), stdout, &mut pending_acp_reqs, m).await?;
                 } else {
                     tracing::info!(session_id = %session_id, "ACP stdin EOF during turn");
-                    let _ = mgr.cancel(&session_id).await;
+                    let _ = mgr.cancel_if_loaded(&session_id);
                     break;
                 }
             }
@@ -489,8 +500,8 @@ async fn handle_turn_message(
                     .unwrap_or(CancelParams {
                         session_id: String::new(),
                     });
-            if let Err(e) = mgr.cancel(&p.session_id).await {
-                tracing::warn!(session_id = %p.session_id, error = %e, "ACP cancel failed");
+            if !mgr.cancel_if_loaded(&p.session_id) {
+                tracing::debug!(session_id = %p.session_id, "ACP cancel skipped: session not loaded");
             }
         }
         other => {
