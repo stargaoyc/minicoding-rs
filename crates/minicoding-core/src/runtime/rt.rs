@@ -72,8 +72,8 @@ pub(crate) enum RedoKind {
     Checkpoint,
 }
 
-/// 纯对话锚点回溯 Redo 快照：`(回溯前完整消息, 弹出锚点, 回溯前压缩分割线锚点)`。
-pub(crate) type RedoConvOnlyEntry = (Vec<Message>, usize, Option<String>);
+/// 纯对话锚点回溯 Redo 快照：`(回溯前完整消息, 全部弹出锚点[按原栈序], 回溯前压缩分割线锚点)`。
+pub(crate) type RedoConvOnlyEntry = (Vec<Message>, Vec<usize>, Option<String>);
 /// 检查点回溯 Redo 快照：`(回溯前完整消息, 回溯前压缩分割线锚点)`。
 pub(crate) type RedoMessagesEntry = (Vec<Message>, Option<String>);
 

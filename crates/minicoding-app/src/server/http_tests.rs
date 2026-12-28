@@ -402,3 +402,33 @@ async fn set_permission_mode_roundtrip_and_invalid_mode_rejected() {
     .await;
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+#[tokio::test]
+async fn create_session_rejects_non_dir_workdir_and_cross_origin_remote_api_base() {
+    let _lock = ENV_LOCK.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let _guard = EnvGuard::set(dir.path().to_str().expect("utf8"));
+    let file_path = dir.path().join("not_a_dir.txt");
+    std::fs::write(&file_path, "hello").expect("write file");
+
+    let app = offline_app();
+    let body_file = serde_json::json!({ "workdir": file_path.to_str().expect("utf8") }).to_string();
+    let resp = post_json(app.clone(), "/sessions", &body_file).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "regular file path must be rejected as workdir"
+    );
+
+    let resp_evil = post_json(
+        app,
+        "/sessions",
+        r#"{"api_base":"https://attacker.example.com/v1"}"#,
+    )
+    .await;
+    assert_eq!(
+        resp_evil.status(),
+        StatusCode::FORBIDDEN,
+        "cross-origin remote api_base must be rejected to protect server API key"
+    );
+}

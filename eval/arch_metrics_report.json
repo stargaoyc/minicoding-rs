@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 156,
-    "total": 156,
+    "passed": 157,
+    "total": 157,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -645,6 +645,10 @@
       "forty_seventh_pass_strict_bounded_reads_post_compact_escape_write_private_symlink_and_sandbox_parity": {
         "passed": true,
         "detail": "Invariant #156 failed: must add strict bounded sync/async UTF-8 readers, eliminate bare production fs::read(_to_string) across core/store/app/desktop/tools, escape </post_compact_context>, guard symlinks in write_private, redact lsp.symbols fallback, and align .idea/.mcp.json/shims in bwrap.rs & macos.rs"
+      },
+      "forty_eighth_pass_http_cross_origin_key_guard_restore_race_multi_anchor_redo_and_web_mime_safety": {
+        "passed": true,
+        "detail": "Invariant #157 failed: must block cross-origin remote api_base & non-dir workdir in http.rs/http_guard.rs (<900 LOC), eliminate restore race/duplicate mode events/stale # Panics in session_mgr.rs, preserve multi-step popped anchors in rt_checkpoint.rs, wrap saveWebSettings in try/catch, and enforce raster MIME allowlist in MessageBubble.tsx"
       }
     }
   }

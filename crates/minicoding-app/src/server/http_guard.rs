@@ -137,6 +137,41 @@ pub(super) fn is_allowed_host_header(host: &str, extra_allowed: &[String]) -> bo
     extra_allowed.iter().any(|allowed| allowed == &bare)
 }
 
+/// 解析并校验 `POST /sessions` 请求中的工作目录（canonicalize + `is_dir()` + UTF-8）。
+pub(super) async fn resolve_session_workdir(
+    raw: Option<&str>,
+) -> Result<Option<camino::Utf8PathBuf>, super::HttpError> {
+    let Some(wd) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let canon = tokio::fs::canonicalize(wd)
+        .await
+        .map_err(|_| super::HttpError {
+            status: axum::http::StatusCode::BAD_REQUEST,
+            message: format!(
+                "工作目录不存在或不可访问：{wd}（请检查路径拼写，或使用目录选择器选择真实存在的目录）"
+            ),
+        })?;
+    let meta = tokio::fs::metadata(&canon)
+        .await
+        .map_err(|_| super::HttpError {
+            status: axum::http::StatusCode::BAD_REQUEST,
+            message: format!("无法读取工作目录元数据：{wd}"),
+        })?;
+    if !meta.is_dir() {
+        return Err(super::HttpError {
+            status: axum::http::StatusCode::BAD_REQUEST,
+            message: format!("工作目录必须是目录而非文件：{wd}"),
+        });
+    }
+    camino::Utf8PathBuf::from_path_buf(canon)
+        .map(Some)
+        .map_err(|_| super::HttpError {
+            status: axum::http::StatusCode::BAD_REQUEST,
+            message: format!("工作目录非 UTF-8：{wd}"),
+        })
+}
+
 /// 校验 `POST /sessions` 传入的自定义 `api_base`（防 SSRF 与云元数据/非 HTTP 协议注入）。
 ///
 /// 放行 `http://` 与 `https://`（含本机 Ollama/vLLM 环回与私网代理），拦截非 HTTP scheme、

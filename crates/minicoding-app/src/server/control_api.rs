@@ -207,7 +207,7 @@ pub struct ProbeModelsBody {
 
 /// 判定两个 HTTP(S) URL 是否严格同源（scheme + host + effective port，且不含 `@` userinfo），
 /// 防止用户传入第三方 `api_base` 时将服务端持有的云端 `api_key` 转发至外部主机（SSRF 凭证外泄防护，C-04）。
-fn same_url_origin(a: &str, b: &str) -> bool {
+pub(super) fn same_url_origin(a: &str, b: &str) -> bool {
     fn parse_origin(raw: &str) -> Option<(String, String, u16)> {
         let uri = raw.trim().parse::<axum::http::Uri>().ok()?;
         let scheme = uri.scheme_str()?.to_ascii_lowercase();

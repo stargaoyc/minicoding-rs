@@ -70,9 +70,6 @@ impl SessionManager {
     }
 
     /// 列出所有会话（内存活跃 + 磁盘历史合并，计数/摘要以 SQLite 主库为准）。
-    ///
-    /// # Panics
-    /// 内部 `sessions` Mutex poisoned 时 panic。
     pub fn list_sessions(&self) -> Vec<SessionMeta> {
         self.evict_idle_sessions();
         let disk_metas = self

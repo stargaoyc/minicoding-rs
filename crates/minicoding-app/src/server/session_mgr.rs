@@ -355,19 +355,21 @@ impl SessionManager {
     ///
     /// 先查重（并发恢复竞争时复用已注册会话，避免重复 spawn 订阅循环），
     /// 再 spawn 常驻 `Event::TaskUpdated` 订阅，把任务快照写入 `task_state`
-    /// （供 HTTP 查询）。任务权威源是 `TaskStore`（task.create/update 工具），
-    /// 此处仅镜像其变更；会话删除后广播 sender drop，receiver 收到 closed，
-    /// task 自然退出。
-    /// `Lagged` 必须续跑：总线承载大量 `Token` 事件，订阅者必然周期性落后
-    ///（`broadcast` 容量耗尽时丢历史事件），若退出则任务快照永久停更。
-    ///
-    /// # Panics
-    /// 内部 `sessions` Mutex poisoned 时 panic。
+    /// （供 HTTP 查询）。
     fn insert_session(
         &self,
         runtime: Arc<Runtime>,
         pending: PendingPermissions,
     ) -> Arc<ServerSession> {
+        self.insert_session_checked(runtime, pending).0
+    }
+
+    /// 原子查重注册会话，返回 `(会话引用, 是否由本次调用首次插入)`，供 `restore_session` 避免并发败者重复改写胜者状态。
+    fn insert_session_checked(
+        &self,
+        runtime: Arc<Runtime>,
+        pending: PendingPermissions,
+    ) -> (Arc<ServerSession>, bool) {
         let session_id = runtime.session().id.clone();
         {
             let guard = self
@@ -375,7 +377,7 @@ impl SessionManager {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(existing) = guard.get(&session_id) {
-                return existing.clone();
+                return (existing.clone(), false);
             }
         }
         let session = Arc::new(ServerSession::new(runtime, pending));
@@ -390,7 +392,7 @@ impl SessionManager {
                 let existing = existing.clone();
                 drop(guard);
                 session.actor.shutdown();
-                return existing;
+                return (existing, false);
             }
             guard.insert(session_id, session.clone());
             // Metrics：活跃会话数 gauge
@@ -398,7 +400,7 @@ impl SessionManager {
         }
 
         Self::spawn_session_tasks(&session);
-        session
+        (session, true)
     }
 
     /// 为已确认注册的会话启动单一后台 sequencer 任务（同时镜像 `TaskUpdated` 并推送 cursor/SSE）。
@@ -447,9 +449,6 @@ impl SessionManager {
     ///
     /// 同步函数消除 `async fn(&self, &str)` 的 future 生命周期参数，
     /// 避免 axum Handler HRTB 冲突。
-    ///
-    /// # Panics
-    /// 内部 `sessions` Mutex poisoned 时 panic。
     #[must_use]
     pub fn get(&self, session_id: &str) -> Option<Arc<ServerSession>> {
         let guard = self
@@ -506,53 +505,14 @@ impl SessionManager {
         };
         // 1. 从磁盘加载会话（事件流重放优先，消息日志回退）
         let (session, security) = self.load_session_from_disk(disk, session_id).await?;
-        // 2. 构造 Runtime（预加载会话；workdir 覆盖为会话原工作目录）
+        // 2. 构造 Runtime（预加载会话；workdir 与快照恢复的 permission_mode 在构造期直接注入，
+        //    避免每次冷会话恢复都向 SQLite 追加冗余 `PermissionModeChanged` 事件）。
         let mut params = self.default_params.clone();
         params.workdir = session.workdir.clone();
-        // 恢复会话同样重锚定 OS 沙箱策略——
-        // 默认策略内嵌服务端 workdir，跨机器/多目录会话恢复时 landlock 可写根
-        // 与应用层 C-03 失配。
         params.sandbox_policy = params.sandbox_policy.with_workdir(&params.workdir);
-        let pending: PendingPermissions = Arc::new(TokioMutex::new(HashMap::new()));
-        let prompter: Arc<dyn minicoding_core::policy::PermissionPrompter> = Arc::new(
-            ServerPrompter::new(pending.clone(), self.permission_timeout),
-        );
-        let shared = self.disk.as_ref().map(|d| d.bundle.clone());
-        let runtime = build_runtime_with_storage(&params, prompter, Some(session), shared)
-            .map_err(|e| SessionManagerError::BuildFailed(e.to_string()))?;
-        let runtime = Arc::new(runtime);
-        // 3. 回填历史上下文到 ContextManager + 初始化事件流（幂等：确保重启/驱逐重载后 LLM 与 ACP `session/load` 完整保留上下文）
-        runtime
-            .restore_history()
-            .await
-            .map_err(|e| SessionManagerError::BuildFailed(e.to_string()))?;
-        runtime
-            .init_event_stream()
-            .await
-            .map_err(|e| SessionManagerError::BuildFailed(e.to_string()))?;
-        // 4. 注册（insert_session 内部查重，并发恢复安全）并回填持久化任务列表
-        let session = self.insert_session(runtime, pending);
-        if let Some(sqlite) = disk.bundle.sqlite_store()
-            && let Ok(persisted_tasks) =
-                sqlite.load_tasks_for_session(&session_id.to_string()).await
-            && !persisted_tasks.is_empty()
-        {
-            let mut state = session
-                .task_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.is_empty() {
-                *state = persisted_tasks;
-            }
-        }
-        // 5. ：还原快照持久化的安全上下文。在 insert 之后应用——并发竞争时
-        //    `insert_session` 可能返回已注册实例，对注册实例操作才有效；在
-        //    seed_cursor 之前应用——set_mode 触发的 `PermissionModeChanged` 已
-        //    持久化并计入 seq，cursor 播种保持连续。经 sequencer task 分配 seq，
-        //    SSE 订阅端可见模式恢复事件。
         if let Some(sec) = &security {
             if let Some(mode) = sec.permission_mode {
-                let _ = session.actor.set_permission_mode(mode).await;
+                params.permission_mode = mode;
                 tracing::info!(
                     session = %session_id,
                     mode = ?mode,
@@ -564,11 +524,6 @@ impl SessionManager {
                     "snapshot has no persisted permission_mode (pre-v3 snapshot); \
                      falling back to server default"
                 );
-            }
-            if let Some(compacted_id) = &sec.compacted_through_message_id {
-                session
-                    .runtime
-                    .set_compacted_through_message_id(Some(compacted_id.clone()));
             }
             if let Some(preset) = &sec.sandbox_preset {
                 let current = params.sandbox_policy.preset_tag();
@@ -583,9 +538,48 @@ impl SessionManager {
                 }
             }
         }
-        // 6. ：按持久化进度播种 SSE cursor——
-        //    此后新事件 seq 与重启前连续，Last-Event-ID 重连可走 durable
-        //    recovery 而非误判不可恢复。
+        let pending: PendingPermissions = Arc::new(TokioMutex::new(HashMap::new()));
+        let prompter: Arc<dyn minicoding_core::policy::PermissionPrompter> = Arc::new(
+            ServerPrompter::new(pending.clone(), self.permission_timeout),
+        );
+        let shared = self.disk.as_ref().map(|d| d.bundle.clone());
+        let runtime = build_runtime_with_storage(&params, prompter, Some(session), shared)
+            .map_err(|e| SessionManagerError::BuildFailed(e.to_string()))?;
+        if let Some(compacted_id) = security
+            .as_ref()
+            .and_then(|sec| sec.compacted_through_message_id.as_ref())
+        {
+            runtime.set_compacted_through_message_id(Some(compacted_id.clone()));
+        }
+        let runtime = Arc::new(runtime);
+        // 3. 回填历史上下文到 ContextManager + 初始化事件流（幂等：确保重启/驱逐重载后 LLM 与 ACP `session/load` 完整保留上下文）
+        runtime
+            .restore_history()
+            .await
+            .map_err(|e| SessionManagerError::BuildFailed(e.to_string()))?;
+        runtime
+            .init_event_stream()
+            .await
+            .map_err(|e| SessionManagerError::BuildFailed(e.to_string()))?;
+        // 4. 原子查重注册：并发恢复败者直接返回胜者，避免重复改写胜者任务快照与 cursor。
+        let (session, inserted) = self.insert_session_checked(runtime, pending);
+        if !inserted {
+            return Ok(session);
+        }
+        if let Some(sqlite) = disk.bundle.sqlite_store()
+            && let Ok(persisted_tasks) =
+                sqlite.load_tasks_for_session(&session_id.to_string()).await
+            && !persisted_tasks.is_empty()
+        {
+            let mut state = session
+                .task_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.is_empty() {
+                *state = persisted_tasks;
+            }
+        }
+        // 5. 按持久化进度播种 SSE cursor——此后新事件 seq 与重启前连续，Last-Event-ID 重连可走 durable recovery。
         session.seed_cursor_from_runtime().await;
         Ok(session)
     }
@@ -688,7 +682,13 @@ impl SessionManager {
         session_id: &str,
         title: &str,
     ) -> Result<bool, SessionManagerError> {
-        let is_loaded = self.get(session_id).is_some();
+        let loaded = self.get(session_id);
+        let is_loaded = loaded.is_some();
+        if let Some(s) = &loaded {
+            // 手动重命名已锁定标题，置位 `title_generated` 避免首轮结束后浪费后台自动标题 LLM 调用。
+            s.title_generated
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let Some(sqlite) = self.disk.as_ref().and_then(|d| d.bundle.sqlite_store()) else {
             return Ok(is_loaded);
         };

@@ -96,7 +96,11 @@ export function loadWebSettings(): WebProviderSettings {
   return loadSavedWebSettings() ?? { ...DEFAULTS };
 }
 
-/** 保存 Web 模式设置到 localStorage。 */
+/** 保存 Web 模式设置到 localStorage（隐私模式或配额满时静默降级，不抛未捕获异常）。 */
 export function saveWebSettings(settings: WebProviderSettings): void {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // localStorage 不可用时忽略持久化错误，避免阻塞设置提交
+  }
 }

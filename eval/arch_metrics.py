@@ -1532,7 +1532,10 @@ def evaluate_invariants() -> dict[str, dict]:
         and "pub fn default_with_bundle(" in auto_mem_rs
         and "AutoMemory::default_with_bundle(" in sdk_builder
         and "AutoMemory::default_with_bundle(" in server_builder
-        and "tokio::fs::canonicalize(" in http_rs,
+        and (
+            "tokio::fs::canonicalize(" in http_rs
+            or "tokio::fs::canonicalize(" in http_guard_rs
+        ),
         "RFC-0007 Wave 1: AppContainer must enforce HANDLE_LIST + LPAC + LOCALAPPDATA env + safe toolchain RO dirs, fs2 & legacy lock.rs must be removed, toml must be 1.x, CLI must guide first-launch init, AutoMemory must use state.db::auto_memories, and HTTP create_session must use async canonicalize",
     )
 
@@ -3406,7 +3409,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and "read_file_strict_bounded_utf8_async(" in loader_47
         and "read_file_strict_bounded_utf8(" in desk_cfg_47
         and "read_file_strict_bounded_utf8(" in sdk_cred_47
-        and "read_file_bounded_utf8(" in init_47
+        and "read_file_strict_bounded_utf8(" in init_47
         and "read_file_strict_bounded_utf8_async(" in lsp_mgr_47
         and "policy::redact(&raw)" in lsp_tools_47
         and "read_file_strict_bounded_utf8(" in sym_ren_47
@@ -3418,6 +3421,46 @@ def evaluate_invariants() -> dict[str, dict]:
         and '".mcp.json"' in macos_47
         and '"node_modules/.bin"' in macos_47,
         "Invariant #156 failed: must add strict bounded sync/async UTF-8 readers, eliminate bare production fs::read(_to_string) across core/store/app/desktop/tools, escape </post_compact_context>, guard symlinks in write_private, redact lsp.symbols fallback, and align .idea/.mcp.json/shims in bwrap.rs & macos.rs",
+    )
+
+    # 157. Forty-Eighth-Pass Cross-Origin Remote `api_base` Key Protection + `workdir.is_dir()`,
+    # Race-Free `SessionManager::restore_session`, Multi-Step Rewind Anchor Preservation & Web Storage/MIME Hardening:
+    # - Reuse `control_api::same_url_origin` in `http.rs::create_session` to forbid cross-origin remote `api_base`
+    #   overrides (preventing server `api_key` & keyring exfiltration, C-04) and validate `workdir.is_dir()` via
+    #   `http_guard::resolve_session_workdir` (keeping `http.rs` < 900 LOC);
+    # - Add `insert_session_checked` in `session_mgr.rs` so concurrent restore losers exit early, pass snapshot
+    #   `permission_mode` at runtime build time (zero duplicate `PermissionModeChanged` events), mark `title_generated`
+    #   on manual rename, and clean stale `# Panics` docs in `session_mgr.rs` & `session_restore.rs`;
+    # - Preserve all popped anchors (`Vec<usize>`) in `RedoConvOnlyEntry` (`rt.rs` / `rt_checkpoint.rs`);
+    # - Wrap `saveWebSettings` in `try/catch` (`webSettings.ts`) and enforce safe raster MIME allowlist in `MessageBubble.tsx`.
+    http_48 = strip_test_module(read_text("crates/minicoding-app/src/server/http.rs"))
+    http_loc_48 = len(read_text("crates/minicoding-app/src/server/http.rs").splitlines())
+    http_guard_48 = strip_test_module(read_text("crates/minicoding-app/src/server/http_guard.rs"))
+    ctrl_48 = strip_test_module(read_text("crates/minicoding-app/src/server/control_api.rs"))
+    sess_mgr_48 = strip_test_module(read_text("crates/minicoding-app/src/server/session_mgr.rs"))
+    sess_res_48 = strip_test_module(read_text("crates/minicoding-app/src/server/session_restore.rs"))
+    rt_48 = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt.rs"))
+    rt_cp_48 = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt_checkpoint.rs"))
+    web_settings_48 = read_text("crates/minicoding-web/src/stores/webSettings.ts")
+    msg_bubble_48 = read_text("crates/minicoding-web/src/components/chat/MessageBubble.tsx")
+    record(
+        "forty_eighth_pass_http_cross_origin_key_guard_restore_race_multi_anchor_redo_and_web_mime_safety",
+        "pub(super) fn same_url_origin(" in ctrl_48
+        and "resolve_session_workdir(" in http_48
+        and "pub(super) async fn resolve_session_workdir(" in http_guard_48
+        and "!meta.is_dir()" in http_guard_48
+        and "same_url_origin(custom_base, &default.api_base)" in http_48
+        and http_loc_48 < 900
+        and "fn insert_session_checked(" in sess_mgr_48
+        and "if !inserted {" in sess_mgr_48
+        and "# Panics" not in sess_mgr_48
+        and "# Panics" not in sess_res_48
+        and "(Vec<Message>, Vec<usize>, Option<String>)" in rt_48
+        and ".extend(popped_anchors)" in rt_cp_48
+        and "try {\n    localStorage.setItem(STORAGE_KEY" in web_settings_48
+        and "SAFE_IMAGE_MIMES" in msg_bubble_48
+        and "function AttachmentImages(" in msg_bubble_48,
+        "Invariant #157 failed: must block cross-origin remote api_base & non-dir workdir in http.rs/http_guard.rs (<900 LOC), eliminate restore race/duplicate mode events/stale # Panics in session_mgr.rs, preserve multi-step popped anchors in rt_checkpoint.rs, wrap saveWebSettings in try/catch, and enforce raster MIME allowlist in MessageBubble.tsx",
     )
 
     return checks

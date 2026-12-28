@@ -61,4 +61,18 @@ describe("MessageBubble sandbox denial card", () => {
     expect(screen.queryByText(/沙箱拒绝/)).toBeNull();
     expect(screen.getByText(/file not found/)).toBeTruthy();
   });
+
+  it("图片附件仅放行安全位图 MIME，拦截 image/svg+xml", () => {
+    const msg = makeMessage({
+      id: "m3",
+      role: "user",
+      content: [
+        { type: "image", mime: "image/png", data: "iVBORw==" },
+        { type: "image", mime: "image/svg+xml", data: "PHN2Zz48L3N2Zz4=" },
+      ],
+    });
+    render(<MessageBubble message={msg} />);
+    expect(screen.getAllByRole("img")).toHaveLength(1);
+    expect(screen.getByText(/已拦截非位图附件：image\/svg\+xml/)).toBeTruthy();
+  });
 });

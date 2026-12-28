@@ -54,23 +54,25 @@ impl Runtime {
     ) -> Result<Option<crate::journal::RewindReport>, RuntimeError> {
         let current_snap = self.ctx.snapshot().await;
         let current_len = current_snap.messages.len();
-        let popped_anchor = {
+        let popped_anchors = {
             let mut anchors = self
                 .turn_msg_anchors
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // 丢弃因 L2/L3 压缩导致消息变短后已失效的锚点（避免空操作回溯仍返回 Ok）。
             anchors.retain(|&a| a < current_len);
-            let mut last = None;
+            let mut popped = Vec::with_capacity(steps.min(anchors.len()));
             for _ in 0..steps {
                 match anchors.pop() {
-                    Some(a) => last = Some(a),
+                    Some(a) => popped.push(a),
                     None => break,
                 }
             }
-            last
+            // 反转为原栈底到栈顶顺序，确保 `/redo-rewind` 完整恢复多步回溯弹出的全部中间锚点。
+            popped.reverse();
+            popped
         };
-        if let Some(target_count) = popped_anchor {
+        if let Some(&target_count) = popped_anchors.first() {
             let prev_compacted = self.compacted_through_message_id();
             let mut restored = current_snap.messages.clone();
             restored.truncate(target_count);
@@ -78,7 +80,7 @@ impl Runtime {
             self.redo_conv_only_stack
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((current_snap.messages, target_count, prev_compacted));
+                .push((current_snap.messages, popped_anchors, prev_compacted));
             self.redo_order
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -226,12 +228,12 @@ impl Runtime {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .pop();
-            if let Some((messages, anchor, prev_compacted)) = conv_redo {
+            if let Some((messages, popped_anchors, prev_compacted)) = conv_redo {
                 let restored_len = messages.len();
                 self.turn_msg_anchors
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(anchor);
+                    .extend(popped_anchors);
                 self.ctx
                     .restore(crate::context::ContextSnapshot {
                         messages,

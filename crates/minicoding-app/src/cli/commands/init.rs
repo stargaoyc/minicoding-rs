@@ -567,9 +567,11 @@ fn write_init_files_with_overrides(
         write_init_files(config_path, workdir, detected, force, write_agents_md)?;
     if wrote_cfg && (api_base_override.is_some() || model_override.is_some()) {
         ensure_not_symlink(config_path.as_std_path())?;
-        let mut text =
-            minicoding_core::util::read_file_bounded_utf8(config_path.as_std_path(), 256 * 1024)
-                .with_context(|| format!("failed to re-read {config_path}"))?;
+        let mut text = minicoding_core::util::read_file_strict_bounded_utf8(
+            config_path.as_std_path(),
+            256 * 1024,
+        )
+        .with_context(|| format!("failed to re-read {config_path}"))?;
         if let Some(base) = api_base_override {
             let esc = escape_toml_basic_string(base.trim());
             text = text.replacen(

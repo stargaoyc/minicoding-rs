@@ -49,7 +49,9 @@ mod http_guard;
 mod http_types;
 #[cfg(test)]
 use http_guard::constant_time_eq;
-use http_guard::{apply_auth_guard, apply_host_guard, validate_session_api_base};
+use http_guard::{
+    apply_auth_guard, apply_host_guard, resolve_session_workdir, validate_session_api_base,
+};
 #[cfg(test)]
 use http_types::is_local_origin;
 pub use http_types::{AppState, HttpError, ServerConfig, ServerConfigResponse};
@@ -311,28 +313,8 @@ async fn create_session(
     State(state): State<AppState>,
     Json(body): Json<CreateSessionBody>,
 ) -> Result<Json<CreateSessionResponse>, HttpError> {
-    // Canonicalize workdir off-thread via tokio::fs so OS sandbox anchors match C-03 checks without blocking async workers.
-    let canonical_workdir: Option<camino::Utf8PathBuf> = match body
-        .workdir
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        Some(wd) => {
-            let canon = tokio::fs::canonicalize(wd).await.map_err(|_| HttpError {
-                status: axum::http::StatusCode::BAD_REQUEST,
-                message: format!(
-                    "工作目录不存在或不可访问：{wd}（请检查路径拼写，或使用目录选择器选择真实存在的目录）"
-                ),
-            })?;
-            Some(
-                camino::Utf8PathBuf::from_path_buf(canon).map_err(|_| HttpError {
-                    status: axum::http::StatusCode::BAD_REQUEST,
-                    message: format!("工作目录非 UTF-8：{wd}"),
-                })?,
-            )
-        }
-        None => None,
-    };
+    // Canonicalize & verify workdir is a directory off-thread via http_guard so OS sandbox anchors match C-03.
+    let canonical_workdir = resolve_session_workdir(body.workdir.as_deref()).await?;
     let default = state.mgr.default_params();
     let requested_api_base = body
         .api_base
@@ -344,20 +326,29 @@ async fn create_session(
             status: axum::http::StatusCode::BAD_REQUEST,
             message,
         })?;
-        // 非环回远程绑定模式下禁止客户端覆盖 api_base 重定向服务端持有的 API Key（防凭证外泄，C-04）。
-        if !state.cfg.bind.ip().is_loopback() && custom_base != default.api_base {
+        let same_origin =
+            crate::server::control_api::same_url_origin(custom_base, &default.api_base);
+        // 非环回远程绑定禁止任意异源覆盖；本机模式亦禁止指向异源外部主机，
+        // 防止服务端持有的云端 API Key（或 OS Keyring）被转发至第三方主机（C-04）。
+        if !state.cfg.bind.ip().is_loopback() && !same_origin {
             return Err(HttpError {
                 status: axum::http::StatusCode::FORBIDDEN,
                 message: "远程绑定模式下禁止按请求覆盖 api_base，防止服务端 API Key 被重定向至第三方端点（C-04）".to_string(),
             });
         }
+        if !same_origin && !minicoding_providers::is_loopback_api_base(custom_base) {
+            return Err(HttpError {
+                status: axum::http::StatusCode::FORBIDDEN,
+                message: "禁止按请求将 api_base 指向异源外部主机，防止服务端 API Key 外泄（C-04）；如需切换远端网关请重启 `minicoding serve --api-base <url>`，本机环回端点可直接切换".to_string(),
+            });
+        }
     }
-    // 若默认端点是云端而本会话显式切往本机环回端点（如本地 Ollama `/v1`），剥离云端 API Key 防凭证外泄（C-04）。
+    // 仅当未覆盖或严格同源时沿用服务端 api_key；切往本机环回端点时一律剥离云端凭证（C-04）。
     let resolved_api_base =
         requested_api_base.map_or_else(|| default.api_base.clone(), str::to_owned);
     let resolved_api_key = if requested_api_base.is_some()
         && minicoding_providers::is_loopback_api_base(&resolved_api_base)
-        && !minicoding_providers::is_loopback_api_base(&default.api_base)
+        && !crate::server::control_api::same_url_origin(&resolved_api_base, &default.api_base)
     {
         String::new()
     } else {

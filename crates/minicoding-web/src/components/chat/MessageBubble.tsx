@@ -15,6 +15,55 @@ import {
 import { parseLayeredDenial } from "../../lib/denialParser";
 import { describeToolAction } from "./ToolActivityGroup";
 
+/** 允许内联渲染的安全位图 MIME 白名单（排除 `image/svg+xml` 与异常注入值）。 */
+const SAFE_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/gif",
+  "image/webp",
+  "image/bmp",
+  "image/avif",
+]);
+
+function safeImageDataUrl(mime: string, data: string): string | null {
+  const normalized = mime.trim().toLowerCase();
+  if (!SAFE_IMAGE_MIMES.has(normalized)) return null;
+  return `data:${normalized};base64,${data}`;
+}
+
+function AttachmentImages({
+  messageId,
+  images,
+}: {
+  messageId: string;
+  images: Array<{ mime: string; data: string }>;
+}) {
+  if (images.length === 0) return null;
+  return (
+    <div className="mb-2 flex flex-wrap gap-2">
+      {images.map((img, idx) => {
+        const src = safeImageDataUrl(img.mime, img.data);
+        return src ? (
+          <img
+            key={`${messageId}-img-${idx}`}
+            src={src}
+            alt={`附件图片 ${idx + 1}`}
+            className="max-h-48 max-w-xs rounded-lg border border-[var(--color-border)] object-contain"
+          />
+        ) : (
+          <span
+            key={`${messageId}-img-${idx}`}
+            className="rounded border border-[var(--color-border)] px-2 py-1 text-[11px] text-[var(--color-text-muted)]"
+          >
+            [已拦截非位图附件：{img.mime}]
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
 /** 工具结果超过该长度默认折叠（用户反馈"工具调用结果太长占屏"，可展开查看全文）。 */
 const TOOL_RESULT_COLLAPSE_THRESHOLD = 300;
 
@@ -180,18 +229,7 @@ function MessageBubbleInner({
               <User className="h-3 w-3" />你
             </span>
           </div>
-          {images.length > 0 && (
-            <div className="mb-2 flex flex-wrap gap-2">
-              {images.map((img, idx) => (
-                <img
-                  key={`${message.id}-img-${idx}`}
-                  src={`data:${img.mime};base64,${img.data}`}
-                  alt={`附件图片 ${idx + 1}`}
-                  className="max-h-48 max-w-xs rounded-lg border border-[var(--color-border)] object-contain"
-                />
-              ))}
-            </div>
-          )}
+          <AttachmentImages messageId={message.id} images={images} />
           {text && <div className="whitespace-pre-wrap break-words">{text}</div>}
         </div>
       </div>
@@ -337,18 +375,7 @@ function MessageBubbleInner({
               </pre>
             </details>
           )}
-          {images.length > 0 && (
-            <div className="mb-2 flex flex-wrap gap-2">
-              {images.map((img, idx) => (
-                <img
-                  key={`${message.id}-img-${idx}`}
-                  src={`data:${img.mime};base64,${img.data}`}
-                  alt={`附件图片 ${idx + 1}`}
-                  className="max-h-48 max-w-xs rounded-lg border border-[var(--color-border)] object-contain"
-                />
-              ))}
-            </div>
-          )}
+          <AttachmentImages messageId={message.id} images={images} />
           {text ? (
             <>
               {isStreaming ? (
