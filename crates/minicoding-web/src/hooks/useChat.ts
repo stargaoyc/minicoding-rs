@@ -345,9 +345,12 @@ export function useSSEStream(
           : effects;
       runEffects(filteredEffects);
       if (event.type === "turn_end") {
-        // 同步清空 turn-running 缓存，消除 turn_end 到 GET /sessions/{id} 返回间的陈旧状态窗口
+        // 同步清空 turn-running 缓存，消除 turn_end 到 GET /sessions/{id} 返回间的陈旧状态窗口，
+        // 并同步刷新上下文水位与会话花费（短回合结束时避免顶部花费停留在旧值）。
         qc.setQueryData<boolean>(["turn-running", sessionId], false);
         void qc.invalidateQueries({ queryKey: ["messages", sessionId] });
+        void qc.invalidateQueries({ queryKey: ["context", sessionId] });
+        void qc.invalidateQueries({ queryKey: ["cost", sessionId] });
         void qc.invalidateQueries({ queryKey: ["sessions"] });
       }
       if (event.type === "permission_requested") {

@@ -116,6 +116,7 @@ export function useCompactSession() {
       const r = await compactSession(sessionId, focus);
       void qc.invalidateQueries({ queryKey: ["messages", sessionId] });
       void qc.invalidateQueries({ queryKey: ["context", sessionId] });
+      void qc.invalidateQueries({ queryKey: ["cost", sessionId] });
       return r;
     },
     [qc],

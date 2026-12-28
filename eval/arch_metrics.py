@@ -2985,6 +2985,45 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #144 failed: must guard desktop config writes & preserve env:VAR, kill timed-out AppContainer pipes, deduplicate read_std_pipe_capped & trim_incomplete_utf8_tail_len across core/tools/app, add --redact + real summary in session export, invalidate context & workspace caches on undo/rewind/redo-rewind, and clean legacy provider wording in exec.rs",
     )
 
+    # 145. Thirty-Sixth-Pass ACP Embedded Context Escape, Shared XML Attr Sanitizer, Steering Attachment Parity,
+    # O(N) Tool Result Ordering, Windows `fs.glob` Normalization, `lsp.diagnostics` Redact & Web Cost/Context Sync:
+    # - Add single-source `sanitize_xml_attr` in `minicoding-core/src/util/mod.rs` reused by `acp_wire.rs`,
+    #   `harness.rs`, and `rt_stream.rs`, and escape `</embedded_context>` case-insensitively in `acp_wire.rs`;
+    # - Preserve multimodal attachments + offload loading to `spawn_blocking` in `rt_stream.rs::drain_steering_messages`
+    #   and share `validate_send_message_body` between `send_message` and `steer_session` in `server/http.rs`;
+    # - Replace O(N^2) linear scan with O(N) `HashMap` `call_order` in `runtime/dispatch.rs`;
+    # - Normalize `\` in `fs/glob.rs` patterns, redact `lsp.diagnostics` output in `lsp/tools.rs`, and clean `/undo` help;
+    # - Invalidate `["cost", sessionId]` and `["context", sessionId]` on `turn_end` (`useChat.ts`) & `["cost", sessionId]` on compact (`useTurnControl.ts`).
+    util_mod_36 = strip_test_module(read_text("crates/minicoding-core/src/util/mod.rs"))
+    acp_wire_36 = strip_test_module(read_text("crates/minicoding-app/src/server/acp_wire.rs"))
+    harness_36 = strip_test_module(read_text("crates/minicoding-core/src/runtime/harness.rs"))
+    rt_stream_36 = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt_stream.rs"))
+    dispatch_36 = strip_test_module(read_text("crates/minicoding-core/src/runtime/dispatch.rs"))
+    http_36 = strip_test_module(read_text("crates/minicoding-app/src/server/http.rs"))
+    fs_glob_36 = strip_test_module(read_text("crates/minicoding-tools/src/fs/glob.rs"))
+    lsp_tools_36 = strip_test_module(read_text("crates/minicoding-tools/src/lsp/tools.rs"))
+    slash_36 = strip_test_module(read_text("crates/minicoding-core/src/util/slash.rs"))
+    use_chat_36 = read_text("crates/minicoding-web/src/hooks/useChat.ts")
+    turn_ctrl_36 = read_text("crates/minicoding-web/src/hooks/useTurnControl.ts")
+    record(
+        "thirty_sixth_pass_acp_embed_escape_xml_attr_steering_parity_on_dispatch_glob_norm_lsp_redact_and_web_cost_sync",
+        "pub fn sanitize_xml_attr(" in util_mod_36
+        and 'escape_closing_tag_ci(&redacted, "</embedded_context>")' in acp_wire_36
+        and "util::sanitize_xml_attr(" in acp_wire_36
+        and "util::sanitize_xml_attr(" in harness_36
+        and "util::sanitize_xml_attr(verify_cmd)" in rt_stream_36
+        and "build_user_message_from_input(" in rt_stream_36
+        and "let call_order:" in dispatch_36
+        and "fn validate_send_message_body(" in http_36
+        and "args.pattern.replace('\\\\', \"/\")" in fs_glob_36
+        and "policy::redact(&rendered)" in lsp_tools_36
+        and "优先内存账本" not in slash_36
+        and 'queryKey: ["cost", sessionId]' in use_chat_36
+        and 'queryKey: ["context", sessionId]' in use_chat_36
+        and 'queryKey: ["cost", sessionId]' in turn_ctrl_36,
+        "Invariant #145 failed: must share sanitize_xml_attr across acp_wire/harness/rt_stream, escape </embedded_context>, preserve attachments in steering & http steer_session, use O(N) call_order in dispatch.rs, normalize fs.glob backslash patterns, redact lsp.diagnostics, clean /undo help text, and invalidate cost/context queries on turn_end & compact",
+    )
+
     return checks
 
 

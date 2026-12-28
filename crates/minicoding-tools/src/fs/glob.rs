@@ -76,7 +76,9 @@ impl Tool for FsGlob {
             let args: GlobInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
 
-            let matcher = globset::Glob::new(&args.pattern)
+            // 统一将 Windows 反斜杠 glob 模式归一化为 `/`，与下方归一化后的相对路径口径一致。
+            let normalized_pattern = args.pattern.replace('\\', "/");
+            let matcher = globset::Glob::new(&normalized_pattern)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?
                 .compile_matcher();
 

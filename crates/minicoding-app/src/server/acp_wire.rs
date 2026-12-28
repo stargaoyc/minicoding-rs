@@ -152,17 +152,22 @@ fn parse_acp_image_block(
 
 fn parse_acp_resource_block(block: &serde_json::Value) -> Option<String> {
     let inner = block.get("resource").unwrap_or(block);
-    let uri = inner
-        .get("uri")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown");
+    let uri = minicoding_core::util::sanitize_xml_attr(
+        inner
+            .get("uri")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown"),
+    );
     if let Some(raw_text) = inner.get("text").and_then(serde_json::Value::as_str) {
         let mut end = raw_text.len().min(MAX_EMBEDDED_RESOURCE_BYTES);
         while end > 0 && !raw_text.is_char_boundary(end) {
             end -= 1;
         }
         let clipped = &raw_text[..end];
-        let safe_body = minicoding_core::policy::redact(clipped);
+        let redacted = minicoding_core::policy::redact(clipped);
+        // C-05：大小写不敏感转义闭合标签，防止嵌入式资源正文提前闭合 `<embedded_context>` 数据边界。
+        let safe_body =
+            minicoding_core::util::escape_closing_tag_ci(&redacted, "</embedded_context>");
         Some(format!(
             "<embedded_context uri=\"{uri}\">\n{safe_body}\n</embedded_context>"
         ))
@@ -170,7 +175,10 @@ fn parse_acp_resource_block(block: &serde_json::Value) -> Option<String> {
         inner
             .get("name")
             .and_then(serde_json::Value::as_str)
-            .map(|name| format!("<embedded_context uri=\"{uri}\" name=\"{name}\" />"))
+            .map(|name| {
+                let safe_name = minicoding_core::util::sanitize_xml_attr(name);
+                format!("<embedded_context uri=\"{uri}\" name=\"{safe_name}\" />")
+            })
     }
 }
 

@@ -538,18 +538,12 @@ async fn get_session(
     }))
 }
 
-/// `POST /sessions/{id}/messages` — 发送用户消息（202 Accepted，turn 异步执行，结果走 SSE）。
-#[allow(clippy::too_many_lines)]
-async fn send_message(
-    State(state): State<AppState>,
-    Path(session_id): Path<String>,
-    Json(body): Json<SendMessageBody>,
-) -> Result<(StatusCode, Json<serde_json::Value>), HttpError> {
-    // text 与 attachments 不能同时为空；强校验附件数量与单图上限（C-07 防 OOM）。
+/// 校验用户消息或轮中纠偏请求体（text 与 attachments 不可同时为空，且严格校验附件数量与单图 4 MiB 上限，C-07）。
+fn validate_send_message_body(body: &SendMessageBody, empty_msg: &str) -> Result<(), HttpError> {
     if body.text.trim().is_empty() && body.attachments.is_empty() {
         return Err(HttpError {
             status: axum::http::StatusCode::BAD_REQUEST,
-            message: "消息内容不能为空".to_string(),
+            message: empty_msg.to_string(),
         });
     }
     if body.attachments.len() > 4 {
@@ -568,6 +562,17 @@ async fn send_message(
             });
         }
     }
+    Ok(())
+}
+
+/// `POST /sessions/{id}/messages` — 发送用户消息（202 Accepted，turn 异步执行，结果走 SSE）。
+#[allow(clippy::too_many_lines)]
+async fn send_message(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(body): Json<SendMessageBody>,
+) -> Result<(StatusCode, Json<serde_json::Value>), HttpError> {
+    validate_send_message_body(&body, "消息内容不能为空")?;
     //  （C-07）：排队 turn 上限——`try_acquire_owned` 失败即 429（客户端
     // 稍后重试），防止每次 POST spawn 的 task 无限堆积阻塞在 turn_lock。
     let session = state.mgr.get_or_load(&session_id).await?;
@@ -619,22 +624,21 @@ async fn send_message(
     ))
 }
 
-/// `POST /sessions/{id}/steer` — 向运行中的会话注入 Mid-Turn Steering 纠偏指令（不取消当前工具）。
+/// `POST /sessions/{id}/steer` — 向运行中的会话注入 Mid-Turn Steering 纠偏指令（不取消当前工具，支持完整多模态附件）。
 async fn steer_session(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Json(body): Json<SendMessageBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), HttpError> {
-    if body.text.trim().is_empty() {
-        return Err(HttpError {
-            status: StatusCode::BAD_REQUEST,
-            message: "纠偏消息内容不能为空".to_string(),
-        });
-    }
+    validate_send_message_body(&body, "纠偏消息内容不能为空")?;
     let session = state.mgr.get_or_load(&session_id).await?;
     session
         .actor
-        .steer(minicoding_core::model::UserInput::from_text(body.text))
+        .steer(minicoding_core::model::UserInput {
+            text: body.text,
+            attachments: body.attachments,
+            context_hint: body.context_hint,
+        })
         .await
         .map_err(|e| HttpError {
             status: StatusCode::INTERNAL_SERVER_ERROR,

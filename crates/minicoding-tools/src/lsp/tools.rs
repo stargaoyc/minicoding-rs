@@ -71,7 +71,9 @@ impl Tool for LspDiagnosticsTool {
                 )));
             }
             let rendered = format_diagnostics(&diags, MAX_TOOL_DIAGNOSTICS);
-            Ok(ToolResult::ok_text(rendered))
+            // C-04：与 LspDiagnosticsMiddleware 保持一致，对诊断文本脱敏防宏展开泄漏凭证。
+            let safe_rendered = minicoding_core::policy::redact(&rendered);
+            Ok(ToolResult::ok_text(safe_rendered))
         })
     }
 }

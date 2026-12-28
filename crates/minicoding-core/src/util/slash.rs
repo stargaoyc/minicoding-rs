@@ -144,7 +144,7 @@ pub fn help_lines() -> Vec<String> {
         "  /mode [auto|default|plan]  切换权限模式（Auto 推荐：自动编辑+安全测试，保留黑名单与沙箱）"
             .to_string(),
         "  /plan [on|off|status] 切换或查询 Plan 模式".to_string(),
-        "  /undo [steps]      统一撤销文件改动（优先内存账本，空时回退 Shadow Git 检查点）"
+        "  /undo [steps]      经独立 Shadow Git 检查点撤销工作区文件改动"
             .to_string(),
         "  /rewind [steps]    经 Shadow Git 检查点回溯代码与对话".to_string(),
         "  /redo-rewind       撤销最近一次 /rewind".to_string(),

@@ -197,9 +197,9 @@ fn load_file_attachment(workdir: &Utf8Path, rel_path: &Utf8Path) -> String {
     let sensitive = crate::policy::is_sensitive_path(camino::Utf8Path::new(rel_path.as_str()))
         || crate::policy::is_sensitive_path(&resolved);
     let body = if sensitive { redact(&raw) } else { raw };
-    // C-05：转义字面闭合标签与路径属性引号，防止恶意附件提前闭合 `<file_attachment>` 边界。
+    // C-05：转义字面闭合标签与路径属性特殊字符，防止恶意附件提前闭合 `<file_attachment>` 边界。
     let safe_body = crate::util::escape_closing_tag_ci(&body, "</file_attachment>");
-    let safe_path = rel_path.as_str().replace('"', "&quot;");
+    let safe_path = crate::util::sanitize_xml_attr(rel_path.as_str());
     format!("<file_attachment path=\"{safe_path}\">\n{safe_body}\n</file_attachment>")
 }
 

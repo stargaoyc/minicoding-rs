@@ -48,12 +48,25 @@ impl Runtime {
         if pending.is_empty() {
             return Ok(0);
         }
+        let ws_dir = self.workspace_snapshot().workdir;
         let mut injected = 0usize;
         for input in pending {
-            if input.text.trim().is_empty() {
+            if input.text.trim().is_empty() && input.attachments.is_empty() {
                 continue;
             }
-            let msg = Message::user_text(input.text);
+            // 与主入口 `run_turn` 保持一致：支持多模态附件与 `context_hint`，含附件时卸载到阻塞池防卡 Tokio worker。
+            let msg = if input.attachments.is_empty() {
+                super::harness::build_user_message_from_input(input, &ws_dir)
+            } else {
+                let wd_owned = ws_dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    super::harness::build_user_message_from_input(input, &wd_owned)
+                })
+                .await
+                .map_err(|e| {
+                    RuntimeError::Config(format!("steering attachment loader join failed: {e}"))
+                })?
+            };
             self.persist_message_and_emit(msg).await?;
             injected += 1;
         }
@@ -116,8 +129,9 @@ impl Runtime {
                 tracing::warn!(attempt, max_retries, command = %verify_cmd, "verification gate failed; feeding back to agent");
                 let safe_output =
                     crate::util::escape_closing_tag_ci(&output, "</verification_failed>");
+                let safe_cmd = crate::util::sanitize_xml_attr(verify_cmd);
                 Some(format!(
-                    "<verification_failed attempt=\"{attempt}/{max_retries}\" command=\"{verify_cmd}\">\n\
+                    "<verification_failed attempt=\"{attempt}/{max_retries}\" command=\"{safe_cmd}\">\n\
                      自动验证未通过，请根据下方输出修复问题后重新完成任务：\n\n{safe_output}\n\
                      </verification_failed>"
                 ))
@@ -126,8 +140,9 @@ impl Runtime {
                 tracing::warn!(attempt, error = %e, command = %verify_cmd, "verification gate execution error");
                 let safe_err =
                     crate::util::escape_closing_tag_ci(&e.to_string(), "</verification_failed>");
+                let safe_cmd = crate::util::sanitize_xml_attr(verify_cmd);
                 Some(format!(
-                    "<verification_failed attempt=\"{attempt}/{max_retries}\" command=\"{verify_cmd}\">\n\
+                    "<verification_failed attempt=\"{attempt}/{max_retries}\" command=\"{safe_cmd}\">\n\
                      自动验证执行失败: {safe_err}\n\
                      </verification_failed>"
                 ))

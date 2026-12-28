@@ -96,8 +96,13 @@ impl Runtime {
             results.extend(self.run_readonly_bucket(&pending_reads, &ctx).await?);
         }
 
-        // 按 LLM 原始顺序回填，保证 tool_result 与 tool_calls 一一对应。
-        results.sort_by_key(|(id, _)| calls.iter().position(|c| c.id == *id).unwrap_or(usize::MAX));
+        // 按 LLM 原始顺序回填（O(N) 索引表），保证 tool_result 与 tool_calls 一一对应。
+        let call_order: std::collections::HashMap<&str, usize> = calls
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| (c.id.as_str(), idx))
+            .collect();
+        results.sort_by_key(|(id, _)| call_order.get(id.as_str()).copied().unwrap_or(usize::MAX));
         Ok(results)
     }
 

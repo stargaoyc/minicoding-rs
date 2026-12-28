@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 144,
-    "total": 144,
+    "passed": 145,
+    "total": 145,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -597,6 +597,10 @@
       "thirty_fifth_pass_desktop_env_ref_lock_shared_std_pipe_utf8_tail_export_redact_and_web_rewind_cache": {
         "passed": true,
         "detail": "Invariant #144 failed: must guard desktop config writes & preserve env:VAR, kill timed-out AppContainer pipes, deduplicate read_std_pipe_capped & trim_incomplete_utf8_tail_len across core/tools/app, add --redact + real summary in session export, invalidate context & workspace caches on undo/rewind/redo-rewind, and clean legacy provider wording in exec.rs"
+      },
+      "thirty_sixth_pass_acp_embed_escape_xml_attr_steering_parity_on_dispatch_glob_norm_lsp_redact_and_web_cost_sync": {
+        "passed": true,
+        "detail": "Invariant #145 failed: must share sanitize_xml_attr across acp_wire/harness/rt_stream, escape </embedded_context>, preserve attachments in steering & http steer_session, use O(N) call_order in dispatch.rs, normalize fs.glob backslash patterns, redact lsp.diagnostics, clean /undo help text, and invalidate cost/context queries on turn_end & compact"
       }
     }
   }

@@ -320,6 +320,23 @@ pub fn trim_incomplete_utf8_tail_len(bytes: &[u8], truncated: bool) -> usize {
     bytes.len()
 }
 
+/// 清洗 XML/类标签属性值：剔除控制字符（含 `\r`/`\n`）并转义 `"`、`<`、`>`，
+/// 防止路径或命令文本破坏 `<embedded_context>` / `<file_attachment>` / `<verification_failed>` 标签属性边界（C-05 单一事实源）。
+#[must_use]
+pub fn sanitize_xml_attr(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .fold(String::with_capacity(raw.len()), |mut acc, c| {
+            match c {
+                '"' => acc.push_str("&quot;"),
+                '<' => acc.push_str("&lt;"),
+                '>' => acc.push_str("&gt;"),
+                other => acc.push(other),
+            }
+            acc
+        })
+}
+
 /// 大小写不敏感地打断字面闭合标签（如 `</project_doc>` / `</PROJECT_DOC>`），
 /// 在闭合 `>` 前插入零宽空格 `\u{200B}`，防止不可信内容提前闭合数据边界（C-05 单一事实源）。
 #[must_use]

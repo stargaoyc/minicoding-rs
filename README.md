@@ -106,7 +106,7 @@ minicoding-rs/
 ├── Cargo.toml                   # 7 core/capability/app crates + 1 desktop crate (edition 2024, MSRV 1.99)
 ├── AGENTS.md                    # Development conventions and architectural constraints
 ├── docs/                        # Reference docs, config.schema.json, rfcs/ (0001-0010), archive/
-├── eval/                        # 10-task Rust/Python/JS benchmark, ablation runner, and 144 invariant checks
+├── eval/                        # 10-task Rust/Python/JS benchmark, ablation runner, and 145 invariant checks
 ├── deploy/observability/        # Docker Compose stack (OTel Collector, Jaeger, Prometheus, Grafana)
 └── crates/
     ├── minicoding-core/         # L1: models, traits, runtime, actor, compaction, Shell AST, policy, hooks
