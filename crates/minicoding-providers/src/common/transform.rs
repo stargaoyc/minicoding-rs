@@ -1,29 +1,29 @@
 //! 纯函数 Provider 请求标准化转换管道（`ProviderTransform`，RFC-0003 Stage 6）。
 //!
-//! 吸收不同上游 API / 兼容网关（`OpenAI` / Anthropic / Gemini / `DeepSeek` / `OpenRouter` / vLLM）
-//! 的协议差异，避免各 Provider 主文件膨胀：
+//! 吸收不同 `OpenAI` 兼容网关（`OpenAI` 官方 / `DeepSeek` / `OpenRouter` / `LiteLLM` / Ollama / vLLM）
+//! 的协议细节差异，避免各 Provider 主文件膨胀：
 //! - [`sanitize_tool_call_ids`]：将任意 `call_id` 规范化为安全 ASCII 字母/数字/`_`/`-` 字符集并限定最大长度
-//!   （默认 40 字节，兼容 `OpenAI` / Anthropic / Gemini 最严约束），通过映射表保证 `assistant.tool_calls`
-//!   与 `Role::Tool` 结果的配对 ID 同步重写；
+//!   （默认 40 字节，兼容主流兼容网关最严约束），通过映射表与防碰撞去重集合保证 `assistant.tool_calls`
+//!   与 `Role::Tool` 结果的配对 ID 同步重写且永不因非法字符替换产生冲突；
 //! - [`coalesce_adjacent_roles`]：合并相邻同角色非工具消息，满足严格交替对话约束；
 //! - [`strip_unsupported_reasoning_params`]：对推理模型剥离不支持的采样与停止参数；
 //! - [`apply_request_transforms`]：按确定顺序组合上述纯函数转换。
 
 use minicoding_core::model::{ContentBlock, Message, Role};
 use minicoding_core::provider::{ChatRequest, GenerationParams};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 /// 请求标准化配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransformConfig {
-    /// `tool_call_id` 最大长度上限（0 表示不截断；默认 40 字节兼容 OpenAI/Anthropic）。
+    /// `tool_call_id` 最大长度上限（0 表示不截断；默认 40 字节兼容 `OpenAI` 及兼容网关约束）。
     pub max_tool_call_id_len: usize,
-    /// 是否合并相邻的同角色纯文本/内容消息（Anthropic / Gemini 强约束）。
+    /// 是否合并相邻的同角色纯文本/内容消息（兼容要求严格角色交替的上游网关）。
     pub coalesce_same_role: bool,
     /// 是否为推理模型剥离 `temperature` / `top_p` / `stop` / `seed`。
     pub strip_reasoning_sampling: bool,
-    /// 是否剥离 `ContentBlock::Thinking`（非 Anthropic 通道应置 `true`，防止跨厂商切换时报错）。
+    /// 是否剥离历史中的 `ContentBlock::Thinking`（防止向不支持回传思考块的端点发送时报错）。
     pub strip_thinking_blocks: bool,
 }
 
@@ -92,16 +92,45 @@ fn fnv1a_64(bytes: &[u8]) -> u32 {
     }
 }
 
-/// 对消息序列中的所有 `tool_call_id` 执行一致清洗，确保 `ToolCall` 与 `ToolResult` 配对同步更新。
+/// 构造防碰撞的稳定后缀 ID（在 `max_len` 约束下附加 FNV-1a 哈希与可选序号）。
+fn disambiguate_sanitized_id(base: &str, raw: &str, max_len: usize, attempt: u32) -> String {
+    let mut hash_input = raw.as_bytes().to_vec();
+    if attempt > 0 {
+        hash_input.extend_from_slice(&attempt.to_le_bytes());
+    }
+    let hash = fnv1a_64(&hash_input);
+    let mut suffix = String::with_capacity(9);
+    let _ = write!(suffix, "_{hash:08x}");
+    if max_len == 0 {
+        return format!("{base}{suffix}");
+    }
+    if max_len <= suffix.len() {
+        return suffix.chars().take(max_len).collect();
+    }
+    let keep = max_len.saturating_sub(suffix.len());
+    let prefix: String = base.chars().take(keep).collect();
+    format!("{prefix}{suffix}")
+}
+
+/// 对消息序列中的所有 `tool_call_id` 执行一致清洗，确保 `ToolCall` 与 `ToolResult` 配对同步更新，
+/// 且不同原始 ID 经非法字符替换后永不碰撞为同一个目标 ID。
 pub fn sanitize_tool_call_ids(messages: &mut [Message], max_len: usize) {
     let mut mapping: HashMap<String, String> = HashMap::new();
+    let mut used: HashSet<String> = HashSet::new();
     let mut resolve = |raw: &str| -> String {
         if let Some(mapped) = mapping.get(raw) {
             return mapped.clone();
         }
-        let sanitized = sanitize_single_tool_call_id(raw, max_len);
-        mapping.insert(raw.to_string(), sanitized.clone());
-        sanitized
+        let base = sanitize_single_tool_call_id(raw, max_len);
+        let mut candidate = base.clone();
+        let mut attempt = 0u32;
+        while used.contains(&candidate) {
+            candidate = disambiguate_sanitized_id(&base, raw, max_len, attempt);
+            attempt = attempt.saturating_add(1);
+        }
+        used.insert(candidate.clone());
+        mapping.insert(raw.to_string(), candidate.clone());
+        candidate
     };
 
     for msg in messages {
@@ -254,5 +283,40 @@ mod tests {
         assert!(req.params.top_p.is_none());
         assert!(req.params.stop.is_empty());
         assert!(req.params.seed.is_none());
+    }
+
+    #[test]
+    fn sanitize_tool_call_ids_avoids_collisions_for_distinct_raw_ids() {
+        let mut assistant = Message::assistant_text("go");
+        assistant.tool_calls = vec![
+            ToolCall {
+                id: "call:1".into(),
+                name: "fs.read".into(),
+                input: serde_json::json!({}),
+            },
+            ToolCall {
+                id: "call/1".into(),
+                name: "fs.list".into(),
+                input: serde_json::json!({}),
+            },
+        ];
+        let mut res1 = Message::assistant_text("");
+        res1.role = Role::Tool;
+        res1.tool_call_id = Some("call:1".into());
+        let mut res2 = Message::assistant_text("");
+        res2.role = Role::Tool;
+        res2.tool_call_id = Some("call/1".into());
+        let mut msgs = vec![assistant, res1, res2];
+
+        sanitize_tool_call_ids(&mut msgs, 40);
+        let id1 = &msgs[0].tool_calls[0].id;
+        let id2 = &msgs[0].tool_calls[1].id;
+        assert_ne!(
+            id1, id2,
+            "distinct raw IDs must never collide after sanitization"
+        );
+        assert_eq!(msgs[1].tool_call_id.as_deref(), Some(id1.as_str()));
+        assert_eq!(msgs[2].tool_call_id.as_deref(), Some(id2.as_str()));
+        assert!(id1.len() <= 40 && id2.len() <= 40);
     }
 }

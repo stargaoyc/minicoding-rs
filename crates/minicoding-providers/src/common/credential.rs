@@ -83,9 +83,6 @@ impl CredentialResolver {
     }
 
     /// 构造期预填充缓存（已知 key 直接生效，如 CLI `--api-key`/server keyring 读取）。
-    ///
-    /// # Panics
-    /// 内部缓存锁被污染时 panic（构造期单线程使用，正常不会发生）。
     pub fn seed(&self, provider: &str, key: String) {
         self.cache
             .lock()

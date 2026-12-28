@@ -1,10 +1,9 @@
-//! 通用 SSE（Server-Sent Events）解析器（3 共享）。
+//! 通用 SSE（Server-Sent Events）解析器（纯 `OpenAI` Chat Completions 与 Responses API 共享）。
 //!
 //! [`SseStream`] 消费底层字节流，按空行切分事件（支持
 //! `\n\n` / `\r\n\r\n` / `\r\r` 三种行尾，见 [`SseStream::take_event`]），
 //! 提取 `data:` 行拼接为 payload 字符串后逐个 yield。不解析 JSON（由各
-//! provider 自行解析），不处理 `[DONE]` 哨兵（`OpenAI` 在消费侧判断；
-//! Anthropic 用 `message_stop` 事件终止）。
+//! provider 自行解析），不处理 `[DONE]` 哨兵（由消费侧判断）。
 //!
 //! 设计依据：`design.md` §4.3 SSE 解析、`rules.md` C-12（事件流解析容错）。
 

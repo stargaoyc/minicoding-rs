@@ -393,8 +393,11 @@ async fn run_single_turn(
                         let _ = write!(lock, "{text}");
                         let _ = lock.flush();
                     }
+                    Ok(Event::TurnEnd { .. })
+                    | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        break;
+                    }
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         }))
@@ -404,7 +407,12 @@ async fn run_single_turn(
 
     let user_input = UserInput::from_text(prompt);
     let result = rt.run_turn(user_input).await;
-    if let Some(task) = render_task {
+    // 先等待渲染任务排空至 TurnEnd（上限 500ms），避免立即 abort 截断末尾已发射但尚未打印的流式 token。
+    if let Some(mut task) = render_task
+        && tokio::time::timeout(std::time::Duration::from_millis(500), &mut task)
+            .await
+            .is_err()
+    {
         task.abort();
     }
 

@@ -3208,6 +3208,32 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #150 failed: must guard config.toml/LKG symlinks & size cap in config.rs, centralize resolve_effective_api_key in sdk/cred.rs, wire session title rename across Runtime/HTTP/CLI, expose same-origin-guarded POST /config/probe-models into Web SetupDialog, and use single spawn_blocking read_std_capped_to_buffer in shell/background.rs",
     )
 
+    # 151. Forty-Second-Pass Collision-Safe `tool_call_id` Sanitization, `exec.rs` TurnEnd Stream Drain,
+    # Web Sidebar Inline Rename Wiring (`useSetSessionTitle`) & Provider Common Comment Hygiene:
+    # - Track `used: HashSet<String>` and disambiguate colliding sanitized IDs (`disambiguate_sanitized_id`)
+    #   in `providers/src/common/transform.rs`, and clean stale Anthropic/Gemini comments in `transform.rs` & `sse.rs`;
+    # - Remove stale `# Panics` doc from `credential.rs::seed`;
+    # - Break `render_task` on `Event::TurnEnd { .. }` and drain with 500ms grace timeout in `cli/commands/exec.rs`;
+    # - Wire `useSetSessionTitle` into `Sidebar.tsx` (`handleRenameSession`) eliminating unused hook export.
+    transform_42 = strip_test_module(read_text("crates/minicoding-providers/src/common/transform.rs"))
+    sse_42 = strip_test_module(read_text("crates/minicoding-providers/src/common/sse.rs"))
+    cred_42 = strip_test_module(read_text("crates/minicoding-providers/src/common/credential.rs"))
+    exec_42 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/exec.rs"))
+    sidebar_42 = read_text("crates/minicoding-web/src/components/layout/Sidebar.tsx")
+    record(
+        "forty_second_pass_tool_call_id_collision_guard_exec_stream_drain_sidebar_rename_and_provider_hygiene",
+        "fn disambiguate_sanitized_id(" in transform_42
+        and "let mut used: HashSet<String>" in transform_42
+        and "Anthropic" not in transform_42
+        and "Anthropic" not in sse_42
+        and "# Panics" not in cred_42
+        and "Ok(Event::TurnEnd { .. })" in exec_42
+        and "Duration::from_millis(500)" in exec_42
+        and "useSetSessionTitle" in sidebar_42
+        and "handleRenameSession" in sidebar_42,
+        "Invariant #151 failed: must prevent tool_call_id collisions in transform.rs, clean stale Anthropic/Panics docs in transform.rs/sse.rs/credential.rs, drain exec.rs render_task on TurnEnd before abort, and wire useSetSessionTitle into Sidebar.tsx",
+    )
+
     return checks
 
 

@@ -9,6 +9,7 @@ import {
   Search,
   Sparkles,
   Trash2,
+  Pencil,
   Check,
   X,
   Loader2,
@@ -18,7 +19,7 @@ import { Button } from "../ui/button";
 import { Badge } from "../ui/badge";
 import { ScrollArea } from "../ui/scroll-area";
 import { useSessions, useCreateSession, useDeleteSession } from "../../hooks/useSessions";
-import { useSetPermissionMode } from "../../hooks/useTurnControl";
+import { useSetPermissionMode, useSetSessionTitle } from "../../hooks/useTurnControl";
 import {
   useUIStore,
   PERMISSION_MODE_OPTIONS,
@@ -51,6 +52,7 @@ export function Sidebar() {
   const { data: sessions, isLoading } = useSessions();
   const createSession = useCreateSession();
   const deleteSessionMut = useDeleteSession();
+  const setSessionTitle = useSetSessionTitle();
   const {
     activeSessionId,
     setActiveSession,
@@ -86,6 +88,15 @@ export function Sidebar() {
         notifyToast(`删除会话失败：${e instanceof Error ? e.message : String(e)}`, "error");
       },
     });
+  };
+
+  const handleRenameSession = async (sessionId: string, title: string) => {
+    try {
+      await setSessionTitle(sessionId, title);
+      notifyToast("已重命名会话", "success", 2_000);
+    } catch (e) {
+      notifyToast(`重命名失败：${e instanceof Error ? e.message : String(e)}`, "error");
+    }
   };
 
   const handleNewSession = (
@@ -224,6 +235,7 @@ export function Sidebar() {
                 session={s}
                 active={s.id === activeSessionId}
                 onClick={() => setActiveSession(s.id)}
+                onRename={(title) => handleRenameSession(s.id, title)}
                 onDelete={() => handleDeleteSession(s.id)}
               />
             ))}
@@ -256,20 +268,88 @@ function SessionItem({
   session,
   active,
   onClick,
+  onRename,
   onDelete,
 }: {
   session: SessionMeta;
   active: boolean;
   onClick: () => void;
+  onRename: (title: string) => Promise<void>;
   onDelete: () => void;
 }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draftTitle, setDraftTitle] = useState("");
+  const [savingTitle, setSavingTitle] = useState(false);
   const name = useMemo(() => {
     if (session.summary && session.summary.trim().length > 0) return session.summary;
     const firstTask = session.tasks[0]?.content;
     if (firstTask && firstTask.trim().length > 0) return truncate(firstTask.trim(), 30);
     return `会话 ${session.id.slice(-6)}`;
   }, [session]);
+
+  const startEditing = () => {
+    setConfirmDelete(false);
+    setDraftTitle(session.summary?.trim() || name);
+    setEditing(true);
+  };
+
+  const commitRename = async () => {
+    const trimmed = draftTitle.trim();
+    if (!trimmed || savingTitle) {
+      setEditing(false);
+      return;
+    }
+    setSavingTitle(true);
+    try {
+      await onRename(trimmed);
+    } finally {
+      setSavingTitle(false);
+      setEditing(false);
+    }
+  };
+
+  if (editing) {
+    return (
+      <div className="flex w-full items-center gap-1 rounded-lg bg-[var(--color-surface-2)] px-2.5 py-2 ring-1 ring-[var(--color-accent)]/40">
+        <input
+          type="text"
+          value={draftTitle}
+          onChange={(e) => setDraftTitle(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              void commitRename();
+            } else if (e.key === "Escape") {
+              setEditing(false);
+            }
+          }}
+          disabled={savingTitle}
+          maxLength={120}
+          placeholder="输入会话标题"
+          className="min-w-0 flex-1 rounded border border-[var(--color-border)] bg-[var(--color-surface)] px-1.5 py-0.5 text-xs text-[var(--color-text)] outline-none focus:border-[var(--color-accent)]"
+        />
+        <button
+          type="button"
+          onClick={() => void commitRename()}
+          disabled={savingTitle}
+          className="rounded p-1 text-[var(--color-accent)] hover:bg-[var(--color-accent)]/15"
+          title="保存标题"
+        >
+          <Check className="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => setEditing(false)}
+          disabled={savingTitle}
+          className="rounded p-1 text-[var(--color-text-muted)] hover:bg-[var(--color-surface)]"
+          title="取消"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -356,18 +436,32 @@ function SessionItem({
           </button>
         </div>
       ) : (
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            setConfirmDelete(true);
-          }}
-          className="shrink-0 rounded p-1 text-[var(--color-text-muted)] opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[var(--color-risk-high)]/15 hover:text-[var(--color-risk-high)]"
-          title="删除会话"
-          aria-label="删除会话"
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-        </button>
+        <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              startEditing();
+            }}
+            className="rounded p-1 text-[var(--color-text-muted)] hover:bg-[var(--color-surface)] hover:text-[var(--color-text)]"
+            title="重命名会话"
+            aria-label="重命名会话"
+          >
+            <Pencil className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setConfirmDelete(true);
+            }}
+            className="rounded p-1 text-[var(--color-text-muted)] hover:bg-[var(--color-risk-high)]/15 hover:text-[var(--color-risk-high)]"
+            title="删除会话"
+            aria-label="删除会话"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
       )}
     </div>
   );

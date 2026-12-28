@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 150,
-    "total": 150,
+    "passed": 151,
+    "total": 151,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -621,6 +621,10 @@
       "forty_first_pass_safe_config_load_single_loopback_key_rename_http_probe_models_and_bg_pipe_opt": {
         "passed": true,
         "detail": "Invariant #150 failed: must guard config.toml/LKG symlinks & size cap in config.rs, centralize resolve_effective_api_key in sdk/cred.rs, wire session title rename across Runtime/HTTP/CLI, expose same-origin-guarded POST /config/probe-models into Web SetupDialog, and use single spawn_blocking read_std_capped_to_buffer in shell/background.rs"
+      },
+      "forty_second_pass_tool_call_id_collision_guard_exec_stream_drain_sidebar_rename_and_provider_hygiene": {
+        "passed": true,
+        "detail": "Invariant #151 failed: must prevent tool_call_id collisions in transform.rs, clean stale Anthropic/Panics docs in transform.rs/sse.rs/credential.rs, drain exec.rs render_task on TurnEnd before abort, and wire useSetSessionTitle into Sidebar.tsx"
       }
     }
   }
