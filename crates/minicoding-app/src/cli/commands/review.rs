@@ -53,31 +53,12 @@ pub struct ReviewCommand {
     pub api_key: Option<String>,
 }
 
-/// 同步有界流式消费子进程管道（达上限后继续 drain 至 EOF 防子进程阻塞/SIGPIPE，C-07）。
+/// 同步有界流式消费子进程管道（委托 `minicoding_core::util::read_std_pipe_capped` 单一事实源，C-07）。
 fn read_std_pipe_capped(pipe: Option<impl std::io::Read>, cap: usize) -> (Vec<u8>, bool) {
     let Some(mut r) = pipe else {
         return (Vec::new(), false);
     };
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let mut capped = false;
-    loop {
-        match r.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if buf.len() < cap {
-                    let take = n.min(cap - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                    if take < n {
-                        capped = true;
-                    }
-                } else {
-                    capped = true;
-                }
-            }
-        }
-    }
-    (buf, capped)
+    minicoding_core::util::read_std_pipe_capped(&mut r, cap)
 }
 
 /// 采集工作区 `git diff`（防参数注入/仓库 hook RCE + C-04 脱敏 + 有界截断）。

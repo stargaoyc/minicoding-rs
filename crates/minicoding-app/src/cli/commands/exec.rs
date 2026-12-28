@@ -100,7 +100,7 @@ pub struct ExecCommand {
     #[arg(long, default_value = ".")]
     pub workdir: String,
 
-    /// LLM provider 类型（`openai`/`anthropic`/`ollama`，覆盖 `config.provider.default`）。
+    /// LLM provider 协议类型（`openai` / `openai-responses`，覆盖 `config.provider.default`）。
     #[arg(long)]
     pub provider: Option<String>,
 

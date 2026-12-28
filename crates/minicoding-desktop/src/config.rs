@@ -20,6 +20,39 @@ use minicoding_core::util::fs_private::write_private;
 use minicoding_core::util::{KEYRING_ACCOUNT, KEYRING_SERVICE};
 
 static DESKTOP_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 串行化桌面端对 `~/.minicoding/config.toml` 的读-改-写，防止并发保存 provider/context 竞态覆盖。
+static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn ensure_not_symlink(path: &std::path::Path) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!("安全策略拒绝覆盖符号链接配置文件: {}", path.display());
+    }
+    Ok(())
+}
+
+/// 剥离明文 API key，仅允许保留 `env:<VAR>` 环境变量引用（C-04：绝不向 `config.toml` 落盘明文密钥）。
+fn sanitize_config_api_key(key: &mut String) {
+    let trimmed = key.trim();
+    if let Some(var) = trimmed.strip_prefix("env:")
+        && !var.trim().is_empty()
+        && !var.chars().any(char::is_control)
+    {
+        *key = format!("env:{}", var.trim());
+    } else {
+        key.clear();
+    }
+}
+
+fn sanitize_optional_config_api_key(key: &mut Option<String>) {
+    if let Some(val) = key.as_mut() {
+        sanitize_config_api_key(val);
+        if val.is_empty() {
+            *key = None;
+        }
+    }
+}
 
 fn unique_tmp_path(target: &camino::Utf8Path) -> camino::Utf8PathBuf {
     let seq = DESKTOP_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -60,8 +93,12 @@ pub fn save_provider_config(
     provider: ProviderConfig,
     expected_revision: Option<u64>,
 ) -> Result<()> {
+    let _write_guard = CONFIG_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Fail closed if an existing config.toml cannot be parsed, avoiding silent wipe of other sections.
     let config_path = paths::config_path().context("无法确定配置文件路径")?;
+    ensure_not_symlink(config_path.as_std_path())?;
     let mut config = if config_path.exists() {
         load_config().map_err(|e| anyhow::anyhow!("加载配置失败（拒绝覆盖损坏文件）: {e}"))?
     } else {
@@ -78,7 +115,16 @@ pub fn save_provider_config(
     }
     config.revision = config.revision.saturating_add(1);
     let mut provider = provider;
-    provider.api_key.clear();
+    sanitize_config_api_key(&mut provider.api_key);
+    if let Some(small) = provider.small.as_mut() {
+        sanitize_optional_config_api_key(&mut small.api_key);
+    }
+    for fb in &mut provider.fallbacks {
+        sanitize_optional_config_api_key(&mut fb.api_key);
+    }
+    for role_cfg in provider.roles.values_mut() {
+        sanitize_optional_config_api_key(&mut role_cfg.api_key);
+    }
     config.provider = provider;
 
     if let Some(parent) = config_path.parent()
@@ -261,7 +307,11 @@ pub fn save_context_config(
     context: minicoding_core::config::ContextConfig,
     expected_revision: Option<u64>,
 ) -> Result<()> {
+    let _write_guard = CONFIG_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let config_path = paths::config_path().context("无法确定配置文件路径")?;
+    ensure_not_symlink(config_path.as_std_path())?;
     let mut config = if config_path.exists() {
         load_config().map_err(|e| anyhow::anyhow!("加载配置失败（拒绝覆盖损坏文件）: {e}"))?
     } else {
@@ -342,6 +392,26 @@ mod tests {
         assert_eq!(loaded.api_base, "https://api.deepseek.com/v1");
         assert_eq!(loaded.model, "deepseek-chat");
         assert!(loaded.api_key.is_empty(), "api_key 不应落明文");
+
+        // `env:VAR` 引用必须保留，而明文密钥（含 fallbacks/small/roles）必须剥离
+        let mut with_refs = provider;
+        with_refs.api_key = "env:DEEPSEEK_API_KEY".into();
+        with_refs.small = Some(minicoding_core::config::SmallProviderConfig {
+            model: "deepseek-chat".into(),
+            api_base: None,
+            api_key: Some("sk-plaintext-leak".into()),
+        });
+        save_provider_config(with_refs, None).expect("save env ref");
+        let reloaded = get_provider_config().expect("reload env ref");
+        assert_eq!(reloaded.api_key, "env:DEEPSEEK_API_KEY");
+        assert!(
+            reloaded
+                .small
+                .as_ref()
+                .and_then(|s| s.api_key.as_ref())
+                .is_none(),
+            "small 明文密钥应被剥离"
+        );
 
         // SAFETY: 同上。
         unsafe {
@@ -457,5 +527,24 @@ mod tests {
         unsafe {
             std::env::remove_var("MINICODING_HOME");
         }
+    }
+
+    #[test]
+    fn sanitize_config_api_key_preserves_env_ref_and_clears_plaintext() {
+        let mut env_ref = " env:OPENAI_API_KEY ".to_string();
+        sanitize_config_api_key(&mut env_ref);
+        assert_eq!(env_ref, "env:OPENAI_API_KEY");
+
+        let mut plaintext = "sk-live-secret-123456".to_string();
+        sanitize_config_api_key(&mut plaintext);
+        assert!(plaintext.is_empty());
+
+        let mut opt_plain = Some("sk-fallback-secret".to_string());
+        sanitize_optional_config_api_key(&mut opt_plain);
+        assert!(opt_plain.is_none());
+
+        let mut opt_env = Some("env:DEEPSEEK_API_KEY".to_string());
+        sanitize_optional_config_api_key(&mut opt_env);
+        assert_eq!(opt_env.as_deref(), Some("env:DEEPSEEK_API_KEY"));
     }
 }

@@ -292,8 +292,8 @@ async fn run_driver_sandboxed_process(
     let stderr_file = proc.stderr.take();
     let handle = std::sync::Arc::new(proc.handle);
 
-    let out_task = tokio::task::spawn_blocking(move || read_std_capped(stdout_file, cap));
-    let err_task = tokio::task::spawn_blocking(move || read_std_capped(stderr_file, cap));
+    let mut out_task = tokio::task::spawn_blocking(move || read_std_capped(stdout_file, cap));
+    let mut err_task = tokio::task::spawn_blocking(move || read_std_capped(stderr_file, cap));
 
     let wait_handle = std::sync::Arc::clone(&handle);
     let mut wait_task = tokio::task::spawn_blocking(move || wait_handle.wait_exit_code());
@@ -331,16 +331,24 @@ async fn run_driver_sandboxed_process(
         }
     };
 
-    let out_bytes = tokio::time::timeout(PIPE_DRAIN_GRACE, out_task)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
-    let err_bytes = tokio::time::timeout(PIPE_DRAIN_GRACE, err_task)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+    let out_bytes = match tokio::time::timeout(PIPE_DRAIN_GRACE, &mut out_task).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => Vec::new(),
+        Err(_) => {
+            let _ = handle.kill();
+            out_task.abort();
+            Vec::new()
+        }
+    };
+    let err_bytes = match tokio::time::timeout(PIPE_DRAIN_GRACE, &mut err_task).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => Vec::new(),
+        Err(_) => {
+            let _ = handle.kill();
+            err_task.abort();
+            Vec::new()
+        }
+    };
 
     Ok(finalize_shell_output(
         &out_bytes, &err_bytes, cap, exit_code,
@@ -348,24 +356,10 @@ async fn run_driver_sandboxed_process(
 }
 
 fn read_std_capped(file: Option<std::fs::File>, cap: usize) -> Vec<u8> {
-    use std::io::Read as _;
     let Some(mut f) = file else {
         return Vec::new();
     };
-    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
-    let mut chunk = [0u8; 8192];
-    loop {
-        match f.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if buf.len() < cap {
-                    let take = n.min(cap - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                }
-            }
-        }
-    }
-    buf
+    minicoding_core::util::read_std_pipe_capped(&mut f, cap).0
 }
 
 fn finalize_shell_output(
@@ -425,25 +419,9 @@ fn finalize_shell_output(
     result
 }
 
-/// 当字节读取触达 `cap` 上限时，剥离末尾被切半的多字节 UTF-8 序列（1..=3 字节），避免输出尾出现 `U+FFFD`。
+/// 当字节读取触达 `cap` 上限时，剥离末尾被切半的多字节 UTF-8 序列（委托 `minicoding_core::util::trim_incomplete_utf8_tail_len`）。
 fn trim_incomplete_utf8_tail(bytes: &[u8]) -> usize {
-    for back in 1..=3.min(bytes.len()) {
-        let start = bytes.len() - back;
-        let lead = bytes[start];
-        let expected = if lead & 0xE0 == 0xC0 {
-            2
-        } else if lead & 0xF0 == 0xE0 {
-            3
-        } else if lead & 0xF8 == 0xF0 {
-            4
-        } else {
-            continue;
-        };
-        if back < expected && bytes[start + 1..].iter().all(|&b| (b & 0xC0) == 0x80) {
-            return start;
-        }
-    }
-    bytes.len()
+    minicoding_core::util::trim_incomplete_utf8_tail_len(bytes, true)
 }
 
 /// 按字符数执行头尾保留（Head+Tail）截断，超出则省略中间段并附加截断标记（C-07）。
@@ -478,24 +456,9 @@ fn truncate_chars(text: String, max_chars: usize) -> (String, bool) {
     (result, true)
 }
 
-/// 带字节上限的异步读取——达到上限后继续消费管道（防 SIGPIPE 干扰子进程）
-/// 但不再累积内存，返回实际保留的字节。
+/// 带字节上限的异步读取（委托 `minicoding_core::util::read_pipe_capped` 单一事实源）。
 async fn read_capped<R: tokio::io::AsyncRead + Unpin>(r: &mut R, cap: usize) -> std::vec::Vec<u8> {
-    use tokio::io::AsyncReadExt;
-    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
-    let mut chunk = [0u8; 8192];
-    loop {
-        match r.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if buf.len() < cap {
-                    let take = n.min(cap - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                }
-            }
-        }
-    }
-    buf
+    minicoding_core::util::read_pipe_capped(r, cap).await.0
 }
 
 /// 子进程退出后管道排空宽限（修复）。

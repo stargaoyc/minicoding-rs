@@ -56,6 +56,9 @@ pub enum SessionAction {
         /// 可选输出文件路径（省略时打印到 stdout）。
         #[arg(long, short = 'o')]
         output: Option<camino::Utf8PathBuf>,
+        /// 导出前对消息文本再执行一次 C-04 凭证脱敏（推荐用于对外分享会话记录）。
+        #[arg(long, default_value_t = false)]
+        redact: bool,
     },
     /// 将历史 JSONL 会话目录与审计日志一次性幂等迁移至 SQLite WAL (`state.db`)。
     Migrate(crate::cli::commands::MigrateStorageCommand),
@@ -83,9 +86,12 @@ pub fn run_session_command(cmd: &SessionCommand) -> Result<()> {
         SessionAction::List { limit, all } => list_sessions(&bundle, *limit, *all),
         SessionAction::Delete { id } => delete_session(&bundle, id),
         SessionAction::Prune { days, dry_run } => prune_sessions(&bundle, *days, *dry_run),
-        SessionAction::Export { id, format, output } => {
-            export_session(&bundle, id, format, output.as_deref())
-        }
+        SessionAction::Export {
+            id,
+            format,
+            output,
+            redact,
+        } => export_session(&bundle, id, format, output.as_deref(), *redact),
         SessionAction::Migrate(_) => unreachable!(),
     }
 }
@@ -183,12 +189,56 @@ fn delete_session(storage: &StorageBundle, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// 对消息内容块执行 C-04 凭证脱敏（保留消息结构供安全分享导出）。
+fn redact_messages_for_export(
+    messages: Vec<minicoding_core::model::Message>,
+) -> Vec<minicoding_core::model::Message> {
+    use minicoding_core::model::{ContentBlock, ToolContent};
+    fn redact_tool_content(tc: &mut ToolContent) {
+        match tc {
+            ToolContent::Text(s) => *s = minicoding_core::policy::redact(s),
+            ToolContent::Json(v) => {
+                let raw = v.to_string();
+                let red = minicoding_core::policy::redact(&raw);
+                if red != raw {
+                    *tc = ToolContent::Text(red);
+                }
+            }
+            ToolContent::Image { .. } => {}
+            ToolContent::Mixed(parts) => {
+                for p in parts {
+                    redact_tool_content(p);
+                }
+            }
+        }
+    }
+    messages
+        .into_iter()
+        .map(|mut msg| {
+            for block in &mut msg.content {
+                match block {
+                    ContentBlock::Text { text } => {
+                        *text = minicoding_core::policy::redact(text);
+                    }
+                    ContentBlock::Thinking { thinking, .. } => {
+                        *thinking = minicoding_core::policy::redact(thinking);
+                    }
+                    ContentBlock::ToolResult { content, .. } => redact_tool_content(content),
+                    ContentBlock::Image { .. } | ContentBlock::ToolUse(_) => {}
+                }
+            }
+            msg
+        })
+        .collect()
+}
+
 /// 将 SQLite 主库中的会话导出为 JSONL 或 Markdown。
 fn export_session(
     storage: &StorageBundle,
     id: &str,
     format: &str,
     output: Option<&camino::Utf8Path>,
+    redact_output: bool,
 ) -> Result<()> {
     let sid = id.to_string();
     let messages = storage
@@ -199,6 +249,11 @@ fn export_session(
             "会话 {id} 不存在或无消息可导出（历史 JSONL 会话请先运行 `minicoding session migrate`）"
         );
     }
+    let messages = if redact_output {
+        redact_messages_for_export(messages)
+    } else {
+        messages
+    };
     let rendered = match format.trim().to_ascii_lowercase().as_str() {
         "jsonl" => minicoding_store::export_session_jsonl(&messages),
         "md" | "markdown" => {
@@ -206,12 +261,27 @@ fn export_session(
                 .first()
                 .map_or_else(time::OffsetDateTime::now_utc, |m| m.created_at);
             let last_message_at = messages.last().map_or(created_at, |m| m.created_at);
+            let summary = storage
+                .list_sessions_sync()
+                .ok()
+                .and_then(|list| {
+                    list.into_iter()
+                        .find(|s| s.id == sid)
+                        .and_then(|s| s.summary)
+                })
+                .map(|s| {
+                    if redact_output {
+                        minicoding_core::policy::redact(&s)
+                    } else {
+                        s
+                    }
+                });
             let meta = minicoding_core::storage::SessionListItem {
                 id: sid,
                 created_at,
                 message_count: messages.len(),
                 last_message_at,
-                summary: None,
+                summary,
             };
             minicoding_store::export_session_md(&messages, &meta)
         }
@@ -299,5 +369,16 @@ mod tests {
     #[test]
     fn format_description_macro_is_usable() {
         let _fmt = format_description!("[year]-[month]-[day]");
+    }
+
+    #[test]
+    fn redact_messages_for_export_scrubs_user_and_tool_credentials() {
+        let msgs = vec![
+            Message::user_text("use OPENAI_API_KEY=sk-secret-1234567890abcdef"),
+            Message::assistant_text("Bearer top-secret-token-xyz"),
+        ];
+        let scrubbed = redact_messages_for_export(msgs);
+        assert!(!scrubbed[0].text().contains("sk-secret-1234567890abcdef"));
+        assert!(!scrubbed[1].text().contains("top-secret-token-xyz"));
     }
 }

@@ -394,15 +394,15 @@ async fn apply_patch_in_sandboxed_process(
     let stderr_file = proc.stderr.take();
     let handle = std::sync::Arc::new(proc.handle);
 
-    let stdin_task = tokio::task::spawn_blocking(move || {
+    let mut stdin_task = tokio::task::spawn_blocking(move || {
         if let Some(mut f) = stdin_file {
             use std::io::Write as _;
             let _ = f.write_all(patch.as_bytes());
         }
     });
-    let stdout_task =
+    let mut stdout_task =
         tokio::task::spawn_blocking(move || read_std_pipe_capped(stdout_file, max_output_bytes));
-    let stderr_task =
+    let mut stderr_task =
         tokio::task::spawn_blocking(move || read_std_pipe_capped(stderr_file, max_output_bytes));
     let wait_handle = std::sync::Arc::clone(&handle);
     let mut wait_task = tokio::task::spawn_blocking(move || wait_handle.wait_exit_code());
@@ -446,13 +446,30 @@ async fn apply_patch_in_sandboxed_process(
         }
     };
 
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), stdin_task).await;
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), stdout_task).await;
-    let stderr_bytes = tokio::time::timeout(std::time::Duration::from_secs(2), stderr_task)
+    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut stdin_task)
         .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+        .is_err()
+    {
+        let _ = handle.kill();
+        stdin_task.abort();
+    }
+    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut stdout_task)
+        .await
+        .is_err()
+    {
+        let _ = handle.kill();
+        stdout_task.abort();
+    }
+    let stderr_bytes =
+        match tokio::time::timeout(std::time::Duration::from_secs(2), &mut stderr_task).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) => Vec::new(),
+            Err(_) => {
+                let _ = handle.kill();
+                stderr_task.abort();
+                Vec::new()
+            }
+        };
     if exit_code != Some(0) {
         let safe_stderr = minicoding_core::policy::redact(&String::from_utf8_lossy(&stderr_bytes));
         return Err(ToolError::Exec(format!(
@@ -464,24 +481,10 @@ async fn apply_patch_in_sandboxed_process(
 }
 
 fn read_std_pipe_capped(pipe: Option<std::fs::File>, cap: usize) -> Vec<u8> {
-    use std::io::Read as _;
     let Some(mut f) = pipe else {
         return Vec::new();
     };
-    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
-    let mut chunk = [0u8; 8192];
-    loop {
-        match f.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if buf.len() < cap {
-                    let take = n.min(cap - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                }
-            }
-        }
-    }
-    buf
+    minicoding_core::util::read_std_pipe_capped(&mut f, cap).0
 }
 
 /// 带字节上限的异步管道读取（委托 `minicoding_core::util::read_pipe_capped` 单一事实源，C-07）。

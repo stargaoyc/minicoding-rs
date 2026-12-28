@@ -291,7 +291,9 @@ pub fn read_file_bounded_utf8(path: &std::path::Path, max_bytes: usize) -> std::
     Ok(String::from_utf8_lossy(&slice[..valid_len]).into_owned())
 }
 
-fn trim_incomplete_utf8_tail_len(bytes: &[u8], truncated: bool) -> usize {
+/// 截断读取场景下剥离尾部被切半的 UTF-8 多字节序列（最多回退 3 字节），避免末尾产生 `U+FFFD` 乱码（单一事实源）。
+#[must_use]
+pub fn trim_incomplete_utf8_tail_len(bytes: &[u8], truncated: bool) -> usize {
     if !truncated || bytes.is_empty() {
         return bytes.len();
     }
@@ -348,6 +350,32 @@ pub fn escape_closing_tag_ci(content: &str, closing_tag_lower: &str) -> String {
     }
     out.push_str(&content[last_copy..]);
     out
+}
+
+/// 有界同步流式读取管道（上限 `cap` 字节；超限后继续消费至 EOF 防止子进程阻塞或触发 `SIGPIPE`，单一事实源，C-07）。
+///
+/// 返回 `(已收集字节, 是否发生截断)`，供 `shell.run`（驱动原生沙箱）、`git.apply`、`cli review` 统一复用。
+pub fn read_std_pipe_capped<R: std::io::Read>(reader: &mut R, cap: usize) -> (Vec<u8>, bool) {
+    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = n.min(cap - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    (buf, truncated)
 }
 
 /// 有界异步流式读取管道（上限 `cap` 字节；超限后继续消费至 EOF 防止子进程阻塞或触发 `SIGPIPE`，单一事实源，C-07）。

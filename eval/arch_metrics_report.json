@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 143,
-    "total": 143,
+    "passed": 144,
+    "total": 144,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -593,6 +593,10 @@
       "thirty_fourth_pass_derived_loopback_key_bwrap_parity_acp_lifecycle_mask_diff_and_post_compact_rewind": {
         "passed": true,
         "detail": "Invariant #143 failed: must isolate loopback keys & bound IDENTITY.md in provider_setup.rs, mask sockets & protect shims/IDE dirs in bwrap.rs, guard ACP shutdown/cancel_if_loaded/is_dir, clean router.rs docs, reuse unified_diff_header_lines in mask.rs, and guard post-compaction ConversationOnly rewind in rt_checkpoint.rs"
+      },
+      "thirty_fifth_pass_desktop_env_ref_lock_shared_std_pipe_utf8_tail_export_redact_and_web_rewind_cache": {
+        "passed": true,
+        "detail": "Invariant #144 failed: must guard desktop config writes & preserve env:VAR, kill timed-out AppContainer pipes, deduplicate read_std_pipe_capped & trim_incomplete_utf8_tail_len across core/tools/app, add --redact + real summary in session export, invalidate context & workspace caches on undo/rewind/redo-rewind, and clean legacy provider wording in exec.rs"
       }
     }
   }

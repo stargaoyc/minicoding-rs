@@ -2944,6 +2944,47 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #143 failed: must isolate loopback keys & bound IDENTITY.md in provider_setup.rs, mask sockets & protect shims/IDE dirs in bwrap.rs, guard ACP shutdown/cancel_if_loaded/is_dir, clean router.rs docs, reuse unified_diff_header_lines in mask.rs, and guard post-compaction ConversationOnly rewind in rt_checkpoint.rs",
     )
 
+    # 144. Thirty-Fifth-Pass Desktop Config Secret-Ref & Write Lock, AppContainer Pipe Timeout Kill,
+    # Shared Sync Pipe & UTF-8 Tail Helpers, Session Export Summary + `--redact` & Web Rewind/Undo Cache Sync:
+    # - Add `CONFIG_WRITE_LOCK`, `ensure_not_symlink`, and `sanitize_config_api_key` (preserve `env:VAR`, strip plaintext
+    #   across provider/small/fallbacks/roles) in `minicoding-desktop/src/config.rs`;
+    # - Kill AppContainer process handle + abort pipe tasks on `PIPE_DRAIN_GRACE` timeout in `shell/run.rs` and `git/apply.rs`;
+    # - Export single-source `read_std_pipe_capped` & `trim_incomplete_utf8_tail_len` in `minicoding-core/src/util/mod.rs`
+    #   and delegate from `shell/run.rs`, `git/apply.rs`, `review.rs`, `workspace.rs`, and `interactive.rs`;
+    # - Preserve session summary & add `--redact` (`redact_messages_for_export`) in `cli/commands/session_cmd.rs`;
+    # - Invalidate `["context", sessionId]` and `["workspace"]` on undo/rewind/redo-rewind in `useTurnControl.ts`.
+    util_mod_35 = strip_test_module(read_text("crates/minicoding-core/src/util/mod.rs"))
+    desktop_cfg_35 = strip_test_module(read_text("crates/minicoding-desktop/src/config.rs"))
+    shell_run_35 = strip_test_module(read_text("crates/minicoding-tools/src/shell/run.rs"))
+    git_apply_35 = strip_test_module(read_text("crates/minicoding-tools/src/git/apply.rs"))
+    review_35 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/review.rs"))
+    workspace_35 = strip_test_module(read_text("crates/minicoding-app/src/server/workspace.rs"))
+    interactive_35 = strip_test_module(read_text("crates/minicoding-app/src/cli/session/interactive.rs"))
+    sess_cmd_35 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/session_cmd.rs"))
+    turn_ctrl_35 = read_text("crates/minicoding-web/src/hooks/useTurnControl.ts")
+    exec_35 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/exec.rs"))
+    record(
+        "thirty_fifth_pass_desktop_env_ref_lock_shared_std_pipe_utf8_tail_export_redact_and_web_rewind_cache",
+        "pub fn read_std_pipe_capped<" in util_mod_35
+        and "pub fn trim_incomplete_utf8_tail_len(" in util_mod_35
+        and "static CONFIG_WRITE_LOCK" in desktop_cfg_35
+        and "fn sanitize_config_api_key(" in desktop_cfg_35
+        and "ensure_not_symlink(" in desktop_cfg_35
+        and "util::read_std_pipe_capped(" in shell_run_35
+        and "util::trim_incomplete_utf8_tail_len(" in shell_run_35
+        and "out_task.abort();" in shell_run_35
+        and "util::read_std_pipe_capped(" in git_apply_35
+        and "util::read_std_pipe_capped(" in review_35
+        and "util::trim_incomplete_utf8_tail_len(" in workspace_35
+        and "util::trim_incomplete_utf8_tail_len(" in interactive_35
+        and "fn redact_messages_for_export(" in sess_cmd_35
+        and "redact: bool" in sess_cmd_35
+        and 'queryKey: ["workspace"]' in turn_ctrl_35
+        and turn_ctrl_35.count('queryKey: ["context", sessionId]') >= 4
+        and "anthropic" not in exec_35.lower(),
+        "Invariant #144 failed: must guard desktop config writes & preserve env:VAR, kill timed-out AppContainer pipes, deduplicate read_std_pipe_capped & trim_incomplete_utf8_tail_len across core/tools/app, add --redact + real summary in session export, invalidate context & workspace caches on undo/rewind/redo-rewind, and clean legacy provider wording in exec.rs",
+    )
+
     return checks
 
 

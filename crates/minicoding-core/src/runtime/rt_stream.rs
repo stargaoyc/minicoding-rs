@@ -124,9 +124,11 @@ impl Runtime {
             }
             Err(e) => {
                 tracing::warn!(attempt, error = %e, command = %verify_cmd, "verification gate execution error");
+                let safe_err =
+                    crate::util::escape_closing_tag_ci(&e.to_string(), "</verification_failed>");
                 Some(format!(
                     "<verification_failed attempt=\"{attempt}/{max_retries}\" command=\"{verify_cmd}\">\n\
-                     自动验证执行失败: {e}\n\
+                     自动验证执行失败: {safe_err}\n\
                      </verification_failed>"
                 ))
             }

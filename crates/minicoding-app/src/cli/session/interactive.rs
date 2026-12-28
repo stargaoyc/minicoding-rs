@@ -852,18 +852,8 @@ fn read_at_ref_bounded(
     let truncated = buf.len() > max_bytes;
     if truncated {
         buf.truncate(max_bytes);
-        // 回退最多 3 字节避免在多字节 UTF-8 字符中间截断产生替换符
-        while !buf.is_empty() && std::str::from_utf8(&buf).is_err() {
-            let Some(&last) = buf.last() else { break };
-            if (last & 0b1100_0000) == 0b1000_0000 {
-                buf.pop();
-            } else if last >= 0x80 {
-                buf.pop();
-                break;
-            } else {
-                break;
-            }
-        }
+        let valid_len = minicoding_core::util::trim_incomplete_utf8_tail_len(&buf, true);
+        buf.truncate(valid_len);
     }
     Ok((
         String::from_utf8_lossy(&buf).into_owned(),

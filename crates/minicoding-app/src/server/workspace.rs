@@ -315,37 +315,9 @@ pub async fn workspace_switch(
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
-/// 截断读取场景下剥离尾部被切半的 UTF-8 多字节序列（最多回退 3 字节），避免末尾产生 `U+FFFD` 乱码。
+/// 截断读取场景下剥离尾部被切半的 UTF-8 多字节序列（委托 `core::util::trim_incomplete_utf8_tail_len` 单一事实源）。
 fn trim_incomplete_utf8_tail(bytes: &[u8], truncated: bool) -> usize {
-    if !truncated || bytes.is_empty() {
-        return bytes.len();
-    }
-    let check_from = bytes.len().saturating_sub(4);
-    if std::str::from_utf8(&bytes[check_from..]).is_ok() {
-        return bytes.len();
-    }
-    // 仅在最后 1..=3 字节属于不完整 UTF-8 起始序列时回退；中间损坏字节仍交 lossy 处理。
-    for back in 1..=3.min(bytes.len()) {
-        let candidate_start = bytes.len() - back;
-        let lead = bytes[candidate_start];
-        let expected_len = if lead & 0xE0 == 0xC0 {
-            2
-        } else if lead & 0xF0 == 0xE0 {
-            3
-        } else if lead & 0xF8 == 0xF0 {
-            4
-        } else {
-            continue;
-        };
-        if back < expected_len
-            && bytes[candidate_start + 1..]
-                .iter()
-                .all(|&b| (b & 0xC0) == 0x80)
-        {
-            return candidate_start;
-        }
-    }
-    bytes.len()
+    minicoding_core::util::trim_incomplete_utf8_tail_len(bytes, truncated)
 }
 
 /// 只读浏览审计同路径去重窗口（5s 内重复点击同一目录/文件跳过冗余 SQLite 写事务）。

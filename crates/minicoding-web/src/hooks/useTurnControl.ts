@@ -45,7 +45,7 @@ export function useCancelTurn() {
   }, []);
 }
 
-/** 回滚最近一步文件改动；成功后失效消息与 workspace diff 缓存。
+/** 回滚最近一步文件改动；成功后失效消息与全部工作区缓存（含目录树、文件预览与 diff）。
  * 返回冲突文件列表供 UI 提示（空数组 = 全部回滚成功）。 */
 export function useUndoSession() {
   const qc = useQueryClient();
@@ -53,7 +53,7 @@ export function useUndoSession() {
     async (sessionId: string) => {
       const r = await undoSession(sessionId);
       void qc.invalidateQueries({ queryKey: ["messages", sessionId] });
-      void qc.invalidateQueries({ queryKey: ["workspace", "diff", sessionId] });
+      void qc.invalidateQueries({ queryKey: ["workspace"] });
       return r;
     },
     [qc],
@@ -133,7 +133,8 @@ export function useRewindSession() {
     ) => {
       const r = await rewindSession(sessionId, steps, mode);
       void qc.invalidateQueries({ queryKey: ["messages", sessionId] });
-      void qc.invalidateQueries({ queryKey: ["workspace", "diff", sessionId] });
+      void qc.invalidateQueries({ queryKey: ["context", sessionId] });
+      void qc.invalidateQueries({ queryKey: ["workspace"] });
       return r;
     },
     [qc],
@@ -147,7 +148,8 @@ export function useRedoRewindSession() {
     async (sessionId: string) => {
       const r = await redoRewindSession(sessionId);
       void qc.invalidateQueries({ queryKey: ["messages", sessionId] });
-      void qc.invalidateQueries({ queryKey: ["workspace", "diff", sessionId] });
+      void qc.invalidateQueries({ queryKey: ["context", sessionId] });
+      void qc.invalidateQueries({ queryKey: ["workspace"] });
       return r;
     },
     [qc],
