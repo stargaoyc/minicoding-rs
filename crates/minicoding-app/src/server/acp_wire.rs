@@ -340,6 +340,62 @@ pub(super) fn build_acp_v1_session_update(
     }))
 }
 
+/// 构造标准 ACP `usage_update` 通知（2026-06 稳定规范：推送当前上下文窗口占用与可选累计美元费用）。
+///
+/// 遵循规范：`size == 0`（无有效上下文窗口）时返回 `None`，不发送无效零值。
+#[must_use]
+pub(super) fn build_acp_usage_update(
+    session_id: &str,
+    used: usize,
+    size: usize,
+    cost_usd: f64,
+) -> Option<serde_json::Value> {
+    if size == 0 {
+        return None;
+    }
+    let mut update = serde_json::json!({
+        "sessionUpdate": "usage_update",
+        "used": used,
+        "size": size,
+    });
+    if cost_usd.is_finite()
+        && cost_usd > 0.0
+        && let Some(map) = update.as_object_mut()
+    {
+        map.insert(
+            "cost".to_string(),
+            serde_json::json!({
+                "amount": (cost_usd * 1_000_000.0).round() / 1_000_000.0,
+                "currency": "USD",
+            }),
+        );
+    }
+    Some(serde_json::json!({
+        "jsonrpc": Version,
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": update,
+        }
+    }))
+}
+
+/// 构造标准 ACP `session_info_update` 通知（2026-03 稳定规范：实时推送会话标题等元数据变更）。
+#[must_use]
+pub(super) fn build_acp_session_info_update(session_id: &str, title: &str) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": Version,
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": "session_info_update",
+                "title": title,
+            }
+        }
+    })
+}
+
 /// 提取符合 ACP 1.0 规范的工具调用定位列表（绝对路径 + 严格 1-based 行号）。
 fn extract_acp_locations(
     input: &serde_json::Value,

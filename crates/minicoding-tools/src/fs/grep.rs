@@ -81,6 +81,33 @@ fn finish(out: String, max_output_bytes: usize) -> ToolResult {
     result
 }
 
+/// 快速跳过二进制文件并有界读取 UTF-8 文本（C-07）：
+/// 先探测前 512 字节是否含 NUL (`\0`)，命中立即跳过，避免整文件读入 `.wasm`/`.png`/`.sqlite` 后再因 UTF-8 失败丢弃；
+/// 随后通过 `File::take(max_bytes + 1)` 封顶读取，关闭 `metadata()` 与读取之间的 TOCTOU 暴涨窗口。
+fn read_text_file_bounded_skip_binary(path: &std::path::Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut probe = [0u8; 512];
+    let first_n = file.read(&mut probe).ok()?;
+    if probe[..first_n].contains(&0) {
+        return None;
+    }
+    if first_n > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(first_n.max(4096).min(max_bytes));
+    buf.extend_from_slice(&probe[..first_n]);
+    if first_n > 0 {
+        let remaining =
+            u64::try_from(max_bytes.saturating_sub(first_n).saturating_add(1)).unwrap_or(u64::MAX);
+        file.take(remaining).read_to_end(&mut buf).ok()?;
+        if buf.len() > max_bytes || buf[first_n..].contains(&0) {
+            return None;
+        }
+    }
+    String::from_utf8(buf).ok()
+}
+
 impl Tool for FsGrep {
     fn name(&self) -> &'static str {
         "fs.grep"
@@ -187,7 +214,9 @@ impl Tool for FsGrep {
                             continue;
                         }
                     }
-                    let Ok(content) = std::fs::read_to_string(entry.path()) else {
+                    let Some(content) =
+                        read_text_file_bounded_skip_binary(entry.path(), max_read_bytes)
+                    else {
                         continue;
                     };
                     // 敏感文件（.env/credentials/*.pem 等）的匹配输出同样

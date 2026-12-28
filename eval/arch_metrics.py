@@ -3098,6 +3098,42 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #147 failed: must wire ACP session/set_title + minicoding acp shortcut, fix cli.rs --provider help, enforce symlink_metadata + bounded read in skills/mod.rs, evict deleted rule dirs in scoped_rules.rs, and clean stale Anthropic wording in prompt/pipeline.rs",
     )
 
+    # 148. Thirty-Ninth-Pass `fs.grep` Fast Binary Skip + Bounded Read, `ScriptHook` Drain-Timeout `killpg`,
+    # SQLite `title_locked`, ACP `usage_update` + `session_info_update` & `GET /models` Live Probe (`models probe`):
+    # - Skip NUL-containing binary files on first 512 bytes & cap reads via `File::take` in `fs/grep.rs`;
+    # - Call `kill_process_group` on stdout/stderr drain timeout in `hooks/engine/script.rs`;
+    # - Add `title_locked` column & migration in `sqlite/mod.rs` and protect locked titles from `update_summary` in `sqlite/traits.rs`;
+    # - Emit ACP 2026 `usage_update` (`session/load`, `session/prompt`) & `session_info_update` (`session/set_title`) in `acp_wire.rs`/`acp_handlers.rs`/`acp.rs`;
+    # - Add `probe_openai_models` (bounded 2 MiB, redirect SSRF + remote-to-loopback guard, symlink-safe `models.json`) and `minicoding models probe`.
+    grep_39 = strip_test_module(read_text("crates/minicoding-tools/src/fs/grep.rs"))
+    script_39 = strip_test_module(read_text("crates/minicoding-core/src/hooks/engine/script.rs"))
+    sqlite_mod_39 = strip_test_module(read_text("crates/minicoding-store/src/sqlite/mod.rs"))
+    sqlite_traits_39 = strip_test_module(read_text("crates/minicoding-store/src/sqlite/traits.rs"))
+    acp_wire_39 = strip_test_module(read_text("crates/minicoding-app/src/server/acp_wire.rs"))
+    acp_h_39 = strip_test_module(read_text("crates/minicoding-app/src/server/acp_handlers.rs"))
+    acp_39 = strip_test_module(read_text("crates/minicoding-app/src/server/acp.rs"))
+    cat_sync_39 = strip_test_module(read_text("crates/minicoding-providers/src/catalog_sync.rs"))
+    models_cmd_39 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/models.rs"))
+    record(
+        "thirty_ninth_pass_grep_binary_skip_hook_drain_killpg_title_locked_acp_usage_and_models_probe",
+        "fn read_text_file_bounded_skip_binary(" in grep_39
+        and "probe[..first_n].contains(&0)" in grep_39
+        and script_39.count("kill_process_group(pid, name);") >= 3
+        and "title_locked" in sqlite_mod_39
+        and "title_locked = 1" in sqlite_traits_39
+        and "title_locked = 0" in sqlite_traits_39
+        and "fn build_acp_usage_update(" in acp_wire_39
+        and "fn build_acp_session_info_update(" in acp_wire_39
+        and "build_acp_session_info_update(" in acp_h_39
+        and "build_acp_usage_update(" in acp_h_39
+        and "build_acp_usage_update(" in acp_39
+        and "pub async fn probe_openai_models(" in cat_sync_39
+        and "refusing to overwrite symlink models.json" in cat_sync_39
+        and "refusing redirect from remote host to loopback" in cat_sync_39
+        and "ModelsAction::Probe" in models_cmd_39,
+        "Invariant #148 failed: must fast-skip binary files + bound reads in fs/grep.rs, killpg on hook pipe drain timeout, enforce SQLite title_locked, emit ACP usage_update & session_info_update, guard models.json symlinks + remote-to-loopback redirects in catalog_sync.rs, and expose `minicoding models probe`",
+    )
+
     return checks
 
 

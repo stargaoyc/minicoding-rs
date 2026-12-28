@@ -312,6 +312,11 @@ async fn run_script_hook(
             Ok(Ok(res)) => res,
             Ok(Err(_)) => (Vec::new(), false),
             Err(_) => {
+                // 子进程已退出但孙进程仍握住 stdout 写端：Unix 先整组强杀再中止读任务，防孤儿进程残留（C-07）。
+                #[cfg(unix)]
+                if let Some(pid) = child_pid {
+                    kill_process_group(pid, name);
+                }
                 stdout_task.abort();
                 (Vec::new(), false)
             }
@@ -322,6 +327,10 @@ async fn run_script_hook(
             Ok(Ok(res)) => res,
             Ok(Err(_)) => (Vec::new(), false),
             Err(_) => {
+                #[cfg(unix)]
+                if let Some(pid) = child_pid {
+                    kill_process_group(pid, name);
+                }
                 stderr_task.abort();
                 (Vec::new(), false)
             }

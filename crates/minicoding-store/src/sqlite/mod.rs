@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at_ns   INTEGER NOT NULL,
     last_message_ns INTEGER NOT NULL,
     message_count   INTEGER NOT NULL DEFAULT 0,
-    summary         TEXT
+    summary         TEXT,
+    title_locked    INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_last_message ON sessions (last_message_ns DESC);
 
@@ -622,6 +623,21 @@ fn ensure_session_tree_columns(conn: &Connection) -> Result<(), StorageError> {
     if !existing.iter().any(|c| c == "checkpoint_tree_sha") {
         conn.execute(
             "ALTER TABLE messages ADD COLUMN checkpoint_tree_sha TEXT",
+            [],
+        )
+        .map_err(sqlite_io_err)?;
+    }
+    let mut sess_stmt = conn
+        .prepare("PRAGMA table_info(sessions)")
+        .map_err(sqlite_io_err)?;
+    let sess_cols: Vec<String> = sess_stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(sqlite_io_err)?
+        .filter_map(Result::ok)
+        .collect();
+    if !sess_cols.iter().any(|c| c == "title_locked") {
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 0",
             [],
         )
         .map_err(sqlite_io_err)?;

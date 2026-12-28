@@ -25,7 +25,8 @@ mod tokenizer;
 
 pub use catalog_sync::{
     CatalogSyncReport, DEFAULT_MODELS_CATALOG_URL, fetch_remote_catalog,
-    merge_and_save_local_models, parse_models_dev_payload,
+    merge_and_save_local_models, parse_models_dev_payload, parse_openai_models_response,
+    probe_openai_models,
 };
 pub use common::{
     CredentialResolver, FallbackConfig, FallbackProvider, ModelRole, RetryConfig, RetryProvider,

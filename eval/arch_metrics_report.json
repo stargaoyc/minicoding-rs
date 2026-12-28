@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 147,
-    "total": 147,
+    "passed": 148,
+    "total": 148,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -609,6 +609,10 @@
       "thirty_eighth_pass_acp_set_title_shortcut_cli_help_ci_inject_worktree_and_skill_scoped_cache_hygiene": {
         "passed": true,
         "detail": "Invariant #147 failed: must wire ACP session/set_title + minicoding acp shortcut, fix cli.rs --provider help, use escape_closing_tag_ci in memory/project_doc inject, harden worktree setup hooks, enforce symlink_metadata + bounded read in skills/mod.rs, evict deleted rule dirs in scoped_rules.rs, and clean stale Anthropic wording in prompt/pipeline.rs"
+      },
+      "thirty_ninth_pass_grep_binary_skip_hook_drain_killpg_title_locked_acp_usage_and_models_probe": {
+        "passed": true,
+        "detail": "Invariant #148 failed: must fast-skip binary files + bound reads in fs/grep.rs, killpg on hook pipe drain timeout, enforce SQLite title_locked, emit ACP usage_update & session_info_update, guard models.json symlinks + remote-to-loopback redirects in catalog_sync.rs, and expose `minicoding models probe`"
       }
     }
   }

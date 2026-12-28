@@ -29,9 +29,10 @@ use handlers::{
 };
 use wire::{
     AcpClientCapabilities, CancelParams, PromptParams, build_acp_elicitation_request,
-    build_acp_permission_request, build_acp_url_elicitation_request, build_acp_v1_session_update,
-    elicitation_outcome_to_decision, next_agent_request_id, parse_acp_elicitation_response,
-    parse_acp_permission_outcome, read_ndjson_message, ui_ask_form_schema, write_ndjson_line,
+    build_acp_permission_request, build_acp_url_elicitation_request, build_acp_usage_update,
+    build_acp_v1_session_update, elicitation_outcome_to_decision, next_agent_request_id,
+    parse_acp_elicitation_response, parse_acp_permission_outcome, read_ndjson_message,
+    ui_ask_form_schema, write_ndjson_line,
 };
 
 /// ACP 适配器错误。
@@ -386,6 +387,18 @@ async fn handle_prompt(
                         &mut pending_acp_reqs,
                     )
                     .await?;
+                }
+                // 回合结束后推送标准 ACP `usage_update`（实时上下文占用与累计美元费用），
+                // 使 Zed / JetBrains 无需轮询即可刷新上下文进度条与花费。
+                let breakdown = session.runtime.context_breakdown().await;
+                let cost = session.runtime.cost_stats();
+                if let Some(usage_notif) = build_acp_usage_update(
+                    &session_id,
+                    breakdown.used_tokens(),
+                    breakdown.context_window,
+                    cost.total_cost_usd,
+                ) {
+                    let _ = write_jsonrpc(stdout, &usage_notif).await;
                 }
                 match turn_result {
                     Ok(Ok(TurnOutcome::Finished(_))) => {

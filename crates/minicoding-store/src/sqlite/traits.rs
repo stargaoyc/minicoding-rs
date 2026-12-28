@@ -32,7 +32,7 @@ impl SqliteStore {
         let tx = guard.transaction().map_err(sqlite_io_err)?;
         let updated = tx
             .execute(
-                "UPDATE sessions SET summary = ?1 WHERE id = ?2",
+                "UPDATE sessions SET summary = ?1, title_locked = 1 WHERE id = ?2",
                 params![title, session],
             )
             .map_err(sqlite_io_err)?;
@@ -54,9 +54,9 @@ impl SqliteStore {
         }
         let now_ns = ts_to_ns(OffsetDateTime::now_utc());
         tx.execute(
-            "INSERT INTO sessions (id, created_at_ns, last_message_ns, message_count, summary) \
-             VALUES (?1, ?2, ?2, 0, ?3) \
-             ON CONFLICT(id) DO UPDATE SET summary = excluded.summary",
+            "INSERT INTO sessions (id, created_at_ns, last_message_ns, message_count, summary, title_locked) \
+             VALUES (?1, ?2, ?2, 0, ?3, 1) \
+             ON CONFLICT(id) DO UPDATE SET summary = excluded.summary, title_locked = 1",
             params![session, now_ns, title],
         )
         .map_err(sqlite_io_err)?;
@@ -252,7 +252,7 @@ impl Storage for SqliteStore {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard
                     .execute(
-                        "UPDATE sessions SET summary = ?1 WHERE id = ?2",
+                        "UPDATE sessions SET summary = ?1 WHERE id = ?2 AND title_locked = 0",
                         params![summary, session_id],
                     )
                     .map_err(sqlite_io_err)?;

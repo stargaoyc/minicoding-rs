@@ -728,7 +728,21 @@ async fn acp_session_set_title_normalizes_persists_and_rejects_empty() {
     .expect("set_title ok");
     drop(stdout1);
     let raw1 = String::from_utf8_lossy(&drain_reader(&mut rx1).await).into_owned();
-    let resp1: serde_json::Value = serde_json::from_str(raw1.trim()).expect("valid json");
+    let lines1: Vec<serde_json::Value> = raw1
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid ndjson"))
+        .collect();
+    assert!(
+        lines1.iter().any(|v| v["method"] == "session/update"
+            && v["params"]["update"]["sessionUpdate"] == "session_info_update"
+            && v["params"]["update"]["title"] == "Fix login race bug"),
+        "set_title must emit session_info_update notification: {lines1:?}"
+    );
+    let resp1 = lines1
+        .iter()
+        .find(|v| v.get("id") == Some(&serde_json::json!(10)))
+        .expect("rpc response");
     assert_eq!(resp1["result"]["title"], "Fix login race bug");
 
     // 2. Empty / whitespace-only title returns -32602 Invalid params
@@ -754,4 +768,15 @@ async fn acp_session_set_title_normalizes_persists_and_rejects_empty() {
     let raw2 = String::from_utf8_lossy(&drain_reader(&mut rx2).await).into_owned();
     let resp2: serde_json::Value = serde_json::from_str(raw2.trim()).expect("valid json");
     assert_eq!(resp2["error"]["code"], -32602);
+
+    // 3. usage_update builder produces spec-compliant notification payload & skips zero-size windows
+    assert!(super::wire::build_acp_usage_update("sess-u", 0, 0, 0.0).is_none());
+    let usage = super::wire::build_acp_usage_update("sess-u", 12_345, 128_000, 0.0123456)
+        .expect("usage_update");
+    assert_eq!(usage["method"], "session/update");
+    assert_eq!(usage["params"]["sessionId"], "sess-u");
+    assert_eq!(usage["params"]["update"]["sessionUpdate"], "usage_update");
+    assert_eq!(usage["params"]["update"]["used"], 12_345);
+    assert_eq!(usage["params"]["update"]["size"], 128_000);
+    assert_eq!(usage["params"]["update"]["cost"]["currency"], "USD");
 }

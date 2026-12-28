@@ -3,7 +3,10 @@
 //! 覆盖方法：`initialize`、`session/new`、`session/load`、`session/list`、
 //! `session/close`、`session/delete`、`session/set_mode`。
 
-use super::wire::{NewSessionParams, SetModeParams, parse_client_capabilities};
+use super::wire::{
+    NewSessionParams, SetModeParams, build_acp_session_info_update, build_acp_usage_update,
+    parse_client_capabilities,
+};
 use super::{
     AcpError, SharedClientCaps, SharedStdout, write_error_response, write_jsonrpc,
     write_ok_response,
@@ -229,6 +232,16 @@ pub(super) async fn handle_load_session(
                 });
                 write_jsonrpc(stdout, &notif).await?;
             }
+            let breakdown = session.runtime.context_breakdown().await;
+            let cost = session.runtime.cost_stats();
+            if let Some(usage_notif) = build_acp_usage_update(
+                &p.session_id,
+                breakdown.used_tokens(),
+                breakdown.context_window,
+                cost.total_cost_usd,
+            ) {
+                write_jsonrpc(stdout, &usage_notif).await?;
+            }
             write_ok_response(
                 stdout,
                 id,
@@ -323,6 +336,8 @@ pub(super) async fn handle_set_title(
     }
     match mgr.set_session_title(&p.session_id, &normalized).await {
         Ok(true) => {
+            let info_notif = build_acp_session_info_update(&p.session_id, &normalized);
+            write_jsonrpc(stdout, &info_notif).await?;
             write_ok_response(
                 stdout,
                 id,

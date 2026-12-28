@@ -1,12 +1,15 @@
-//! `minicoding models list|sync` 子命令：查看本地/内置模型目录或从 Models.dev 同步最新模型规格。
+//! `minicoding models list|sync|probe` 子命令：查看本地/内置模型目录、从 Models.dev 同步，
+//! 或直接探测当前 `OpenAI` 兼容网关（云端 / 本地 Ollama / vLLM）实时可用模型 ID。
 
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use minicoding_core::provider::ModelSpec;
 use minicoding_providers::{
-    DEFAULT_MODELS_CATALOG_URL, fetch_remote_catalog, merge_and_save_local_models,
+    DEFAULT_MODELS_CATALOG_URL, fetch_remote_catalog, is_loopback_api_base,
+    merge_and_save_local_models, probe_openai_models,
 };
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// 常见内置代表模型（供 `models list` 展示内置默认参考）。
 const BUILTIN_SAMPLE_MODELS: &[&str] = &[
@@ -55,6 +58,21 @@ enum ModelsAction {
         #[arg(long)]
         replace: bool,
     },
+    /// 实时探测当前 `OpenAI` 兼容网关的 `GET <api_base>/models` 端点，列出可用模型 ID（免手敲猜测）。
+    Probe {
+        /// API base URL 覆盖（缺省继承 `OPENAI_API_BASE` 或 `config.toml`）。
+        #[arg(long, env = "OPENAI_API_BASE")]
+        api_base: Option<String>,
+        /// API key 覆盖（本机环回端点自动忽略云端环境变量密钥，防泄密 C-04）。
+        #[arg(long, env = "OPENAI_API_KEY")]
+        api_key: Option<String>,
+        /// 按模型 ID 子串过滤（大小写不敏感）。
+        #[arg(long)]
+        filter: Option<String>,
+        /// 探测超时秒数（默认 5 秒）。
+        #[arg(long, default_value_t = 5)]
+        timeout_sec: u64,
+    },
 }
 
 /// 执行 `minicoding models` 子命令。
@@ -72,6 +90,20 @@ pub fn run_models_command(cmd: &ModelsCommand) -> Result<()> {
         } => {
             let rt = tokio::runtime::Runtime::new().context("启动 tokio 运行时失败")?;
             rt.block_on(run_sync(url, provider.as_deref(), *dry_run, *replace))
+        }
+        ModelsAction::Probe {
+            api_base,
+            api_key,
+            filter,
+            timeout_sec,
+        } => {
+            let rt = tokio::runtime::Runtime::new().context("启动 tokio 运行时失败")?;
+            rt.block_on(run_probe(
+                api_base.as_deref(),
+                api_key.as_deref(),
+                filter.as_deref(),
+                Duration::from_secs((*timeout_sec).clamp(1, 30)),
+            ))
         }
     }
 }
@@ -175,6 +207,59 @@ async fn run_sync(
         report.total_models,
         report.target_path
     );
+    Ok(())
+}
+
+async fn run_probe(
+    api_base_override: Option<&str>,
+    api_key_override: Option<&str>,
+    filter: Option<&str>,
+    timeout: Duration,
+) -> Result<()> {
+    let cfg = minicoding_core::config::load_config().unwrap_or_default();
+    let file_base = if cfg.provider.api_base.trim().is_empty() {
+        "https://api.openai.com/v1"
+    } else {
+        cfg.provider.api_base.trim()
+    };
+    let effective_base = api_base_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(file_base);
+
+    // C-04：探测本机环回端点时绝不外发云端配置或宿主 OPENAI_API_KEY。
+    let target_is_loopback = is_loopback_api_base(effective_base);
+    let env_key = std::env::var("OPENAI_API_KEY").ok();
+    let env_base_is_loopback =
+        std::env::var("OPENAI_API_BASE").is_ok_and(|b| is_loopback_api_base(&b));
+    let effective_key = match api_key_override {
+        Some(k) if target_is_loopback && !env_base_is_loopback && env_key.as_deref() == Some(k) => {
+            String::new()
+        }
+        Some(k) => k.to_string(),
+        None if target_is_loopback => String::new(),
+        None if !cfg.provider.api_key.is_empty() => cfg.provider.api_key.clone(),
+        None => crate::cli::cred::load_api_key()
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+    };
+
+    let models = probe_openai_models(effective_base, &effective_key, timeout)
+        .await
+        .with_context(|| format!("探测模型列表失败: {effective_base}/models"))?;
+    let filter_l = filter.map(str::to_ascii_lowercase);
+    let mut shown = 0usize;
+    for id in &models {
+        if let Some(ref f) = filter_l
+            && !id.to_ascii_lowercase().contains(f)
+        {
+            continue;
+        }
+        println!("{id}");
+        shown += 1;
+    }
+    eprintln!("共发现 {shown} 个可用模型（端点：{effective_base}）");
     Ok(())
 }
 

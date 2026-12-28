@@ -245,6 +245,20 @@ pub fn merge_and_save_local_models(
     minicoding_core::paths::ensure_private_dir(&home)
         .map_err(|e| LlmError::Config(format!("create minicoding home failed: {e}")))?;
     let target = home.join("models.json");
+    if let Ok(meta) = std::fs::symlink_metadata(target.as_std_path())
+        && meta.file_type().is_symlink()
+    {
+        return Err(LlmError::Config(format!(
+            "refusing to overwrite symlink models.json: {target}"
+        )));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(target.as_std_path())
+        && meta.file_type().is_symlink()
+    {
+        return Err(LlmError::Config(format!(
+            "refusing to overwrite symlink models.json: {target}"
+        )));
+    }
 
     let mut merged: BTreeMap<String, ModelSpec> = if preserve_existing_custom
         && let Ok(meta) = std::fs::symlink_metadata(target.as_std_path())
@@ -279,6 +293,125 @@ pub fn merge_and_save_local_models(
         added_or_updated,
         target_path: target.to_string(),
     })
+}
+
+/// 单次 `/models` 端点探测最大响应体上限（2 MiB，防恶意超大响应 OOM，C-07）。
+const MAX_PROBE_MODELS_BYTES: usize = 2 * 1024 * 1024;
+
+/// 解析 `OpenAI` 兼容 `/v1/models`（`{ "data": [{ "id": "..." }] }`）或 Ollama 风格
+/// `{ "models": [{ "name" | "id": "..." }] }` 响应，返回去重且字典序排序的模型 ID 列表。
+#[must_use]
+pub fn parse_openai_models_response(raw: &str) -> Vec<String> {
+    let Ok(root) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let mut ids = std::collections::BTreeSet::new();
+    if let Some(arr) = root.get("data").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(id) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ids.insert(id.to_string());
+            }
+        }
+    }
+    if ids.is_empty()
+        && let Some(arr) = root.get("models").and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(id) = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ids.insert(id.to_string());
+            }
+        }
+    }
+    ids.into_iter().collect()
+}
+
+/// 探测任意 `OpenAI` 兼容网关（云端或本机环回 Ollama/vLLM）的 `GET <api_base>/models` 端点，
+/// 返回当前可用模型 ID 列表（受短超时、2 MiB 响应上限与逐跳 SSRF 校验保护，C-04/C-07）。
+///
+/// # Errors
+/// URL 非法、网络/超时失败、HTTP 非 2xx 或响应体超限时返回 `LlmError`。
+pub async fn probe_openai_models(
+    api_base: &str,
+    api_key: &str,
+    timeout: std::time::Duration,
+) -> Result<Vec<String>, LlmError> {
+    use futures::StreamExt;
+
+    let trimmed = api_base.trim().trim_end_matches('/');
+    let models_url = if trimmed.ends_with("/models") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/models")
+    };
+    let validated = validate_catalog_url(&models_url)?;
+    let origin_is_loopback = crate::is_loopback_api_base(&models_url);
+    let client = reqwest::Client::builder()
+        .connect_timeout(timeout.min(std::time::Duration::from_secs(5)))
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 3 {
+                return attempt.error("too many redirects probing /models (max 3)");
+            }
+            if let Err(e) = validate_catalog_url(attempt.url().as_str()) {
+                return attempt.error(e.to_string());
+            }
+            if !origin_is_loopback && crate::is_loopback_api_base(attempt.url().as_str()) {
+                return attempt.error("refusing redirect from remote host to loopback /models");
+            }
+            attempt.follow()
+        }))
+        .build()
+        .map_err(|e| LlmError::Network(format!("build models probe client failed: {e}")))?;
+
+    let mut req = client.get(validated).header(
+        reqwest::header::USER_AGENT,
+        concat!("minicoding/", env!("CARGO_PKG_VERSION")),
+    );
+    let key = api_key.trim();
+    if !key.is_empty() {
+        req = req.bearer_auth(key);
+    }
+
+    let fetch_fut = async {
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| LlmError::Network(format!("probe /models failed: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(LlmError::Server {
+                status: status.as_u16(),
+                body: format!("GET /models returned HTTP {status}"),
+            });
+        }
+        let mut stream = resp.bytes_stream();
+        let mut buf = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|e| LlmError::Network(e.to_string()))?;
+            if buf.len().saturating_add(bytes.len()) > MAX_PROBE_MODELS_BYTES {
+                return Err(LlmError::Parse(
+                    "/models response exceeds 2 MiB limit".to_string(),
+                ));
+            }
+            buf.extend_from_slice(&bytes);
+        }
+        let raw = String::from_utf8(buf).map_err(|e| LlmError::Parse(e.to_string()))?;
+        Ok(parse_openai_models_response(&raw))
+    };
+
+    tokio::time::timeout(timeout, fetch_fut)
+        .await
+        .map_err(|_| LlmError::Timeout(timeout))?
 }
 
 #[cfg(test)]
@@ -336,5 +469,20 @@ mod tests {
         assert!(validate_catalog_url("http://224.0.0.1/").is_err());
         assert!(validate_catalog_url("http://metadata.google.internal/").is_err());
         assert!(validate_catalog_url("http://sub.metadata.google.internal/").is_err());
+    }
+
+    #[test]
+    fn parse_openai_models_response_supports_openai_and_ollama_shapes() {
+        let openai = r#"{"object":"list","data":[{"id":"gpt-5"},{"id":"gpt-4o"},{"id":"gpt-5"},{"id":" "}]}"#;
+        assert_eq!(
+            parse_openai_models_response(openai),
+            vec!["gpt-4o".to_string(), "gpt-5".to_string()]
+        );
+
+        let ollama = r#"{"models":[{"name":"qwen2.5-coder:14b"},{"name":"llama3.3:70b"}]}"#;
+        assert_eq!(
+            parse_openai_models_response(ollama),
+            vec!["llama3.3:70b".to_string(), "qwen2.5-coder:14b".to_string()]
+        );
     }
 }
