@@ -29,10 +29,17 @@ pub fn export_session_md(messages: &[Message], meta: &SessionListItem) -> String
     let created = meta.created_at.format(&Rfc3339).unwrap_or_default();
     let last = meta.last_message_at.format(&Rfc3339).unwrap_or_default();
     let mut out = String::new();
+    let _ = write!(out, "# Session {}\n\n", meta.id);
+    if let Some(summary) = meta.summary.as_deref() {
+        let clean_summary: String = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !clean_summary.is_empty() {
+            let _ = writeln!(out, "- Summary: {clean_summary}");
+        }
+    }
     let _ = write!(
         out,
-        "# Session {}\n\n- Created: {}\n- Messages: {}\n- Last activity: {}\n\n---\n\n",
-        meta.id, created, meta.message_count, last,
+        "- Created: {}\n- Messages: {}\n- Last activity: {}\n\n---\n\n",
+        created, meta.message_count, last,
     );
     for msg in messages {
         let role = role_label(&msg.role);
@@ -133,5 +140,13 @@ mod tests {
         let out = export_session_md(&[], &sample_meta());
         assert!(out.contains("# Session 01TEST"));
         assert!(out.contains("Messages: 2"));
+    }
+
+    #[test]
+    fn export_md_renders_session_summary_when_present() {
+        let mut meta = sample_meta();
+        meta.summary = Some("Fix\n  login race".to_string());
+        let out = export_session_md(&[], &meta);
+        assert!(out.contains("- Summary: Fix login race"), "{out}");
     }
 }

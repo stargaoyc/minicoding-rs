@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 153,
-    "total": 153,
+    "passed": 154,
+    "total": 154,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -633,6 +633,10 @@
       "forty_fourth_pass_builder_loopback_key_predecode_mcp_image_cap_mem_symlink_and_script_split": {
         "passed": true,
         "detail": "Invariant #153 failed: must route sdk/builder.rs API key through resolve_effective_api_key, clean stale anthropic docs in builder/runtime_builder, cap MCP image Base64 before decoding + O(1) audio len in security.rs, guard memory_cmd.rs legacy deletion with symlink_metadata, and split script.rs tests into script_tests.rs"
+      },
+      "forty_fifth_pass_ci_compaction_escape_desktop_panic_redact_bounded_legacy_fs_read_export_summary_and_fetch_utf8": {
+        "passed": true,
+        "detail": "Invariant #154 failed: must use escape_closing_tag_ci in compress/fallback.rs, redact panic log + expand BLOCKED_EXEC_EXTS in desktop/main.rs, bound reads in legacy_jsonl.rs & fs/read.rs, render meta.summary in export.rs, trim UTF-8 tail in web/fetch.rs, and deduplicate redo_order.clear() in rt_turn.rs"
       }
     }
   }

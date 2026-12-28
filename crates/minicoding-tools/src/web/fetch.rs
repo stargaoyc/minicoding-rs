@@ -116,7 +116,11 @@ pub(crate) async fn read_body_capped_with_limit(
             break;
         }
     }
-    Ok((String::from_utf8_lossy(&body).into_owned(), capped))
+    let valid_len = minicoding_core::util::trim_incomplete_utf8_tail_len(&body, capped);
+    Ok((
+        String::from_utf8_lossy(&body[..valid_len]).into_owned(),
+        capped,
+    ))
 }
 
 /// Execute HTTP GET with manual per-hop redirect following, HTML-to-Markdown conversion,

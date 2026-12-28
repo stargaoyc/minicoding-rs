@@ -75,9 +75,8 @@ fn strip_summary_header(text: &str) -> &str {
 }
 
 fn escape_boundary(raw: &str, tag: &str) -> String {
-    let close = format!("</{tag}>");
-    let safe = format!("</{tag}\u{200B}>");
-    raw.replace(&close, &safe)
+    let close = format!("</{}>", tag.to_ascii_lowercase());
+    crate::util::escape_closing_tag_ci(raw, &close)
 }
 
 /// 带可选聚焦指引（`/compact <focus>`）的增量降级链摘要生成。
@@ -702,5 +701,16 @@ mod tests {
         assert!(merged.contains("Keep SQLite WAL"));
         assert!(merged.contains("### Incremental Delta"));
         assert!(merged.contains("scoped_rules.rs"));
+    }
+
+    #[test]
+    fn escape_boundary_breaks_mixed_and_uppercase_closing_tags() {
+        let raw = "a </transcript_data> b </TRANSCRIPT_DATA> c </Transcript_Data>";
+        let escaped = escape_boundary(raw, "transcript_data");
+        assert!(
+            !escaped.to_ascii_lowercase().contains("</transcript_data>"),
+            "all case variants must be broken: {escaped}"
+        );
+        assert_eq!(escaped.matches('\u{200B}').count(), 3);
     }
 }

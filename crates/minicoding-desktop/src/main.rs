@@ -37,11 +37,15 @@ fn write_panic_to_file(location: &str, payload: &str) {
     use std::io::Write;
     let timestamp = chrono_like_timestamp();
 
-    // 获取系统临时目录
+    // 获取日志目录，拒绝覆写符号链接并经 C-04 统一脱敏防 panic 消息泄露密钥。
     let mut log_path = resolve_log_dir();
     let _ = std::fs::create_dir_all(&log_path);
     log_path.push(PANIC_LOG_FILE);
+    if std::fs::symlink_metadata(&log_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
 
+    let safe_payload = minicoding_core::policy::redact(payload);
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -49,7 +53,7 @@ fn write_panic_to_file(location: &str, payload: &str) {
     {
         let _ = writeln!(
             file,
-            "[{timestamp}] panic at {location}\n  payload: {payload}\n  version: {}\n---",
+            "[{timestamp}] panic at {location}\n  payload: {safe_payload}\n  version: {}\n---",
             env!("CARGO_PKG_VERSION")
         );
     }
@@ -327,7 +331,8 @@ fn open_workspace_file(app: tauri::AppHandle, path: String) -> Result<(), String
     use tauri_plugin_shell::ShellExt;
     const BLOCKED_EXEC_EXTS: &[&str] = &[
         "exe", "bat", "cmd", "com", "msi", "ps1", "vbs", "vbe", "jse", "wsf", "wsh", "scr", "pif",
-        "lnk", "sh", "command", "app", "dmg", "pkg", "dll",
+        "lnk", "sh", "command", "app", "dmg", "pkg", "dll", "hta", "reg", "msc", "jar", "cpl",
+        "desktop", "url", "pyw",
     ];
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed.contains("://") || trimmed.starts_with("\\\\") {

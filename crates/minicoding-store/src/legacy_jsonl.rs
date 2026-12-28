@@ -11,6 +11,41 @@ use serde::Deserialize;
 
 /// 当前支持的 JSONL 会话文件最高格式版本号。
 const FORMAT_VERSION: u32 = 1;
+/// 单个历史 JSONL/快照文件迁移读取上限（64 MiB，拒绝符号链接并防 OOM，C-03/C-07）。
+const MAX_LEGACY_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 安全有界读取历史迁移文件：缺失返回 `Ok(None)`，符号链接、非常规文件或超限 fail-closed 报错。
+fn read_legacy_file_safe(path: &std::path::Path) -> Result<Option<String>, StorageError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to read symlink or non-regular legacy file: {}",
+                path.display()
+            ),
+        )));
+    }
+    if meta.len() > MAX_LEGACY_FILE_BYTES {
+        return Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "legacy session file exceeds {MAX_LEGACY_FILE_BYTES} bytes limit ({} bytes): {}",
+                meta.len(),
+                path.display()
+            ),
+        )));
+    }
+    let text = minicoding_core::util::read_file_bounded_utf8(
+        path,
+        usize::try_from(MAX_LEGACY_FILE_BYTES).unwrap_or(64 * 1024 * 1024),
+    )?;
+    Ok(Some(text))
+}
 
 #[derive(Deserialize)]
 struct HeaderWrapper {
@@ -54,10 +89,8 @@ impl LegacyJsonlReader {
     /// IO 失败、文件声明更高格式版本或全部消息行均损坏时返回 `StorageError`。
     pub fn load_messages_sync(&self, session: &SessionId) -> Result<Vec<Message>, StorageError> {
         let path = self.session_path(session);
-        let content = match std::fs::read_to_string(path.as_std_path()) {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
+        let Some(content) = read_legacy_file_safe(path.as_std_path())? else {
+            return Ok(Vec::new());
         };
         parse_session_lines(&content)
     }
@@ -68,10 +101,8 @@ impl LegacyJsonlReader {
     /// 文件读取 IO 失败（非 `NotFound`）时返回 `StorageError`。
     pub fn load_events_sync(&self, session: &SessionId) -> Result<Vec<EventRecord>, StorageError> {
         let path = self.events_path(session);
-        let content = match std::fs::read_to_string(path.as_std_path()) {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
+        let Some(content) = read_legacy_file_safe(path.as_std_path())? else {
+            return Ok(Vec::new());
         };
         let mut records = Vec::new();
         for (idx, line) in content.lines().enumerate() {
@@ -102,10 +133,8 @@ impl LegacyJsonlReader {
         session: &SessionId,
     ) -> Result<Option<SessionSnapshot>, StorageError> {
         let path = self.snapshot_path(session);
-        let content = match std::fs::read_to_string(path.as_std_path()) {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let Some(content) = read_legacy_file_safe(path.as_std_path())? else {
+            return Ok(None);
         };
         match serde_json::from_str::<SessionSnapshot>(&content) {
             Ok(snap) => Ok(Some(snap)),

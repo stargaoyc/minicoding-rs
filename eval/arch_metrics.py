@@ -3292,6 +3292,41 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #153 failed: must route sdk/builder.rs API key through resolve_effective_api_key, clean stale anthropic docs in builder/runtime_builder, cap MCP image Base64 before decoding + O(1) audio len in security.rs, guard memory_cmd.rs legacy deletion with symlink_metadata, and split script.rs tests into script_tests.rs",
     )
 
+    # 154. Forty-Fifth-Pass Case-Insensitive L2 Compaction Boundary Escape, Desktop Panic Redaction + Exec Exts,
+    # Symlink-Safe Bounded Legacy JSONL & `fs.read`, Export Summary Rendering, `web.fetch` UTF-8 Tail & `rt_turn` Dedup:
+    # - Delegate `escape_boundary` to `crate::util::escape_closing_tag_ci` in `compress/fallback.rs` (C-05);
+    # - Redact panic payload & refuse symlink overwrite in `desktop/src/main.rs::write_panic_to_file`, and expand
+    #   `BLOCKED_EXEC_EXTS` with `.hta`/`.reg`/`.msc`/`.jar`/`.cpl`/`.desktop`/`.url`/`.pyw`;
+    # - Guard `legacy_jsonl.rs` reads via `read_legacy_file_safe` (symlink rejection + 64 MiB bounded read) and
+    #   bound `fs/read.rs` via `read_file_bytes_bounded` (closing metadata-to-read TOCTOU OOM window, C-07);
+    # - Render `meta.summary` in `store/src/export.rs::export_session_md`;
+    # - Trim incomplete UTF-8 tail on capped `web/fetch.rs` bodies via `trim_incomplete_utf8_tail_len`;
+    # - Remove duplicate `self.redo_order.lock().clear()` in `runtime/rt_turn.rs`.
+    fallback_45 = strip_test_module(read_text("crates/minicoding-core/src/context/engine/compress/fallback.rs"))
+    desktop_main_45 = strip_test_module(read_text("crates/minicoding-desktop/src/main.rs"))
+    legacy_45 = strip_test_module(read_text("crates/minicoding-store/src/legacy_jsonl.rs"))
+    export_45 = strip_test_module(read_text("crates/minicoding-store/src/export.rs"))
+    fetch_45 = strip_test_module(read_text("crates/minicoding-tools/src/web/fetch.rs"))
+    fs_read_45 = strip_test_module(read_text("crates/minicoding-tools/src/fs/read.rs"))
+    rt_turn_45 = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt_turn.rs"))
+    record(
+        "forty_fifth_pass_ci_compaction_escape_desktop_panic_redact_bounded_legacy_fs_read_export_summary_and_fetch_utf8",
+        "crate::util::escape_closing_tag_ci(" in fallback_45
+        and "minicoding_core::policy::redact(payload)" in desktop_main_45
+        and "symlink_metadata(&log_path)" in desktop_main_45
+        and '"hta"' in desktop_main_45
+        and '"desktop"' in desktop_main_45
+        and "fn read_legacy_file_safe(" in legacy_45
+        and "MAX_LEGACY_FILE_BYTES" in legacy_45
+        and "std::fs::read_to_string(" not in legacy_45
+        and "- Summary: {clean_summary}" in export_45
+        and "util::trim_incomplete_utf8_tail_len(&body, capped)" in fetch_45
+        and "async fn read_file_bytes_bounded(" in fs_read_45
+        and "tokio::fs::read(&path)" not in fs_read_45
+        and rt_turn_45.count("self.redo_order") == 1,
+        "Invariant #154 failed: must use escape_closing_tag_ci in compress/fallback.rs, redact panic log + expand BLOCKED_EXEC_EXTS in desktop/main.rs, bound reads in legacy_jsonl.rs & fs/read.rs, render meta.summary in export.rs, trim UTF-8 tail in web/fetch.rs, and deduplicate redo_order.clear() in rt_turn.rs",
+    )
+
     return checks
 
 

@@ -111,10 +111,6 @@ impl Runtime {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
-            self.redo_order
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
             let start_msg_count = self.ctx.message_count();
             {
                 const MAX_TURN_MSG_ANCHORS: usize = 64;

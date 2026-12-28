@@ -68,6 +68,38 @@ struct ReadInput {
     with_hashes: bool,
 }
 
+/// 有界读取文件全部字节（最多 `max_read_bytes + 1` 字节，关闭 `metadata()` 到读盘之间的 TOCTOU OOM 窗口，C-07）。
+///
+/// 返回 `Ok(Some(bytes))` 表示完整读入且未超限；返回 `Ok(None)` 表示文件超过 `max_read_bytes`。
+async fn read_file_bytes_bounded(
+    path: &camino::Utf8Path,
+    raw_path: &str,
+    max_read_bytes: usize,
+) -> Result<Option<Vec<u8>>, ToolError> {
+    use tokio::io::AsyncReadExt;
+    if let Ok(meta) = tokio::fs::metadata(path).await
+        && meta.len() > max_read_bytes as u64
+    {
+        return Ok(None);
+    }
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => ToolError::NotFound(raw_path.to_string()),
+            _ => ToolError::Io(e),
+        })?;
+    let limit = u64::try_from(max_read_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut buf = Vec::with_capacity(max_read_bytes.min(64 * 1024));
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(ToolError::Io)?;
+    if buf.len() > max_read_bytes {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
 impl Tool for FsRead {
     fn name(&self) -> &'static str {
         "fs.read"
@@ -95,12 +127,11 @@ impl Tool for FsRead {
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
             let path = resolve_path(&workdir, &args.path)?;
 
-            // 先查文件大小：若超过单次全量读上限，当调用方显式指定 offset/limit 且未启用
-            // with_hashes 时，走有界流式按行切片读取（避免报错提示“use offset/limit”却仍拒绝的矛盾）；
-            // 否则直接拒绝并引导分段读取。
-            if let Ok(meta) = tokio::fs::metadata(&path).await
-                && meta.len() > max_read_bytes as u64
-            {
+            // 有界读取：若文件超过单次全量读上限（含 metadata 后并发暴涨的 TOCTOU 窗口），
+            // 当调用方显式指定 offset/limit 且未启用 with_hashes 时走有界流式按行切片读取；
+            // 否则直接拒绝并引导分段读取（C-07）。
+            let Some(bytes) = read_file_bytes_bounded(&path, &args.path, max_read_bytes).await?
+            else {
                 if (args.offset.is_some() || args.limit.is_some()) && !args.with_hashes {
                     let offset = args.offset.unwrap_or(0);
                     let limit = args.limit.unwrap_or(200);
@@ -115,18 +146,12 @@ impl Tool for FsRead {
                     .await?;
                     return Ok(segment);
                 }
+                let actual_len = tokio::fs::metadata(&path).await.map_or(0, |m| m.len());
                 return Err(ToolError::Io(std::io::Error::other(format!(
-                    "file too large: {} bytes > limit {} bytes; \
-                     use offset/limit (without with_hashes) to read in segments",
-                    meta.len(),
-                    max_read_bytes
+                    "file too large: {actual_len} bytes > limit {max_read_bytes} bytes; \
+                     use offset/limit (without with_hashes) to read in segments"
                 ))));
-            }
-
-            let bytes = tokio::fs::read(&path).await.map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => ToolError::NotFound(args.path.clone()),
-                _ => ToolError::Io(e),
-            })?;
+            };
 
             //  可读性修复：二进制文件（.crate/.tar.gz/.so 等）直接 read_to_string
             // 会得到乱码字节流（无效 UTF-8 被替换为 U+FFFD），此前整屏乱码。改为
