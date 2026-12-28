@@ -44,9 +44,9 @@ use minicoding_core::runtime::Event;
 
 /// 顶层子命令（除默认运行模式外的独立操作）。
 ///
-/// `session`/`doctor`/`mcp`/`cred`/`backup` 不构建 `Runtime`，无需 API key。
+/// `session`/`doctor`/`mcp`/`cred`/`memory`/`models` 不构建 `Runtime`，无需 API key。
 /// `exec` 构建完整 `Runtime` 但强制非交互（CI 场景）。
-/// `serve` 委托 `minicoding_server::serve`（`serve` feature）。
+/// `serve` / `acp` 委托 HTTP/SSE 或标准 ACP v1 NDJSON stdio server（`serve` feature）。
 #[derive(Subcommand, Debug)]
 enum Command {
     /// 会话管理（list / delete / prune / export / migrate）。
@@ -65,10 +65,14 @@ enum Command {
     /// 凭证管理（store/load/delete）。
     #[command(name = "cred")]
     Cred(CredCommand),
-    /// 启动 HTTP/SSE server（`serve` feature）。
+    /// 启动 HTTP/SSE server 或 ACP stdio server（`serve` feature）。
     #[cfg(feature = "serve")]
     #[command(name = "serve")]
     Serve(ServeCommand),
+    /// 启动标准 ACP v1 NDJSON stdio server（Zed / `JetBrains` 快捷入口，等价于 `serve --acp`）。
+    #[cfg(feature = "serve")]
+    #[command(name = "acp")]
+    Acp(ServeCommand),
     /// 30 秒开箱配置向导（探测 API Key / Ollama，默认生成 SQLite 配置与 AGENTS.md 骨架）。
     #[command(name = "init")]
     Init(InitCommand),
@@ -115,11 +119,11 @@ struct Cli {
     #[arg(long, env = "OPENAI_MODEL")]
     model: Option<String>,
 
-    /// LLM provider 类型（`openai`/`anthropic`/`ollama`，覆盖 `config.provider.default`）
+    /// LLM provider 协议类型（`openai` / `openai-responses`，覆盖 `config.provider.default`）
     ///
-    /// 决定调用哪家 provider 的 API 协议：`openai` 走 `/v1/chat/completions` SSE；
-    /// `anthropic` 走 `/v1/messages` SSE；`ollama` 走 `/api/chat` NDJSON。
-    /// 配套的 `--api-base`/`--api-key`/`--model` 按所选 provider 解释。
+    /// 已统一为纯 `OpenAI` 协议栈：`openai` 走 `/v1/chat/completions` SSE，
+    /// `openai-responses` 走 `/v1/responses` SSE；本地 Ollama/vLLM 等兼容服务请使用
+    /// `--provider openai --api-base http://localhost:11434/v1`（本机环回自动免 Key）。
     #[arg(long)]
     provider: Option<String>,
 
@@ -338,6 +342,12 @@ fn run_cli() -> Result<u8> {
         Some(Command::Serve(serve_cmd)) => {
             let runtime = tokio::runtime::Runtime::new()?;
             runtime.block_on(commands::serve::run_serve_command(serve_cmd))?;
+            return Ok(0);
+        }
+        #[cfg(feature = "serve")]
+        Some(Command::Acp(serve_cmd)) => {
+            let runtime = tokio::runtime::Runtime::new()?;
+            runtime.block_on(commands::serve::run_serve_acp_command(serve_cmd))?;
             return Ok(0);
         }
         None => {}

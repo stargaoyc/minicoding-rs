@@ -205,6 +205,14 @@ fn resolve_provider_config(cmd: &ServeCommand) -> ResolvedServeConfig {
     )
 }
 
+/// 快捷入口：`minicoding acp` 直通标准 ACP v1 NDJSON stdio server（等价于 `minicoding serve --acp`）。
+///
+/// # Errors
+/// ACP 帧解析、配置或 stdio IO 错误时返回错误。
+pub async fn run_serve_acp_command(cmd: &ServeCommand) -> Result<()> {
+    run_as_acp_server(cmd).await
+}
+
 /// 运行 `serve` 子命令：根据 `--acp` 分派到 ACP stdio 模式，默认启动 HTTP/SSE server。
 ///
 /// # Errors

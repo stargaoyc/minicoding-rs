@@ -91,6 +91,16 @@ struct ParsedRuleFile {
     body: String,
 }
 
+fn evict_rules_cache_dir(dir_path: &std::path::Path) {
+    let mut cache = RULES_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.remove(dir_path);
+    if let Ok(canon) = dir_path.canonicalize() {
+        cache.remove(&canon);
+    }
+}
+
 /// 扫描 `<workdir>/.minicoding/rules/` 与 `<workdir>/.agents/rules/`，按 `active_files` 过滤并按优先级置顶排序。
 fn load_matching_scoped_rules(workdir: &Utf8Path, active_files: &[String]) -> Option<String> {
     let mut parsed_rules: Vec<ParsedRuleFile> = Vec::new();
@@ -98,20 +108,25 @@ fn load_matching_scoped_rules(workdir: &Utf8Path, active_files: &[String]) -> Op
         let rules_dir = workdir.join(rel_dir);
         let dir_path = rules_dir.as_std_path();
         let Ok(meta) = std::fs::symlink_metadata(dir_path) else {
+            evict_rules_cache_dir(dir_path);
             continue;
         };
         if meta.file_type().is_symlink() || !meta.is_dir() {
+            evict_rules_cache_dir(dir_path);
             continue;
         }
         if let Some(parent) = dir_path.parent()
             && let Ok(pmeta) = std::fs::symlink_metadata(parent)
             && pmeta.file_type().is_symlink()
         {
+            evict_rules_cache_dir(dir_path);
             continue;
         }
         let mut files: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
         collect_rule_md_files(dir_path, dir_path, 0, &mut files);
-        if !files.is_empty() {
+        if files.is_empty() {
+            evict_rules_cache_dir(dir_path);
+        } else {
             parsed_rules.extend(load_parsed_rules_cached(dir_path, &files));
         }
     }

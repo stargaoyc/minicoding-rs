@@ -67,13 +67,10 @@ fn inject_doc(system_prompt: &str, doc: &str) -> Result<String, MemoryError> {
     Ok(injected)
 }
 
-/// 转义内容中的字面边界闭合标签，用零宽空格（U+200B）打断，防止提前闭合边界。
-///
-/// 这是 prompt 注入防护的标准做法（与 `providers/common/mod.rs` 的
-/// `wrap_tool_output` 同口径）。`boundary` 为标签名（如 `"project_doc"`）。
+/// 大小写不敏感转义内容中的字面边界闭合标签，防恶意项目文档提前闭合边界（C-05，委托 `core::util::escape_closing_tag_ci`）。
 fn escape_boundary_tag(content: &str, boundary: &str) -> String {
-    let closing = format!("</{boundary}>");
-    content.replace(&closing, &closing.replace('>', "\u{200B}>"))
+    let closing = format!("</{}>", boundary.to_ascii_lowercase());
+    minicoding_core::util::escape_closing_tag_ci(content, &closing)
 }
 
 #[cfg(test)]

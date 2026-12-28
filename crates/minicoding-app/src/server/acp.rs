@@ -25,7 +25,7 @@ mod wire;
 
 use handlers::{
     handle_close_session, handle_delete_session, handle_initialize, handle_list_sessions,
-    handle_load_session, handle_new_session, handle_set_mode,
+    handle_load_session, handle_new_session, handle_set_mode, handle_set_title,
 };
 use wire::{
     AcpClientCapabilities, CancelParams, PromptParams, build_acp_elicitation_request,
@@ -296,6 +296,7 @@ async fn dispatch_request(
             handle_prompt(mgr, stdout, caps, msg_rx, id, params).await
         }
         "session/set_mode" => handle_set_mode(mgr, stdout, id, params).await,
+        "session/set_title" => handle_set_title(mgr, stdout, id, params).await,
         "shutdown" => {
             write_ok_response(stdout, id, serde_json::json!({})).await?;
             Err(AcpError::Shutdown)
@@ -502,6 +503,13 @@ async fn handle_turn_message(
                     });
             if !mgr.cancel_if_loaded(&p.session_id) {
                 tracing::debug!(session_id = %p.session_id, "ACP cancel skipped: session not loaded");
+            }
+        }
+        "session/set_title" => {
+            if m.get("id").is_some() {
+                let rid = parse_id(m.get("id"))?;
+                let params = m.get("params").cloned().unwrap_or(serde_json::Value::Null);
+                handle_set_title(mgr, stdout, rid, params).await?;
             }
         }
         other => {

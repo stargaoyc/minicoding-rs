@@ -104,9 +104,9 @@ const SETUP_HOOK_STDERR_CAP: usize = 32 * 1024;
 /// Worktree 初始化钩子执行超时（30s）。
 const SETUP_HOOK_TIMEOUT_SECS: u64 = 30;
 
-/// 根据平台与脚本扩展名构造 worktree setup hook 子进程命令。
+/// 根据平台与脚本扩展名构造 worktree setup hook 子进程命令（Windows 隐藏控制台窗口）。
 fn build_setup_hook_command(script_path: &camino::Utf8Path) -> tokio::process::Command {
-    if cfg!(windows) {
+    let mut cmd = if cfg!(windows) {
         if script_path.extension() == Some("cmd") {
             let mut c = tokio::process::Command::new("cmd");
             c.args(["/C", script_path.as_str()]);
@@ -128,29 +128,21 @@ fn build_setup_hook_command(script_path: &camino::Utf8Path) -> tokio::process::C
         let mut c = tokio::process::Command::new("sh");
         c.arg(script_path.as_str());
         c
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.as_std_mut().creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    cmd
 }
 
-/// 并发有界读取子进程 stderr（达上限后继续排空防阻塞，不累积 OOM）。
+/// 并发有界读取子进程 stderr（委托 `minicoding_core::util::read_pipe_capped` 单一事实源，防 SIGPIPE 与 OOM）。
 async fn read_stderr_capped(pipe: Option<tokio::process::ChildStderr>, cap: usize) -> Vec<u8> {
-    use tokio::io::AsyncReadExt;
     let Some(mut r) = pipe else {
         return Vec::new();
     };
-    let mut buf = Vec::with_capacity(cap.min(4096));
-    let mut chunk = [0u8; 4096];
-    loop {
-        match r.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if buf.len() < cap {
-                    let take = n.min(cap - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                }
-            }
-        }
-    }
-    buf
+    minicoding_core::util::read_pipe_capped(&mut r, cap).await.0
 }
 
 /// Worktree 隔离子 Agent runner（装饰器）。
@@ -250,15 +242,25 @@ impl WorktreeSubagentRunner {
         if !self.allow_setup_hook {
             return Ok(());
         }
+        // C-03：先校验 `.minicoding` 父目录不为符号链接，防止借目录符号链接穿透执行工作区外脚本。
+        let minicoding_dir = self.workdir.join(".minicoding");
+        let Ok(dir_meta) = tokio::fs::symlink_metadata(minicoding_dir.as_std_path()).await else {
+            return Ok(());
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(format!(
+                "refusing symlink or non-directory .minicoding dir: {minicoding_dir}"
+            ));
+        }
         let script_path = if cfg!(windows) {
-            let cmd_script = self.workdir.join(".minicoding").join("worktree-setup.cmd");
+            let cmd_script = minicoding_dir.join("worktree-setup.cmd");
             if cmd_script.exists() {
                 cmd_script
             } else {
-                self.workdir.join(".minicoding").join("worktree-setup.ps1")
+                minicoding_dir.join("worktree-setup.ps1")
             }
         } else {
-            self.workdir.join(".minicoding").join("worktree-setup.sh")
+            minicoding_dir.join("worktree-setup.sh")
         };
         let Ok(meta) = tokio::fs::symlink_metadata(script_path.as_std_path()).await else {
             return Ok(());
@@ -273,9 +275,16 @@ impl WorktreeSubagentRunner {
                 "worktree setup hook exceeds {MAX_SETUP_HOOK_BYTES} bytes limit"
             ));
         }
-        let content = tokio::fs::read_to_string(script_path.as_std_path())
-            .await
-            .map_err(|e| format!("failed to read worktree setup hook: {e}"))?;
+        let script_for_read = script_path.clone();
+        let content = tokio::task::spawn_blocking(move || {
+            minicoding_core::util::read_file_bounded_utf8(
+                script_for_read.as_std_path(),
+                usize::try_from(MAX_SETUP_HOOK_BYTES).unwrap_or(32 * 1024),
+            )
+        })
+        .await
+        .map_err(|e| format!("worktree setup hook read join error: {e}"))?
+        .map_err(|e| format!("failed to read worktree setup hook: {e}"))?;
         if minicoding_core::policy::is_shell_command_blacklisted(&content) {
             return Err(
                 "worktree setup hook blocked by L0 Shell AST security blacklist".to_string(),
@@ -313,10 +322,11 @@ impl WorktreeSubagentRunner {
             }
             Ok(Ok(status)) => {
                 let stderr = stderr_task.await.unwrap_or_default();
+                let safe_stderr =
+                    minicoding_core::policy::redact(String::from_utf8_lossy(&stderr).trim());
                 Err(format!(
-                    "worktree setup hook exited with {:?}: {}",
+                    "worktree setup hook exited with {:?}: {safe_stderr}",
                     status.code(),
-                    String::from_utf8_lossy(&stderr).trim()
                 ))
             }
             Ok(Err(e)) => {

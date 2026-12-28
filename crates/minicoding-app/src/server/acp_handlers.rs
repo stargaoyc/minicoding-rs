@@ -40,6 +40,7 @@ pub(super) async fn handle_initialize(
                     "list": {},
                     "close": {},
                     "delete": {},
+                    "title": {},
                 },
                 "promptCapabilities": {
                     "image": true,
@@ -283,4 +284,62 @@ pub(super) async fn handle_set_mode(
         }),
     )
     .await
+}
+
+/// 标准 ACP `session/set_title`（2026-12 稳定规范）：无需先加载会话，也允许在 turn 执行期间调用。
+///
+/// 规范化标题（剥离控制字符、折叠空白并截断至 120 字符）；归一化后为空返回 `-32602`。
+pub(super) async fn handle_set_title(
+    mgr: Arc<SessionManager>,
+    stdout: &SharedStdout,
+    id: Id,
+    params: serde_json::Value,
+) -> Result<(), AcpError> {
+    #[derive(Debug, serde::Deserialize)]
+    struct SetTitleParams {
+        #[serde(alias = "session_id")]
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        title: String,
+    }
+    const MAX_TITLE_CHARS: usize = 120;
+    let p: SetTitleParams = serde_json::from_value(params)?;
+    let normalized: String = p
+        .title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_TITLE_CHARS)
+        .collect();
+    if normalized.is_empty() {
+        return write_error_response(
+            stdout,
+            id,
+            RpcError::new(-32602, "Title must not be empty.".to_string()),
+        )
+        .await;
+    }
+    match mgr.set_session_title(&p.session_id, &normalized).await {
+        Ok(true) => {
+            write_ok_response(
+                stdout,
+                id,
+                serde_json::json!({
+                    "title": normalized,
+                }),
+            )
+            .await
+        }
+        Ok(false) => {
+            write_error_response(
+                stdout,
+                id,
+                RpcError::new(-32602, format!("session {} not found", p.session_id)),
+            )
+            .await
+        }
+        Err(e) => write_error_response(stdout, id, RpcError::internal(e.to_string())).await,
+    }
 }

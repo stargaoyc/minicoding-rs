@@ -4,7 +4,7 @@
 //! 与项目（workdir）两级；同名技能项目级覆盖全局。SKILL.md 含 YAML frontmatter
 //! （`name`/`description`/`when_to_use`）与 Markdown 指令正文。
 //!
-//! 与 `long_term.rs` 的 mtime 缓存一致：stat 比对 mtime，未变直接返回缓存（零 IO）；
+//! 按 `(mtime, len)` 做内存缓存：stat 比对未变直接返回缓存（零 IO）；
 //! 变化才重读重解析。frontmatter 解析为轻量手写解析器（`---` 定界 + `key: value`），
 //! 不引入 YAML 依赖（core/memory 依赖白名单见 `modules.md` §1.4）。
 
@@ -20,11 +20,12 @@ const SKILL_FILE: &str = "SKILL.md";
 /// 单个 `SKILL.md` 最大读取字节数（128 KiB，防恶意超大技能文件撑爆内存/上下文，C-07）。
 const MAX_SKILL_FILE_BYTES: u64 = 128 * 1024;
 
-/// 单个技能的缓存（内容 + mtime）。
+/// 单个技能的缓存（内容 + mtime + 文件字节长度）。
 #[derive(Debug)]
 struct CachedSkill {
     skill: Skill,
     mtime: Option<OffsetDateTime>,
+    len: u64,
 }
 
 /// 磁盘技能存储：扫描全局 + 项目两级 `skills/` 目录。
@@ -109,19 +110,29 @@ impl DiskSkillStore {
             .collect()
     }
 
-    /// 读取单个技能（带缓存）：mtime 未变直接返回缓存。
+    /// 读取单个技能（带 `(mtime, len)` 缓存；严格用 `symlink_metadata` 校验非符号链接并在失效时清理缓存）。
     fn get_skill_cached(&self, name: &str, dir: &Utf8PathBuf) -> Option<Skill> {
-        let Ok(cache) = self.cache.lock() else {
+        let mut cache = self.cache.lock().ok()?;
+        let (expected_mtime, expected_len) = {
+            let cached = cache.get(name)?;
+            (cached.mtime?, cached.len)
+        };
+        let Ok(meta) = std::fs::symlink_metadata(dir.join(SKILL_FILE).as_std_path()) else {
+            cache.remove(name);
             return None;
         };
-        let cached = cache.get(name)?;
-        let mtime = cached.mtime?;
-        let modified = std::fs::metadata(dir.join(SKILL_FILE))
-            .and_then(|m| m.modified())
-            .ok()?;
-        if OffsetDateTime::from(modified) == mtime {
-            Some(cached.skill.clone())
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SKILL_FILE_BYTES {
+            cache.remove(name);
+            return None;
+        }
+        let Ok(modified) = meta.modified() else {
+            cache.remove(name);
+            return None;
+        };
+        if OffsetDateTime::from(modified) == expected_mtime && meta.len() == expected_len {
+            cache.get(name).map(|c| c.skill.clone())
         } else {
+            cache.remove(name);
             None
         }
     }
@@ -171,7 +182,10 @@ fn read_skill_file_safe(
         tracing::warn!(path = %file, bytes = meta.len(), "skip oversized SKILL.md");
         return Ok(None);
     }
-    let raw = match std::fs::read_to_string(file.as_std_path()) {
+    let raw = match minicoding_core::util::read_file_bounded_utf8(
+        file.as_std_path(),
+        usize::try_from(MAX_SKILL_FILE_BYTES).unwrap_or(128 * 1024),
+    ) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
@@ -297,11 +311,14 @@ impl SkillStore for DiskSkillStore {
         if let Some(skill) = &skill
             && let Ok(mut cache) = self.cache.lock()
         {
+            let file_len = std::fs::symlink_metadata(dir.join(SKILL_FILE).as_std_path())
+                .map_or(0, |m| m.len());
             cache.insert(
                 name.to_string(),
                 CachedSkill {
                     skill: skill.clone(),
                     mtime: skill.mtime,
+                    len: file_len,
                 },
             );
         }

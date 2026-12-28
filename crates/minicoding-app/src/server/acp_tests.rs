@@ -695,3 +695,63 @@ fn acp_embedded_resource_escapes_closing_tag_and_xml_attrs() {
         input.text
     );
 }
+
+#[tokio::test]
+async fn acp_session_set_title_normalizes_persists_and_rejects_empty() {
+    let _lock = crate::server::test_support::ENV_LOCK.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir_str = dir.path().to_str().expect("utf8").to_string();
+    let _guard = crate::server::test_support::EnvGuard::set(&dir_str);
+
+    let mgr = Arc::new(SessionManager::new(test_params(), Duration::from_secs(5)));
+    let session = mgr.create_session(None).expect("create session");
+    let sid = session.session_id().clone();
+
+    // 1. Valid title is whitespace-normalized and returned
+    let (stdout1, mut rx1) = capture_stdout().await;
+    dispatch_message(
+        mgr.clone(),
+        &stdout1,
+        &mut empty_msg_rx(),
+        Arc::new(Mutex::new(())),
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "session/set_title",
+            "params": {
+                "sessionId": sid,
+                "title": "  Fix\n  login   race \t bug  ",
+            }
+        }),
+    )
+    .await
+    .expect("set_title ok");
+    drop(stdout1);
+    let raw1 = String::from_utf8_lossy(&drain_reader(&mut rx1).await).into_owned();
+    let resp1: serde_json::Value = serde_json::from_str(raw1.trim()).expect("valid json");
+    assert_eq!(resp1["result"]["title"], "Fix login race bug");
+
+    // 2. Empty / whitespace-only title returns -32602 Invalid params
+    let (stdout2, mut rx2) = capture_stdout().await;
+    dispatch_message(
+        mgr.clone(),
+        &stdout2,
+        &mut empty_msg_rx(),
+        Arc::new(Mutex::new(())),
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "session/set_title",
+            "params": {
+                "sessionId": sid,
+                "title": "   \n\t  ",
+            }
+        }),
+    )
+    .await
+    .expect("empty title returns rpc error");
+    drop(stdout2);
+    let raw2 = String::from_utf8_lossy(&drain_reader(&mut rx2).await).into_owned();
+    let resp2: serde_json::Value = serde_json::from_str(raw2.trim()).expect("valid json");
+    assert_eq!(resp2["error"]["code"], -32602);
+}

@@ -16,8 +16,7 @@ use std::sync::Arc;
 /// 分隔稳定系统前缀与每轮动态上下文（Hook 注入 / 重复提醒）的哨兵标记。
 ///
 /// 将瞬态块追加于此分隔符之后，保证前缀字节在多轮对话中保持稳定，避免击穿
-/// Anthropic / `OpenAI` Prompt Caching；Anthropic Provider 据此拆分为可缓存前缀块
-/// 与不打断点的动态尾块。
+/// `OpenAI` 兼容网关的前缀 Prompt Caching。
 pub const EPHEMERAL_SYSTEM_DELIMITER: &str = "\n\n<!-- minicoding:ephemeral -->\n";
 
 /// 拼装后的 system prompt（含分段信息，便于诊断）。
@@ -125,8 +124,8 @@ impl PromptPipeline {
         });
 
         // 3. 拼接：稳定可缓存段（1-6）与易变动态段（7-10）之间自动插入 `EPHEMERAL_SYSTEM_DELIMITER`，
-        //    使 Anthropic 仅对稳定前缀打 `cache_control: ephemeral`，防止 Path-Scoped Rules /
-        //    `@memory` / `progress.md` / `tool.search` 等每轮动态变化击穿系统与历史 KV Cache。
+        //    保护稳定前缀字节完全不变，防止 Path-Scoped Rules / `@memory` / `progress.md` / `tool.search`
+        //    等每轮动态变化击穿系统与历史 KV Cache。
         let est_cap: usize = sections.iter().map(|s| s.content.len() + 32).sum::<usize>() + 64;
         let mut buf = String::with_capacity(est_cap);
         let mut seen_cacheable = false;

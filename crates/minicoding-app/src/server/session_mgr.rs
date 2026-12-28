@@ -677,6 +677,31 @@ impl SessionManager {
         removed_mem || removed_disk
     }
 
+    /// 持久化设置会话标题（支持冷会话免懒加载直接改名，对齐 2026-12 ACP `session/set_title` 规范）。
+    ///
+    /// 返回 `Ok(true)` 表示已持久化；`Ok(false)` 表示会话不存在。
+    ///
+    /// # Errors
+    /// 持久化写入失败时返回 `SessionManagerError::BuildFailed`。
+    pub async fn set_session_title(
+        &self,
+        session_id: &str,
+        title: &str,
+    ) -> Result<bool, SessionManagerError> {
+        let is_loaded = self.get(session_id).is_some();
+        let Some(sqlite) = self.disk.as_ref().and_then(|d| d.bundle.sqlite_store()) else {
+            return Ok(is_loaded);
+        };
+        let sid = session_id.to_string();
+        let title_owned = title.to_string();
+        tokio::task::spawn_blocking(move || {
+            sqlite.set_session_title_sync(&sid, &title_owned, is_loaded)
+        })
+        .await
+        .map_err(|e| SessionManagerError::BuildFailed(format!("set_session_title join: {e}")))?
+        .map_err(|e| SessionManagerError::BuildFailed(format!("set_session_title sqlite: {e}")))
+    }
+
     /// 解析权限请求（HTTP `POST /permissions/{pid}` 调用）。
     ///
     /// 查找 pending map，发送决策到 `ServerPrompter` 的 oneshot channel。

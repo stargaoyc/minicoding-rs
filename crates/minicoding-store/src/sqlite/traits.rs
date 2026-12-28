@@ -9,6 +9,61 @@ use minicoding_core::storage::{
 };
 use rusqlite::{OptionalExtension, params};
 use std::sync::Arc;
+use time::OffsetDateTime;
+
+impl SqliteStore {
+    /// 同步设置会话标题（ACP `session/set_title` 与重命名统一后端，无需加载会话进入内存）。
+    ///
+    /// 当会话已在 `sessions`/`events` 表中存在或 `allow_create`（活跃内存新会话尚无首条消息）时写入 `sessions.summary`
+    /// 并返回 `Ok(true)`；否则返回 `Ok(false)`。
+    ///
+    /// # Errors
+    /// SQLite 查询或写入失败时返回 `StorageError`。
+    pub fn set_session_title_sync(
+        &self,
+        session: &SessionId,
+        title: &str,
+        allow_create: bool,
+    ) -> Result<bool, StorageError> {
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard.transaction().map_err(sqlite_io_err)?;
+        let updated = tx
+            .execute(
+                "UPDATE sessions SET summary = ?1 WHERE id = ?2",
+                params![title, session],
+            )
+            .map_err(sqlite_io_err)?;
+        if updated > 0 {
+            tx.commit().map_err(sqlite_io_err)?;
+            return Ok(true);
+        }
+        let exists_in_events: bool = tx
+            .query_row(
+                "SELECT 1 FROM events WHERE session_id = ?1 LIMIT 1",
+                params![session],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(sqlite_io_err)?
+            .is_some();
+        if !exists_in_events && !allow_create {
+            return Ok(false);
+        }
+        let now_ns = ts_to_ns(OffsetDateTime::now_utc());
+        tx.execute(
+            "INSERT INTO sessions (id, created_at_ns, last_message_ns, message_count, summary) \
+             VALUES (?1, ?2, ?2, 0, ?3) \
+             ON CONFLICT(id) DO UPDATE SET summary = excluded.summary",
+            params![session, now_ns, title],
+        )
+        .map_err(sqlite_io_err)?;
+        tx.commit().map_err(sqlite_io_err)?;
+        Ok(true)
+    }
+}
 
 impl minicoding_core::storage::AtomicSessionOutbox for SqliteStore {
     fn append_message_and_event(

@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 146,
-    "total": 146,
+    "passed": 147,
+    "total": 147,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -605,6 +605,10 @@
       "thirty_seventh_pass_project_rules_parent_symlink_cache_evict_xml_attrs_bounded_index_legacy_mem_and_actor_split": {
         "passed": true,
         "detail": "Invariant #146 failed: must guard .minicoding parent dir symlink & evict stale caches in project_rules.rs/persist.rs, sanitize XML attrs in lsp/middleware.rs & interactive.rs, bound symbol_index.rs & legacy auto.rs reads, clean repo.symbol docs, and split actor.rs tests into actor_tests.rs"
+      },
+      "thirty_eighth_pass_acp_set_title_shortcut_cli_help_ci_inject_worktree_and_skill_scoped_cache_hygiene": {
+        "passed": true,
+        "detail": "Invariant #147 failed: must wire ACP session/set_title + minicoding acp shortcut, fix cli.rs --provider help, use escape_closing_tag_ci in memory/project_doc inject, harden worktree setup hooks, enforce symlink_metadata + bounded read in skills/mod.rs, evict deleted rule dirs in scoped_rules.rs, and clean stale Anthropic wording in prompt/pipeline.rs"
       }
     }
   }

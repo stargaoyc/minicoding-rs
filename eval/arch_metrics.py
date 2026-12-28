@@ -3065,6 +3065,39 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #146 failed: must guard .minicoding parent dir symlink & evict stale caches in project_rules.rs/persist.rs, sanitize XML attrs in lsp/middleware.rs & interactive.rs, bound symbol_index.rs & legacy auto.rs reads, use escape_closing_tag_ci in memory/project_doc inject.rs, harden worktree setup hook (parent symlink/bounded read/CREATE_NO_WINDOW/read_pipe_capped/redact), clean repo.symbol docs, and split actor.rs tests into actor_tests.rs",
     )
 
+    # 147. Thirty-Eighth-Pass ACP `session/set_title` + `minicoding acp` Shortcut, CLI Help Parity,
+    # Skill `symlink_metadata` + Bounded Read, ScopedRules Cache Eviction & Pipeline Comment Hygiene:
+    # - Add ACP 2026-12 `session/set_title` (`sessionCapabilities.title`, unloaded & mid-turn rename) across
+    #   `sqlite/mod.rs`, `server/session_mgr.rs`, `server/acp_handlers.rs`, and `server/acp.rs`;
+    # - Add `minicoding acp` subcommand shortcut and update `--provider` CLI help to pure OpenAI stack in `bin/cli.rs` & `serve.rs`;
+    # - Enforce `symlink_metadata` + `(mtime, len)` + `read_file_bounded_utf8` in `skills/mod.rs`, evict deleted/empty
+    #   rule dirs in `scoped_rules.rs`, and clean stale `Anthropic` comments in `prompt/pipeline.rs`.
+    cli_bin_38 = strip_test_module(read_text("crates/minicoding-app/src/bin/cli.rs"))
+    serve_38 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/serve.rs"))
+    sqlite_38 = strip_test_module(read_text("crates/minicoding-store/src/sqlite/traits.rs"))
+    sess_mgr_38 = strip_test_module(read_text("crates/minicoding-app/src/server/session_mgr.rs"))
+    acp_38 = strip_test_module(read_text("crates/minicoding-app/src/server/acp.rs"))
+    acp_h_38 = strip_test_module(read_text("crates/minicoding-app/src/server/acp_handlers.rs"))
+    skills_38 = strip_test_module(read_text("crates/minicoding-store/src/memory/skills/mod.rs"))
+    scoped_38 = strip_test_module(read_text("crates/minicoding-core/src/prompt/contributors/scoped_rules.rs"))
+    pipeline_38 = strip_test_module(read_text("crates/minicoding-core/src/prompt/pipeline.rs"))
+    record(
+        "thirty_eighth_pass_acp_set_title_shortcut_cli_help_ci_inject_worktree_and_skill_scoped_cache_hygiene",
+        '#[command(name = "acp")]' in cli_bin_38
+        and "anthropic" not in cli_bin_38.lower()
+        and "pub async fn run_serve_acp_command(" in serve_38
+        and "pub fn set_session_title_sync(" in sqlite_38
+        and "pub async fn set_session_title(" in sess_mgr_38
+        and '"session/set_title"' in acp_38
+        and "async fn handle_set_title(" in acp_h_38
+        and '"title": {}' in acp_h_38
+        and "util::read_file_bounded_utf8(" in skills_38
+        and "symlink_metadata(dir.join(SKILL_FILE)" in skills_38
+        and "fn evict_rules_cache_dir(" in scoped_38
+        and "Anthropic" not in pipeline_38,
+        "Invariant #147 failed: must wire ACP session/set_title + minicoding acp shortcut, fix cli.rs --provider help, enforce symlink_metadata + bounded read in skills/mod.rs, evict deleted rule dirs in scoped_rules.rs, and clean stale Anthropic wording in prompt/pipeline.rs",
+    )
+
     return checks
 
 
