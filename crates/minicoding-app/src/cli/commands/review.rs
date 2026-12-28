@@ -53,12 +53,38 @@ pub struct ReviewCommand {
     pub api_key: Option<String>,
 }
 
+/// 同步有界流式消费子进程管道（达上限后继续 drain 至 EOF 防子进程阻塞/SIGPIPE，C-07）。
+fn read_std_pipe_capped(pipe: Option<impl std::io::Read>, cap: usize) -> (Vec<u8>, bool) {
+    let Some(mut r) = pipe else {
+        return (Vec::new(), false);
+    };
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut capped = false;
+    loop {
+        match r.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = n.min(cap - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        capped = true;
+                    }
+                } else {
+                    capped = true;
+                }
+            }
+        }
+    }
+    (buf, capped)
+}
+
 /// 采集工作区 `git diff`（防参数注入/仓库 hook RCE + C-04 脱敏 + 有界截断）。
 ///
 /// # Errors
 /// `base` 参数非法或 `git diff` 执行失败时返回错误。
 pub fn collect_sanitized_diff(workdir: &Utf8Path, base: Option<&str>) -> Result<String> {
-    use std::io::Read as _;
     use std::process::Stdio;
 
     if let Some(ref_name) = base {
@@ -93,57 +119,24 @@ pub fn collect_sanitized_diff(workdir: &Utf8Path, base: Option<&str>) -> Result<
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
 
     let mut child = cmd.spawn().context("failed to spawn git diff")?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     // 有界读取 stdout（上限 256 KiB）与 stderr（上限 32 KiB），同时并排消费双管道防大 diff 死锁或 OOM（C-07）。
     let cap = MAX_REVIEW_DIFF_BYTES.saturating_mul(4);
-    let err_thread = std::thread::spawn(move || {
-        const STDERR_CAP: usize = 32 * 1024;
-        let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe {
-            let mut chunk = [0u8; 4096];
-            loop {
-                match r.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if buf.len() < STDERR_CAP {
-                            let take = n.min(STDERR_CAP - buf.len());
-                            buf.extend_from_slice(&chunk[..take]);
-                        }
-                    }
-                }
-            }
-        }
-        buf
-    });
-    let mut stdout_buf = Vec::new();
-    let mut stream_capped = false;
-    if let Some(mut r) = stdout_pipe {
-        let mut chunk = [0u8; 8192];
-        loop {
-            match r.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if stdout_buf.len() < cap {
-                        let take = n.min(cap - stdout_buf.len());
-                        stdout_buf.extend_from_slice(&chunk[..take]);
-                        if take < n {
-                            stream_capped = true;
-                        }
-                    } else {
-                        stream_capped = true;
-                    }
-                }
-            }
-        }
-    }
+    let err_thread = std::thread::spawn(move || read_std_pipe_capped(stderr_pipe, 32 * 1024).0);
+    let (stdout_buf, stream_capped) = read_std_pipe_capped(stdout_pipe, cap);
     let status = child.wait().context("failed to wait for git diff")?;
     let stderr_buf = err_thread.join().unwrap_or_default();
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr_buf);
-        bail!("git diff failed: {}", stderr.trim());
+        bail!("git diff failed: {}", redact(stderr.trim()));
     }
 
     let raw = String::from_utf8_lossy(&stdout_buf);

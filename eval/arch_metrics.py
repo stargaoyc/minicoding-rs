@@ -2029,7 +2029,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and "--no-ext-diff" in review_rs
         and "&lt;/git_diff&gt;" in review_rs
         and review_rs.count("LspClientManager::shutdown_guard()") == 1
-        and 'for harness_dir in [".minicoding", ".agents"]' in macos_sb_rs
+        and 'for harness_dir in [".minicoding", ".agents"' in macos_sb_rs
         and "c.fetched_at = Instant::now();" in cred_rs
         and "futures::future::join_all(futs).await" in rmcp_rs
         and "unused.kill_sync();" in lsp_mgr_rs
@@ -2226,7 +2226,10 @@ def evaluate_invariants() -> dict[str, dict]:
         and "is_sensitive_path(camino::Utf8Path::new(&args.path))" in fs_read_rs
         and "content.lines().collect()" not in fs_read_rs
         and "async fn read_or_skip_line_bounded" in spill_rs
-        and "const STDERR_CAP: usize = 32 * 1024;" in review_rs
+        and (
+            "const STDERR_CAP: usize = 32 * 1024;" in review_rs
+            or "read_std_pipe_capped(stderr_pipe, 32 * 1024)" in review_rs
+        )
         and "self.redo_messages_stack" in rt_turn_rs,
         "Invariant #120 failed: must remove dead lines_to_deltas, effective_context_window & policy/engine/ssrf.rs (+ unused url dep in core), deduplicate escape_closing_tag_ci across core/providers/tools/review, use zero-clone extend_prefix_to_group_boundary_by, fix fs.read symlink redaction & lines Vec alloc, bound single-line streaming in spill.rs, drain review stderr, and clear redo_messages_stack on every new turn",
     )
@@ -2870,6 +2873,37 @@ def evaluate_invariants() -> dict[str, dict]:
         and "helper.workdir = rt.workspace_snapshot().workdir;" in interactive_32
         and "resolve_under(&self.workdir, dir_rel)" in interactive_32,
         "Invariant #141 failed: must stream-cap Shadow Git blobs in checkpoint_diff.rs, exclude .minicoding/team & handoff + case-insensitive VCS guard in checkpoint.rs, share unified_diff_header_lines across patch_rules.rs & git/apply.rs, and escape </file_ref> + refresh/resolve @file workdir in interactive.rs",
+    )
+
+    # 142. Thirty-Third-Pass 2026 Trust-Handoff & Container-Escape Defense, macOS Seatbelt Socket/IDE Guard,
+    # `serve.rs` Loopback Cloud-Key Isolation & `review.rs` Hygiene:
+    # - Expand `targets_host_exec_config` (`patch_rules.rs`) to cover `.mcp.json`, `.claude/`, `.cursor/`, `.idea/`,
+    #   `.venv/bin|scripts`, `venv/bin|scripts`, and `node_modules/.bin` (CVE-2026-48124 / Trust Handoff Flaw);
+    # - Block privileged Docker/Podman/nerdctl container escapes, host root/socket mounts, and shell writes to
+    #   `docker.sock` / `.venv/bin` / `node_modules/.bin` in `shell_ast/analyzer.rs` (CVE-2026-73218);
+    # - Deny `/var/run/docker.sock` reads and `.claude`/`.cursor` writes in `minicoding-sandbox/src/macos.rs`;
+    # - Strip inherited cloud API keys when `minicoding serve` targets a loopback `api_base` (`cli/commands/serve.rs`);
+    # - Add Windows `CREATE_NO_WINDOW` and `redact()` on git stderr in `cli/commands/review.rs`.
+    patch_rules_33 = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/patch_rules.rs"))
+    shell_ast_33 = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/analyzer.rs"))
+    macos_sb_33 = strip_test_module(read_text("crates/minicoding-sandbox/src/macos.rs"))
+    serve_cmd_33 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/serve.rs"))
+    review_cmd_33 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/review.rs"))
+    record(
+        "thirty_third_pass_trust_handoff_docker_escape_seatbelt_socket_serve_loopback_key_and_review_hygiene",
+        '".mcp.json"' in patch_rules_33
+        and '".claude"' in patch_rules_33
+        and '"node_modules"' in patch_rules_33
+        and "fn targets_shell_escape_carrier(" in shell_ast_33
+        and "fn container_escape_tokens_match(" in shell_ast_33
+        and "docker.sock" in shell_ast_33
+        and "/var/run/docker.sock" in macos_sb_33
+        and '".claude"' in macos_sb_33
+        and "resolved_is_loopback" in serve_cmd_33
+        and "is_loopback_api_base(" in serve_cmd_33
+        and "creation_flags(0x0800_0000)" in review_cmd_33
+        and "redact(stderr.trim())" in review_cmd_33,
+        "Invariant #142 failed: must guard .mcp.json/.claude/.cursor/.idea/.venv/bin/node_modules/.bin in patch_rules.rs, block Docker/Podman escapes & venv/node_modules/.bin shell tampering in shell_ast/analyzer.rs, deny docker.sock & .claude/.cursor in macos.rs Seatbelt, strip cloud keys on loopback serve.rs overrides, and set CREATE_NO_WINDOW + redact stderr in review.rs",
     )
 
     return checks

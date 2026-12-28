@@ -178,6 +178,27 @@ fn word_subtrees_hit_blacklist(word: &Word, eval_depth: usize) -> bool {
             .any(|(_, p)| program_hits_blacklist(p, eval_depth))
 }
 
+/// 判断路径是否指向宿主机本地容器 Daemon Socket 或工作区虚拟环境/本地依赖可执行 shim，
+/// 防止沙箱内 shell 命令通过写入 `.venv/bin/*`、`node_modules/.bin/*` 或访问 `docker.sock` 实现逃逸。
+fn targets_shell_escape_carrier(path: &str) -> bool {
+    let norm = path.trim().replace('\\', "/").to_ascii_lowercase();
+    if norm.contains("docker.sock")
+        || norm.contains("podman.sock")
+        || norm.contains("pipe/docker_engine")
+    {
+        return true;
+    }
+    let comps: Vec<&str> = norm
+        .split('/')
+        .map(|s| s.trim_end_matches(['.', ' ']))
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    comps.windows(2).any(|w| {
+        (matches!(w[0], ".venv" | "venv") && matches!(w[1], "bin" | "scripts"))
+            || (w[0] == "node_modules" && w[1] == ".bin")
+    })
+}
+
 fn redirect_hits_blacklist(redir: &Redirect, eval_depth: usize) -> bool {
     if word_subtrees_hit_blacklist(&redir.target, eval_depth) {
         return true;
@@ -188,6 +209,7 @@ fn redirect_hits_blacklist(redir: &Redirect, eval_depth: usize) -> bool {
             if targets_project_doc(target)
                 || in_vcs_metadata(target)
                 || in_harness_config_dir(target)
+                || targets_shell_escape_carrier(target)
             {
                 return true;
             }
@@ -323,10 +345,12 @@ fn write_verb_targets_protected(
                 targets_project_doc(candidate)
                     || in_vcs_metadata(candidate)
                     || in_harness_config_dir(candidate)
+                    || targets_shell_escape_carrier(candidate)
                     || (!param_target.is_empty()
                         && (targets_project_doc(param_target)
                             || in_vcs_metadata(param_target)
-                            || in_harness_config_dir(param_target)))
+                            || in_harness_config_dir(param_target)
+                            || targets_shell_escape_carrier(param_target)))
             })
     })
 }
@@ -680,8 +704,59 @@ fn dangerous_tokens_match(verb_base: &str, cmd_tokens: &[String]) -> bool {
                 .any(|t| is_root_or_system_target(t.as_str()));
             recursive && root_target
         }
+        // 容器逃逸防护（CVE-2026-73218 类）：拦截特权容器、宿主机 PID/网络命名空间共享及根目录/Docker Socket 挂载
+        "docker" | "podman" | "nerdctl" => container_escape_tokens_match(cmd_tokens),
         _ => false,
     }
+}
+
+fn container_escape_tokens_match(cmd_tokens: &[String]) -> bool {
+    for (idx, tok) in cmd_tokens.iter().enumerate().skip(1) {
+        if matches!(
+            tok.as_str(),
+            "--privileged" | "--pid=host" | "--net=host" | "--network=host"
+        ) || tok.starts_with("--privileged=")
+            || tok.contains("docker.sock")
+            || tok.contains("podman.sock")
+            || tok.contains("docker_engine")
+        {
+            return true;
+        }
+        let mount_spec = if matches!(tok.as_str(), "-v" | "--volume" | "--mount") {
+            cmd_tokens.get(idx + 1).map(String::as_str)
+        } else {
+            tok.strip_prefix("-v=")
+                .or_else(|| tok.strip_prefix("--volume="))
+                .or_else(|| tok.strip_prefix("--mount="))
+        };
+        if let Some(spec) = mount_spec
+            && is_dangerous_container_mount(spec)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_dangerous_container_mount(spec: &str) -> bool {
+    let lower = spec.replace('\\', "/").to_ascii_lowercase();
+    if lower.contains("docker.sock")
+        || lower.contains("podman.sock")
+        || lower.contains("docker_engine")
+    {
+        return true;
+    }
+    // `-v /:/host` / `-v /etc:/host-etc` / `--mount type=bind,src=/,...`
+    if let Some((host_src, _)) = lower.split_once(':')
+        && is_root_or_system_target(host_src)
+    {
+        return true;
+    }
+    lower.split(',').any(|kv| {
+        kv.strip_prefix("source=")
+            .or_else(|| kv.strip_prefix("src="))
+            .is_some_and(is_root_or_system_target)
+    })
 }
 
 /// Conservative fallback when a malformed command fails AST parsing (ensures malformed quotes

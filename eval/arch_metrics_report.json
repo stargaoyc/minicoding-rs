@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 141,
-    "total": 141,
+    "passed": 142,
+    "total": 142,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -585,6 +585,10 @@
       "thirty_second_pass_streaming_shadow_blob_shared_hunk_parser_and_cli_file_ref_escape": {
         "passed": true,
         "detail": "Invariant #141 failed: must stream-cap Shadow Git blobs in checkpoint_diff.rs, exclude .minicoding/team & handoff + case-insensitive VCS guard in checkpoint.rs, share unified_diff_header_lines across patch_rules.rs & git/apply.rs, and escape </file_ref> + refresh/resolve @file workdir in interactive.rs"
+      },
+      "thirty_third_pass_trust_handoff_docker_escape_seatbelt_socket_serve_loopback_key_and_review_hygiene": {
+        "passed": true,
+        "detail": "Invariant #142 failed: must guard .mcp.json/.claude/.cursor/.idea/.venv/bin/node_modules/.bin in patch_rules.rs, block Docker/Podman escapes & venv/node_modules/.bin shell tampering in shell_ast/analyzer.rs, deny docker.sock & .claude/.cursor in macos.rs Seatbelt, strip cloud keys on loopback serve.rs overrides, and set CREATE_NO_WINDOW + redact stderr in review.rs"
       }
     }
   }

@@ -194,6 +194,8 @@ fn build_profile(policy: &SandboxPolicy) -> std::io::Result<String> {
 
     // 读权限：系统路径显式放行（在 deny $HOME 之前，最后匹配优先）
     p.push_str("(allow file-read* (subpath \"/System\") (subpath \"/usr\") (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/etc\") (subpath \"/private\") (subpath \"/dev\") (subpath \"/var\") (subpath \"/tmp\") (subpath \"/opt\") (subpath \"/Library\") (subpath \"/Applications\"))\n");
+    // 显式拒绝本地特权容器 Daemon Socket（防 CVE-2026-73218 类沙箱逃逸，覆盖上方 /var 与 /private 宽放行）
+    p.push_str("(deny file-read* (literal \"/var/run/docker.sock\") (literal \"/private/var/run/docker.sock\"))\n");
 
     // 凭证目录读保护：$HOME 默认拒绝读，仅白名单目录放行
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
@@ -255,7 +257,7 @@ fn build_profile(policy: &SandboxPolicy) -> std::io::Result<String> {
                     seatbelt_escape(&vcs.to_string_lossy())?
                 ));
             }
-            for harness_dir in [".minicoding", ".agents"] {
+            for harness_dir in [".minicoding", ".agents", ".claude", ".cursor"] {
                 let protected = workdir.as_std_path().join(harness_dir);
                 p.push_str(&format!(
                     "(deny file-write* (subpath \"{}\"))\n",
@@ -329,5 +331,7 @@ mod tests {
         assert!(p.contains("(allow file-write* (subpath \"/tmp/test-extra\"))"));
         assert!(p.contains("(deny file-write* (subpath \"/tmp/test-workdir/.minicoding\"))"));
         assert!(p.contains("(deny file-write* (subpath \"/tmp/test-workdir/.agents\"))"));
+        assert!(p.contains("(deny file-write* (subpath \"/tmp/test-workdir/.claude\"))"));
+        assert!(p.contains("(deny file-read* (literal \"/var/run/docker.sock\")"));
     }
 }

@@ -28,7 +28,7 @@ pub struct ServeCommand {
     #[arg(long, conflicts_with = "bind")]
     port: Option<u16>,
 
-    /// LLM provider 类型（`openai`/`anthropic`/`ollama`，默认从 `config.toml` 读取）。
+    /// LLM provider 协议类型（`openai` / `openai-responses`，默认从 `config.toml` 读取）。
     #[arg(long, env = "OPENAI_PROVIDER")]
     provider: Option<String>,
 
@@ -43,7 +43,7 @@ pub struct ServeCommand {
     #[arg(long, env = "OPENAI_API_BASE")]
     api_base: Option<String>,
 
-    /// API key（Ollama 可省略）。
+    /// API key（本机环回 `OpenAI` 兼容端点可省略）。
     #[arg(long, env = "OPENAI_API_KEY")]
     api_key: Option<String>,
 
@@ -105,7 +105,7 @@ pub struct ServeCommand {
     /// `--api-base`/`--api-key`/`--model`/`--workdir`/`--system`/
     /// `--permission-timeout-sec` 仍生效（用于构造默认 `ServerRuntimeParams`）。
     ///
-    /// 协议：JSON-RPC 2.0 over stdio（自动探测标准 ACP v1 NDJSON 与旧版 `Content-Length` 帧）。
+    /// 协议：JSON-RPC 2.0 over stdio（标准 ACP v1/v2 NDJSON 帧）。
     /// 方法：`initialize`/`session/new`/`session/load`/`session/list`/`session/close`/`session/delete`/
     /// `session/prompt`/`session/cancel`/`session/set_mode` + 双向 `session/request_permission`。
     #[arg(long, default_value_t = false)]
@@ -150,25 +150,41 @@ pub fn resolve_serve_provider_config(
     let provider_name = provider_name
         .map(str::to_owned)
         .or_else(|| file_provider.name.clone());
-    let api_key = api_key.map_or_else(|| file_provider.api_key.clone(), str::to_owned);
     let model = model.map_or_else(|| file_provider.model.clone(), str::to_owned);
 
     // api_base：CLI > config.toml > OpenAI 默认端点
-    let api_base = api_base.map_or_else(
-        || {
-            if file_provider.api_base.is_empty() {
-                "https://api.openai.com/v1".to_string()
-            } else {
-                file_provider.api_base.clone()
-            }
-        },
-        str::to_owned,
-    );
+    let file_api_base = if file_provider.api_base.is_empty() {
+        "https://api.openai.com/v1".to_string()
+    } else {
+        file_provider.api_base.clone()
+    };
+    let resolved_api_base = api_base.map_or_else(|| file_api_base.clone(), str::to_owned);
+
+    // C-04 防护：当最终 api_base 为本机环回端点（如本地 Ollama/vLLM）时，
+    // 绝不将 config.toml 的云端密钥或宿主环境 OPENAI_API_KEY 自动外发至本机服务；
+    // 仅保留显式传入且与环境云端密钥不同的 CLI --api-key。
+    let resolved_is_loopback = minicoding_providers::is_loopback_api_base(&resolved_api_base);
+    let file_was_remote = !minicoding_providers::is_loopback_api_base(&file_api_base);
+    let env_api_key = std::env::var("OPENAI_API_KEY").ok();
+    let env_base_is_loopback = std::env::var("OPENAI_API_BASE")
+        .is_ok_and(|b| minicoding_providers::is_loopback_api_base(&b));
+    let api_key = match api_key {
+        Some(k)
+            if resolved_is_loopback
+                && !env_base_is_loopback
+                && env_api_key.as_deref() == Some(k) =>
+        {
+            String::new()
+        }
+        Some(k) => k.to_owned(),
+        None if resolved_is_loopback && file_was_remote => String::new(),
+        None => file_provider.api_key.clone(),
+    };
 
     ResolvedServeConfig {
         provider_kind,
         provider_name,
-        api_base,
+        api_base: resolved_api_base,
         api_key,
         model,
         timeout_sec: file_provider.timeout_sec,

@@ -525,6 +525,36 @@ fn host_side_handoff_harness_and_encoded_powershell_hardened() {
             "Windows bypass must hit L0 blacklist: {win_bypass}"
         );
     }
+
+    // 6. Container escapes & workspace executable shim tampering (CVE-2026-73218 / Trust Handoff)
+    for escape_cmd in [
+        "docker run --privileged alpine sh",
+        "docker run --pid=host alpine sh",
+        "docker run --net=host alpine sh",
+        "docker run -v /:/host alpine sh",
+        "docker run -v /var/run/docker.sock:/var/run/docker.sock alpine sh",
+        "podman run --mount type=bind,src=/etc,dst=/host-etc alpine sh",
+        "nerdctl run --volume=/var/run/podman.sock:/s alpine",
+        "echo evil > .venv/bin/pytest",
+        "echo evil > .venv\\Scripts\\pytest.exe",
+        "cp malware node_modules/.bin/vitest",
+        "tee /var/run/docker.sock",
+    ] {
+        assert!(
+            shell_hits_blacklist(&serde_json::json!({ "command": escape_cmd })),
+            "container/shim escape must hit L0 blacklist: {escape_cmd}"
+        );
+    }
+    for benign_docker in [
+        "docker ps",
+        "docker build -t demo .",
+        "docker run --rm -v ./data:/data alpine ls",
+    ] {
+        assert!(
+            !shell_hits_blacklist(&serde_json::json!({ "command": benign_docker })),
+            "benign container command must not false-positive: {benign_docker}"
+        );
+    }
 }
 
 proptest! {

@@ -58,10 +58,14 @@ pub(crate) fn targets_host_exec_config(path: &str) -> bool {
             | ".yarnrc.yml"
             | ".pypirc"
             | "pip.conf"
+            | ".mcp.json"
     ) {
         return true;
     }
-    if comps.iter().any(|c| matches!(*c, ".husky" | ".direnv")) {
+    if comps
+        .iter()
+        .any(|c| matches!(*c, ".husky" | ".direnv" | ".claude" | ".cursor" | ".idea"))
+    {
         return true;
     }
     for win in comps.windows(2) {
@@ -72,6 +76,13 @@ pub(crate) fn targets_host_exec_config(path: &str) -> bool {
             return true;
         }
         if win[0] == ".github" && win[1] == "workflows" {
+            return true;
+        }
+        // Trust Handoff 防护：阻止在工作区内静默篡改虚拟环境或本地依赖的可执行 shim（如 .venv/bin/pytest、node_modules/.bin/*）
+        if matches!(win[0], ".venv" | "venv") && matches!(win[1], "bin" | "scripts") {
+            return true;
+        }
+        if win[0] == "node_modules" && win[1] == ".bin" {
             return true;
         }
     }
@@ -285,5 +296,30 @@ diff --git a/ok.txt b/ok.txt
             patch_hits_blacklist(&serde_json::json!({ "patch": real_attack })),
             "real C-quoted VCS header outside hunk must still be blacklisted"
         );
+    }
+
+    #[test]
+    fn targets_host_exec_config_catches_trust_handoff_carriers() {
+        for p in [
+            ".mcp.json",
+            ".claude/settings.json",
+            ".cursor/mcp.json",
+            ".idea/runConfigurations/dev.xml",
+            ".venv/bin/pytest",
+            ".venv/Scripts/pytest.exe",
+            "venv/bin/python",
+            "node_modules/.bin/vitest",
+        ] {
+            assert!(
+                targets_host_exec_config(p),
+                "{p} must be protected against trust-handoff writes"
+            );
+        }
+        for safe in ["src/main.rs", "docs/venv_guide.md", "tests/bin_helper.rs"] {
+            assert!(
+                !targets_host_exec_config(safe),
+                "{safe} should not false-positive"
+            );
+        }
     }
 }
