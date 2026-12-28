@@ -35,6 +35,8 @@ pub(crate) fn build_shell_command(command: &str, workdir: &str) -> tokio::proces
         c
     };
     cmd.current_dir(workdir).env_clear();
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd
 }
 

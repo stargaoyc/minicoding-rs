@@ -113,12 +113,19 @@ impl Tool for FsGrep {
             let re = regex::Regex::new(&args.pattern)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
 
+            let include_is_path = args
+                .include
+                .as_deref()
+                .is_some_and(|g| g.contains('/') || g.contains('\\'));
             let include_matcher = match args.include {
-                Some(g) => Some(
-                    globset::Glob::new(&g)
-                        .map_err(|e| ToolError::InvalidInput(e.to_string()))?
-                        .compile_matcher(),
-                ),
+                Some(g) => {
+                    let normalized = g.replace('\\', "/");
+                    Some(
+                        globset::Glob::new(&normalized)
+                            .map_err(|e| ToolError::InvalidInput(e.to_string()))?
+                            .compile_matcher(),
+                    )
+                }
                 None => None,
             };
 
@@ -163,15 +170,20 @@ impl Tool for FsGrep {
                         continue;
                     }
                     let rel = match entry.path().strip_prefix(base.as_std_path()) {
-                        Ok(p) => p.to_string_lossy().to_string(),
-                        Err(_) => entry.path().to_string_lossy().to_string(),
+                        Ok(p) => p.to_string_lossy().replace('\\', "/"),
+                        Err(_) => entry.path().to_string_lossy().replace('\\', "/"),
                     };
                     if let Some(m) = &include_matcher {
-                        let basename = match entry.path().file_name() {
-                            Some(n) => n.to_string_lossy().to_string(),
-                            None => String::new(),
+                        let matched = if include_is_path {
+                            m.is_match(&rel)
+                        } else {
+                            let basename = entry
+                                .path()
+                                .file_name()
+                                .map_or_default(|n| n.to_string_lossy());
+                            m.is_match(basename.as_ref())
                         };
-                        if !m.is_match(&basename) {
+                        if !matched {
                             continue;
                         }
                     }
@@ -575,5 +587,35 @@ mod tests {
             !text.contains("HIT_TWO"),
             "超过 head_limit=1 不应输出第 2 个命中: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn grep_include_supports_relative_path_glob_and_forward_slashes() {
+        let (_tmp, workdir) = make_workdir();
+        std::fs::create_dir_all(workdir.join("src/nested").as_std_path()).unwrap();
+        std::fs::create_dir_all(workdir.join("other").as_std_path()).unwrap();
+        std::fs::write(
+            workdir.join("src/nested/mod.rs").as_std_path(),
+            "pub fn target_needle() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            workdir.join("other/skip.rs").as_std_path(),
+            "pub fn target_needle() {}\n",
+        )
+        .unwrap();
+        let ctx = ToolContext::new(workdir, "test".to_string());
+        let tool = FsGrep::new();
+        let res = tool
+            .execute(
+                json!({"pattern": "target_needle", "include": "src/**/*.rs"}),
+                &ctx,
+            )
+            .await
+            .expect("grep ok");
+        let text = text_of(&res);
+        assert!(text.contains("src/nested/mod.rs:1:"), "{text}");
+        assert!(!text.contains("other/skip.rs"), "{text}");
+        assert!(!text.contains('\\'), "relative paths must use '/': {text}");
     }
 }

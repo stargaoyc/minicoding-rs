@@ -2,6 +2,7 @@
 
 use crate::model::RuntimeError;
 use crate::runtime::Runtime;
+use crate::runtime::rt::RedoKind;
 
 impl Runtime {
     /// 主动触发正交 V2 结构化压缩（`/compact [focus]`）。
@@ -59,11 +60,15 @@ impl Runtime {
     ) -> Result<crate::journal::RewindReport, RuntimeError> {
         let steps = steps.max(1);
         if mode == crate::journal::RewindMode::ConversationOnly {
+            let current_snap = self.ctx.snapshot().await;
+            let current_len = current_snap.messages.len();
             let popped_anchor = {
                 let mut anchors = self
                     .turn_msg_anchors
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // 丢弃因 L2/L3 压缩导致消息变短后已失效的锚点（避免空操作回溯仍返回 Ok）。
+                anchors.retain(|&a| a < current_len);
                 let mut last = None;
                 for _ in 0..steps {
                     match anchors.pop() {
@@ -74,22 +79,25 @@ impl Runtime {
                 last
             };
             if let Some(target_count) = popped_anchor {
-                let current_snap = self.ctx.snapshot().await;
+                let prev_compacted = self.compacted_through_message_id();
                 let mut restored = current_snap.messages.clone();
-                if target_count < restored.len() {
-                    restored.truncate(target_count);
-                }
+                restored.truncate(target_count);
                 let restored_len = restored.len();
                 self.redo_conv_only_stack
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push((current_snap.messages, target_count));
+                    .push((current_snap.messages, target_count, prev_compacted));
+                self.redo_order
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(RedoKind::ConvOnly);
                 self.ctx
                     .restore(crate::context::ContextSnapshot {
                         messages: restored,
                         token_count: 0,
                     })
                     .await;
+                self.persist_snapshot_now().await;
                 let report = crate::journal::RewindReport {
                     checkpoint_id: format!("conv-anchor-{restored_len}"),
                     tree_sha: String::new(),
@@ -114,25 +122,40 @@ impl Runtime {
             crate::journal::RewindMode::ConversationOnly | crate::journal::RewindMode::Both
         ) {
             let current_snap = self.ctx.snapshot().await;
+            let prev_compacted = self.compacted_through_message_id();
             let mut restored = current_snap.messages.clone();
             if report.restored_message_count < restored.len() {
                 restored.truncate(report.restored_message_count);
             }
+            let restored_len = restored.len();
+            self.turn_msg_anchors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|&a| a < restored_len);
             self.redo_messages_stack
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(Some(current_snap.messages));
+                .push(Some((current_snap.messages, prev_compacted)));
+            self.redo_order
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(RedoKind::Checkpoint);
             self.ctx
                 .restore(crate::context::ContextSnapshot {
                     messages: restored,
                     token_count: 0,
                 })
                 .await;
+            self.persist_snapshot_now().await;
         } else {
             self.redo_messages_stack
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(None);
+            self.redo_order
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(RedoKind::Checkpoint);
         }
         self.record_rewind_audit("rewind", steps, &report).await;
         Ok(report)
@@ -174,37 +197,46 @@ impl Runtime {
     pub async fn redo_rewind_checkpoint(
         &self,
     ) -> Result<crate::journal::RewindReport, RuntimeError> {
-        let conv_redo = self
-            .redo_conv_only_stack
+        let next_kind = self
+            .redo_order
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop();
-        if let Some((messages, anchor)) = conv_redo {
-            let restored_len = messages.len();
-            self.turn_msg_anchors
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(anchor);
-            self.ctx
-                .restore(crate::context::ContextSnapshot {
-                    messages,
-                    token_count: 0,
-                })
-                .await;
-            let redo_available = !self
+        if next_kind == Some(RedoKind::ConvOnly) {
+            let conv_redo = self
                 .redo_conv_only_stack
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty();
-            let report = crate::journal::RewindReport {
-                checkpoint_id: format!("conv-redo-{restored_len}"),
-                tree_sha: String::new(),
-                restored_message_count: restored_len,
-                mode: crate::journal::RewindMode::ConversationOnly,
-                redo_available,
-            };
-            self.record_rewind_audit("redo_rewind", 1, &report).await;
-            return Ok(report);
+                .pop();
+            if let Some((messages, anchor, prev_compacted)) = conv_redo {
+                let restored_len = messages.len();
+                self.turn_msg_anchors
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(anchor);
+                self.ctx
+                    .restore(crate::context::ContextSnapshot {
+                        messages,
+                        token_count: 0,
+                    })
+                    .await;
+                self.set_compacted_through_message_id(prev_compacted);
+                self.persist_snapshot_now().await;
+                let redo_available = !self
+                    .redo_order
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty();
+                let report = crate::journal::RewindReport {
+                    checkpoint_id: format!("conv-redo-{restored_len}"),
+                    tree_sha: String::new(),
+                    restored_message_count: restored_len,
+                    mode: crate::journal::RewindMode::ConversationOnly,
+                    redo_available,
+                };
+                self.record_rewind_audit("redo_rewind", 1, &report).await;
+                return Ok(report);
+            }
         }
 
         let workdir = self.workspace_snapshot().workdir;
@@ -213,13 +245,13 @@ impl Runtime {
             .redo_rewind(&self.session.id, &workdir)
             .await
             .map_err(|e| RuntimeError::Config(format!("redo-rewind failed: {e}")))?;
-        let saved_msgs = self
+        let saved = self
             .redo_messages_stack
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop()
             .flatten();
-        if let Some(messages) = saved_msgs {
+        if let Some((messages, prev_compacted)) = saved {
             report.restored_message_count = messages.len();
             if report.mode != crate::journal::RewindMode::ConversationOnly {
                 report.mode = crate::journal::RewindMode::Both;
@@ -230,7 +262,15 @@ impl Runtime {
                     token_count: 0,
                 })
                 .await;
+            self.set_compacted_through_message_id(prev_compacted);
+            self.persist_snapshot_now().await;
         }
+        report.redo_available = report.redo_available
+            || !self
+                .redo_order
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty();
         self.record_rewind_audit("redo_rewind", 1, &report).await;
         Ok(report)
     }
@@ -314,6 +354,15 @@ impl Runtime {
                 crate::journal::RewindMode::CodeOnly,
             )
             .await?;
+        // 同步占位 redo 栈，保证 `/undo` 后再调用 `/redo-rewind` 时与 Shadow Git 栈 1:1 对齐。
+        self.redo_messages_stack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(None);
+        self.redo_order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(RedoKind::Checkpoint);
         let short_sha = &cp.tree_sha[..cp.tree_sha.len().min(8)];
         Ok(crate::journal::UndoReport {
             undone_entries: steps,

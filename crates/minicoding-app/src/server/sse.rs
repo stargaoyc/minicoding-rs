@@ -214,15 +214,12 @@ async fn forward_live_events(
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    // broadcast 溢出——发 RehydrateRequired（携带实际已交付游标 floor 与当前 seq）
+                    // broadcast 溢出——发 RehydrateRequired 后结束当前流，交由客户端重新对齐快照，避免持续重复推送陈旧 floor。
                     let current = session.cursor.lock().await.current_seq();
-                    if tx
+                    let _ = tx
                         .send(Ok(format_rehydrate(session.session_id(), floor, current)))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
+                        .await;
+                    break;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }

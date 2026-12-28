@@ -109,34 +109,8 @@ impl Tool for GitDiff {
             // 读、`--ext-diff` 外部程序执行），且本工具 side_effect=None 进只读
             // 桶免审批、不接 OS 沙箱——三层防线全部旁路。按 git-check-ref-format
             // 的安全子集校验：拒绝选项形态与 ref 非法字符，注入即报错。
-            if let Some(r) = &git_ref {
-                validate_git_ref(r)?;
-            }
-            let mut cmd = Command::new("git");
-            cmd.current_dir(workdir.as_std_path());
-            // 禁用仓库外部 diff/textconv/fsmonitor/hooks，防止恶意仓库借只读 git.diff 触发命令执行。
-            cmd.args([
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-            ]);
-            cmd.arg(git_ref.as_deref().unwrap_or("HEAD"));
-            // 路径沙箱（C-03）：校验 path 在 workdir 内
-            if let Some(p) = &path {
-                let safe = resolve_path(&workdir, p)?;
-                cmd.arg("--").arg(safe.as_str());
-            }
-            cmd.env_clear();
-            cmd.envs(&env);
-            cmd.stdin(std::process::Stdio::null());
-            cmd.stdout(std::process::Stdio::piped());
-            cmd.stderr(std::process::Stdio::piped());
-            cmd.kill_on_drop(true);
-
+            let mut cmd =
+                build_git_diff_command(&workdir, git_ref.as_deref(), path.as_deref(), &env)?;
             let mut child = cmd
                 .spawn()
                 .map_err(|e| ToolError::Exec(format!("git diff 启动失败: {e}")))?;
@@ -211,6 +185,47 @@ impl Tool for GitDiff {
             _ => RenderIntent::default_for(result),
         }
     }
+}
+
+/// 构造安全隔离的 `git diff` 子进程命令（禁用 fsmonitor/hooks/ext-diff/textconv，校 ref 与路径，Windows 隐藏窗口）。
+fn build_git_diff_command(
+    workdir: &camino::Utf8PathBuf,
+    git_ref: Option<&str>,
+    path: Option<&str>,
+    env: &std::collections::HashMap<String, String>,
+) -> Result<Command, ToolError> {
+    if let Some(r) = git_ref {
+        validate_git_ref(r)?;
+    }
+    let mut cmd = Command::new("git");
+    cmd.current_dir(workdir.as_std_path());
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+    ]);
+    cmd.arg(git_ref.unwrap_or("HEAD"));
+    // 路径沙箱（C-03）：校验 path 在 workdir 内
+    if let Some(p) = path {
+        let safe = resolve_path(workdir, p)?;
+        cmd.arg("--").arg(safe.as_str());
+    }
+    cmd.env_clear();
+    cmd.envs(env);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.as_std_mut().creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    cmd.kill_on_drop(true);
+    Ok(cmd)
 }
 
 /// 有界流式消费管道（超限后继续丢弃直至 EOF 防 SIGPIPE，不再累积内存，C-07）。

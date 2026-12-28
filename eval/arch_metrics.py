@@ -2713,6 +2713,60 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #137 failed: must backfill missing tool results from ctx.snapshot(), skip cold lazy-load on DELETE via cancel_if_loaded, guard /undo with session.is_closed(), track PEM block state across offset in large fs.read segments, and sanitize TOML overrides via escape_toml_basic_string in init.rs",
     )
 
+    # 138. Twenty-Ninth-Pass ToolSummary Token Deduplication, Ordered LIFO Rewind/Redo + Snapshot Persistence,
+    # CLI Prompt Lock, fs.grep Path Glob + `/` Normalization, Windows CREATE_NO_WINDOW Parity, SSE Lagged Close
+    # & Workspace Switch Closed Guard:
+    # - Emit only unexpanded deferred tool names in `tool_summary.rs` (no duplicate enabled descriptions);
+    # - Track `RedoKind` + `redo_order`, persist snapshots after rewind/redo, restore compaction anchor,
+    #   prune stale `turn_msg_anchors`, and align `/undo` placeholder in `rt_checkpoint.rs`;
+    # - Serialize concurrent single-key CLI prompts via `PROMPT_LOCK` in `cli/prompter.rs`;
+    # - Support relative path globs and `/` separators in `fs/grep.rs`;
+    # - Add Windows `CREATE_NO_WINDOW` in `shell/mod.rs`, `git/apply.rs`, `git/diff.rs`, `worktree.rs`, `script.rs`;
+    # - Break SSE live loop after `RecvError::Lagged` `RehydrateRequired` in `server/sse.rs`;
+    # - Guard `workspace_switch` with `session.is_closed()` in `server/workspace.rs`;
+    # - Move `handle_oversize` / `effective_compact_threshold` to `manager_helpers.rs`.
+    tool_sum_29 = strip_test_module(read_text("crates/minicoding-core/src/prompt/contributors/tool_summary.rs"))
+    skill_sum_29 = strip_test_module(read_text("crates/minicoding-core/src/prompt/contributors/skill_summary.rs"))
+    mgr_helpers_29 = strip_test_module(read_text("crates/minicoding-core/src/context/engine/manager_helpers.rs"))
+    rt_29 = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt.rs"))
+    rt_cp_29 = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt_checkpoint.rs"))
+    prompter_29 = strip_test_module(read_text("crates/minicoding-app/src/cli/prompter.rs"))
+    grep_29 = strip_test_module(read_text("crates/minicoding-tools/src/fs/grep.rs"))
+    shell_mod_29 = strip_test_module(read_text("crates/minicoding-tools/src/shell/mod.rs"))
+    git_apply_29 = strip_test_module(read_text("crates/minicoding-tools/src/git/apply.rs"))
+    git_diff_29 = strip_test_module(read_text("crates/minicoding-tools/src/git/diff.rs"))
+    worktree_29 = strip_test_module(read_text("crates/minicoding-tools/src/worktree.rs"))
+    script_29 = strip_test_module(read_text("crates/minicoding-core/src/hooks/engine/script.rs"))
+    sse_srv_29 = strip_test_module(read_text("crates/minicoding-app/src/server/sse.rs"))
+    workspace_29 = strip_test_module(read_text("crates/minicoding-app/src/server/workspace.rs"))
+    record(
+        "twenty_ninth_pass_tool_summary_dedup_lifo_redo_prompt_lock_grep_glob_no_window_and_sse_lagged",
+        "format_deferred_tools(" in tool_sum_29
+        and "## 可用工具" not in tool_sum_29
+        and "c.is_control()" in skill_sum_29
+        and "fn handle_oversize(" in mgr_helpers_29
+        and "fn effective_compact_threshold(" in mgr_helpers_29
+        and "enum RedoKind" in rt_29
+        and "redo_order" in rt_cp_29
+        and "persist_snapshot_now().await" in rt_cp_29
+        and "anchors.retain(" in rt_cp_29
+        and "static PROMPT_LOCK" in prompter_29
+        and "include_is_path" in grep_29
+        and "creation_flags(0x0800_0000)" in shell_mod_29
+        and "creation_flags(0x0800_0000)" in git_apply_29
+        and "creation_flags(0x0800_0000)" in git_diff_29
+        and "creation_flags(0x0800_0000)" in worktree_29
+        and "creation_flags(0x0800_0000)" in script_29
+        and "format_rehydrate(session.session_id(), floor, current)" in sse_srv_29
+        and "session.is_closed()" in workspace_29
+        and "stdout_task.abort();" in script_29
+        and "stderr_task.abort();" in script_29
+        and "policy::redact(&String::from_utf8_lossy(&stderr_bytes))" in script_29
+        and "fn build_git_diff_command(" in git_diff_29
+        and "MAX_SCAN_ENTRIES" in workspace_29,
+        "Invariant #138 failed: must deduplicate enabled tools from ToolSummaryContributor, add LIFO redo_order + snapshot persistence & anchor pruning in rt_checkpoint.rs, add PROMPT_LOCK in cli/prompter.rs, support relative path globs in fs/grep.rs, set Windows CREATE_NO_WINDOW across shell/git/worktree/script hooks, abort timed-out hook pipe tasks & redact stderr in script.rs, extract build_git_diff_command in git/diff.rs, close SSE after Lagged RehydrateRequired, guard workspace_switch with session.is_closed() & sort-before-truncate in workspace.rs, and keep manager.rs split",
+    )
+
     return checks
 
 

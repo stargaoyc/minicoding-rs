@@ -63,6 +63,20 @@ impl TurnPhase {
     }
 }
 
+/// 统一 Redo 操作栈条目类型，确保 `ConversationOnly` 锚点回溯与 Shadow Git 检查点回溯按真实 LIFO 顺序撤销。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RedoKind {
+    /// 纯对话锚点回溯（未触及 Shadow Git 检查点）。
+    ConvOnly,
+    /// Shadow Git 检查点回溯（含 `CodeOnly` / `Both` / 回退型 `ConversationOnly` / `/undo`）。
+    Checkpoint,
+}
+
+/// 纯对话锚点回溯 Redo 快照：`(回溯前完整消息, 弹出锚点, 回溯前压缩分割线锚点)`。
+pub(crate) type RedoConvOnlyEntry = (Vec<Message>, usize, Option<String>);
+/// 检查点回溯 Redo 快照：`(回溯前完整消息, 回溯前压缩分割线锚点)`。
+pub(crate) type RedoMessagesEntry = (Vec<Message>, Option<String>);
+
 /// RAII guard resetting `turn_phase` back to [`TurnPhase::Idle`] on exit or panic.
 pub(super) struct TurnPhaseGuard<'a>(pub(super) &'a std::sync::atomic::AtomicU8);
 
@@ -231,10 +245,12 @@ pub struct Runtime {
     /// 每回合开始时的独立对话消息数锚点栈（最多保留 64 轮），使纯问答/只读回合在未触发
     /// 懒 Shadow Git 检查点时依然支持精准 `/rewind --mode conversation_only` 与 `/redo-rewind`。
     pub(crate) turn_msg_anchors: std::sync::Mutex<Vec<usize>>,
-    /// `/rewind --mode conversation_only` 专用的无 Git 对话 Redo 栈（`(回溯前完整消息, 弹出锚点)`）。
-    pub(crate) redo_conv_only_stack: std::sync::Mutex<Vec<(Vec<Message>, usize)>>,
+    /// `/rewind --mode conversation_only` 专用的无 Git 对话 Redo 栈（`(回溯前完整消息, 弹出锚点, 回溯前压缩锚点)`）。
+    pub(crate) redo_conv_only_stack: std::sync::Mutex<Vec<RedoConvOnlyEntry>>,
     /// `/rewind` 前保存的对话历史快照栈（`None` 对应 `CodeOnly` 回溯，与 `checkpoints.redo_stack` 1:1 对齐）。
-    pub(crate) redo_messages_stack: std::sync::Mutex<Vec<Option<Vec<Message>>>>,
+    pub(crate) redo_messages_stack: std::sync::Mutex<Vec<Option<RedoMessagesEntry>>>,
+    /// 统一 Redo 顺序栈（严格对齐 `ConversationOnly` 锚点回溯与 Shadow Git 检查点回溯的 LIFO 顺序）。
+    pub(crate) redo_order: std::sync::Mutex<Vec<RedoKind>>,
     /// 会话级实时 token 用量、Prompt Cache 命中率与美元花费统计（RFC-0004 Track 2）。
     pub(crate) cost_stats: Arc<std::sync::Mutex<crate::provider::SessionCostStats>>,
 }

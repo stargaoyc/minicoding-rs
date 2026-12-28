@@ -3,7 +3,7 @@
 use super::{
     Arc, AuditKind, AuditRecord, AuditSink, CircuitBreaker, CircuitBreakerConfig, CompressResult,
     ContextManagerImpl, DispatchConfig, HookEvent, HookInput, HookRegistry, LlmProvider, Message,
-    Mutex, Ordering, RuntimeError, SummarizeConfig, TokenBudget, Tokenizer, Utf8PathBuf,
+    Mutex, Ordering, RuntimeError, SummarizeConfig, TokenBudget, Tokenizer, Utf8PathBuf, metrics,
 };
 
 /// 增量提取 `active_files` 状态（避免每推理步全量重扫历史消息）。
@@ -439,4 +439,55 @@ impl ContextManagerImpl {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((fingerprint, shared));
         Ok(built.text)
     }
+
+    /// 压缩触发阈值（考虑低估收紧）。
+    ///
+    /// 正常情况下与 `budget.compact_threshold()` 一致；检测到持续低估（
+    /// `ContextManager::calibrate` 累计 streak）时按低估强度提前触发压缩。
+    #[must_use]
+    pub(super) fn effective_compact_threshold(&self) -> usize {
+        let streak = self.underestimate_streak.load(Ordering::SeqCst);
+        let base = self.current_budget().compact_threshold();
+        if streak == 0 {
+            return base;
+        }
+        let tighten_pct = (streak / 3).min(4) * 10;
+        base.saturating_mul(100 - tighten_pct) / 100
+    }
+}
+
+/// 处理“压缩成功但 token 仍超阈值”分支（Thrash 检测）。
+///
+/// 返回 `Err(BudgetExceeded)` 表示 Thrash 熔断触发（中止本轮）；
+/// 返回 `Ok(())` 表示未熔断（继续发送）。
+pub(super) fn handle_oversize(
+    breaker: &mut CircuitBreaker,
+    level: u8,
+    new_tokens: usize,
+    threshold: usize,
+) -> Result<(), RuntimeError> {
+    breaker.record_oversize();
+    if breaker.is_thrashing() {
+        tracing::warn!(
+            fail_count = breaker.fail_count(),
+            consecutive_oversize = breaker.consecutive_oversize(),
+            "压缩熔断：Thrash 检测触发（连续超阈值），中止本轮"
+        );
+        metrics::record_compress(level, "err");
+        metrics::set_circuit_breaker("compress", "fused");
+        metrics::record_error("context");
+        return Err(RuntimeError::BudgetExceeded {
+            used: new_tokens,
+            budget: threshold,
+        });
+    }
+    tracing::warn!(
+        tokens = new_tokens,
+        threshold,
+        consecutive_oversize = breaker.consecutive_oversize(),
+        "压缩后仍超阈值（未 Thrash，继续发送）"
+    );
+    metrics::record_compress(level, "oversize");
+    metrics::set_circuit_breaker("compress", "warning");
+    Ok(())
 }

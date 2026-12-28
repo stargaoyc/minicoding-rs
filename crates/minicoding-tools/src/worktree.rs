@@ -52,6 +52,11 @@ fn git_cmd(workdir: &camino::Utf8PathBuf) -> tokio::process::Command {
     ]);
     cmd.env_clear();
     cmd.envs(minicoding_core::tool::sanitized_env());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.as_std_mut().creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     cmd.kill_on_drop(true);
     cmd
 }

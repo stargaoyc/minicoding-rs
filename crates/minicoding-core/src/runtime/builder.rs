@@ -522,6 +522,7 @@ impl RuntimeBuilder {
             turn_msg_anchors: std::sync::Mutex::new(Vec::new()),
             redo_conv_only_stack: std::sync::Mutex::new(Vec::new()),
             redo_messages_stack: std::sync::Mutex::new(Vec::new()),
+            redo_order: std::sync::Mutex::new(Vec::new()),
             cost_stats: Arc::new(std::sync::Mutex::new(
                 crate::provider::SessionCostStats::default(),
             )),

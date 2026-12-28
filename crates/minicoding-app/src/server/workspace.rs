@@ -42,6 +42,8 @@ const IGNORE_DIRS: &[&str] = &[
 const MAX_READ_BYTES: usize = 64 * 1024;
 /// 单层目录枚举上限（C-07：防巨型未忽略目录耗尽内存/阻塞 HTTP 响应）。
 const MAX_LIST_ENTRIES: usize = 1000;
+/// 排序前最大扫描条目数（避免先按 FS 任意遍历序截断，同时对超巨目录保持有界内存）。
+const MAX_SCAN_ENTRIES: usize = MAX_LIST_ENTRIES * 4;
 
 /// `GET /workspace/list` 查询参数。
 #[derive(Debug, Deserialize)]
@@ -112,8 +114,10 @@ pub async fn workspace_list(
     let mut read_dir = tokio::fs::read_dir(&dir)
         .await
         .map_err(|e| io_err(&dir, &e))?;
+    let mut truncated_scan = false;
     while let Some(entry) = read_dir.next_entry().await.map_err(|e| io_err_any(&e))? {
-        if entries.len() >= MAX_LIST_ENTRIES {
+        if entries.len() >= MAX_SCAN_ENTRIES {
+            truncated_scan = true;
             break;
         }
         let name = entry.file_name().to_string_lossy().to_string();
@@ -142,6 +146,13 @@ pub async fn workspace_list(
         // 符号链接等其它类型跳过（避免循环/越界浏览）
     }
     entries.sort_by(|a, b| b.kind.cmp(&a.kind).then_with(|| a.name.cmp(&b.name)));
+    if entries.len() > MAX_LIST_ENTRIES {
+        entries.truncate(MAX_LIST_ENTRIES);
+        truncated_scan = true;
+    }
+    if truncated_scan {
+        tracing::debug!(dir = %dir, limit = MAX_LIST_ENTRIES, "workspace.list truncated after bounded sort");
+    }
 
     record_audit(&session.runtime, "workspace.list", dir.as_ref()).await;
     Ok(Json(WorkspaceListResponse {
@@ -221,7 +232,7 @@ pub async fn workspace_read(
     }))
 }
 
-/// `GET /workspace/diff` — 会话内文件改动历史（优先来自 Shadow Git 持久化检查点，空时回退内存 Journal，敏感文件经 C-04 脱敏）。
+/// `GET /workspace/diff` — 会话内文件改动历史（来自 Shadow Git 持久化检查点，敏感文件经 C-04 脱敏）。
 ///
 /// # Errors
 /// 会话不存在返回 404；读取差异失败返回 500。
@@ -283,6 +294,9 @@ pub async fn workspace_switch(
                 status: StatusCode::CONFLICT,
                 message: "会话忙：上一轮消息仍在处理中，请稍后再试".to_string(),
             })?;
+    if session.is_closed() {
+        return Err(SessionManagerError::NotFound(session_id).into());
+    }
     let target = camino::Utf8PathBuf::from(body.path);
     let switched = session
         .actor

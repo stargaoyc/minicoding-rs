@@ -33,7 +33,7 @@ use super::compress::{
     StateKeep, SummarizeConfig, compress_pipeline_with_options, extract_read_files,
     inject_post_compact,
 };
-use manager_helpers::{ActiveFilesScanState, compress_level};
+use manager_helpers::{ActiveFilesScanState, compress_level, handle_oversize};
 
 ///  低估检测常量——连续 3 次实际用量超本地估算 20% 触发压缩阈值收紧。
 const UNDERESTIMATE_TRIGGER: usize = 3;
@@ -306,7 +306,7 @@ impl ContextManagerImpl {
             Ok(result) => {
                 let level = compress_level(&result);
                 if effective_threshold > 0 && new_tokens > effective_threshold {
-                    Self::handle_oversize(&mut breaker, level, new_tokens, effective_threshold)?;
+                    handle_oversize(&mut breaker, level, new_tokens, effective_threshold)?;
                 } else {
                     breaker.record_success();
                     metrics::record_compress(level, "ok");
@@ -358,61 +358,6 @@ impl ContextManagerImpl {
 
         state_keep.assert_unchanged(&self.system_prompt);
         Ok(summary)
-    }
-
-    /// 处理"压缩成功但 token 仍超阈值"分支（Thrash 检测）。
-    ///
-    /// 返回 `Err(BudgetExceeded)` 表示 Thrash 熔断触发（中止本轮）；
-    /// 返回 `Ok(())` 表示未熔断（继续发送，调用方在外层完成 breaker 锁释放后继续）。
-    fn handle_oversize(
-        breaker: &mut CircuitBreaker,
-        level: u8,
-        new_tokens: usize,
-        threshold: usize,
-    ) -> Result<(), RuntimeError> {
-        breaker.record_oversize();
-        if breaker.is_thrashing() {
-            tracing::warn!(
-                fail_count = breaker.fail_count(),
-                consecutive_oversize = breaker.consecutive_oversize(),
-                "压缩熔断：Thrash 检测触发（连续超阈值），中止本轮"
-            );
-            metrics::record_compress(level, "err");
-            metrics::set_circuit_breaker("compress", "fused");
-            metrics::record_error("context");
-            return Err(RuntimeError::BudgetExceeded {
-                used: new_tokens,
-                budget: threshold,
-            });
-        }
-        tracing::warn!(
-            tokens = new_tokens,
-            threshold,
-            consecutive_oversize = breaker.consecutive_oversize(),
-            "压缩后仍超阈值（未 Thrash，继续发送）"
-        );
-        metrics::record_compress(level, "oversize");
-        metrics::set_circuit_breaker("compress", "warning");
-        Ok(())
-    }
-
-    ///  压缩触发阈值（考虑低估收紧）。
-    ///
-    /// 正常情况下与 `budget.compact_threshold()` 一致；检测到持续低估（
-    /// [`ContextManager::calibrate`] 累计 streak）时按低估强度提前触发压缩——
-    /// 低估方向越强触发越早，避免"压缩触发晚 → 真实 400 → `force_compress` →
-    /// 熔断"静默降级路径。
-    #[must_use]
-    fn effective_compact_threshold(&self) -> usize {
-        let streak = self.underestimate_streak.load(Ordering::SeqCst);
-        let base = self.current_budget().compact_threshold();
-        if streak == 0 {
-            return base;
-        }
-        // 每连续低估 3 次收紧 10%，最多收紧 40%（低估严重时几乎每轮都收紧）。
-        // 用整数百分比运算避免 f64 精度/截断告警。
-        let tighten_pct = (streak / 3).min(4) * 10;
-        base.saturating_mul(100 - tighten_pct) / 100
     }
 }
 

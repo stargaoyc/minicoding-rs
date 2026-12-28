@@ -56,13 +56,10 @@ impl PromptContributor for SkillContributor {
     }
 }
 
-/// 清理描述中的换行与控制字符（与 `tool_summary.rs` 一致，防止注入破坏 prompt 结构）。
+/// 清理描述中的换行与控制字符，防止注入破坏 prompt 结构。
 fn sanitize_description(desc: &str) -> String {
     desc.chars()
-        .map(|c| match c {
-            '\n' | '\r' | '\t' => ' ',
-            c => c,
-        })
+        .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }
 

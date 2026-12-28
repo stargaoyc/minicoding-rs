@@ -155,6 +155,9 @@ mod raw_impl {
     }
 }
 
+/// 进程级终端审批互斥锁：防止并发只读询问（如多条并行 `ui.ask`）同时开启 raw mode 争抢按键与交错打印。
+static PROMPT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 impl PermissionPrompter for SingleKeyInteractivePrompter {
     fn prompt(&self, req: PermissionPrompt) -> BoxFuture<'_, Decision> {
         #[cfg(feature = "tui")]
@@ -163,6 +166,7 @@ impl PermissionPrompter for SingleKeyInteractivePrompter {
                 use std::sync::Arc;
                 use std::sync::atomic::AtomicBool;
 
+                let _prompt_guard = PROMPT_LOCK.lock().await;
                 raw_impl::render_prompt_banner(&req);
                 let abort_flag = Arc::new(AtomicBool::new(false));
                 let _cancel_guard = raw_impl::CancelOnDrop(Arc::clone(&abort_flag));
@@ -189,6 +193,7 @@ impl PermissionPrompter for SingleKeyInteractivePrompter {
         #[cfg(not(feature = "tui"))]
         {
             Box::pin(async move {
+                let _prompt_guard = PROMPT_LOCK.lock().await;
                 minicoding_core::policy::InteractivePrompter::new()
                     .prompt(req)
                     .await

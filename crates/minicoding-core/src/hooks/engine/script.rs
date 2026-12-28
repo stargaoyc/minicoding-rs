@@ -196,6 +196,11 @@ async fn run_script_hook(
 
     // 3. cwd 与 env 白名单隔离（C-04）。
     command.current_dir(&input.cwd).env_clear();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.as_std_mut().creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     for env_name in ENV_WHITELIST {
         if let Ok(value) = std::env::var(env_name) {
             command.env(env_name, value);
@@ -215,6 +220,8 @@ async fn run_script_hook(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     // 新进程组 + 超时 killpg（见 helper）。
     setup_process_group(&mut command);
 
@@ -297,15 +304,25 @@ async fn run_script_hook(
         stdin_task.abort();
     }
 
+    let mut stdout_task = stdout_task;
     let (stdout_bytes, stdout_truncated) =
-        match tokio::time::timeout(Duration::from_secs(2), stdout_task).await {
+        match tokio::time::timeout(Duration::from_secs(2), &mut stdout_task).await {
             Ok(Ok(res)) => res,
-            _ => (Vec::new(), false),
+            Ok(Err(_)) => (Vec::new(), false),
+            Err(_) => {
+                stdout_task.abort();
+                (Vec::new(), false)
+            }
         };
+    let mut stderr_task = stderr_task;
     let (stderr_bytes, stderr_truncated) =
-        match tokio::time::timeout(Duration::from_secs(2), stderr_task).await {
+        match tokio::time::timeout(Duration::from_secs(2), &mut stderr_task).await {
             Ok(Ok(res)) => res,
-            _ => (Vec::new(), false),
+            Ok(Err(_)) => (Vec::new(), false),
+            Err(_) => {
+                stderr_task.abort();
+                (Vec::new(), false)
+            }
         };
 
     if stdout_truncated {
@@ -324,7 +341,8 @@ async fn run_script_hook(
     }
 
     let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    // C-04：Hook stderr 会进入 Deny 原因与日志（可能含环境/配置泄露），统一脱敏后再映射退出码。
+    let stderr = minicoding_core::policy::redact(&String::from_utf8_lossy(&stderr_bytes));
 
     // 7. 退出码映射（0=正常解析、2=deny、其他=错误）。
     let code = wait_status.code().unwrap_or(-1);
