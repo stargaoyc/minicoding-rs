@@ -344,43 +344,85 @@ pub fn run_exec_command(cmd: &ExecCommand) -> Result<i32> {
             .await
             {
                 eprintln!("MCP 工具注册失败（required server 未满足，fail-closed 中止）: {e}");
-                return 1;
+                return (1, None);
             }
         }
         // Event Sourcing：初始化事件流（exec 始终新建会话，持久化 SessionCreated）。
         if let Err(e) = rt.init_event_stream().await {
             eprintln!("初始化事件流失败: {e}");
-            return 1;
+            return (1, None);
         }
-        let code = run_single_turn(&rt, effective_prompt, cmd.output).await;
+        let turn_res = run_single_turn(&rt, effective_prompt, cmd.output).await;
         rt.root_cancel_token().cancel();
         tokio::task::yield_now().await;
-        code
+        turn_res
     });
+    let (mut exit_code, mut json_payload) = exit_code;
     if exit_code == 0 && (cmd.review || rt.verify_review_diff()) {
-        let review_rc = crate::cli::commands::review::run_review_sensor(
-            &cmd.workdir,
-            None,
-            None,
-            cmd.provider.as_deref(),
-            cmd.provider_name.as_deref(),
-            cmd.api_base.as_deref(),
-            cmd.api_key.as_deref(),
-            cmd.model.as_deref(),
-        )?;
-        if review_rc != 0 {
-            return Ok(review_rc);
-        }
+        run_post_exec_review(cmd, &mut exit_code, &mut json_payload)?;
+    }
+    if let Some(payload) = json_payload {
+        println!("{payload}");
     }
     Ok(exit_code)
 }
 
-/// 运行单轮对话，按 `output` 决定流式文本或结构化 JSON 输出。
+/// 在 `exec` 主轮成功后执行只读 Code Review Sensor；`OutputFormat::Json` 下把审阅结果嵌入同一 JSON 载荷。
+fn run_post_exec_review(
+    cmd: &ExecCommand,
+    exit_code: &mut i32,
+    json_payload: &mut Option<serde_json::Value>,
+) -> Result<()> {
+    match cmd.output {
+        OutputFormat::Text => {
+            let review_rc = crate::cli::commands::review::run_review_sensor(
+                &cmd.workdir,
+                None,
+                Some(OutputFormat::Text),
+                cmd.provider.as_deref(),
+                cmd.provider_name.as_deref(),
+                cmd.api_base.as_deref(),
+                cmd.api_key.as_deref(),
+                cmd.model.as_deref(),
+            )?;
+            if review_rc != 0 {
+                *exit_code = review_rc;
+            }
+        }
+        OutputFormat::Json => {
+            let (review_rc, _, review_text) = crate::cli::commands::review::execute_review_sensor(
+                &cmd.workdir,
+                None,
+                cmd.provider.as_deref(),
+                cmd.provider_name.as_deref(),
+                cmd.api_base.as_deref(),
+                cmd.api_key.as_deref(),
+                cmd.model.as_deref(),
+            )?;
+            if let Some(obj) = json_payload
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                obj.insert("review".to_string(), serde_json::json!(review_text));
+                obj.insert("review_exit_code".to_string(), serde_json::json!(review_rc));
+                if review_rc != 0 {
+                    obj.insert("exit_code".to_string(), serde_json::json!(review_rc));
+                }
+            }
+            if review_rc != 0 {
+                *exit_code = review_rc;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 运行单轮对话，按 `output` 决定流式文本输出或返回待打印的结构化 JSON 载荷（保证 `--output json --review` stdout 恒为单行合法 JSON）。
 async fn run_single_turn(
     rt: &minicoding_core::runtime::Runtime,
     prompt: String,
     output: OutputFormat,
-) -> i32 {
+) -> (i32, Option<serde_json::Value>) {
     let render_task = if output == OutputFormat::Text {
         let mut rx = rt.events().subscribe();
         Some(tokio::spawn(async move {
@@ -422,16 +464,16 @@ async fn run_single_turn(
             if !msg.text().is_empty() {
                 println!();
             }
-            0
+            (0, None)
         }
-        (OutputFormat::Text, Ok(TurnOutcome::Interrupted(_))) => 130,
+        (OutputFormat::Text, Ok(TurnOutcome::Interrupted(_))) => (130, None),
         (OutputFormat::Text, Ok(TurnOutcome::Failed(e))) => {
             eprintln!("错误: {e}");
-            1
+            (1, None)
         }
         (OutputFormat::Text, Err(e)) => {
             eprintln!("运行时错误: {e}");
-            1
+            (1, None)
         }
         (OutputFormat::Json, outcome) => {
             let (status, answer, error, code) = match outcome {
@@ -447,8 +489,7 @@ async fn run_single_turn(
                 "error": error,
                 "exit_code": code,
             });
-            println!("{payload}");
-            code
+            (code, Some(payload))
         }
     }
 }

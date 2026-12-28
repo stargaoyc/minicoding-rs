@@ -47,8 +47,11 @@ fn read_mcp_config_safe(
             meta.len()
         )));
     }
-    let text = std::fs::read_to_string(std_path)
-        .map_err(|e| minicoding_core::model::McpError::Config(format!("读取 {path} 失败: {e}")))?;
+    let text = minicoding_core::util::read_file_bounded_utf8(
+        std_path,
+        usize::try_from(MAX_MCP_CONFIG_BYTES).unwrap_or(256 * 1024),
+    )
+    .map_err(|e| minicoding_core::model::McpError::Config(format!("读取 {path} 失败: {e}")))?;
     Ok(Some(text))
 }
 

@@ -28,8 +28,8 @@ struct CachedSkill {
     len: u64,
 }
 
-/// 目录扫描结果缓存快照：`（扫描时刻，每个技能 (SkillInfo, SKILL.md 字节长度)）`。
-type CachedSkillListing = (OffsetDateTime, Vec<(SkillInfo, u64)>);
+/// 目录扫描结果缓存快照：`（扫描时刻，各根目录直接子项数，每个技能 (SkillInfo, SKILL.md 字节长度)）`。
+type CachedSkillListing = (OffsetDateTime, Vec<usize>, Vec<(SkillInfo, u64)>);
 
 /// 磁盘技能存储：扫描全局 + 项目两级 `skills/` 目录。
 pub struct DiskSkillStore {
@@ -248,16 +248,30 @@ impl SkillStore for DiskSkillStore {
         // 同时校验根目录 mtime 与已缓存每个技能的 `SKILL.md` 存在性及 mtime，
         // 避免原地编辑 `SKILL.md` frontmatter 或删除技能目录后持续返回陈旧元数据。
         if let Ok(mut listing) = self.listing.lock() {
-            if let Some((cached_at, cached)) = listing.as_ref() {
-                let roots_unchanged = self.root_dirs().iter().all(|d| {
-                    match std::fs::symlink_metadata(d.as_std_path()) {
-                        Ok(m) if !m.file_type().is_symlink() && m.is_dir() => m
-                            .modified()
-                            .is_ok_and(|t| OffsetDateTime::from(t) <= *cached_at),
-                        // 根目录不存在或不可用时，仅当缓存中无来自该根的条目才可视为未变更
-                        _ => !cached.iter().any(|(info, _)| info.source.starts_with(d)),
-                    }
-                });
+            let roots = self.root_dirs();
+            if let Some((cached_at, root_counts, cached)) = listing.as_ref() {
+                let roots_unchanged = roots.len() == root_counts.len()
+                    && roots
+                        .iter()
+                        .zip(root_counts.iter())
+                        .all(|(d, &expected_count)| {
+                            match std::fs::symlink_metadata(d.as_std_path()) {
+                                Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {
+                                    let cur_count = std::fs::read_dir(d.as_std_path())
+                                        .map_or(0, std::iter::Iterator::count);
+                                    cur_count == expected_count
+                                        && m.modified()
+                                            .is_ok_and(|t| OffsetDateTime::from(t) <= *cached_at)
+                                }
+                                // 根目录不存在或不可用时，仅当缓存中无来自该根的条目才可视为未变更
+                                _ => {
+                                    expected_count == 0
+                                        && !cached
+                                            .iter()
+                                            .any(|(info, _)| info.source.starts_with(d))
+                                }
+                            }
+                        });
                 let files_unchanged = cached.iter().all(|(info, expected_len)| {
                     let skill_md = info.source.join(SKILL_FILE);
                     std::fs::symlink_metadata(skill_md.as_std_path()).is_ok_and(|m| {
@@ -273,6 +287,16 @@ impl SkillStore for DiskSkillStore {
                 }
             }
             let skills = self.scan_dirs();
+            let root_counts: Vec<usize> = roots
+                .iter()
+                .map(|d| {
+                    if is_non_symlink_skill_root(d.as_std_path()) {
+                        std::fs::read_dir(d.as_std_path()).map_or(0, std::iter::Iterator::count)
+                    } else {
+                        0
+                    }
+                })
+                .collect();
             let stamped: Vec<(SkillInfo, u64)> = skills
                 .iter()
                 .map(|info| {
@@ -282,7 +306,7 @@ impl SkillStore for DiskSkillStore {
                 })
                 .collect();
             let now = OffsetDateTime::now_utc();
-            *listing = Some((now, stamped));
+            *listing = Some((now, root_counts, stamped));
             skills
         } else {
             self.scan_dirs()

@@ -138,8 +138,11 @@ impl ChoicesStore for FileChoicesStore {
                 meta.len()
             )));
         }
-        let text = std::fs::read_to_string(&self.path)
-            .map_err(|e| McpError::Config(format!("read mcp_choices.toml failed: {e}")))?;
+        let text = minicoding_core::util::read_file_bounded_utf8(
+            self.path.as_std_path(),
+            usize::try_from(MAX_CHOICES_FILE_BYTES).unwrap_or(512 * 1024),
+        )
+        .map_err(|e| McpError::Config(format!("read mcp_choices.toml failed: {e}")))?;
         let choices: ChoicesFile = toml::from_str(&text)
             .map_err(|e| McpError::Config(format!("parse mcp_choices.toml failed: {e}")))?;
         Ok(choices)

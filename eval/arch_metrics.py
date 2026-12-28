@@ -3234,6 +3234,37 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #151 failed: must prevent tool_call_id collisions in transform.rs, clean stale Anthropic/Panics docs in transform.rs/sse.rs/credential.rs, drain exec.rs render_task on TurnEnd before abort, and wire useSetSessionTitle into Sidebar.tsx",
     )
 
+    # 152. Forty-Third-Pass MCP Redacted Transport Summary + Scope Validation + Bounded Config/Choices Reads,
+    # `exec --output json --review` Single-JSON Contract & Skill Root Dir Entry-Count Cache:
+    # - Redact `mcp list` transport args/URL userinfo/query params (`redact_url_credentials` + `policy::redact`),
+    #   validate `McpScope::Project` in `ensure_project_scope_server`, deduplicate `load_all_configs`, and fix
+    #   JSON config docs in `cli/commands/mcp.rs`;
+    # - Close TOCTOU OOM windows via `read_file_bounded_utf8` in `mcp/config.rs` and `mcp/approval.rs`;
+    # - Extract `execute_review_sensor` in `review.rs` and embed `review` / `review_exit_code` into the single
+    #   stdout JSON object in `exec.rs` when `OutputFormat::Json` is combined with `--review` / `verify.review_diff`;
+    # - Track per-root direct entry counts in `DiskSkillStore::list_skills` (`skills/mod.rs`).
+    mcp_cmd_43 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/mcp.rs"))
+    mcp_cfg_43 = strip_test_module(read_text("crates/minicoding-tools/src/mcp/config.rs"))
+    mcp_app_43 = strip_test_module(read_text("crates/minicoding-tools/src/mcp/approval.rs"))
+    review_43 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/review.rs"))
+    exec_43 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/exec.rs"))
+    skills_43 = strip_test_module(read_text("crates/minicoding-store/src/memory/skills/mod.rs"))
+    record(
+        "forty_third_pass_mcp_redacted_summary_scope_bounded_reads_exec_json_review_and_skill_root_count",
+        "fn ensure_project_scope_server(" in mcp_cmd_43
+        and "fn redact_url_credentials(" in mcp_cmd_43
+        and "minicoding_core::policy::redact(&raw)" in mcp_cmd_43
+        and "配置格式（JSON）" in mcp_cmd_43
+        and mcp_cmd_43.count("load_all_configs(") == 1
+        and "util::read_file_bounded_utf8(" in mcp_cfg_43
+        and "util::read_file_bounded_utf8(" in mcp_app_43
+        and "pub fn execute_review_sensor(" in review_43
+        and "execute_review_sensor(" in exec_43
+        and '"review_exit_code"' in exec_43
+        and "root_counts" in skills_43,
+        "Invariant #152 failed: must redact mcp list transport summary, enforce project scope & single config load in mcp.rs, bound reads in mcp/config.rs & approval.rs, keep exec --output json --review single-JSON via execute_review_sensor, and track root entry counts in DiskSkillStore::list_skills",
+    )
+
     return checks
 
 

@@ -159,37 +159,27 @@ pub fn build_review_prompt(diff_text: &str) -> String {
     )
 }
 
-/// 独立执行只读 Code Review Sensor（供 `minicoding review` 与 `minicoding exec --review` 共用）。
+/// 执行只读 Code Review Sensor 并返回 `(退出码, 审阅报告正文)`（不直接打印到 stdout，
+/// 供 `minicoding exec --output json --review` 将审查结果嵌入同一 JSON 载荷而不破坏 CI 契约）。
 ///
 /// # Errors
 /// `git diff` 失败或只读 Runtime 初始化/推理失败时返回错误。
 #[allow(clippy::too_many_arguments)]
-pub fn run_review_sensor(
+pub fn execute_review_sensor(
     workdir: &str,
     base: Option<&str>,
-    output: Option<OutputFormat>,
     provider: Option<&str>,
     provider_name: Option<&str>,
     api_base: Option<&str>,
     api_key: Option<&str>,
     model: Option<&str>,
-) -> Result<i32> {
-    let fmt = output.unwrap_or(OutputFormat::Text);
+) -> Result<(i32, Option<String>, String)> {
     #[cfg(feature = "lsp-client")]
     let _lsp_guard = minicoding_tools::LspClientManager::shutdown_guard();
     let wd = Utf8PathBuf::from(workdir);
     let diff = collect_sanitized_diff(&wd, base)?;
     if diff.is_empty() {
-        match fmt {
-            OutputFormat::Text => println!("No diff changes to review."),
-            OutputFormat::Json => {
-                println!(
-                    "{}",
-                    serde_json::json!({"verdict": "PASS", "review": "No diff changes to review."})
-                );
-            }
-        }
-        return Ok(0);
+        return Ok((0, None, "No diff changes to review.".to_string()));
     }
 
     let prompt = build_review_prompt(&diff);
@@ -224,40 +214,72 @@ pub fn run_review_sensor(
     )
     .context("构建只读 Review Sensor Runtime 失败")?;
 
+    let session_id = rt.session().id.clone();
     let tokio_rt = tokio::runtime::Runtime::new()?;
-    let exit_code = tokio_rt.block_on(async {
+    let (exit_code, review_text) = tokio_rt.block_on(async {
         if let Err(e) = rt.init_event_stream().await {
             eprintln!("Review Sensor 初始化事件流失败: {e}");
-            return 1;
+            return (1, String::new());
         }
         match rt.run_turn(UserInput::from_text(prompt)).await {
-            Ok(TurnOutcome::Finished(msg)) => {
-                let text = msg.text();
-                match fmt {
-                    OutputFormat::Text => println!("{text}"),
-                    OutputFormat::Json => {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "session_id": rt.session().id,
-                                "review": text,
-                            })
-                        );
-                    }
-                }
-                0
-            }
-            Ok(TurnOutcome::Interrupted(_)) => 130,
+            Ok(TurnOutcome::Finished(msg)) => (0, msg.text()),
+            Ok(TurnOutcome::Interrupted(_)) => (130, String::new()),
             Ok(TurnOutcome::Failed(e)) => {
                 eprintln!("Review Sensor 执行失败: {e}");
-                1
+                (1, String::new())
             }
             Err(e) => {
                 eprintln!("Review Sensor 运行时错误: {e}");
-                1
+                (1, String::new())
             }
         }
     });
+    Ok((exit_code, Some(session_id), review_text))
+}
+
+/// 独立执行只读 Code Review Sensor 并按 `output` 格式打印结果（供 `minicoding review` 与 `exec --review` 文本模式共用）。
+///
+/// # Errors
+/// `git diff` 失败或只读 Runtime 初始化/推理失败时返回错误。
+#[allow(clippy::too_many_arguments)]
+pub fn run_review_sensor(
+    workdir: &str,
+    base: Option<&str>,
+    output: Option<OutputFormat>,
+    provider: Option<&str>,
+    provider_name: Option<&str>,
+    api_base: Option<&str>,
+    api_key: Option<&str>,
+    model: Option<&str>,
+) -> Result<i32> {
+    let fmt = output.unwrap_or(OutputFormat::Text);
+    let (exit_code, session_id, review_text) = execute_review_sensor(
+        workdir,
+        base,
+        provider,
+        provider_name,
+        api_base,
+        api_key,
+        model,
+    )?;
+    if exit_code == 0 {
+        match fmt {
+            OutputFormat::Text => println!("{review_text}"),
+            OutputFormat::Json => {
+                let payload = match session_id {
+                    Some(sid) => serde_json::json!({
+                        "session_id": sid,
+                        "review": review_text,
+                    }),
+                    None => serde_json::json!({
+                        "verdict": "PASS",
+                        "review": review_text,
+                    }),
+                };
+                println!("{payload}");
+            }
+        }
+    }
     Ok(exit_code)
 }
 
