@@ -132,25 +132,41 @@ where
     out
 }
 
-/// 从私有文本文件读取行分隔输入历史（自动过滤空行、相邻去重并保留最新 `limit` 条）。
+/// 输入历史文件最大读取字节数（256 KiB，拒绝符号链接并防异常大文件 OOM，C-03/C-07）。
+const MAX_INPUT_HISTORY_BYTES: usize = 256 * 1024;
+
+/// 从私有文本文件读取行分隔输入历史（自动过滤空行、相邻去重并保留最新 `limit` 条；拒绝符号链接并有界读取）。
 #[must_use]
 pub fn load_input_history(path: &Utf8Path, limit: usize) -> Vec<String> {
     if limit == 0 {
         return Vec::new();
     }
-    let Ok(raw) = std::fs::read_to_string(path.as_std_path()) else {
+    let std_path = path.as_std_path();
+    let Ok(meta) = std::fs::symlink_metadata(std_path) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Vec::new();
+    }
+    let Ok(raw) = crate::util::read_file_bounded_utf8(std_path, MAX_INPUT_HISTORY_BYTES) else {
         return Vec::new();
     };
     normalize_history_lines(raw.lines().map(ToOwned::to_owned), limit)
 }
 
-/// 以 `0600` 私有权限覆盖保存最新 `limit` 条输入历史（C-04：防止同机其他用户读取提示词历史）。
+/// 以 `0600` 私有权限覆盖保存最新 `limit` 条输入历史（C-04：防止同机其他用户读取提示词历史；拒绝覆写符号链接）。
 ///
 /// # Errors
-/// 父目录创建失败或文件写入失败时返回 `io::Error`。
+/// 目标为符号链接、父目录创建失败或文件写入失败时返回 `io::Error`。
 pub fn save_input_history(path: &Utf8Path, history: &[String], limit: usize) -> io::Result<()> {
     if history.is_empty() || limit == 0 {
         return Ok(());
+    }
+    if std::fs::symlink_metadata(path.as_std_path()).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to overwrite symlink history file: {path}"),
+        ));
     }
     if let Some(parent) = path.parent()
         && !parent.as_str().is_empty()

@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 155,
-    "total": 155,
+    "passed": 156,
+    "total": 156,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -641,6 +641,10 @@
       "forty_sixth_pass_fs_list_symlink_bounded_edit_checkpoint_git_diff_drain_and_interactive_cmds_split": {
         "passed": true,
         "detail": "Invariant #155 failed: must use symlink_metadata in fs/list.rs, bound read_editable_file in fs/mod.rs & load/save_persisted_state in checkpoint.rs, bound git.diff pipe drain + UTF-8 tail, and split interactive_cmds.rs with !<cmd> & /handoff"
+      },
+      "forty_seventh_pass_strict_bounded_reads_post_compact_escape_write_private_symlink_and_sandbox_parity": {
+        "passed": true,
+        "detail": "Invariant #156 failed: must add strict bounded sync/async UTF-8 readers, eliminate bare production fs::read(_to_string) across core/store/app/desktop/tools, escape </post_compact_context>, guard symlinks in write_private, redact lsp.symbols fallback, and align .idea/.mcp.json/shims in bwrap.rs & macos.rs"
       }
     }
   }

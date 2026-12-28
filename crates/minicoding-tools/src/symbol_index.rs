@@ -506,7 +506,10 @@ pub fn find_references(workdir: &Utf8Path, symbol: &str, limit: usize) -> Vec<Sy
         if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_INDEX_FILE_BYTES {
             continue;
         }
-        let Ok(raw_content) = std::fs::read_to_string(abs.as_std_path()) else {
+        let Ok(raw_content) = minicoding_core::util::read_file_strict_bounded_utf8(
+            abs.as_std_path(),
+            usize::try_from(MAX_INDEX_FILE_BYTES).unwrap_or(512 * 1024),
+        ) else {
             continue;
         };
         let sensitive =
@@ -546,11 +549,15 @@ pub fn find_references(workdir: &Utf8Path, symbol: &str, limit: usize) -> Vec<Sy
 /// 从指定文件与 1-based `(line, character)` 提取光标处标识符（受 512 KiB C-07 体积上限保护，供 `lsp.*` 零依赖回退调用）。
 #[must_use]
 pub fn identifier_at_position(path: &Utf8Path, line: u32, character: u32) -> Option<String> {
-    let meta = std::fs::metadata(path.as_std_path()).ok()?;
-    if meta.len() > MAX_INDEX_FILE_BYTES {
+    let meta = std::fs::symlink_metadata(path.as_std_path()).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_INDEX_FILE_BYTES {
         return None;
     }
-    let content = std::fs::read_to_string(path.as_std_path()).ok()?;
+    let content = minicoding_core::util::read_file_strict_bounded_utf8(
+        path.as_std_path(),
+        usize::try_from(MAX_INDEX_FILE_BYTES).unwrap_or(512 * 1024),
+    )
+    .ok()?;
     let target_line = content.lines().nth(line.saturating_sub(1) as usize)?;
     let chars: Vec<char> = target_line.chars().collect();
     if chars.is_empty() {

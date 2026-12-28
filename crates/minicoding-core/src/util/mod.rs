@@ -291,6 +291,54 @@ pub fn read_file_bounded_utf8(path: &std::path::Path, max_bytes: usize) -> std::
     Ok(String::from_utf8_lossy(&slice[..valid_len]).into_owned())
 }
 
+/// 严格有界同步读取 UTF-8 文本文件（最多读 `max_bytes + 1` 字节，关闭 `metadata()` 到读盘间的 TOCTOU OOM 窗口，C-07）。
+///
+/// 文件实际体积超过 `max_bytes` 或内容非合法 UTF-8 时返回 `InvalidData` 错误（绝不静默截断凭证或配置）。
+///
+/// # Errors
+/// 打开失败、读取失败、超出 `max_bytes` 或非合法 UTF-8 时返回 `std::io::Error`。
+pub fn read_file_strict_bounded_utf8(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    let read_limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+    file.take(read_limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes} bytes limit"),
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// 严格有界异步读取 UTF-8 文本文件（最多读 `max_bytes + 1` 字节，关闭 `metadata()` 到读盘间的 TOCTOU OOM 窗口，C-07）。
+///
+/// 文件实际体积超过 `max_bytes` 或内容非合法 UTF-8 时返回 `InvalidData` 错误，绝不整文件载入内存。
+///
+/// # Errors
+/// 打开失败、读取失败、超出 `max_bytes` 或非合法 UTF-8 时返回 `std::io::Error`。
+pub async fn read_file_strict_bounded_utf8_async(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(path).await?;
+    let read_limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+    file.take(read_limit).read_to_end(&mut buf).await?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes} bytes limit"),
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// 截断读取场景下剥离尾部被切半的 UTF-8 多字节序列（最多回退 3 字节），避免末尾产生 `U+FFFD` 乱码（单一事实源）。
 #[must_use]
 pub fn trim_incomplete_utf8_tail_len(bytes: &[u8], truncated: bool) -> usize {

@@ -7,14 +7,19 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 
-/// 写入仅属主可读的私密文件（覆盖写）。
+/// 写入仅属主可读的私密文件（覆盖写，拒绝覆写符号链接）。
 ///
-/// unix 下以 `mode 0o600` 创建；已存在文件不改变既有权限（保持最小惊讶），
-/// 需要收紧时由调用方显式处理。
+/// unix 下新建文件以 `mode 0o600` 原子创建，并对已存在的宽权限常规文件兜底收紧到 `0o600`。
 ///
 /// # Errors
-/// 打开或写入失败时透传 `std::io::Error`。
+/// 目标为符号链接、打开或写入失败时返回 `std::io::Error`。
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to write symlink private file: {}", path.display()),
+        ));
+    }
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]

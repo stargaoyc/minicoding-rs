@@ -263,7 +263,10 @@ impl ProjectDocLoaderImpl {
             if over_limit {
                 tracing::warn!("skip oversized global AGENTS.md {}", global_path);
             } else {
-                match std::fs::read_to_string(global_path) {
+                match minicoding_core::util::read_file_strict_bounded_utf8(
+                    global_path.as_std_path(),
+                    usize::try_from(MAX_DOC_FILE_BYTES).unwrap_or(256 * 1024),
+                ) {
                     Ok(content) => {
                         let mut visited = HashSet::new();
                         visited.insert(canonical_key(global_path));
@@ -295,7 +298,10 @@ impl ProjectDocLoaderImpl {
                 tracing::warn!("skip oversized project doc {}", path);
                 continue;
             }
-            let content = match std::fs::read_to_string(&path) {
+            let content = match minicoding_core::util::read_file_strict_bounded_utf8(
+                path.as_std_path(),
+                usize::try_from(MAX_DOC_FILE_BYTES).unwrap_or(256 * 1024),
+            ) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!("skip unreadable project doc {}: {e}", path);
@@ -444,7 +450,10 @@ pub fn expand_imports_sync<S: std::hash::BuildHasher>(
                     continue;
                 }
                 *remaining -= 1;
-                if let Ok(inner) = std::fs::read_to_string(&resolved) {
+                if let Ok(inner) = minicoding_core::util::read_file_strict_bounded_utf8(
+                    resolved.as_std_path(),
+                    usize::try_from(MAX_DOC_FILE_BYTES).unwrap_or(256 * 1024),
+                ) {
                     let inner_dir = resolved.parent().unwrap_or_else(|| Utf8Path::new("."));
                     out.push_str(&expand_imports_sync(
                         inner.trim_end(),
@@ -531,7 +540,12 @@ async fn expand_imports_async<S: std::hash::BuildHasher>(
                     continue;
                 }
                 *remaining -= 1;
-                if let Ok(inner) = fs::read_to_string(&resolved).await {
+                if let Ok(inner) = minicoding_core::util::read_file_strict_bounded_utf8_async(
+                    resolved.as_std_path(),
+                    usize::try_from(MAX_DOC_FILE_BYTES).unwrap_or(256 * 1024),
+                )
+                .await
+                {
                     let inner_dir = resolved.parent().unwrap_or_else(|| Utf8Path::new("."));
                     // 递归 async fn 需显式 boxing（E0733）。
                     let expanded = Box::pin(expand_imports_async(
@@ -573,7 +587,12 @@ impl ProjectDocLoader for ProjectDocLoaderImpl {
                 if over_limit {
                     tracing::warn!("skip oversized global AGENTS.md {}", global_path);
                 } else {
-                    match fs::read_to_string(global_path).await {
+                    match minicoding_core::util::read_file_strict_bounded_utf8_async(
+                        global_path.as_std_path(),
+                        usize::try_from(MAX_DOC_FILE_BYTES).unwrap_or(256 * 1024),
+                    )
+                    .await
+                    {
                         Ok(content) => {
                             let mut visited = HashSet::new();
                             visited.insert(canonical_key(global_path));
@@ -612,7 +631,12 @@ impl ProjectDocLoader for ProjectDocLoaderImpl {
                 // 单个不可读文件 warn+跳过，
                 // 与 `load_sync` 同语义——此前 async 版 `?` 向上传播使整条
                 // 分层链失败，doc comment 却声称两版一致。
-                let content = match fs::read_to_string(&path).await {
+                let content = match minicoding_core::util::read_file_strict_bounded_utf8_async(
+                    path.as_std_path(),
+                    usize::try_from(MAX_DOC_FILE_BYTES).unwrap_or(256 * 1024),
+                )
+                .await
+                {
                     Ok(c) => c,
                     Err(e) => {
                         tracing::warn!("skip unreadable project doc {}: {e}", path);

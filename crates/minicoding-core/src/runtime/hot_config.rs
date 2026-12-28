@@ -39,7 +39,12 @@ impl Runtime {
                 return None;
             }
         }
-        let raw = tokio::fs::read_to_string(path).await.ok()?;
+        let raw = crate::util::read_file_strict_bounded_utf8_async(
+            path.as_std_path(),
+            usize::try_from(Self::MAX_HOT_CONFIG_BYTES).unwrap_or(256 * 1024),
+        )
+        .await
+        .ok()?;
         let parsed = Self::parse_config_file(&raw, path)?;
         if let Some(cur_stamp) = stamp {
             *self

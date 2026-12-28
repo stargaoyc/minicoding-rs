@@ -99,12 +99,16 @@ pub fn build_bwrap_args(
                 ".agents",
                 ".claude",
                 ".cursor",
+                ".idea",
+                ".mcp.json",
                 ".venv/bin",
                 "venv/bin",
                 "node_modules/.bin",
             ] {
                 let p = wd_path.join(protected_rel);
-                if p.exists() {
+                if let Ok(meta) = std::fs::symlink_metadata(&p)
+                    && !meta.file_type().is_symlink()
+                {
                     out.push(OsString::from("--ro-bind"));
                     out.push(p.as_os_str().to_os_string());
                     out.push(p.as_os_str().to_os_string());

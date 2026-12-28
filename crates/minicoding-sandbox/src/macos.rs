@@ -3,18 +3,12 @@
 //! 基于 `sandbox_init(3)` (deprecated but functional) FFI 实现 `SandboxDriver` trait。
 //! 文件系统隔离：workdir 可写、其余只读、VCS 目录保护、系统只读路径放行。
 //!
-//! ## apply 时机
-//!
-//! `apply()` 在**父进程**生成 Seatbelt profile 并写入临时文件，然后通过
-//! `Command::pre_exec` 在**子进程** fork 后 exec 前调用 `sandbox_init`。
-//! 父进程不被约束，子进程 exec 后 Seatbelt 约束持久保持（内核级跨 exec）。
-//!
 //! ## 内存直传零临时文件
 //!
 //! `apply()` 在**父进程**生成 Seatbelt Scheme profile 并构造 `CString`，然后通过
 //! `Command::pre_exec` 在**子进程** fork 后 exec 前以 `flags = 0` 直接调用 `sandbox_init`
-//! 加载内存中的 profile 字符串——彻底消除临时 `.sb` 文件在 `sandbox_init` 生效后因写拒绝
-//! 导致的泄漏与 `/tmp` 磁盘 I/O，同时保持 `pre_exec` 成功路径零堆分配。
+//! 加载内存中的 profile 字符串——父进程不受约束，子进程 exec 后约束内核级跨 exec 保持，
+//! 且彻底消除临时 `.sb` 文件在写拒绝生效后的泄漏与 `/tmp` 磁盘 I/O。
 //!
 //! ## 限制
 //!
@@ -257,7 +251,17 @@ fn build_profile(policy: &SandboxPolicy) -> std::io::Result<String> {
                     seatbelt_escape(&vcs.to_string_lossy())?
                 ));
             }
-            for harness_dir in [".minicoding", ".agents", ".claude", ".cursor"] {
+            for harness_dir in [
+                ".minicoding",
+                ".agents",
+                ".claude",
+                ".cursor",
+                ".idea",
+                ".mcp.json",
+                ".venv/bin",
+                "venv/bin",
+                "node_modules/.bin",
+            ] {
                 let protected = workdir.as_std_path().join(harness_dir);
                 p.push_str(&format!(
                     "(deny file-write* (subpath \"{}\"))\n",

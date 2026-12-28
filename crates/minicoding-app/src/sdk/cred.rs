@@ -67,8 +67,11 @@ pub fn load_api_key_from_file() -> Result<Option<String>> {
             meta.len()
         );
     }
-    let raw =
-        fs::read_to_string(&path).with_context(|| format!("读取 credentials 文件失败: {path}"))?;
+    let raw = minicoding_core::util::read_file_strict_bounded_utf8(
+        path.as_std_path(),
+        usize::try_from(MAX_CRED_FILE_BYTES).unwrap_or(16 * 1024),
+    )
+    .with_context(|| format!("读取 credentials 文件失败: {path}"))?;
     let key = raw.trim().to_string();
     if key.is_empty() {
         return Ok(None);

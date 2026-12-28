@@ -2031,7 +2031,9 @@ def evaluate_invariants() -> dict[str, dict]:
         and "--no-ext-diff" in review_rs
         and "&lt;/git_diff&gt;" in review_rs
         and review_rs.count("LspClientManager::shutdown_guard()") == 1
-        and 'for harness_dir in [".minicoding", ".agents"' in macos_sb_rs
+        and "for harness_dir in [" in macos_sb_rs
+        and '".minicoding"' in macos_sb_rs
+        and '".agents"' in macos_sb_rs
         and "c.fetched_at = Instant::now();" in cred_rs
         and "futures::future::join_all(futs).await" in rmcp_rs
         and "unused.kill_sync();" in lsp_mgr_rs
@@ -3358,6 +3360,64 @@ def evaluate_invariants() -> dict[str, dict]:
         and "fn sanitize_handoff_slug(" in interactive_cmds_46
         and interactive_loc_46 < 790,
         "Invariant #155 failed: must use symlink_metadata in fs/list.rs, bound read_editable_file in fs/mod.rs & load/save_persisted_state in checkpoint.rs, bound git.diff pipe drain + UTF-8 tail, and split interactive_cmds.rs with !<cmd> & /handoff",
+    )
+
+    # 156. Forty-Seventh-Pass Workspace-Wide Strict Bounded Reads (Zero Bare Production `fs::read(_to_string)`),
+    # `<post_compact_context>` CI Closing-Tag Escape, `write_private` Symlink Guard, Sandbox `.idea`/`.mcp.json` Parity
+    # & `lsp.symbols` Fallback Redaction:
+    # - Add single-source `read_file_strict_bounded_utf8` & `read_file_strict_bounded_utf8_async` in `core/src/util/mod.rs`;
+    # - Eliminate remaining bare production `std/tokio::fs::read(_to_string)` across `post_compact.rs`, `harness.rs`,
+    #   `hot_config.rs`, `persist.rs`, `terminal.rs`, `project_doc/loader.rs`, `desktop/config.rs`, `sdk/cred.rs`,
+    #   `cli/commands/init.rs`, `lsp/manager.rs`, `lsp/tools.rs`, `symbol_index_render.rs`, and `symbol_index.rs`;
+    # - Escape `</post_compact_context>` case-insensitively in `post_compact.rs` (C-05);
+    # - Reject symlinks in `write_private` (`core/src/util/fs_private.rs`) and align doc comments;
+    # - Redact sensitive files in `lsp/tools.rs` fallback symbol extraction;
+    # - Protect `.idea`/`.mcp.json` in `bwrap.rs` (skipping symlinks) and `.idea`/`.mcp.json`/`.venv/bin`/`venv/bin`/`node_modules/.bin` in `macos.rs` (plus fix stale tempfile doc comment).
+    util_47 = strip_test_module(read_text("crates/minicoding-core/src/util/mod.rs"))
+    fs_priv_47 = strip_test_module(read_text("crates/minicoding-core/src/util/fs_private.rs"))
+    post_compact_47 = strip_test_module(read_text("crates/minicoding-core/src/context/engine/compress/post_compact.rs"))
+    harness_47 = strip_test_module(read_text("crates/minicoding-core/src/runtime/harness.rs"))
+    hot_cfg_47 = strip_test_module(read_text("crates/minicoding-core/src/runtime/hot_config.rs"))
+    persist_47 = strip_test_module(read_text("crates/minicoding-core/src/policy/persist.rs"))
+    terminal_47 = strip_test_module(read_text("crates/minicoding-core/src/util/terminal.rs"))
+    loader_47 = strip_test_module(read_text("crates/minicoding-store/src/memory/project_doc/loader.rs"))
+    desk_cfg_47 = strip_test_module(read_text("crates/minicoding-desktop/src/config.rs"))
+    sdk_cred_47 = strip_test_module(read_text("crates/minicoding-app/src/sdk/cred.rs"))
+    init_47 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/init.rs"))
+    lsp_mgr_47 = strip_test_module(read_text("crates/minicoding-tools/src/lsp/manager.rs"))
+    lsp_tools_47 = strip_test_module(read_text("crates/minicoding-tools/src/lsp/tools.rs"))
+    sym_ren_47 = strip_test_module(read_text("crates/minicoding-tools/src/symbol_index_render.rs"))
+    sym_idx_47 = strip_test_module(read_text("crates/minicoding-tools/src/symbol_index.rs"))
+    bwrap_47 = strip_test_module(read_text("crates/minicoding-sandbox/src/bwrap.rs"))
+    macos_47 = strip_test_module(read_text("crates/minicoding-sandbox/src/macos.rs"))
+    record(
+        "forty_seventh_pass_strict_bounded_reads_post_compact_escape_write_private_symlink_and_sandbox_parity",
+        "pub fn read_file_strict_bounded_utf8(" in util_47
+        and "pub async fn read_file_strict_bounded_utf8_async(" in util_47
+        and "refusing to write symlink private file" in fs_priv_47
+        and 'escape_closing_tag_ci(&sections.join("\\n\\n"), "</post_compact_context>")' in post_compact_47
+        and "read_file_strict_bounded_utf8_async(" in post_compact_47
+        and "file.take(limit)" in harness_47
+        and "read_file_bounded_utf8(" in harness_47
+        and "read_file_strict_bounded_utf8_async(" in hot_cfg_47
+        and "std::fs::read_to_string(" not in persist_47
+        and "MAX_INPUT_HISTORY_BYTES" in terminal_47
+        and "read_file_strict_bounded_utf8(" in loader_47
+        and "read_file_strict_bounded_utf8_async(" in loader_47
+        and "read_file_strict_bounded_utf8(" in desk_cfg_47
+        and "read_file_strict_bounded_utf8(" in sdk_cred_47
+        and "read_file_bounded_utf8(" in init_47
+        and "read_file_strict_bounded_utf8_async(" in lsp_mgr_47
+        and "policy::redact(&raw)" in lsp_tools_47
+        and "read_file_strict_bounded_utf8(" in sym_ren_47
+        and "read_file_strict_bounded_utf8(" in sym_idx_47
+        and '".idea"' in bwrap_47
+        and '".mcp.json"' in bwrap_47
+        and "symlink_metadata(&p)" in bwrap_47
+        and '".idea"' in macos_47
+        and '".mcp.json"' in macos_47
+        and '"node_modules/.bin"' in macos_47,
+        "Invariant #156 failed: must add strict bounded sync/async UTF-8 readers, eliminate bare production fs::read(_to_string) across core/store/app/desktop/tools, escape </post_compact_context>, guard symlinks in write_private, redact lsp.symbols fallback, and align .idea/.mcp.json/shims in bwrap.rs & macos.rs",
     )
 
     return checks

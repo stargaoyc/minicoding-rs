@@ -81,11 +81,15 @@ pub(super) fn read_definition_snippet(
     line: u32,
 ) -> Option<String> {
     let abs = workdir.join(rel_path);
-    let meta = std::fs::metadata(abs.as_std_path()).ok()?;
-    if meta.len() > MAX_INDEX_FILE_BYTES {
+    let meta = std::fs::symlink_metadata(abs.as_std_path()).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_INDEX_FILE_BYTES {
         return None;
     }
-    let raw = std::fs::read_to_string(abs.as_std_path()).ok()?;
+    let raw = minicoding_core::util::read_file_strict_bounded_utf8(
+        abs.as_std_path(),
+        usize::try_from(MAX_INDEX_FILE_BYTES).unwrap_or(512 * 1024),
+    )
+    .ok()?;
     let sensitive =
         crate::fs::is_sensitive_path(Utf8Path::new(rel_path)) || crate::fs::is_sensitive_path(&abs);
     let text = if sensitive {
@@ -110,14 +114,22 @@ pub(super) fn render_outline(
     rel: &str,
     limit: usize,
 ) -> Result<String, ToolError> {
-    let meta = std::fs::metadata(resolved.as_std_path())?;
+    let meta = std::fs::symlink_metadata(resolved.as_std_path())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(ToolError::InvalidInput(format!(
+            "refusing symlink or non-regular file `{rel}` for outline (C-03)"
+        )));
+    }
     if meta.len() > MAX_INDEX_FILE_BYTES {
         return Err(ToolError::InvalidInput(format!(
             "file `{rel}` exceeds {} KiB outline limit (C-07)",
             MAX_INDEX_FILE_BYTES / 1024
         )));
     }
-    let raw = std::fs::read_to_string(resolved.as_std_path())?;
+    let raw = minicoding_core::util::read_file_strict_bounded_utf8(
+        resolved.as_std_path(),
+        usize::try_from(MAX_INDEX_FILE_BYTES).unwrap_or(512 * 1024),
+    )?;
     let sensitive =
         crate::fs::is_sensitive_path(Utf8Path::new(rel)) || crate::fs::is_sensitive_path(resolved);
     let content = if sensitive {

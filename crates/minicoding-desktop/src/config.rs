@@ -187,8 +187,11 @@ pub fn load_api_key() -> Result<Option<String>> {
     if meta.len() > MAX_CRED_FILE_BYTES {
         anyhow::bail!("credentials 文件超过 {MAX_CRED_FILE_BYTES} 字节上限: {path}");
     }
-    let raw = std::fs::read_to_string(&path)
-        .with_context(|| format!("读取 credentials 文件失败: {path}"))?;
+    let raw = minicoding_core::util::read_file_strict_bounded_utf8(
+        path.as_std_path(),
+        usize::try_from(MAX_CRED_FILE_BYTES).unwrap_or(16 * 1024),
+    )
+    .with_context(|| format!("读取 credentials 文件失败: {path}"))?;
     let key = raw.trim().to_string();
     if key.is_empty() {
         return Ok(None);

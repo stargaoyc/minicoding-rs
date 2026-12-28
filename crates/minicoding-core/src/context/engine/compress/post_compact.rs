@@ -155,13 +155,18 @@ pub async fn inject_post_compact(
             continue;
         }
 
-        let raw_content = match tokio::fs::read_to_string(&canonical).await {
+        let raw_content = match crate::util::read_file_strict_bounded_utf8_async(
+            &canonical,
+            usize::try_from(MAX_POST_COMPACT_FILE_BYTES).unwrap_or(1024 * 1024),
+        )
+        .await
+        {
             Ok(c) => c,
             Err(e) => {
                 tracing::debug!(
                     file = %canonical.display(),
                     error = %e,
-                    "post-compact: 跳过不可读文件"
+                    "post-compact: 跳过不可读、超限或非 UTF-8 文件"
                 );
                 continue;
             }
@@ -200,9 +205,11 @@ pub async fn inject_post_compact(
     } else {
         minicoding_core::prompt::EPHEMERAL_SYSTEM_DELIMITER
     };
+    // C-05：大小写不敏感转义闭合标签，防止历史工作区文件内容提前闭合 `<post_compact_context>` 注入系统指令。
+    let safe_body =
+        crate::util::escape_closing_tag_ci(&sections.join("\n\n"), "</post_compact_context>");
     format!(
-        "{system_prompt}{sep}<post_compact_context>\n以下是你最近读取过的文件内容（压缩后恢复），无需重新 read：\n\n{}\n</post_compact_context>",
-        sections.join("\n\n")
+        "{system_prompt}{sep}<post_compact_context>\n以下是你最近读取过的文件内容（压缩后恢复），无需重新 read：\n\n{safe_body}\n</post_compact_context>"
     )
 }
 

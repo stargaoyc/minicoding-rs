@@ -361,7 +361,12 @@ impl RunningServer {
         if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_LSP_SYNC_DOC_BYTES {
             return Ok(SyncDocOutcome::Skipped);
         }
-        let Ok(text) = tokio::fs::read_to_string(path.as_std_path()).await else {
+        let Ok(text) = minicoding_core::util::read_file_strict_bounded_utf8_async(
+            path.as_std_path(),
+            usize::try_from(MAX_LSP_SYNC_DOC_BYTES).unwrap_or(512 * 1024),
+        )
+        .await
+        else {
             return Ok(SyncDocOutcome::Skipped);
         };
         let uri = path_to_file_uri(path);

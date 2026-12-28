@@ -392,7 +392,11 @@ impl PolicyPersist {
                         ),
                     )));
                 }
-                let text = std::fs::read_to_string(&self.path).map_err(PolicyPersistError::Io)?;
+                let text = crate::util::read_file_bounded_utf8(
+                    self.path.as_std_path(),
+                    usize::try_from(MAX_POLICY_FILE_BYTES).unwrap_or(512 * 1024),
+                )
+                .map_err(PolicyPersistError::Io)?;
                 toml::from_str::<PolicyFile>(&text)
                     .map_err(|e| PolicyPersistError::Parse(e.to_string()))?
             }

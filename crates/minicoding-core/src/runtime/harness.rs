@@ -187,8 +187,20 @@ fn load_file_attachment(workdir: &Utf8Path, rel_path: &Utf8Path) -> String {
             meta.len()
         );
     }
-    let Ok(bytes) = std::fs::read(&resolved) else {
-        return format!("[file attachment `{rel_path}` read error]");
+    let bytes = {
+        use std::io::Read as _;
+        let Ok(file) = std::fs::File::open(&resolved) else {
+            return format!("[file attachment `{rel_path}` read error]");
+        };
+        let limit = u64::try_from(MAX_FILE_ATTACHMENT_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+        let mut buf = Vec::with_capacity(MAX_FILE_ATTACHMENT_BYTES.min(32 * 1024));
+        if file.take(limit).read_to_end(&mut buf).is_err() {
+            return format!("[file attachment `{rel_path}` read error]");
+        }
+        if buf.len() > MAX_FILE_ATTACHMENT_BYTES {
+            return format!("[file attachment `{rel_path}` skipped: exceeds 128 KiB limit]");
+        }
+        buf
     };
     let Ok(raw) = String::from_utf8(bytes) else {
         return format!("[file attachment `{rel_path}` skipped: binary content]");
@@ -249,7 +261,10 @@ pub fn build_permission_diff_preview(
                     && !meta.file_type().is_symlink()
                     && meta.is_file()
                     && meta.len() <= MAX_DIFF_PREVIEW_FILE_BYTES
-                    && let Ok(disk) = std::fs::read_to_string(&resolved)
+                    && let Ok(disk) = crate::util::read_file_bounded_utf8(
+                        resolved.as_std_path(),
+                        usize::try_from(MAX_DIFF_PREVIEW_FILE_BYTES).unwrap_or(512 * 1024),
+                    )
                 {
                     let start_idx = usize::try_from(start.saturating_sub(1)).unwrap_or(0);
                     let end_idx = usize::try_from(end).unwrap_or(start_idx);

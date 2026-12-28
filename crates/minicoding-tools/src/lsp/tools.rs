@@ -277,11 +277,22 @@ impl Tool for LspSymbolsTool {
                 let p = path.clone();
                 let rel = raw_path.replace('\\', "/");
                 let fallback = tokio::task::spawn_blocking(move || {
-                    let meta = std::fs::metadata(p.as_std_path()).ok()?;
-                    if meta.len() > 512 * 1024 {
+                    let meta = std::fs::symlink_metadata(p.as_std_path()).ok()?;
+                    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 512 * 1024 {
                         return None;
                     }
-                    let content = std::fs::read_to_string(p.as_std_path()).ok()?;
+                    let raw = minicoding_core::util::read_file_strict_bounded_utf8(
+                        p.as_std_path(),
+                        512 * 1024,
+                    )
+                    .ok()?;
+                    let sensitive = crate::fs::is_sensitive_path(camino::Utf8Path::new(&rel))
+                        || crate::fs::is_sensitive_path(&p);
+                    let content = if sensitive {
+                        minicoding_core::policy::redact(&raw)
+                    } else {
+                        raw
+                    };
                     let syms = crate::symbol_index::extract_file_symbols(&rel, &content);
                     (!syms.is_empty()).then(|| {
                         json!({
