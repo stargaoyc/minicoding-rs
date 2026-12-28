@@ -38,6 +38,13 @@ use rustyline::{
 };
 use tokio::sync::broadcast::error::RecvError;
 
+#[path = "interactive_cmds.rs"]
+mod cmds;
+use cmds::{
+    handle_bang_command, handle_handoff_command, handle_mode_command, handle_plan_command,
+    handle_status_command, handle_undo_command, print_help, print_tokens,
+};
+
 /// `Shift+Tab` 快捷键处理器：置位模式切换标志并立即退出当前 `readline` 以切档并刷新动态提示符。
 struct ShiftTabModeToggle {
     flag: Arc<AtomicBool>,
@@ -67,13 +74,13 @@ const RENDER_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 const PREVIEW_MAX: usize = 80;
 
 /// dim 文本样式（工具调用 / 状态行）。
-const DIM: Style = Style::new().dimmed();
+pub(super) const DIM: Style = Style::new().dimmed();
 /// 红色样式（失败）。
-const RED: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Red)));
+pub(super) const RED: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Red)));
 /// 绿色样式（成功）。
-const GREEN: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Green)));
+pub(super) const GREEN: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Green)));
 /// 黄色样式（Plan 模式 / 提醒）。
-const YELLOW: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow)));
+pub(super) const YELLOW: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow)));
 
 /// 启动时打印模式说明与操作提示。
 fn print_welcome_banner(mode: PermissionMode) {
@@ -243,6 +250,13 @@ async fn run_interactive_inner(rt: &Runtime) -> i32 {
             continue;
         }
 
+        // 本地 shell 直通（!<cmd>）：在当前工作目录直接执行，零 LLM token 消耗。
+        if let Some(bang_cmd) = trimmed.strip_prefix('!') {
+            let _ = rl.add_history_entry(&line);
+            handle_bang_command(rt, bang_cmd).await;
+            continue;
+        }
+
         // 斜杠命令分派（F3：解析下沉 `core::util::slash` 共享，
         // TUI/CLI 单一事实来源）。`/quit`、`/exit`（退出语义）与 `/plan`
         // 的 `on|off|status` 子命令不在共享 parser 语义内，保留 CLI 原生处理。
@@ -261,6 +275,11 @@ async fn run_interactive_inner(rt: &Runtime) -> i32 {
             }
             if name == "auto" {
                 handle_mode_command(rt, Some("auto")).await;
+                continue;
+            }
+            if name == "handoff" {
+                let raw_topic = cmd.strip_prefix("handoff").map_or("", str::trim);
+                handle_handoff_command(rt, raw_topic).await;
                 continue;
             }
             if name == "rename" {
@@ -409,102 +428,6 @@ async fn run_interactive_inner(rt: &Runtime) -> i32 {
 
     anstream::eprintln!("{DIM}再见{DIM:#}");
     0
-}
-
-/// 处理 `/plan` 命令。
-///
-/// - `/plan` 或 `/plan on`：切换到 Plan 模式（只读强制）；
-/// - `/plan off`：切换回 Default 模式；
-/// - `/plan status`：查询当前模式。
-///
-/// 切换走 `PlanModeController::set_mode`（与 `plan.exit` 工具的 `exit_plan` 不同：
-/// `set_mode` 不校验当前模式，CLI 显式切换；不重置 `allowed_prompts` 缓存）。
-async fn handle_plan_command(rt: &Runtime, sub: Option<&str>) {
-    let controller = rt.plan_controller();
-    let snap = controller.snapshot().await;
-    match sub {
-        None | Some("on") => {
-            if snap.mode == PermissionMode::Plan {
-                anstream::eprintln!("{DIM}已在 Plan 模式{DIM:#}");
-                return;
-            }
-            controller.set_mode(PermissionMode::Plan).await;
-            anstream::eprintln!("{YELLOW}已切换到 Plan 模式：副作用工具被硬门拒绝{YELLOW:#}");
-        }
-        Some("off") => {
-            if snap.mode == PermissionMode::Default {
-                anstream::eprintln!("{DIM}已处于 Default 模式{DIM:#}");
-                return;
-            }
-            controller.set_mode(PermissionMode::Default).await;
-            anstream::eprintln!("{GREEN}已切换到 Default 模式{GREEN:#}");
-        }
-        Some("status") => {
-            anstream::eprintln!("{DIM}当前权限模式：{:?}{DIM:#}", snap.mode);
-        }
-        Some(other) => {
-            anstream::eprintln!(
-                "{RED}未知子命令: /plan {other}（用法：/plan [on|off|status]）{RED:#}"
-            );
-        }
-    }
-}
-
-/// 处理 `/mode [auto|default|plan]`：允许用户一键在三主档间切换，平衡安全与审批效率。
-async fn handle_mode_command(rt: &Runtime, sub: Option<&str>) {
-    let controller = rt.plan_controller();
-    let current = controller.snapshot().await.mode;
-    match sub.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("status") => {
-            anstream::eprintln!(
-                "{DIM}当前权限模式：{current:?}（可选：/mode auto | /mode default | /mode plan）{DIM:#}"
-            );
-        }
-        Some("auto") => {
-            controller.set_mode(PermissionMode::Auto).await;
-            anstream::eprintln!(
-                "{GREEN}已切换到 Auto 模式：工作区编辑与安全本地测试自动放行（L0 黑名单、受保护文件与 OS 沙箱持续生效）{GREEN:#}"
-            );
-        }
-        Some("default") => {
-            controller.set_mode(PermissionMode::Default).await;
-            anstream::eprintln!(
-                "{GREEN}已切换到 Default 模式：所有写入与命令均需逐次审批{GREEN:#}"
-            );
-        }
-        Some("plan") => {
-            controller.set_mode(PermissionMode::Plan).await;
-            anstream::eprintln!("{YELLOW}已切换到 Plan 模式：严格只读规划{YELLOW:#}");
-        }
-        Some(other) => {
-            anstream::eprintln!("{RED}未知权限模式: {other}（可选：auto | default | plan）{RED:#}");
-        }
-    }
-}
-
-/// 处理 `/undo` 命令（统一走 `Runtime::undo_workspace`，自动涵盖内存账本与 Shadow Git 回退 + C-28 审计）。
-async fn handle_undo_command(rt: &Runtime, steps: usize) {
-    match rt.undo_workspace(steps).await {
-        Ok(report) => {
-            anstream::eprintln!("{GREEN}{}{GREEN:#}", slash::format_undo_report(&report));
-            for path in &report.restored_files {
-                anstream::eprintln!("{DIM}  恢复：{path}{DIM:#}");
-            }
-            for (path, reason) in &report.failed_files {
-                anstream::eprintln!("{RED}  冲突：{path}（{reason}）{RED:#}");
-            }
-        }
-        Err(e) => {
-            anstream::eprintln!("{RED}/undo 失败：{e}{RED:#}");
-        }
-    }
-}
-
-/// 打印 REPL 帮助（复用 `minicoding_core::util::slash::help_lines` 单一事实来源）。
-fn print_help() {
-    for line in slash::help_lines() {
-        anstream::eprintln!("{DIM}{line}{DIM:#}");
-    }
 }
 
 /// 运行单轮对话，附带事件渲染与 Ctrl-C 取消。
@@ -656,37 +579,6 @@ fn summarize_content(content: &ToolContent) -> String {
         let truncated: String = one_line.chars().take(PREVIEW_MAX).collect();
         format!("{truncated}…")
     }
-}
-
-/// `/status`：会话状态摘要（复用 `minicoding_core::util::terminal::format_session_status`）。
-async fn handle_status_command(rt: &Runtime, session_tokens: usize, turn_count: usize) {
-    let snap = rt.plan_controller().snapshot().await;
-    let model = rt.model();
-    let workdir = rt.workspace_snapshot().workdir;
-    let cost = rt.cost_stats();
-    let summary = terminal::format_session_status(
-        &model,
-        workdir.as_str(),
-        snap.mode,
-        &format!("{:?}", rt.turn_phase()),
-        cost.total_cost_usd,
-        cost.cache_hit_ratio_pct(),
-        &rt.session().id,
-    );
-    anstream::eprintln!("{DIM}{summary}{DIM:#}");
-    print_tokens(rt, session_tokens, turn_count);
-}
-
-/// `/tokens`：会话级 token 计量输出（复用 `minicoding_core::util::terminal::format_tokens_summary`）。
-fn print_tokens(rt: &Runtime, session_tokens: usize, turn_count: usize) {
-    let ctx = rt.context();
-    let msg = terminal::format_tokens_summary(
-        ctx.message_count(),
-        ctx.token_count(),
-        (turn_count > 0).then_some(session_tokens),
-        (turn_count > 0).then_some(turn_count),
-    );
-    anstream::eprintln!("{DIM}{msg}{DIM:#}");
 }
 
 // ==================== @文件引用（遗留：对标 CC @path）====================

@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 154,
-    "total": 154,
+    "passed": 155,
+    "total": 155,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -637,6 +637,10 @@
       "forty_fifth_pass_ci_compaction_escape_desktop_panic_redact_bounded_legacy_fs_read_export_summary_and_fetch_utf8": {
         "passed": true,
         "detail": "Invariant #154 failed: must use escape_closing_tag_ci in compress/fallback.rs, redact panic log + expand BLOCKED_EXEC_EXTS in desktop/main.rs, bound reads in legacy_jsonl.rs & fs/read.rs, render meta.summary in export.rs, trim UTF-8 tail in web/fetch.rs, and deduplicate redo_order.clear() in rt_turn.rs"
+      },
+      "forty_sixth_pass_fs_list_symlink_bounded_edit_checkpoint_git_diff_drain_and_interactive_cmds_split": {
+        "passed": true,
+        "detail": "Invariant #155 failed: must use symlink_metadata in fs/list.rs, bound read_editable_file in fs/mod.rs & load/save_persisted_state in checkpoint.rs, bound git.diff pipe drain + UTF-8 tail, and split interactive_cmds.rs with !<cmd> & /handoff"
       }
     }
   }

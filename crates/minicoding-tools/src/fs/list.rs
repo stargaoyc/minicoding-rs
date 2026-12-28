@@ -171,15 +171,22 @@ async fn list_flat(
             break;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        let Ok(metadata) = entry.metadata().await else {
+        // 使用 symlink_metadata 不跟随符号链接：防止指向工作区外的符号链接泄露外部目标大小/类型（C-03），
+        // 同时让悬空符号链接仍可如实标为 `"symlink"`（避免 `entry_type_of` 死分支）。
+        let Ok(metadata) = tokio::fs::symlink_metadata(entry.path()).await else {
             continue;
         };
         let entry_type = entry_type_of(&metadata);
+        let size = if entry_type == "symlink" {
+            0
+        } else {
+            metadata.len()
+        };
         approx_bytes = approx_bytes.saturating_add(approx_entry_bytes(name.len()));
         entries.push(json!({
             "name": name,
             "type": entry_type,
-            "size": metadata.len(),
+            "size": size,
         }));
     }
     entries.sort_by(|a, b| {
@@ -215,10 +222,15 @@ fn list_recursive(
         if entry.depth() == 0 {
             continue;
         }
-        let Ok(metadata) = entry.metadata() else {
+        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
             continue;
         };
         let entry_type = entry_type_of(&metadata);
+        let size = if entry_type == "symlink" {
+            0
+        } else {
+            metadata.len()
+        };
         let rel = match entry.path().strip_prefix(path.as_std_path()) {
             Ok(p) => p.to_string_lossy().replace('\\', "/"),
             Err(_) => entry.path().to_string_lossy().replace('\\', "/"),
@@ -227,7 +239,7 @@ fn list_recursive(
         entries.push(json!({
             "name": rel,
             "type": entry_type,
-            "size": metadata.len(),
+            "size": size,
         }));
     }
     entries.sort_by(|a, b| {
@@ -240,12 +252,15 @@ fn list_recursive(
 }
 
 fn entry_type_of(metadata: &std::fs::Metadata) -> &'static str {
-    if metadata.is_dir() {
+    let ft = metadata.file_type();
+    if ft.is_symlink() {
+        "symlink"
+    } else if ft.is_dir() {
         "dir"
-    } else if metadata.is_file() {
+    } else if ft.is_file() {
         "file"
     } else {
-        "symlink"
+        "other"
     }
 }
 
@@ -468,5 +483,43 @@ mod tests {
             res.metadata.truncated,
             "hitting early cap must set metadata.truncated = true"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_flat_reports_symlinks_without_following_external_targets() {
+        let (tmp, workdir) = make_workdir();
+        let outside = TempDir::new().expect("outside dir");
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "top secret external content").expect("write secret");
+        std::os::unix::fs::symlink(&secret, tmp.path().join("ext_link")).expect("symlink");
+        std::os::unix::fs::symlink(
+            "/nonexistent/dangling/target",
+            tmp.path().join("broken_link"),
+        )
+        .expect("dangling symlink");
+
+        let ctx = ToolContext::new(workdir, "test".to_string());
+        let tool = FsList::new();
+        let res = tool
+            .execute(json!({"path": "."}), &ctx)
+            .await
+            .expect("list ok");
+        let ToolContent::Text(txt) = res.content else {
+            panic!("expected text");
+        };
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&txt).expect("valid json");
+        let ext = entries
+            .iter()
+            .find(|e| e["name"] == "ext_link")
+            .expect("ext_link present");
+        assert_eq!(ext["type"], "symlink");
+        assert_eq!(ext["size"], 0, "must not leak external target file size");
+        let broken = entries
+            .iter()
+            .find(|e| e["name"] == "broken_link")
+            .expect("dangling symlink must still be visible");
+        assert_eq!(broken["type"], "symlink");
+        assert_eq!(broken["size"], 0);
     }
 }

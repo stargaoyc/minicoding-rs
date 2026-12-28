@@ -898,7 +898,7 @@ def evaluate_invariants() -> dict[str, dict]:
 
     # 70. RFC-0003 Stage 1: /compact [focus] & /context breakdown wired across core, Actor, CLI, and TUI
     slash_rs = strip_test_module(read_text("crates/minicoding-core/src/util/slash.rs"))
-    cli_repl = strip_test_module(read_text("crates/minicoding-app/src/cli/session/interactive.rs"))
+    cli_repl = strip_test_module(read_text("crates/minicoding-app/src/cli/session/interactive.rs")) + "\n" + strip_test_module(read_text("crates/minicoding-app/src/cli/session/interactive_cmds.rs"))
     tui_app = strip_test_module(read_text("crates/minicoding-app/src/tui/app.rs"))
     record(
         "slash_compact_and_context_diagnostics",
@@ -3325,6 +3325,39 @@ def evaluate_invariants() -> dict[str, dict]:
         and "tokio::fs::read(&path)" not in fs_read_45
         and rt_turn_45.count("self.redo_order") == 1,
         "Invariant #154 failed: must use escape_closing_tag_ci in compress/fallback.rs, redact panic log + expand BLOCKED_EXEC_EXTS in desktop/main.rs, bound reads in legacy_jsonl.rs & fs/read.rs, render meta.summary in export.rs, trim UTF-8 tail in web/fetch.rs, and deduplicate redo_order.clear() in rt_turn.rs",
+    )
+
+    # 155. Forty-Sixth-Pass Symlink-Safe `fs.list`, Bounded `fs/mod.rs::read_editable_file` & `checkpoint.rs` State,
+    # `git.diff` Drain Timeout + UTF-8 Tail, and `interactive_cmds.rs` Split (`!command` + `/handoff`):
+    # - Switch `fs/list.rs` to `symlink_metadata` & check `is_symlink()` first in `entry_type_of` (C-03, size=0 for symlinks);
+    # - Close metadata-to-read TOCTOU OOM window in `fs/mod.rs::read_editable_file` (`File::take`) and `checkpoint.rs::load_persisted_state`
+    #   (`read_file_bounded_utf8`), plus refuse symlink overwrite in `checkpoint.rs::save_persisted_state`;
+    # - Bound `git/diff.rs` pipe drains (2s timeout + abort) and trim incomplete UTF-8 tails on capped output;
+    # - Split CLI REPL command handlers into `cli/session/interactive_cmds.rs` (bringing `interactive.rs` < 790 LOC)
+    #   and add zero-token `!<cmd>` shell passthrough + symlink-safe `/handoff [topic]` (`.minicoding/handoff/<topic>.md`).
+    fs_list_46 = strip_test_module(read_text("crates/minicoding-tools/src/fs/list.rs"))
+    fs_mod_46 = strip_test_module(read_text("crates/minicoding-tools/src/fs/mod.rs"))
+    cp_46 = strip_test_module(read_text("crates/minicoding-store/src/checkpoint.rs"))
+    git_diff_46 = strip_test_module(read_text("crates/minicoding-tools/src/git/diff.rs"))
+    interactive_46 = strip_test_module(read_text("crates/minicoding-app/src/cli/session/interactive.rs"))
+    interactive_cmds_46 = strip_test_module(read_text("crates/minicoding-app/src/cli/session/interactive_cmds.rs"))
+    interactive_loc_46 = len(read_text("crates/minicoding-app/src/cli/session/interactive.rs").splitlines())
+    record(
+        "forty_sixth_pass_fs_list_symlink_bounded_edit_checkpoint_git_diff_drain_and_interactive_cmds_split",
+        "tokio::fs::symlink_metadata(entry.path())" in fs_list_46
+        and "std::fs::symlink_metadata(entry.path())" in fs_list_46
+        and "if ft.is_symlink()" in fs_list_46
+        and "file.take(limit)" in fs_mod_46
+        and "tokio::fs::read_to_string(" not in fs_mod_46
+        and "util::read_file_bounded_utf8(" in cp_46
+        and "refusing to overwrite symlink shadow checkpoint index" in cp_46
+        and "async fn drain_diff_pipe(" in git_diff_46
+        and "util::trim_incomplete_utf8_tail_len(" in git_diff_46
+        and "handle_bang_command(" in interactive_46
+        and "handle_handoff_command(" in interactive_46
+        and "fn sanitize_handoff_slug(" in interactive_cmds_46
+        and interactive_loc_46 < 790,
+        "Invariant #155 failed: must use symlink_metadata in fs/list.rs, bound read_editable_file in fs/mod.rs & load/save_persisted_state in checkpoint.rs, bound git.diff pipe drain + UTF-8 tail, and split interactive_cmds.rs with !<cmd> & /handoff",
     )
 
     return checks

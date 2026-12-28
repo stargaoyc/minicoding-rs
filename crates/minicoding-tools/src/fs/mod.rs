@@ -31,12 +31,14 @@ pub fn is_sensitive_path(path: &camino::Utf8Path) -> bool {
     minicoding_core::policy::is_sensitive_path(path)
 }
 
-/// 统一读取待编辑文件（带内存体积上限校验与友好 `NotFound` 错误映射，供 `fs.edit` / `fs.multiedit` 复用）。
+/// 统一有界读取待编辑文件（`File::take(max_read_bytes + 1)` 关闭 `metadata()` 到读盘之间的 TOCTOU OOM 窗口，
+/// 供 `fs.edit` / `fs.multiedit` 复用，C-07）。
 pub(crate) async fn read_editable_file(
     path: &camino::Utf8Path,
     display_path: &str,
     max_read_bytes: usize,
 ) -> Result<String, minicoding_core::model::ToolError> {
+    use tokio::io::AsyncReadExt;
     if let Ok(meta) = tokio::fs::metadata(path).await
         && meta.len() > max_read_bytes as u64
     {
@@ -48,14 +50,33 @@ pub(crate) async fn read_editable_file(
             )),
         ));
     }
-    tokio::fs::read_to_string(path)
+    let file = tokio::fs::File::open(path)
         .await
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => {
                 minicoding_core::model::ToolError::NotFound(display_path.to_string())
             }
             _ => minicoding_core::model::ToolError::Io(e),
-        })
+        })?;
+    let limit = u64::try_from(max_read_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut buf = Vec::with_capacity(max_read_bytes.min(64 * 1024));
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(minicoding_core::model::ToolError::Io)?;
+    if buf.len() > max_read_bytes {
+        return Err(minicoding_core::model::ToolError::Io(
+            std::io::Error::other(format!(
+                "file too large to edit in memory: > limit {max_read_bytes} bytes"
+            )),
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| {
+        minicoding_core::model::ToolError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file `{display_path}` is not valid UTF-8: {e}"),
+        ))
+    })
 }
 
 /// 判定用户传入路径或规范化目标路径是否指向敏感文件（同时覆盖指向普通文件的 `.env` 符号链接，C-04）。

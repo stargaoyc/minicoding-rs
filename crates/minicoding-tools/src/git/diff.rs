@@ -124,10 +124,10 @@ impl Tool for GitDiff {
             let read_cap = max_bytes
                 .saturating_add(4096)
                 .clamp(64 * 1024, 4 * 1024 * 1024);
-            let out_task = tokio::spawn(async move {
+            let mut out_task = tokio::spawn(async move {
                 minicoding_core::util::read_pipe_capped(&mut stdout_pipe, read_cap).await
             });
-            let err_task = tokio::spawn(async move {
+            let mut err_task = tokio::spawn(async move {
                 minicoding_core::util::read_pipe_capped(&mut stderr_pipe, 64 * 1024).await
             });
 
@@ -158,18 +158,28 @@ impl Tool for GitDiff {
                 }
             };
 
-            let (stdout_bytes, stream_truncated) = out_task.await.unwrap_or_default();
-            let (stderr_bytes, _) = err_task.await.unwrap_or_default();
+            let (stdout_bytes, stream_truncated) = drain_diff_pipe(&mut out_task).await;
+            let (stderr_bytes, stderr_truncated) = drain_diff_pipe(&mut err_task).await;
             if !status.success() {
-                let safe_stderr =
-                    minicoding_core::policy::redact(&String::from_utf8_lossy(&stderr_bytes));
+                let err_len = minicoding_core::util::trim_incomplete_utf8_tail_len(
+                    &stderr_bytes,
+                    stderr_truncated,
+                );
+                let safe_stderr = minicoding_core::policy::redact(&String::from_utf8_lossy(
+                    &stderr_bytes[..err_len],
+                ));
                 return Err(ToolError::Exec(format!(
                     "git diff 失败 (exit {}): {safe_stderr}",
                     status.code().unwrap_or(-1),
                 )));
             }
-            // C-04 脱敏 + C-07 输出字节上限（防止已跟踪敏感文件 diff 泄露密钥）
-            let text = minicoding_core::policy::redact(&String::from_utf8_lossy(&stdout_bytes));
+            // C-04 脱敏 + UTF-8 截断尾部对齐 + C-07 输出字节上限（防止已跟踪敏感文件 diff 泄露密钥或截断乱码）
+            let out_len = minicoding_core::util::trim_incomplete_utf8_tail_len(
+                &stdout_bytes,
+                stream_truncated,
+            );
+            let text =
+                minicoding_core::policy::redact(&String::from_utf8_lossy(&stdout_bytes[..out_len]));
             let (text, truncated) = crate::util::truncate_output(text, max_bytes);
             let mut result = ToolResult::ok_text(text);
             result.metadata.truncated = truncated || stream_truncated;
@@ -185,6 +195,18 @@ impl Tool for GitDiff {
                 content: text.clone(),
             },
             _ => RenderIntent::default_for(result),
+        }
+    }
+}
+
+/// 限时（2s）回收 `git diff` 子进程管道读取任务；超时强制 `abort` 防后台进程握管挂起（C-07）。
+async fn drain_diff_pipe(task: &mut tokio::task::JoinHandle<(Vec<u8>, bool)>) -> (Vec<u8>, bool) {
+    match tokio::time::timeout(std::time::Duration::from_secs(2), &mut *task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => (Vec::new(), false),
+        Err(_) => {
+            task.abort();
+            (Vec::new(), true)
         }
     }
 }

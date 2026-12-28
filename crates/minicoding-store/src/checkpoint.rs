@@ -157,13 +157,23 @@ fn load_persisted_state(path: &Utf8Path) -> SessionCheckpointState {
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CHECKPOINT_INDEX_BYTES {
         return SessionCheckpointState::default();
     }
-    let Ok(raw) = std::fs::read_to_string(std_path) else {
+    let Ok(raw) = minicoding_core::util::read_file_bounded_utf8(
+        std_path,
+        usize::try_from(MAX_CHECKPOINT_INDEX_BYTES).unwrap_or(2 * 1024 * 1024),
+    ) else {
         return SessionCheckpointState::default();
     };
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
 fn save_persisted_state(path: &Utf8Path, state: &SessionCheckpointState) {
+    if std::fs::symlink_metadata(path.as_std_path()).is_ok_and(|m| m.file_type().is_symlink()) {
+        tracing::warn!(
+            path = %path,
+            "refusing to overwrite symlink shadow checkpoint index (C-03)"
+        );
+        return;
+    }
     if let Some(parent) = path.parent() {
         if let Some(grand) = parent.parent()
             && !grand.as_str().is_empty()

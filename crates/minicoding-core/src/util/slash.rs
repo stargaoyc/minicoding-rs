@@ -149,6 +149,9 @@ pub fn help_lines() -> Vec<String> {
         "  /rewind [steps]    经 Shadow Git 检查点回溯代码与对话".to_string(),
         "  /redo-rewind       撤销最近一次 /rewind".to_string(),
         "  /rename <标题>     重命名并锁定当前会话标题（防止自动摘要覆盖）".to_string(),
+        "  /handoff [主题]    生成结构化交接快照写入 .minicoding/handoff/（供新会话/子代理无缝接续）"
+            .to_string(),
+        "  !<命令>            在当前工作目录直接运行本地 shell 命令（零 LLM token 消耗）".to_string(),
         "  /summary           生成会话摘要".to_string(),
         "其他输入作为提问发送给助手。Ctrl-C 中断/退出，Ctrl-D 退出。".to_string(),
     ]
