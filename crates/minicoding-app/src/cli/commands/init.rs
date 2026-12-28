@@ -464,6 +464,21 @@ fn prompt_line(prompt: &str) -> Result<String> {
     Ok(line)
 }
 
+/// 清理控制字符（含 `\r`/`\n`）并转义 `\` 与 `"`，保证写入 `config.toml` 的单行基本字符串合法且防注入。
+fn escape_toml_basic_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if c.is_control() {
+            continue;
+        }
+        if matches!(c, '\\' | '"') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn write_init_files_with_overrides(
     config_path: &Utf8Path,
     workdir: &Utf8Path,
@@ -479,17 +494,19 @@ fn write_init_files_with_overrides(
         let mut text = std::fs::read_to_string(config_path.as_std_path())
             .with_context(|| format!("failed to re-read {config_path}"))?;
         if let Some(base) = api_base_override {
-            let esc = base.replace('\\', "\\\\").replace('"', "\\\"");
-            text = text.replace(
+            let esc = escape_toml_basic_string(base.trim());
+            text = text.replacen(
                 &format!("api_base = \"{}\"", detected.api_base),
                 &format!("api_base = \"{esc}\""),
+                1,
             );
         }
         if let Some(model) = model_override {
-            let esc = model.replace('\\', "\\\\").replace('"', "\\\"");
-            text = text.replace(
+            let esc = escape_toml_basic_string(model.trim());
+            text = text.replacen(
                 &format!("model = \"{}\"", detected.model),
                 &format!("model = \"{esc}\""),
+                1,
             );
         }
         write_private(config_path.as_std_path(), text.as_bytes())
@@ -566,5 +583,33 @@ mod tests {
             write_init_files(&cfg_path, &workdir, &detected, false, true).expect("second write");
         assert!(!w_cfg2);
         assert!(!w_agents2);
+    }
+
+    #[test]
+    fn write_init_files_with_overrides_strips_control_chars_and_keeps_valid_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        let cfg_path = root.join("home").join("config.toml");
+        let workdir = root.join("repo");
+        std::fs::create_dir_all(workdir.as_std_path()).unwrap();
+
+        let detected = detect_provider_from_env_with(|_| None, false);
+        let (wrote, _) = write_init_files_with_overrides(
+            &cfg_path,
+            &workdir,
+            &detected,
+            Some("https://example.com/v1\r\n[evil]"),
+            Some("custom-\"model\"\\v1\n"),
+            true,
+            false,
+        )
+        .expect("override write");
+        assert!(wrote);
+
+        let cfg_text = std::fs::read_to_string(cfg_path.as_std_path()).unwrap();
+        let parsed: minicoding_core::config::RuntimeConfig =
+            toml::from_str(&cfg_text).expect("sanitized config must remain valid TOML");
+        assert_eq!(parsed.provider.api_base, "https://example.com/v1[evil]");
+        assert_eq!(parsed.provider.model, "custom-\"model\"\\v1");
     }
 }

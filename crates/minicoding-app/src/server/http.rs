@@ -646,12 +646,12 @@ async fn steer_session(
     ))
 }
 
-/// `DELETE /sessions/{id}` — 删除会话（取消在跑 turn + 清理内存句柄 + 从 SQLite 主库删除）。
+/// `DELETE /sessions/{id}` — 删除会话（仅对内存活跃会话触发取消，避免冷会话被误懒加载 + 从 SQLite 主库删除）。
 async fn delete_session(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
-    let _ = state.mgr.cancel(&session_id).await;
+    let _ = state.mgr.cancel_if_loaded(&session_id);
     let removed = state.mgr.delete_persistent(&session_id).await;
     Ok(Json(serde_json::json!({ "deleted": removed })))
 }
@@ -679,7 +679,7 @@ async fn undo_session(
     let session = state.mgr.get_or_load(&session_id).await?;
 
     // 回滚与进行中的 turn 互斥（工具写与回滚并发会互相覆盖，C-28/C-31）。
-    // 统一走 `Runtime::undo_workspace`（内存账本优先，空时自动回退 Shadow Git 检查点 + 统一审计）。
+    // 统一走 `Runtime::undo_workspace`（Shadow Git 单一引擎 + 统一审计）。
     let report = {
         let _turn_guard = tokio::time::timeout(Duration::from_secs(60), session.turn_lock.lock())
             .await
@@ -687,6 +687,9 @@ async fn undo_session(
                 status: StatusCode::CONFLICT,
                 message: "会话忙：上一轮消息仍在处理中，请稍后再试".to_string(),
             })?;
+        if session.is_closed() {
+            return Err(SessionManagerError::NotFound(session_id).into());
+        }
         session
             .runtime
             .undo_workspace(body.steps.max(1))
@@ -723,7 +726,7 @@ async fn undo_session(
 
 /// `POST /sessions/{id}/permission-mode` — 切换权限模式。
 ///
-/// 入口与 NDJSON `SetPermissionMode` 命令一致：`PlanModeController::set_mode`
+/// 统一走 `PlanModeController::set_mode`
 /// （内部持久化 `PermissionModeChanged` 并广播事件——事件经会话 sequencer 获得
 /// seq 后推送 SSE 客户端）。`set_mode` 本身不返回错误；未知 `mode` 字符串由
 /// JSON 反序列化拒绝（axum Json rejection → 422）。

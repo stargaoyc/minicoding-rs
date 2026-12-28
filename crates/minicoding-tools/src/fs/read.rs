@@ -281,6 +281,7 @@ async fn read_large_file_segment(
     let per_line_cap = max_output_bytes.clamp(64 * 1024, 1024 * 1024);
     let sensitive =
         is_sensitive_path(camino::Utf8Path::new(display_path)) || is_sensitive_path(path);
+    let mut in_pem_block = false;
 
     while selected.len() < limit {
         let n = match read_line_capped(&mut reader, &mut raw_line, per_line_cap)
@@ -316,7 +317,7 @@ async fn read_large_file_segment(
         };
         if line_idx >= offset {
             let safe_line = if sensitive {
-                minicoding_core::policy::redact(line_str)
+                redact_streaming_pem_line(line_str, &mut in_pem_block)
             } else {
                 line_str.to_string()
             };
@@ -325,6 +326,8 @@ async fn read_large_file_segment(
             if collected_bytes > max_output_bytes {
                 break;
             }
+        } else if sensitive {
+            advance_pem_block_state(line_str, &mut in_pem_block);
         }
         line_idx += 1;
     }
@@ -335,6 +338,86 @@ async fn read_large_file_segment(
     result.metadata.truncated = truncated;
     result.metadata.bytes = bytes;
     Ok(result)
+}
+
+/// 在单行文本中定位 PEM/OpenSSH 私钥的 `BEGIN` 或 `END` 标记。
+fn find_pem_marker(line: &str, prefix: &str) -> Option<(usize, usize)> {
+    const SUFFIX: &str = "PRIVATE KEY-----";
+    let mut search_from = 0;
+    while let Some(rel_start) = line[search_from..].find(prefix) {
+        let start = search_from + rel_start;
+        let after_prefix = start + prefix.len();
+        if let Some(rel_end) = line[after_prefix..].find(SUFFIX) {
+            let label = &line[after_prefix..after_prefix + rel_end];
+            if label
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
+            {
+                return Some((start, after_prefix + rel_end + SUFFIX.len()));
+            }
+        }
+        search_from = after_prefix;
+    }
+    None
+}
+
+/// 流式跳过 `offset` 之前的敏感文件行时，仅维护 PEM 私钥块状态（零正则开销）。
+fn advance_pem_block_state(line: &str, in_pem_block: &mut bool) {
+    if !line.contains("PRIVATE KEY-----") {
+        return;
+    }
+    let mut rest = line;
+    loop {
+        if *in_pem_block {
+            if let Some((_, end_after)) = find_pem_marker(rest, "-----END ") {
+                *in_pem_block = false;
+                rest = &rest[end_after..];
+            } else {
+                break;
+            }
+        } else if let Some((_, beg_after)) = find_pem_marker(rest, "-----BEGIN ") {
+            *in_pem_block = true;
+            rest = &rest[beg_after..];
+        } else {
+            break;
+        }
+    }
+}
+
+/// 流式脱敏敏感文件单行，跨行追踪 PEM/OpenSSH 私钥块以防 `BEGIN` 位于 `offset` 之前时漏脱敏（C-04）。
+fn redact_streaming_pem_line(line: &str, in_pem_block: &mut bool) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    loop {
+        if *in_pem_block {
+            if let Some((end_start, end_after)) = find_pem_marker(rest, "-----END ") {
+                if end_start > 0 {
+                    out.push_str("***\n");
+                }
+                out.push_str(&rest[end_start..end_after]);
+                *in_pem_block = false;
+                rest = &rest[end_after..];
+                if rest.is_empty() {
+                    break;
+                }
+            } else {
+                out.push_str("***");
+                break;
+            }
+        } else if let Some((beg_start, beg_after)) = find_pem_marker(rest, "-----BEGIN ") {
+            out.push_str(&minicoding_core::policy::redact(&rest[..beg_start]));
+            out.push_str(&rest[beg_start..beg_after]);
+            *in_pem_block = true;
+            rest = &rest[beg_after..];
+            if rest.is_empty() {
+                break;
+            }
+        } else {
+            out.push_str(&minicoding_core::policy::redact(rest));
+            break;
+        }
+    }
+    out
 }
 
 /// 判断路径是否为敏感文件（应脱敏）——委托 `fs::is_sensitive_path`（共享）。
@@ -674,5 +757,44 @@ mod tests {
             .expect("should return bounded error ToolResult instead of OOM");
         assert!(res.is_error, "oversized single line must report error");
         assert!(result_text(&res).contains("单行安全读取上限"));
+    }
+
+    #[tokio::test]
+    async fn large_file_streaming_redacts_pem_block_spanning_offset() {
+        let dir = tempdir().unwrap();
+        let workdir = camino::Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
+        let mut content = String::new();
+        for i in 0..3 {
+            content.push_str(&format!("header-{i}\n"));
+        }
+        content.push_str("-----BEGIN RSA PRIVATE KEY-----\n");
+        content.push_str("MIIEowIBAAKCAQEASECRETBODYLINE1\n");
+        content.push_str("MIIEowIBAAKCAQEASECRETBODYLINE2\n");
+        content.push_str("INLINELEAK-----END RSA PRIVATE KEY-----\n");
+        content.push_str("after-key-plain\n");
+        content.push_str(&"padding-line\n".repeat(120));
+        tokio::fs::write(workdir.join("server.pem").as_std_path(), &content)
+            .await
+            .unwrap();
+
+        let mut ctx = make_ctx(&workdir);
+        ctx.max_read_bytes = 512;
+        let tool = FsRead::new();
+
+        // offset=4 starts inside the PEM body (after BEGIN on line index 3)
+        let res = tool
+            .execute(
+                serde_json::json!({"path": "server.pem", "offset": 4, "limit": 4}),
+                &ctx,
+            )
+            .await
+            .expect("streaming PEM segment should succeed");
+        let text = result_text(&res);
+        assert!(!text.contains("SECRETBODYLINE1"), "{text}");
+        assert!(!text.contains("SECRETBODYLINE2"), "{text}");
+        assert!(!text.contains("INLINELEAK"), "{text}");
+        assert!(text.contains("***"), "{text}");
+        assert!(text.contains("-----END RSA PRIVATE KEY-----"), "{text}");
+        assert!(text.contains("after-key-plain"), "{text}");
     }
 }

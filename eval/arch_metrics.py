@@ -2688,6 +2688,31 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #136 failed: must share case-insensitive is_context_length_error_body & is_reasoning_model_name across openai.rs/openai_responses.rs, handle refusal/content_filter/inline arguments in ResponsesSseParser, and remove legacy provider wording in stream_runner.rs",
     )
 
+    # 137. Twenty-Eighth-Pass Active-Context Backfill, Cold-Session Delete Fast-Path,
+    # Closed-Session Undo Guard, Streaming PEM Redaction & Safe TOML Override Escaping:
+    # - Read `self.ctx.snapshot().await` in `rt_turn.rs::backfill_missing_tool_results` (avoid full storage load);
+    # - Add `SessionManager::cancel_if_loaded` & `ServerSession::is_closed` and wire in `http.rs` delete/undo;
+    # - Track `in_pem_block` across skipped lines in `fs/read.rs::read_large_file_segment` (C-04);
+    # - Strip control chars & escape quotes/backslashes via `escape_toml_basic_string` in `init.rs`.
+    rt_turn_rs_28 = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt_turn.rs"))
+    sess_mgr_rs_28 = strip_test_module(read_text("crates/minicoding-app/src/server/session_mgr.rs"))
+    http_rs_28 = strip_test_module(read_text("crates/minicoding-app/src/server/http.rs"))
+    fs_read_rs_28 = strip_test_module(read_text("crates/minicoding-tools/src/fs/read.rs"))
+    init_rs_28 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/init.rs"))
+    record(
+        "twenty_eighth_pass_active_backfill_cold_delete_undo_guard_streaming_pem_and_toml_escape",
+        "self.ctx.snapshot().await" in rt_turn_rs_28
+        and "self.storage.load(&self.session.id)" not in rt_turn_rs_28
+        and "pub fn cancel_if_loaded(" in sess_mgr_rs_28
+        and "pub fn is_closed(" in sess_mgr_rs_28
+        and "cancel_if_loaded(&session_id)" in http_rs_28
+        and "session.is_closed()" in http_rs_28
+        and "fn advance_pem_block_state(" in fs_read_rs_28
+        and "fn redact_streaming_pem_line(" in fs_read_rs_28
+        and "fn escape_toml_basic_string(" in init_rs_28,
+        "Invariant #137 failed: must backfill missing tool results from ctx.snapshot(), skip cold lazy-load on DELETE via cancel_if_loaded, guard /undo with session.is_closed(), track PEM block state across offset in large fs.read segments, and sanitize TOML overrides via escape_toml_basic_string in init.rs",
+    )
+
     return checks
 
 

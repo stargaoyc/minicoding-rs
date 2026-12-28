@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 136,
-    "total": 136,
+    "passed": 137,
+    "total": 137,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -565,6 +565,10 @@
       "twenty_seventh_pass_responses_refusal_inline_args_shared_context_len_and_stream_doc_hygiene": {
         "passed": true,
         "detail": "Invariant #136 failed: must share case-insensitive is_context_length_error_body & is_reasoning_model_name across openai.rs/openai_responses.rs, handle refusal/content_filter/inline arguments in ResponsesSseParser, and remove legacy provider wording in stream_runner.rs"
+      },
+      "twenty_eighth_pass_active_backfill_cold_delete_undo_guard_streaming_pem_and_toml_escape": {
+        "passed": true,
+        "detail": "Invariant #137 failed: must backfill missing tool results from ctx.snapshot(), skip cold lazy-load on DELETE via cancel_if_loaded, guard /undo with session.is_closed(), track PEM block state across offset in large fs.read segments, and sanitize TOML overrides via escape_toml_basic_string in init.rs"
       }
     }
   }

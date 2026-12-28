@@ -129,6 +129,12 @@ impl ServerSession {
         self.shutdown.clone()
     }
 
+    /// 会话是否已被删除或关闭（供排队的控制操作如 `/undo` 跳过已销毁会话）。
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// 分配 seq 并广播事件；仅将非瞬态状态事件写入 1024 槽 `EventCursor` 历史环。
     ///
     /// 高频瞬态事件（`Token`/`ReasoningDelta`/`LlmRetrying`）仅分配单调递增 seq 并直通
@@ -781,6 +787,23 @@ impl SessionManager {
                 Ok(outcome)
             }
             Err(e) => Err(SessionManagerError::BuildFailed(e.to_string())),
+        }
+    }
+
+    /// 仅在会话已加载到内存时触发取消（供 `DELETE /sessions/{id}` 专用，避免为删除冷会话而懒加载整套 Runtime）。
+    #[must_use]
+    pub fn cancel_if_loaded(&self, session_id: &str) -> bool {
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned();
+        if let Some(s) = session {
+            s.actor.cancel();
+            true
+        } else {
+            false
         }
     }
 

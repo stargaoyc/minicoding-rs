@@ -568,11 +568,14 @@ impl Runtime {
         Box::pin(async move { self.run_turn(user_input).await })
     }
 
-    /// 为会话中"有 `tool_calls` 但缺 `tool_result`"的 assistant 消息补合成错误结果。
+    /// 为活跃上下文中"有 `tool_calls` 但缺 `tool_result`"的最后一条 assistant 消息补合成错误结果。
+    ///
+    /// 直接读取内存 `self.ctx.snapshot()` 而非全表 `self.storage.load()`：
+    /// 避免在长会话取消/超时/报错路径触发 O(N) 磁盘 I/O 与 JSON 反序列化，并防止
+    /// `ConversationOnly` 回溯后误将已回溯掉的未来 `tool_calls` 补写回活跃上下文。
     async fn backfill_missing_tool_results(&self) {
-        let Ok(msgs) = self.storage.load(&self.session.id).await else {
-            return;
-        };
+        let snap = self.ctx.snapshot().await;
+        let msgs = &snap.messages;
         let Some(asst) = msgs
             .iter()
             .rev()
