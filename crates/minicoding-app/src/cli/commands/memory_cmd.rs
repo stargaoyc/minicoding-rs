@@ -110,7 +110,9 @@ async fn clear_memory(long_term: bool, force: bool) -> Result<()> {
 
     if long_term {
         let legacy_path = dir.join("long_term.md");
-        if legacy_path.as_std_path().is_file() {
+        if std::fs::symlink_metadata(legacy_path.as_std_path())
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        {
             let _ = std::fs::remove_file(legacy_path.as_std_path());
             println!("历史 long_term.md 已移除");
         }

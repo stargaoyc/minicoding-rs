@@ -28,7 +28,7 @@ use std::sync::Arc;
 /// Server 端 Runtime 构造参数。
 #[derive(Debug, Clone)]
 pub struct ServerRuntimeParams {
-    /// LLM provider 类型（`openai`/`anthropic`/`ollama`）。
+    /// LLM provider 协议类型（`openai` / `openai-responses`）。
     pub provider_kind: String,
     /// 自定义 provider 显示名（用于日志/metrics/UI，不影响协议分派）。
     ///
@@ -37,7 +37,7 @@ pub struct ServerRuntimeParams {
     pub provider_name: Option<String>,
     /// API base URL。
     pub api_base: String,
-    /// API key（Ollama 可为空）。
+    /// API key（本机环回端点可为空）。
     pub api_key: String,
     /// 模型名称。
     pub model: String,

@@ -3265,6 +3265,33 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #152 failed: must redact mcp list transport summary, enforce project scope & single config load in mcp.rs, bound reads in mcp/config.rs & approval.rs, keep exec --output json --review single-JSON via execute_review_sensor, and track root entry counts in DiskSkillStore::list_skills",
     )
 
+    # 153. Forty-Fourth-Pass Builder Loopback Cloud-Key Stripping (Clap Env), Pre-Decode MCP Image/Audio Cap,
+    # Symlink-Safe Legacy Memory Removal, Pure-OpenAI Doc Hygiene & `script.rs` Split:
+    # - Route `sdk/builder.rs::inner_build_runtime` API-key override through `sdk::cred::resolve_effective_api_key`
+    #   so clap-inherited `OPENAI_API_KEY` is never leaked to loopback `--api-base` or loopback `reviewer` roles;
+    # - Reject oversized MCP Base64 images before `base64_decode` (`MAX_MCP_IMAGE_BASE64_BYTES`) and compute audio
+    #   size in O(1) via `estimate_base64_decoded_len` without decoding in `mcp/client/security.rs`;
+    # - Guard legacy `long_term.md` deletion with `symlink_metadata` in `cli/commands/memory_cmd.rs`;
+    # - Clean stale `anthropic`/`ollama` doc wording in `sdk/builder.rs` & `server/runtime_builder.rs`;
+    # - Split `hooks/engine/script.rs` inline tests into `hooks/engine/script_tests.rs` (< 600 LOC).
+    builder_44 = strip_test_module(read_text("crates/minicoding-app/src/sdk/builder.rs"))
+    rt_builder_44 = strip_test_module(read_text("crates/minicoding-app/src/server/runtime_builder.rs"))
+    mcp_sec_44 = strip_test_module(read_text("crates/minicoding-tools/src/mcp/client/security.rs"))
+    mem_cmd_44 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/memory_cmd.rs"))
+    script_loc_44 = len(read_text("crates/minicoding-core/src/hooks/engine/script.rs").splitlines())
+    record(
+        "forty_fourth_pass_builder_loopback_key_predecode_mcp_image_cap_mem_symlink_and_script_split",
+        "super::cred::resolve_effective_api_key(" in builder_44
+        and "anthropic" not in builder_44.lower()
+        and "anthropic" not in rt_builder_44.lower()
+        and "MAX_MCP_IMAGE_BASE64_BYTES" in mcp_sec_44
+        and "fn estimate_base64_decoded_len(" in mcp_sec_44
+        and "symlink_metadata(legacy_path.as_std_path())" in mem_cmd_44
+        and (REPO_ROOT / "crates/minicoding-core/src/hooks/engine/script_tests.rs").is_file()
+        and script_loc_44 < 600,
+        "Invariant #153 failed: must route sdk/builder.rs API key through resolve_effective_api_key, clean stale anthropic docs in builder/runtime_builder, cap MCP image Base64 before decoding + O(1) audio len in security.rs, guard memory_cmd.rs legacy deletion with symlink_metadata, and split script.rs tests into script_tests.rs",
+    )
+
     return checks
 
 

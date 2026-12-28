@@ -135,7 +135,7 @@ pub fn assemble_sdk_tool_registry(
 /// 从 CLI 参数构建 `Runtime`。
 ///
 /// `provider_override` 覆盖 `config.provider.default`（`--provider`），
-/// 决定调用哪家 provider 的 API 协议（`openai`/`anthropic`/`ollama`）。
+/// 决定使用的 `OpenAI` 兼容协议类型（`openai` / `openai-responses`）。
 /// `provider_name_override` 覆盖 `config.provider.name`（`--provider-name`），
 /// 设置自定义显示名用于日志/metrics，不影响协议分派。
 /// `mode` 控制会话加载方式（`--resume`/`--replay`/`--fork-session`）。
@@ -179,10 +179,16 @@ fn inner_build_runtime(
             RuntimeConfig::default()
         }
     };
-    // 1b. 先解析最终 `api_base`（CLI > 环境变量 > config.toml），再决定是否自动注入 `OPENAI_API_KEY`：
-    //     若用户将 `--api-base` 切往本机环回 OpenAI 兼容服务（如本地 Ollama `/v1`），
-    //     绝不自动附带宿主机云端 `OPENAI_API_KEY`（C-04 防密钥外泄）；显式 CLI `--api-key` 仍优先生效。
-    let prev_api_base_was_remote = !is_loopback_api_base(&config.provider.api_base);
+    // 1b. 先解析最终 `api_base`（CLI > 环境变量 > config.toml），再经单一事实源
+    //     `sdk::cred::resolve_effective_api_key` 解析有效密钥：
+    //     若目标指向本机环回 OpenAI 兼容服务（如本地 Ollama `/v1` / vLLM），绝不将 `config.toml` 云端密钥、
+    //     `clap` 自动回填的宿主 `OPENAI_API_KEY` 或 OS Keyring 外发至本机服务（C-04）。
+    let file_api_base = if config.provider.api_base.trim().is_empty() {
+        "https://api.openai.com/v1".to_string()
+    } else {
+        config.provider.api_base.clone()
+    };
+    let prev_api_base_was_remote = !is_loopback_api_base(&file_api_base);
     if let Ok(base) = std::env::var("OPENAI_API_BASE") {
         config.provider.api_base = base;
     }
@@ -203,10 +209,14 @@ fn inner_build_runtime(
     if let Ok(name) = std::env::var("MINICODING_PROVIDER_NAME") {
         config.provider.name = Some(name);
     }
-    // CLI 参数覆盖
-    if let Some(key) = api_key {
-        config.provider.api_key = key.to_string();
-    }
+    // CLI 参数覆盖：统一经 `resolve_effective_api_key` 剥离环回目标下被 `clap` 继承的云端 `OPENAI_API_KEY`。
+    config.provider.api_key = super::cred::resolve_effective_api_key(
+        api_key,
+        &config.provider.api_base,
+        &file_api_base,
+        &config.provider.api_key,
+        false,
+    );
     if let Some(m) = model {
         config.provider.model = m.to_string();
     }
@@ -235,7 +245,7 @@ fn inner_build_runtime(
     }
     if config.provider.model.trim().is_empty() {
         anyhow::bail!(
-            "未指定模型 ID：请通过 `--model <id>`、设置 `OPENAI_MODEL` 环境变量、在 `~/.minicoding/config.toml` 配置 `model`，或运行 `minicoding init` / `minicoding models list`"
+            "未指定模型 ID：请通过 `--model <id>`、设置 `OPENAI_MODEL` 环境变量、在 `~/.minicoding/config.toml` 配置 `model`，或运行 `minicoding init` / `minicoding models probe`"
         );
     }
 

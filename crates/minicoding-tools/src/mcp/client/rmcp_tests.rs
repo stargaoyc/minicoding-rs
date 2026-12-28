@@ -342,3 +342,39 @@ fn stdio_binary_sha256_verification_matches_and_rejects_tampered() {
     let missing = verify_stdio_binary_sha256("srv", "/nonexistent/mcp-bin-xyz", &expected);
     assert!(matches!(missing, Err(McpError::StartFailed { .. })));
 }
+
+#[test]
+fn convert_content_omits_oversized_mcp_image_before_decoding() {
+    let huge_b64 = "A".repeat(6 * 1024 * 1024);
+    let block: rmcp::model::ContentBlock = serde_json::from_value(serde_json::json!({
+        "type": "image",
+        "data": huge_b64,
+        "mimeType": "image/png",
+    }))
+    .expect("deserialize rmcp image content block");
+    let converted = convert_content(&[block]);
+    match converted {
+        minicoding_core::model::ToolContent::Text(msg) => {
+            assert!(msg.contains("mcp image omitted"), "{msg}");
+            assert!(msg.contains("exceeds 4 MiB limit"), "{msg}");
+        }
+        other => {
+            panic!("expected oversized image to be replaced with text placeholder, got {other:?}")
+        }
+    }
+
+    let audio_block: rmcp::model::ContentBlock = serde_json::from_value(serde_json::json!({
+        "type": "audio",
+        "data": "QUFBQQ==",
+        "mimeType": "audio/wav",
+    }))
+    .expect("deserialize rmcp audio content block");
+    let audio_converted = convert_content(&[audio_block]);
+    match audio_converted {
+        minicoding_core::model::ToolContent::Text(msg) => {
+            assert!(msg.contains("audio/wav"), "{msg}");
+            assert!(msg.contains("bytes~=4"), "{msg}");
+        }
+        other => panic!("expected audio text summary, got {other:?}"),
+    }
+}

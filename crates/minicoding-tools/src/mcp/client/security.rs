@@ -122,6 +122,20 @@ pub(super) fn convert_rmcp_tools(
     Ok((tools, hints))
 }
 
+/// 单张 MCP 图片解码后最大允许字节数（4 MiB，与多模态附件上限对齐，C-07）。
+const MAX_MCP_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Base64 编码上限：在解码分配内存前即拦截超大图片载荷，防止恶意 MCP server 借单帧图片 OOM。
+const MAX_MCP_IMAGE_BASE64_BYTES: usize = (MAX_MCP_IMAGE_BYTES / 3 + 2) * 4;
+
+/// O(1) 估算 Base64 字符串解码后的字节长度（无需堆分配解码整个音频/媒体块）。
+fn estimate_base64_decoded_len(s: &str) -> usize {
+    let trimmed = s.trim();
+    let pad = trimmed.bytes().rev().take_while(|&b| b == b'=').count();
+    (trimmed.len() / 4)
+        .saturating_mul(3)
+        .saturating_sub(pad.min(2))
+}
+
 /// 转换 rmcp `Vec<ContentBlock>` → minicoding `ToolContent`。
 pub(super) fn convert_content(blocks: &[ContentBlock]) -> ToolContent {
     if blocks.is_empty() {
@@ -137,16 +151,30 @@ fn convert_one(block: &ContentBlock) -> ToolContent {
     match block {
         ContentBlock::Text(t) => ToolContent::Text(t.text.clone()),
         ContentBlock::Image(img) => {
+            if img.data.len() > MAX_MCP_IMAGE_BASE64_BYTES {
+                return ToolContent::Text(format!(
+                    "[mcp image omitted: mime={}, encoded={} bytes exceeds 4 MiB limit]",
+                    img.mime_type,
+                    img.data.len()
+                ));
+            }
             let data = base64_decode(&img.data).unwrap_or_else(|| img.data.as_bytes().to_vec());
+            if data.len() > MAX_MCP_IMAGE_BYTES {
+                return ToolContent::Text(format!(
+                    "[mcp image omitted: mime={}, bytes={} exceeds 4 MiB limit]",
+                    img.mime_type,
+                    data.len()
+                ));
+            }
             ToolContent::Image {
                 mime: img.mime_type.clone(),
                 data,
             }
         }
         ContentBlock::Audio(a) => ToolContent::Text(format!(
-            "[audio content: mime={}, bytes={}]",
+            "[audio content: mime={}, bytes~={}]",
             a.mime_type,
-            base64_decode(&a.data).map_or(a.data.len(), |v| v.len())
+            estimate_base64_decoded_len(&a.data)
         )),
         ContentBlock::Resource(r) => ToolContent::Text(format!("{:?}", r.resource)),
         ContentBlock::ResourceLink(r) => ToolContent::Text(format!("resource: {}", r.uri)),

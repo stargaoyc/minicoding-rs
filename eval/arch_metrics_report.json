@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 152,
-    "total": 152,
+    "passed": 153,
+    "total": 153,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -629,6 +629,10 @@
       "forty_third_pass_mcp_redacted_summary_scope_bounded_reads_exec_json_review_and_skill_root_count": {
         "passed": true,
         "detail": "Invariant #152 failed: must redact mcp list transport summary, enforce project scope & single config load in mcp.rs, bound reads in mcp/config.rs & approval.rs, keep exec --output json --review single-JSON via execute_review_sensor, and track root entry counts in DiskSkillStore::list_skills"
+      },
+      "forty_fourth_pass_builder_loopback_key_predecode_mcp_image_cap_mem_symlink_and_script_split": {
+        "passed": true,
+        "detail": "Invariant #153 failed: must route sdk/builder.rs API key through resolve_effective_api_key, clean stale anthropic docs in builder/runtime_builder, cap MCP image Base64 before decoding + O(1) audio len in security.rs, guard memory_cmd.rs legacy deletion with symlink_metadata, and split script.rs tests into script_tests.rs"
       }
     }
   }
