@@ -195,7 +195,10 @@ fn map_runtime_err(err: minicoding_core::model::RuntimeError) -> HttpError {
     let status = match &err {
         minicoding_core::model::RuntimeError::TurnInProgress => StatusCode::CONFLICT,
         minicoding_core::model::RuntimeError::Config(msg)
-            if msg.contains("no entries") || msg.contains("mismatch") =>
+            if msg.contains("no entries")
+                || msg.contains("mismatch")
+                || msg.contains("无法仅回溯")
+                || msg.contains("已发生压缩") =>
         {
             StatusCode::CONFLICT
         }

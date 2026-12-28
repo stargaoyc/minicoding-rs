@@ -358,9 +358,8 @@ fn run_interactive_provider_wizard()
     let base_in = prompt_line(&format!("API Base [回车默认 {}]: ", detected.api_base))?;
     let custom_api_base = (!base_in.trim().is_empty()).then(|| base_in.trim().to_string());
     let effective_base = custom_api_base.as_deref().unwrap_or(detected.api_base);
-    let model_in = prompt_line("默认模型 ID（留空则通过 OPENAI_MODEL 或 config.toml 指定）: ")?;
-    let custom_model = (!model_in.trim().is_empty()).then(|| model_in.trim().to_string());
     let mut stored_in_keyring = false;
+    let mut probe_key = String::new();
 
     if is_loopback_api_base(effective_base) {
         println!(
@@ -373,19 +372,95 @@ fn run_interactive_provider_wizard()
         .unwrap_or_default();
         let trimmed_secret = secret.trim();
         if trimmed_secret.is_empty() {
+            let env_name = if detected.name == Some("deepseek") {
+                "DEEPSEEK_API_KEY"
+            } else {
+                "OPENAI_API_KEY"
+            };
             detected.api_key_ref = if detected.name == Some("deepseek") {
                 "env:DEEPSEEK_API_KEY"
             } else {
                 "env:OPENAI_API_KEY"
             };
+            if let Ok(env_val) = std::env::var(env_name)
+                && !env_val.trim().is_empty()
+            {
+                probe_key = env_val.trim().to_string();
+            }
         } else {
             crate::cli::cred::store_api_key(trimmed_secret)
                 .context("保存 API Key 至系统凭证存储失败")?;
             stored_in_keyring = true;
+            probe_key = trimmed_secret.to_string();
             println!("已将 API Key 安全写入系统 Keyring / 0600 凭证存储（C-04）。");
         }
     }
+
+    // 短超时（2s）自动探测当前 OpenAI 兼容网关可用模型列表，消除首次配置手敲模型 ID 拼错成本。
+    let custom_model = prompt_model_with_probe(effective_base, &probe_key)?;
     Ok((detected, custom_api_base, custom_model, stored_in_keyring))
+}
+
+/// 探测 `GET <api_base>/models` 并交互式引导选择默认模型 ID（探测为空时回退直接输入）。
+fn prompt_model_with_probe(effective_base: &str, probe_key: &str) -> Result<Option<String>> {
+    let probed_models = probe_models_best_effort(effective_base, probe_key);
+    if probed_models.is_empty() {
+        let model_in = prompt_line("默认模型 ID（留空则通过 OPENAI_MODEL 或 config.toml 指定）: ")?;
+        return Ok((!model_in.trim().is_empty()).then(|| model_in.trim().to_string()));
+    }
+    let shown: Vec<&str> = probed_models.iter().take(15).map(String::as_str).collect();
+    println!(
+        "已从 {effective_base}/models 探测到 {} 个可用模型（展示前 {} 个）：",
+        probed_models.len(),
+        shown.len()
+    );
+    for (idx, id) in shown.iter().enumerate() {
+        println!("  [{:>2}] {id}", idx + 1);
+    }
+    let model_in = prompt_line(&format!(
+        "输入编号 [1-{}] 或直接输入模型 ID（回车跳过）: ",
+        shown.len()
+    ))?;
+    Ok(resolve_probed_model_choice(&model_in, &shown))
+}
+
+/// 2 秒短超时 best-effort 探测 `GET <api_base>/models`（失败静默返回空列表，不阻断 `minicoding init`）。
+fn probe_models_best_effort(api_base: &str, api_key: &str) -> Vec<String> {
+    if !is_loopback_api_base(api_base) && api_key.trim().is_empty() {
+        return Vec::new();
+    }
+    let key = if is_loopback_api_base(api_base) {
+        ""
+    } else {
+        api_key
+    };
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return Vec::new();
+    };
+    rt.block_on(minicoding_providers::probe_openai_models(
+        api_base,
+        key,
+        Duration::from_secs(2),
+    ))
+    .unwrap_or_default()
+}
+
+/// 解析用户在探测候选列表中的输入：支持 1-based 编号或直接输入自定义模型 ID。
+fn resolve_probed_model_choice(input: &str, candidates: &[&str]) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(idx) = trimmed.parse::<usize>()
+        && idx >= 1
+        && idx <= candidates.len()
+    {
+        return Some(candidates[idx - 1].to_string());
+    }
+    Some(trimmed.to_string())
 }
 
 /// 执行 `minicoding init` 向导（终端交互模式下引导选择 Provider、确认模型并安全写入 Keyring）。
@@ -611,5 +686,23 @@ mod tests {
             toml::from_str(&cfg_text).expect("sanitized config must remain valid TOML");
         assert_eq!(parsed.provider.api_base, "https://example.com/v1[evil]");
         assert_eq!(parsed.provider.model, "custom-\"model\"\\v1");
+    }
+
+    #[test]
+    fn resolve_probed_model_choice_handles_index_custom_and_empty() {
+        let list = ["gpt-4o", "deepseek-chat", "qwen2.5-coder:32b"];
+        assert_eq!(
+            resolve_probed_model_choice("2\n", &list).as_deref(),
+            Some("deepseek-chat")
+        );
+        assert_eq!(
+            resolve_probed_model_choice("  custom-model  ", &list).as_deref(),
+            Some("custom-model")
+        );
+        assert_eq!(
+            resolve_probed_model_choice("99", &list).as_deref(),
+            Some("99")
+        );
+        assert_eq!(resolve_probed_model_choice("   \n", &list), None);
     }
 }

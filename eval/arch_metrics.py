@@ -3134,6 +3134,39 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #148 failed: must fast-skip binary files + bound reads in fs/grep.rs, killpg on hook pipe drain timeout, enforce SQLite title_locked, emit ACP usage_update & session_info_update, guard models.json symlinks + remote-to-loopback redirects in catalog_sync.rs, and expose `minicoding models probe`",
     )
 
+    # 149. Fortieth-Pass Windows Suspended+NoWindow Sandbox Fix, ScriptHook AppContainer Parity,
+    # Control-API 409 Rewind Mapping, Init Live `/models` Selection, Skill Listing Size Check & `background.rs` Split:
+    # - Combine `CREATE_SUSPENDED | CREATE_NO_WINDOW` in `minicoding-sandbox/src/windows.rs::apply` so Windows
+    #   sandboxed commands keep both suspended-start hardening and zero console flash;
+    # - Remove post-apply `creation_flags` overwrite (fixing Windows `CREATE_SUSPENDED` clobber) and wire
+    #   `driver.spawn_sandboxed` (`run_sandboxed_script_hook`) in `hooks/engine/script.rs`;
+    # - Deduplicate `creation_flags` in `git/apply.rs`;
+    # - Map post-compaction `ConversationOnly` rewind errors to HTTP 409 Conflict in `server/control_api.rs`;
+    # - Wire 2s best-effort `probe_openai_models` (`probe_models_best_effort` / `resolve_probed_model_choice`)
+    #   into interactive `minicoding init` (`cli/commands/init.rs`);
+    # - Cache `(SkillInfo, len)` in `DiskSkillStore::list_skills` (`skills/mod.rs`) and split `shell/background.rs`
+    #   tests into `shell/background_tests.rs` (< 650 LOC).
+    win_sb_40 = strip_test_module(read_text("crates/minicoding-sandbox/src/windows.rs"))
+    script_40 = strip_test_module(read_text("crates/minicoding-core/src/hooks/engine/script.rs"))
+    ctrl_40 = strip_test_module(read_text("crates/minicoding-app/src/server/control_api.rs"))
+    init_40 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/init.rs"))
+    skills_40 = strip_test_module(read_text("crates/minicoding-store/src/memory/skills/mod.rs"))
+    bg_loc_40 = len(read_text("crates/minicoding-tools/src/shell/background.rs").splitlines())
+    record(
+        "fortieth_pass_win_suspended_no_window_script_appcontainer_init_probe_409_rewind_skill_len_and_bg_split",
+        "CREATE_SUSPENDED | CREATE_NO_WINDOW" in win_sb_40
+        and "driver_bg.spawn_sandboxed(&policy_bg, &spec)" in script_40
+        and "async fn run_sandboxed_script_hook(" in script_40
+        and script_40.count("creation_flags(0x0800_0000)") == 1
+        and "无法仅回溯" in ctrl_40
+        and "fn probe_models_best_effort(" in init_40
+        and "fn resolve_probed_model_choice(" in init_40
+        and "m.len() == *expected_len" in skills_40
+        and (REPO_ROOT / "crates/minicoding-tools/src/shell/background_tests.rs").is_file()
+        and bg_loc_40 < 650,
+        "Invariant #149 failed: must combine CREATE_SUSPENDED | CREATE_NO_WINDOW in windows.rs, fix post-apply creation_flags overwrite & wire spawn_sandboxed in script.rs, map post-compact rewind to 409 in control_api.rs, probe live /models in init.rs, validate SKILL.md byte len in list_skills, and split shell/background.rs tests into background_tests.rs",
+    )
+
     return checks
 
 

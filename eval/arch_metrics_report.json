@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 148,
-    "total": 148,
+    "passed": 149,
+    "total": 149,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -613,6 +613,10 @@
       "thirty_ninth_pass_grep_binary_skip_hook_drain_killpg_title_locked_acp_usage_and_models_probe": {
         "passed": true,
         "detail": "Invariant #148 failed: must fast-skip binary files + bound reads in fs/grep.rs, killpg on hook pipe drain timeout, enforce SQLite title_locked, emit ACP usage_update & session_info_update, guard models.json symlinks + remote-to-loopback redirects in catalog_sync.rs, and expose `minicoding models probe`"
+      },
+      "fortieth_pass_win_suspended_no_window_script_appcontainer_init_probe_409_rewind_skill_len_and_bg_split": {
+        "passed": true,
+        "detail": "Invariant #149 failed: must combine CREATE_SUSPENDED | CREATE_NO_WINDOW in windows.rs, fix post-apply creation_flags overwrite & wire spawn_sandboxed in script.rs, map post-compact rewind to 409 in control_api.rs, probe live /models in init.rs, validate SKILL.md byte len in list_skills, and split shell/background.rs tests into background_tests.rs"
       }
     }
   }

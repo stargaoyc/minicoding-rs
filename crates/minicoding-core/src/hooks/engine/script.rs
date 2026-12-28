@@ -183,6 +183,47 @@ async fn run_script_hook(
     #[cfg(not(windows))]
     let expanded = expand_placeholders(command_template, &input);
 
+    // 1b. 若 OS 沙箱驱动支持原生隔离启动（如 Win10/11 AppContainer `CreateProcessW`），
+    //     优先走驱动原生启动路径，确保 Hook 与 `shell.run` / `git.apply` 享有同等 Tier 2 隔离（C-26）。
+    if let (Some(driver), Some(policy)) = (sandbox_driver.as_ref(), sandbox_policy.as_ref()) {
+        let mut env_map = std::collections::HashMap::new();
+        for env_name in ENV_WHITELIST {
+            if let Ok(value) = std::env::var(env_name) {
+                env_map.insert((*env_name).to_string(), value);
+            }
+        }
+        let spec = minicoding_core::sandbox::SandboxedCommandSpec {
+            program: if cfg!(windows) {
+                "cmd.exe".to_string()
+            } else {
+                "sh".to_string()
+            },
+            args: if cfg!(windows) {
+                vec!["/C".to_string(), expanded.clone()]
+            } else {
+                vec!["-c".to_string(), expanded.clone()]
+            },
+            workdir: input.cwd.clone(),
+            env: env_map,
+            pipe_stdin: true,
+        };
+        let driver_bg = Arc::clone(driver);
+        let policy_bg = policy.clone();
+        let maybe_proc =
+            tokio::task::spawn_blocking(move || driver_bg.spawn_sandboxed(&policy_bg, &spec))
+                .await
+                .map_err(|e| {
+                    HookError::Internal(format!("sandbox spawn join failed for hook `{name}`: {e}"))
+                })?
+                .map_err(|e| {
+                    HookError::Internal(format!("sandbox spawn failed for hook `{name}`: {e}"))
+                })?;
+        if let Some(proc) = maybe_proc {
+            let json = protocol::encode_input(&input)?;
+            return run_sandboxed_script_hook(name, proc, json, timeout).await;
+        }
+    }
+
     // 2. 构造子进程命令（Unix: sh -c，Windows: cmd /C）。
     let mut command = if cfg!(windows) {
         let mut c = Command::new("cmd");
@@ -220,8 +261,7 @@ async fn run_script_hook(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    // 注意：绝不在 `driver.apply` 之后再次调用 `creation_flags(...)`，以免覆盖 Windows 沙箱设置的 `CREATE_SUSPENDED`。
     // 新进程组 + 超时 killpg（见 helper）。
     setup_process_group(&mut command);
 
@@ -357,6 +397,104 @@ async fn run_script_hook(
 
     // 7. 退出码映射（0=正常解析、2=deny、其他=错误）。
     let code = wait_status.code().unwrap_or(-1);
+    protocol::map_exit_code(code, &stdout, &stderr, name)
+}
+
+/// 限时回收隔离 Hook 的阻塞管道读取任务；超时触发强杀与 abort，防孙进程握管挂起（C-07）。
+async fn drain_sandboxed_hook_pipe(
+    task: &mut tokio::task::JoinHandle<(Vec<u8>, bool)>,
+    handle: &dyn minicoding_core::sandbox::SandboxedChildHandle,
+    hook_name: &str,
+    stream_label: &str,
+) -> Vec<u8> {
+    let (bytes, truncated) = match tokio::time::timeout(Duration::from_secs(2), &mut *task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => (Vec::new(), false),
+        Err(_) => {
+            let _ = handle.kill();
+            task.abort();
+            (Vec::new(), false)
+        }
+    };
+    if truncated {
+        tracing::warn!(
+            hook = hook_name,
+            stream = stream_label,
+            max = MAX_STDOUT_BYTES,
+            "sandboxed hook output exceeded cap and was truncated"
+        );
+    }
+    bytes
+}
+
+/// 驱动原生隔离进程（如 Win10/11 `AppContainer`）执行 `ScriptHook`：并发喂入 stdin JSON + 有界流式读写 + 超时强杀。
+async fn run_sandboxed_script_hook(
+    name: &str,
+    mut proc: minicoding_core::sandbox::SandboxedProcess,
+    json: String,
+    timeout: Duration,
+) -> Result<HookOutput, HookError> {
+    let stdin_file = proc.stdin.take();
+    let stdout_file = proc.stdout.take();
+    let stderr_file = proc.stderr.take();
+    let handle = Arc::new(proc.handle);
+
+    let mut stdin_task = tokio::task::spawn_blocking(move || {
+        if let Some(mut f) = stdin_file {
+            use std::io::Write as _;
+            let _ = f.write_all(json.as_bytes());
+            let _ = f.write_all(b"\n");
+        }
+    });
+    let mut stdout_task = tokio::task::spawn_blocking(move || {
+        stdout_file.map_or((Vec::new(), false), |mut f| {
+            minicoding_core::util::read_std_pipe_capped(&mut f, MAX_STDOUT_BYTES)
+        })
+    });
+    let mut stderr_task = tokio::task::spawn_blocking(move || {
+        stderr_file.map_or((Vec::new(), false), |mut f| {
+            minicoding_core::util::read_std_pipe_capped(&mut f, MAX_STDOUT_BYTES)
+        })
+    });
+    let wait_handle = Arc::clone(&handle);
+    let mut wait_task = tokio::task::spawn_blocking(move || wait_handle.wait_exit_code());
+
+    let code = match tokio::time::timeout(timeout, &mut wait_task).await {
+        Ok(Ok(Ok(c))) => c.unwrap_or(-1),
+        wait_err => {
+            let _ = handle.kill();
+            stdin_task.abort();
+            stdout_task.abort();
+            stderr_task.abort();
+            wait_task.abort();
+            return match wait_err {
+                Ok(Ok(Err(e))) => Err(HookError::Internal(format!(
+                    "sandboxed hook `{name}` wait failed: {e}"
+                ))),
+                Ok(Err(e)) => Err(HookError::Internal(format!(
+                    "sandboxed hook `{name}` wait join failed: {e}"
+                ))),
+                Err(_) => Err(HookError::Timeout {
+                    name: name.to_string(),
+                    timeout_sec: u32::try_from(timeout.as_secs()).unwrap_or(u32::MAX),
+                }),
+                Ok(Ok(Ok(_))) => unreachable!(),
+            };
+        }
+    };
+
+    if tokio::time::timeout(Duration::from_secs(1), &mut stdin_task)
+        .await
+        .is_err()
+    {
+        stdin_task.abort();
+    }
+    let stdout_bytes =
+        drain_sandboxed_hook_pipe(&mut stdout_task, handle.as_ref().as_ref(), name, "stdout").await;
+    let stderr_bytes =
+        drain_sandboxed_hook_pipe(&mut stderr_task, handle.as_ref().as_ref(), name, "stderr").await;
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = minicoding_core::policy::redact(&String::from_utf8_lossy(&stderr_bytes));
     protocol::map_exit_code(code, &stdout, &stderr, name)
 }
 

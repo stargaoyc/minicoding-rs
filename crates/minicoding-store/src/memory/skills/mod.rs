@@ -28,14 +28,17 @@ struct CachedSkill {
     len: u64,
 }
 
+/// 目录扫描结果缓存快照：`（扫描时刻，每个技能 (SkillInfo, SKILL.md 字节长度)）`。
+type CachedSkillListing = (OffsetDateTime, Vec<(SkillInfo, u64)>);
+
 /// 磁盘技能存储：扫描全局 + 项目两级 `skills/` 目录。
 pub struct DiskSkillStore {
     global_dir: Utf8PathBuf,
     project_dir: Mutex<Utf8PathBuf>,
     /// 进程内缓存（技能名 → 内容），`std::sync::Mutex` 临界区不跨 await。
     cache: Mutex<std::collections::HashMap<String, CachedSkill>>,
-    /// 目录扫描结果缓存（mtime 变化时失效）。
-    listing: Mutex<Option<(OffsetDateTime, Vec<SkillInfo>)>>,
+    /// 目录扫描结果缓存（记录扫描时刻与每个技能 `(SkillInfo, SKILL.md 字节长度)`，防同秒原地修改漏失效）。
+    listing: Mutex<Option<CachedSkillListing>>,
 }
 
 impl DiskSkillStore {
@@ -252,25 +255,34 @@ impl SkillStore for DiskSkillStore {
                             .modified()
                             .is_ok_and(|t| OffsetDateTime::from(t) <= *cached_at),
                         // 根目录不存在或不可用时，仅当缓存中无来自该根的条目才可视为未变更
-                        _ => !cached.iter().any(|info| info.source.starts_with(d)),
+                        _ => !cached.iter().any(|(info, _)| info.source.starts_with(d)),
                     }
                 });
-                let files_unchanged = cached.iter().all(|info| {
+                let files_unchanged = cached.iter().all(|(info, expected_len)| {
                     let skill_md = info.source.join(SKILL_FILE);
                     std::fs::symlink_metadata(skill_md.as_std_path()).is_ok_and(|m| {
                         !m.file_type().is_symlink()
                             && m.is_file()
+                            && m.len() == *expected_len
                             && m.modified()
                                 .is_ok_and(|t| OffsetDateTime::from(t) <= *cached_at)
                     })
                 });
                 if roots_unchanged && files_unchanged {
-                    return cached.clone();
+                    return cached.iter().map(|(info, _)| info.clone()).collect();
                 }
             }
             let skills = self.scan_dirs();
+            let stamped: Vec<(SkillInfo, u64)> = skills
+                .iter()
+                .map(|info| {
+                    let len = std::fs::symlink_metadata(info.source.join(SKILL_FILE).as_std_path())
+                        .map_or(0, |m| m.len());
+                    (info.clone(), len)
+                })
+                .collect();
             let now = OffsetDateTime::now_utc();
-            *listing = Some((now, skills.clone()));
+            *listing = Some((now, stamped));
             skills
         } else {
             self.scan_dirs()

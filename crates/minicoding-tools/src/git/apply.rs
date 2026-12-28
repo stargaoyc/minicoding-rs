@@ -275,11 +275,6 @@ impl Tool for GitApply {
             cmd.env_clear();
             cmd.envs(&env);
             #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.as_std_mut().creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            }
-            #[cfg(windows)]
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
             // 在 stdio 配置前应用 OS 沙箱，兼容 bwrap 包装替换 `*cmd`。

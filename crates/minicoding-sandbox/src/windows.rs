@@ -21,6 +21,8 @@ use std::io;
 
 /// `CREATE_SUSPENDED`：进程创建后挂起主线程，等待 `ResumeThread`。
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
+/// `CREATE_NO_WINDOW`：隐藏控制台子进程窗口，与 `CREATE_SUSPENDED` 合并设置避免覆盖调用方无窗标志。
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Windows Mandatory Label SID 权威标识（`SECURITY_MANDATORY_LABEL_AUTHORITY` = `{0,0,0,0,0,16}`）。
 const MANDATORY_LABEL_AUTHORITY: [u8; 6] = [0, 0, 0, 0, 0, 16];
@@ -221,7 +223,9 @@ impl SandboxDriver for WindowsJobDriver {
                 // 交错导致的策略错配（A 的 apply 后 B 的 apply 插入，B 的
                 // post_spawn 取到 A 的策略）。
                 use std::os::windows::process::CommandExt;
-                cmd.creation_flags(CREATE_SUSPENDED);
+                // `CommandExt::creation_flags` 为覆写语义而非按位或：同时保留 CREATE_SUSPENDED 与 CREATE_NO_WINDOW，
+                // 确保先挂起绑定 Job/令牌硬化再恢复，且桌面 GUI 下不闪烁控制台黑窗。
+                cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
                 Ok(SpawnHandle::with_policy(policy.clone()))
             }
             SandboxPolicy::ExternalSandbox | SandboxPolicy::DangerFullAccess => {
