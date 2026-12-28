@@ -2824,7 +2824,10 @@ def evaluate_invariants() -> dict[str, dict]:
         "struct BrowseAuditCoalescer" in workspace_31
         and "BROWSE_AUDIT_COALESCER" in workspace_31
         and "if rest.trim().is_empty()" in fs_read_31
-        and "fn parse_hunk_header(" in git_apply_31
+        and (
+            "fn parse_hunk_header(" in git_apply_31
+            or "unified_diff_header_lines(" in git_apply_31
+        )
         and "fn patch_header_lines(" in patch_rules_31
         and "fn read_handoff_context_snapshot(" in subagent_31
         and "MAX_HANDOFF_SCAN_ENTRIES" in subagent_31
@@ -2836,6 +2839,37 @@ def evaluate_invariants() -> dict[str, dict]:
         and (REPO_ROOT / "crates/minicoding-tools/src/web/fetch_tests.rs").is_file()
         and web_fetch_loc_31 < 500,
         "Invariant #140 failed: must coalesce workspace browse audits, align inline PEM newline in fs/read.rs, track hunk counts in git/apply.rs, wire read-only task.list + bounded .minicoding/handoff/ + CI closing-tag escape in sdk/subagent.rs, and split web/fetch.rs tests into fetch_tests.rs",
+    )
+
+    # 141. Thirty-Second-Pass Streaming Shadow Git Blob Cap & Split, VCS Case-Insensitive Orphan Guard,
+    # Team/Handoff Excludes, Shared Unified-Diff Hunk Parser & CLI `@file` Escape + Dynamic Workdir:
+    # - Split `read_shadow_blob`/`compute_shadow_diff` into `checkpoint_diff.rs` with bounded `Stdio::piped` +
+    #   `stdout.take(max_bytes + 1)` streaming cap + kill on overflow (C-07);
+    # - Exclude `:!.minicoding/team` & `:!.minicoding/handoff` from `SHADOW_EXCLUDES` and guard VCS orphan
+    #   deletion case-insensitively with Win32 trailing dot/space trimming in `checkpoint.rs`;
+    # - Share `unified_diff_header_lines` from `minicoding_core::util` across `patch_rules.rs` & `git/apply.rs`;
+    # - Escape `</file_ref>` case-insensitively (C-05), refresh `helper.workdir` dynamically per prompt, and
+    #   constrain `@` completion directories via `resolve_under` in `cli/session/interactive.rs`.
+    cp_rs_32 = strip_test_module(read_text("crates/minicoding-store/src/checkpoint.rs"))
+    cp_diff_32 = strip_test_module(read_text("crates/minicoding-store/src/checkpoint_diff.rs"))
+    util_mod_32 = strip_test_module(read_text("crates/minicoding-core/src/util/mod.rs"))
+    interactive_32 = strip_test_module(read_text("crates/minicoding-app/src/cli/session/interactive.rs"))
+    record(
+        "thirty_second_pass_streaming_shadow_blob_shared_hunk_parser_and_cli_file_ref_escape",
+        "fn read_shadow_blob_capped(" in cp_diff_32
+        and "Stdio::piped()" in cp_diff_32
+        and "child.kill()" in cp_diff_32
+        and '":!.minicoding/team"' in cp_rs_32
+        and '":!.minicoding/handoff"' in cp_rs_32
+        and "trim_end_matches(['.', ' '])" in cp_rs_32
+        and len(read_text("crates/minicoding-store/src/checkpoint.rs").splitlines()) < 850
+        and "pub fn unified_diff_header_lines(" in util_mod_32
+        and "crate::util::unified_diff_header_lines(" in patch_rules_31
+        and "minicoding_core::util::unified_diff_header_lines(" in git_apply_31
+        and 'escape_closing_tag_ci(&content, "</file_ref>")' in interactive_32
+        and "helper.workdir = rt.workspace_snapshot().workdir;" in interactive_32
+        and "resolve_under(&self.workdir, dir_rel)" in interactive_32,
+        "Invariant #141 failed: must stream-cap Shadow Git blobs in checkpoint_diff.rs, exclude .minicoding/team & handoff + case-insensitive VCS guard in checkpoint.rs, share unified_diff_header_lines across patch_rules.rs & git/apply.rs, and escape </file_ref> + refresh/resolve @file workdir in interactive.rs",
     )
 
     return checks

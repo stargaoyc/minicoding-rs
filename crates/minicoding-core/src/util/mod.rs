@@ -380,6 +380,92 @@ pub async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(
     (buf, truncated)
 }
 
+/// 解析 unified diff hunk 头部 `@@ -old_start[,old_count] +new_start[,new_count] @@`，
+/// 返回 `(old_count, new_count)`（省略 count 时按标准 diff 语义默认为 1）。
+///
+/// 由 `policy::patch_rules` 与 `tools::git::apply` 共享，保证 L0 策略层与执行层对 hunk 边界的判定严格一致。
+#[must_use]
+pub fn parse_unified_diff_hunk_header(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let end = rest.find(" @@")?;
+    let range_spec = &rest[..end];
+    let (old_part, new_part) = range_spec.split_once(" +")?;
+    let parse_count = |part: &str| -> Option<usize> {
+        if let Some((start, count)) = part.split_once(',') {
+            let _ = start.parse::<usize>().ok()?;
+            count.parse::<usize>().ok()
+        } else {
+            let _ = part.parse::<usize>().ok()?;
+            Some(1)
+        }
+    };
+    Some((parse_count(old_part)?, parse_count(new_part)?))
+}
+
+/// 若当前处于活跃 unified diff hunk 内且 `line` 符合标准 hunk 正文前缀，扣减剩余行数并返回 `true`；
+/// 否则清零剩余计数并返回 `false`，交由文件头校验 fail-closed 处理。
+pub fn consume_unified_diff_hunk_line(
+    line: &str,
+    old_rem: &mut usize,
+    new_rem: &mut usize,
+) -> bool {
+    if *old_rem == 0 && *new_rem == 0 {
+        return false;
+    }
+    if (line.starts_with(' ') || line.is_empty()) && *old_rem > 0 && *new_rem > 0 {
+        *old_rem -= 1;
+        *new_rem -= 1;
+        return true;
+    }
+    if line.starts_with('-') && *old_rem > 0 {
+        *old_rem -= 1;
+        return true;
+    }
+    if line.starts_with('+') && *new_rem > 0 {
+        *new_rem -= 1;
+        return true;
+    }
+    if line.starts_with("\\ ") {
+        return true;
+    }
+    *old_rem = 0;
+    *new_rem = 0;
+    false
+}
+
+/// 过滤掉 unified diff 合法 hunk 正文行，仅返回文件头与元信息行（单一事实源）。
+///
+/// 仅在已见合法文件头后才进入 hunk 计数；遇到非 hunk 前缀行或计数耗尽立即退出 hunk 并按文件头 fail-closed 检查。
+#[must_use]
+pub fn unified_diff_header_lines(patch: &str) -> Vec<&str> {
+    let mut headers = Vec::new();
+    let mut saw_file_header = false;
+    let mut old_rem = 0usize;
+    let mut new_rem = 0usize;
+    for line in patch.lines() {
+        if consume_unified_diff_hunk_line(line, &mut old_rem, &mut new_rem) {
+            continue;
+        }
+        if saw_file_header && let Some((oc, nc)) = parse_unified_diff_hunk_header(line) {
+            old_rem = oc;
+            new_rem = nc;
+            continue;
+        }
+        if line.starts_with("diff --git ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+            || line.starts_with("rename from ")
+            || line.starts_with("rename to ")
+            || line.starts_with("copy from ")
+            || line.starts_with("copy to ")
+        {
+            saw_file_header = true;
+        }
+        headers.push(line);
+    }
+    headers
+}
+
 #[cfg(test)]
 mod path_tests {
     use super::normalize_lexical_rel_path as norm;

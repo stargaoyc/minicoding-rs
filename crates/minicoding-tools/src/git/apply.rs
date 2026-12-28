@@ -20,52 +20,6 @@ fn validate_patch_paths(patch: &str) -> Result<(), ToolError> {
     extract_and_validate_patch_targets(patch).map(|_| ())
 }
 
-/// 解析 unified diff hunk 头部 `@@ -old_start[,old_count] +new_start[,new_count] @@`，
-/// 返回 `(old_count, new_count)`（省略 count 时按标准 diff 语义默认为 1）。
-fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
-    let rest = line.strip_prefix("@@ -")?;
-    let end = rest.find(" @@")?;
-    let range_spec = &rest[..end];
-    let (old_part, new_part) = range_spec.split_once(" +")?;
-    let parse_count = |part: &str| -> Option<usize> {
-        if let Some((start, count)) = part.split_once(',') {
-            let _ = start.parse::<usize>().ok()?;
-            count.parse::<usize>().ok()
-        } else {
-            let _ = part.parse::<usize>().ok()?;
-            Some(1)
-        }
-    };
-    Some((parse_count(old_part)?, parse_count(new_part)?))
-}
-
-/// 若当前处于活跃 hunk 内且 `line` 符合标准 hunk 正文前缀，扣减剩余行数并返回 `true`；
-/// 否则清零剩余计数并返回 `false`，交由文件头校验 fail-closed 处理。
-fn consume_hunk_body_line(line: &str, old_rem: &mut usize, new_rem: &mut usize) -> bool {
-    if *old_rem == 0 && *new_rem == 0 {
-        return false;
-    }
-    if (line.starts_with(' ') || line.is_empty()) && *old_rem > 0 && *new_rem > 0 {
-        *old_rem -= 1;
-        *new_rem -= 1;
-        return true;
-    }
-    if line.starts_with('-') && *old_rem > 0 {
-        *old_rem -= 1;
-        return true;
-    }
-    if line.starts_with('+') && *new_rem > 0 {
-        *new_rem -= 1;
-        return true;
-    }
-    if line.starts_with("\\ ") {
-        return true;
-    }
-    *old_rem = 0;
-    *new_rem = 0;
-    false
-}
-
 fn extract_and_validate_patch_targets(patch: &str) -> Result<Vec<String>, ToolError> {
     if patch.len() > MAX_PATCH_BYTES {
         return Err(ToolError::InvalidInput(format!(
@@ -76,18 +30,8 @@ fn extract_and_validate_patch_targets(patch: &str) -> Result<Vec<String>, ToolEr
     }
     let mut bad: Option<String> = None;
     let mut targets: Vec<String> = Vec::new();
-    let mut saw_file_header = false;
-    let mut old_rem = 0usize;
-    let mut new_rem = 0usize;
-    'outer: for line in patch.lines() {
-        if consume_hunk_body_line(line, &mut old_rem, &mut new_rem) {
-            continue;
-        }
-        if saw_file_header && let Some((oc, nc)) = parse_hunk_header(line) {
-            old_rem = oc;
-            new_rem = nc;
-            continue;
-        }
+    // 复用 `minicoding_core::util::unified_diff_header_lines` 单一事实源，与 L0 策略层保持严格同口径。
+    'outer: for line in minicoding_core::util::unified_diff_header_lines(patch) {
         let trimmed = line.trim();
         if matches!(
             trimmed,
@@ -126,7 +70,6 @@ fn extract_and_validate_patch_targets(patch: &str) -> Result<Vec<String>, ToolEr
                     targets.push(rel);
                 }
             }
-            saw_file_header = true;
             continue;
         } else {
             continue;
@@ -137,7 +80,6 @@ fn extract_and_validate_patch_targets(patch: &str) -> Result<Vec<String>, ToolEr
             bad = Some(raw.to_string());
             break 'outer;
         }
-        saw_file_header = true;
         if let Some(rel) = normalize_patch_target(raw) {
             targets.push(rel);
         }

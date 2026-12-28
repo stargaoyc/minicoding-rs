@@ -195,6 +195,9 @@ async fn run_interactive_inner(rt: &Runtime) -> i32 {
     let mut consecutive_ctrlc: u8 = 0;
 
     loop {
+        if let Some(helper) = rl.helper_mut() {
+            helper.workdir = rt.workspace_snapshot().workdir;
+        }
         let prompt_str = build_dynamic_prompt(rt).await;
         let line = match rl.readline(&prompt_str) {
             Ok(line) => line,
@@ -700,7 +703,7 @@ impl Completer for AtFileHelper {
         }
         let workdir = self.workdir.as_std_path();
 
-        // prefix 拆 (目录部分, 文件名前缀)
+        // prefix 拆 (目录部分, 文件名前缀)；拒绝逃出工作区的绝对路径或 `..` 目录段
         let (dir_rel, name_prefix) = match prefix.rfind('/') {
             Some(i) => (&prefix[..=i], &prefix[i + 1..]),
             None => ("", prefix),
@@ -708,7 +711,11 @@ impl Completer for AtFileHelper {
         let scan_dir = if dir_rel.is_empty() {
             workdir.to_path_buf()
         } else {
-            workdir.join(dir_rel)
+            let Ok(resolved) = minicoding_core::policy::resolve_under(&self.workdir, dir_rel)
+            else {
+                return Ok((pos, Vec::new()));
+            };
+            resolved.into_std_path_buf()
         };
         let mut candidates = Vec::new();
         let Ok(entries) = std::fs::read_dir(&scan_dir) else {
@@ -795,9 +802,12 @@ fn expand_at_refs(line: &str, workdir: &camino::Utf8PathBuf) -> String {
                         } else {
                             safe_text
                         };
+                        // C-05：对注入正文的闭合标签做大小写不敏感转义，防止文件内容逃逸 `<file_ref>` 数据边界。
+                        let bounded_content =
+                            minicoding_core::util::escape_closing_tag_ci(&content, "</file_ref>");
                         let _ = write!(
                             attachments,
-                            "\n<file_ref path=\"{path_ref}\">\n{content}\n</file_ref>"
+                            "\n<file_ref path=\"{path_ref}\">\n{bounded_content}\n</file_ref>"
                         );
                     }
                     Err(e) => {

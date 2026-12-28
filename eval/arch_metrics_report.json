@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 140,
-    "total": 140,
+    "passed": 141,
+    "total": 141,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -581,6 +581,10 @@
       "thirty_first_pass_browse_audit_coalescer_pem_newline_hunk_apply_subagent_handoff_and_fetch_split": {
         "passed": true,
         "detail": "Invariant #140 failed: must coalesce workspace browse audits, align inline PEM newline in fs/read.rs, track hunk counts in git/apply.rs, wire read-only task.list + bounded .minicoding/handoff/ + CI closing-tag escape in sdk/subagent.rs, and split web/fetch.rs tests into fetch_tests.rs"
+      },
+      "thirty_second_pass_streaming_shadow_blob_shared_hunk_parser_and_cli_file_ref_escape": {
+        "passed": true,
+        "detail": "Invariant #141 failed: must stream-cap Shadow Git blobs in checkpoint_diff.rs, exclude .minicoding/team & handoff + case-insensitive VCS guard in checkpoint.rs, share unified_diff_header_lines across patch_rules.rs & git/apply.rs, and escape </file_ref> + refresh/resolve @file workdir in interactive.rs"
       }
     }
   }

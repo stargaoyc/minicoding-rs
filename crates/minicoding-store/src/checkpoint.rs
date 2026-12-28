@@ -9,8 +9,7 @@
 
 use camino::{Utf8Path, Utf8PathBuf};
 use minicoding_core::journal::{
-    CheckpointRecord, CheckpointStore, DiffEntry, FileChange, JournalError, RewindMode,
-    RewindReport,
+    CheckpointRecord, CheckpointStore, DiffEntry, JournalError, RewindMode, RewindReport,
 };
 use minicoding_core::model::SessionId;
 use minicoding_core::paths;
@@ -28,12 +27,8 @@ use time::OffsetDateTime;
 
 /// 单会话保留的最大检查点数（C-07 防无界增长）。
 const MAX_CHECKPOINTS_PER_SESSION: usize = 64;
-/// 单次 Shadow Git diff 最多展示文件数（C-07 防超大变更撑爆响应）。
-const MAX_DIFF_FILES: usize = 64;
-/// 单文件 diff blob 读取上限（64 KiB，对齐 Web `/workspace/read` 截断上限）。
-const MAX_DIFF_BLOB_BYTES: usize = 64 * 1024;
 
-/// Shadow Git 排除路径规范（永不纳入用户 `.git`、嵌套子代理 worktree 或任意层级的构建/依赖目录）。
+/// Shadow Git 排除路径规范（永不纳入用户 `.git`、嵌套子代理 worktree/协作状态/交接上下文或任意层级的构建/依赖目录）。
 ///
 /// 注：`:!node_modules` 仅排除顶层目录，对 monorepo 内嵌目录（如 `crates/minicoding-web/node_modules`）无效，
 /// 必须配合 `:(exclude,glob)**/...` 递归排除，避免每轮检查点扫描数万依赖文件导致秒级首轮延迟。
@@ -42,6 +37,8 @@ const SHADOW_EXCLUDES: &[&str] = &[
     ":!.hg",
     ":!.svn",
     ":!.minicoding/worktrees",
+    ":!.minicoding/team",
+    ":!.minicoding/handoff",
     ":!target",
     ":!node_modules",
     ":!.venv",
@@ -349,13 +346,14 @@ fn remove_orphan_files(
             continue;
         }
         let rel_path = Path::new(rel);
-        if rel_path.is_absolute()
-            || rel_path.components().any(|c| {
-                matches!(c, std::path::Component::ParentDir)
-                    || matches!(c, std::path::Component::Normal(s) if matches!(s.to_str(), Some(".git" | ".hg" | ".svn")))
-            })
-            || has_symlink_ancestor(workdir_std, rel_path)
-        {
+        let touches_vcs = rel_path.components().any(|c| {
+            matches!(c, std::path::Component::ParentDir)
+                || matches!(c, std::path::Component::Normal(s) if s.to_str().is_some_and(|raw| {
+                    let lower = raw.to_ascii_lowercase();
+                    matches!(lower.trim_end_matches(['.', ' ']), ".git" | ".hg" | ".svn")
+                }))
+        });
+        if rel_path.is_absolute() || touches_vcs || has_symlink_ancestor(workdir_std, rel_path) {
             continue;
         }
         let full = workdir_std.join(rel_path);
@@ -776,118 +774,9 @@ impl CheckpointStore for ShadowGitCheckpointStore {
     }
 }
 
-/// 读取 Shadow Git 对象内容（受 [`MAX_DIFF_BLOB_BYTES`] 限制，敏感路径按 C-04 脱敏）。
-fn read_shadow_blob(repo_dir: &Utf8Path, spec: &str, rel_path: &Utf8Path) -> Vec<u8> {
-    let Ok(out) = sanitized_git_command()
-        .env("GIT_DIR", repo_dir.as_std_path())
-        .args(["cat-file", "-p", spec])
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let slice = &out.stdout[..out.stdout.len().min(MAX_DIFF_BLOB_BYTES)];
-    if minicoding_core::policy::is_sensitive_path(rel_path) {
-        let text = String::from_utf8_lossy(slice);
-        return minicoding_core::policy::redact(&text).into_bytes();
-    }
-    slice.to_vec()
-}
-
-/// 通过 Shadow Git `diff-tree` 对比会话初始检查点与当前工作区，产出跨重启持久化 `DiffEntry`。
-fn compute_shadow_diff(
-    repo_dir: &Utf8Path,
-    workdir: &Utf8Path,
-    base_sha: &str,
-    cp_count: usize,
-) -> Result<Vec<DiffEntry>, JournalError> {
-    if !repo_dir.join("HEAD").exists() {
-        return Ok(Vec::new());
-    }
-    let head_sha = capture_tree_sha(repo_dir, workdir)?;
-    if head_sha == base_sha {
-        return Ok(Vec::new());
-    }
-    let out = sanitized_git_command()
-        .env("GIT_DIR", repo_dir.as_std_path())
-        .args([
-            "diff-tree",
-            "-r",
-            "--raw",
-            "-z",
-            "--no-renames",
-            base_sha,
-            &head_sha,
-        ])
-        .output()
-        .map_err(JournalError::Io)?;
-    if !out.status.success() {
-        return Err(JournalError::Io(std::io::Error::other(format!(
-            "shadow git diff-tree failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ))));
-    }
-
-    // `-z` 原始格式为成对 NUL 分隔项：`<meta status>\0<path>\0`
-    let mut parts = out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
-    let mut files = Vec::new();
-    while let (Some(meta_bytes), Some(path_bytes)) = (parts.next(), parts.next()) {
-        if files.len() >= MAX_DIFF_FILES {
-            break;
-        }
-        let meta_str = String::from_utf8_lossy(meta_bytes);
-        let status = meta_str
-            .split_whitespace()
-            .last()
-            .and_then(|s| s.chars().next())
-            .unwrap_or('M');
-        let Ok(rel_str) = std::str::from_utf8(path_bytes) else {
-            continue;
-        };
-        let rel_path = Utf8PathBuf::from(rel_str);
-        let change = match status {
-            'A' => {
-                let after = read_shadow_blob(repo_dir, &format!("{head_sha}:{rel_str}"), &rel_path);
-                FileChange::Created {
-                    path: rel_path,
-                    content: after,
-                }
-            }
-            'D' => {
-                let before =
-                    read_shadow_blob(repo_dir, &format!("{base_sha}:{rel_str}"), &rel_path);
-                FileChange::Deleted {
-                    path: rel_path,
-                    content: before,
-                }
-            }
-            _ => {
-                let before =
-                    read_shadow_blob(repo_dir, &format!("{base_sha}:{rel_str}"), &rel_path);
-                let after = read_shadow_blob(repo_dir, &format!("{head_sha}:{rel_str}"), &rel_path);
-                FileChange::Edited {
-                    path: rel_path,
-                    before,
-                    after,
-                }
-            }
-        };
-        files.push(change);
-    }
-
-    if files.is_empty() {
-        return Ok(Vec::new());
-    }
-    let short_base = &base_sha[..base_sha.len().min(7)];
-    let short_head = &head_sha[..head_sha.len().min(7)];
-    Ok(vec![DiffEntry {
-        op_id: format!("checkpoint:{short_base}..{short_head}"),
-        prompt_snippet: format!("Shadow Git workspace diff ({cp_count} checkpoint(s))"),
-        files,
-    }])
-}
+#[path = "checkpoint_diff.rs"]
+mod checkpoint_diff;
+use checkpoint_diff::compute_shadow_diff;
 
 #[cfg(test)]
 #[path = "checkpoint_tests.rs"]
