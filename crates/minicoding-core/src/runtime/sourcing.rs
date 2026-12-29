@@ -12,34 +12,20 @@ use crate::storage::{
 use std::sync::atomic::Ordering;
 
 impl Runtime {
-    /// 初始化事件流（Event Sourcing，见 `design.md` §25.1）。
+    /// 初始化事件流（幂等、并发安全）。
     ///
-    /// **调用时机**：`RuntimeBuilder::build()` 后、首次 `run_turn` 前。CLI/server
-    /// 在构造 Runtime 后调用此方法，按 `EventStore` 实际状态修正 seq 计数器。
-    ///
-    /// ## 行为
-    ///
-    /// - **新会话**（`EventStore::next_seq == 1` 且无 snapshot）：持久化
-    ///   `PersistedEvent::SessionCreated`（携带 `workdir`/`config_hash`/`created_at`，
-    ///   供 `replay_session_state` 重建 `Session`），设置 `event_seq = 2`、
-    ///   `durable_seq = 1`；
-    /// - **恢复会话**（`--resume`/`--replay`，`next_seq > 1`）：设置
-    ///   `event_seq = next_seq`；若存在 snapshot，设置 `durable_seq = snapshot.seq`
-    ///   并重置 `message_since_snapshot = 0`；
-    /// - **`NoopEventStore`**：`next_seq` 恒返回 1，但 append 为 no-op，整个方法
-    ///   实际效果为设置 `event_seq = 2`（无副作用）。
-    ///
-    /// ## 旧会话兼容
-    ///
-    /// 旧会话（仅有 `{id}.jsonl` 消息日志，无事件流）：`EventStore::next_seq` 返回 1
-    /// （事件文件不存在），`SnapshotStore::load` 返回 `None`，方法走"新会话"路径，
-    /// 持久化 `SessionCreated` 事件。后续 `run_turn` 的新消息会双写（消息日志 +
-    /// 事件流）。`--replay` 时若需历史消息，调用方应回退到 `Storage::load` 路径。
+    /// **调用时机**：`RuntimeBuilder::build()` 后、首次 `run_turn` 前。
+    /// 持有 `event_seq` 锁并在锁内二次检查 `event_stream_initialized`，避免并发调用对新会话
+    /// 重复写入 `seq = 1` 的 `SessionCreated` 触发 SQLite 主键冲突。
     ///
     /// # Errors
     /// `EventStore::next_seq`/`SnapshotStore::load`/`EventStore::append` 失败时
     /// 返回 `RuntimeError::Storage`。
     pub async fn init_event_stream(&self) -> Result<(), RuntimeError> {
+        if self.event_stream_initialized.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut seq_guard = self.event_seq.lock().await;
         if self.event_stream_initialized.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -71,7 +57,7 @@ impl Runtime {
                 .append(&self.session.id, record)
                 .await
                 .map_err(RuntimeError::Storage)?;
-            *self.event_seq.lock().await = seq + 1;
+            *seq_guard = seq + 1;
             {
                 let mut guard = self.durable_seq.lock().await;
                 *guard = (*guard).max(seq);
@@ -83,7 +69,7 @@ impl Runtime {
             );
         } else {
             let target_next = next_seq.max(snap_seq.saturating_add(1));
-            *self.event_seq.lock().await = target_next;
+            *seq_guard = target_next;
             // 单调推进 durable_seq 至 `max(snapshot.seq, next_seq - 1)`，绝不因存在旧 snapshot
             // 而把已持久化的更新事件序号回退。
             let durable_baseline = snap_seq.max(next_seq.saturating_sub(1));
@@ -103,6 +89,7 @@ impl Runtime {
             );
         }
         self.event_stream_initialized.store(true, Ordering::Release);
+        drop(seq_guard);
         Ok(())
     }
 

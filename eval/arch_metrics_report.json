@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 166,
-    "total": 166,
+    "passed": 167,
+    "total": 167,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -685,6 +685,10 @@
       "fifty_seventh_pass_stream_error_redact_402_failover_dangling_symlink_mcp_cancel_redact_and_empty_multiedit": {
         "passed": true,
         "detail": "Invariant #166 failed: must redact & UTF-8 trim error bodies in stream_runner.rs, cap/redact retry reason in retry.rs, fail over on HTTP 402 in router.rs, block dangling symlinks in util::assert_within_workdir, cancel & redact MCP calls in wrapper.rs, and reject empty edits in multiedit.rs"
+      },
+      "fifty_eighth_pass_grep_regex_cap_sort_sourcing_init_lock_read_cap_flag_auto_new_no_panic_and_doc_sync": {
+        "passed": true,
+        "detail": "Invariant #167 failed: must bound compiled regex & sort paths & propagate truncation in fs/grep.rs, guard init_event_stream with event_seq lock in sourcing.rs, propagate hit_byte_cap in fs/read.rs, avoid panic in AutoMemory::new, and sync docs/data-model.md"
       }
     }
   }

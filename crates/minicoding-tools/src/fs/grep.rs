@@ -71,12 +71,15 @@ struct GrepInput {
     head_limit: Option<usize>,
 }
 
+/// 正则编译 NFA/DFA 体积上限（2 MiB，防复杂嵌套量词导致编译期内存放大，C-07）。
+const MAX_GREP_REGEX_BYTES: usize = 2 * 1024 * 1024;
+
 /// 截断输出并包装为成功结果（walker 循环内提前返回与正常收尾共用）。
-fn finish(out: String, max_output_bytes: usize) -> ToolResult {
+fn finish(out: String, max_output_bytes: usize, hit_cap: bool) -> ToolResult {
     let (text, truncated) = truncate_output(out, max_output_bytes);
     let bytes = text.len();
     let mut result = ToolResult::ok_text(text);
-    result.metadata.truncated = truncated;
+    result.metadata.truncated = hit_cap || truncated;
     result.metadata.bytes = bytes;
     result
 }
@@ -137,7 +140,10 @@ impl Tool for FsGrep {
             let args: GrepInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
 
-            let re = regex::Regex::new(&args.pattern)
+            let re = regex::RegexBuilder::new(&args.pattern)
+                .size_limit(MAX_GREP_REGEX_BYTES)
+                .dfa_size_limit(MAX_GREP_REGEX_BYTES)
+                .build()
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
 
             let include_is_path = args
@@ -164,155 +170,157 @@ impl Tool for FsGrep {
 
             let ctx_lines = args.context;
             let head_limit = args.head_limit;
-            // 遍历 + 匹配整体移入阻塞线程池：`ignore` 的
-            // WalkBuilder 是同步遍历，大仓库下会长时间占用 executor 线程饿死其他
-            // task；阻塞线程内文件读取退化为 `std::fs`（线程池阻塞无碍）。
-            // 收集完输出后回传 async 侧统一截断。
-            let out = tokio::task::spawn_blocking(move || -> Result<String, ToolError> {
-                let mut out = String::new();
-                let mut matches_emitted = 0usize;
-                let max_file_bytes = u64::try_from(max_read_bytes).unwrap_or(u64::MAX);
-                let walker = ignore::WalkBuilder::new(&base).build();
-                for entry in walker {
-                    if canceller.is_cancelled() {
-                        return Err(ToolError::Cancelled);
-                    }
-                    if out.len() > max_output_bytes {
-                        break;
-                    }
-                    let Ok(entry) = entry else {
-                        continue;
-                    };
-                    let Some(ft) = entry.file_type() else {
-                        continue;
-                    };
-                    if !ft.is_file() {
-                        continue;
-                    }
-                    // 跳过无法读取元数据或超大文件（如未忽略的数百 MB 日志/数据文件），fail-closed 防止整文件读入内存 OOM（C-07）。
-                    let Ok(meta) = entry.metadata() else {
-                        continue;
-                    };
-                    if meta.len() > max_file_bytes {
-                        continue;
-                    }
-                    let rel = match entry.path().strip_prefix(base.as_std_path()) {
-                        Ok(p) => p.to_string_lossy().replace('\\', "/"),
-                        Err(_) => entry.path().to_string_lossy().replace('\\', "/"),
-                    };
-                    if let Some(m) = &include_matcher {
-                        let matched = if include_is_path {
-                            m.is_match(&rel)
-                        } else {
-                            let basename = entry
-                                .path()
-                                .file_name()
-                                .map_or_default(|n| n.to_string_lossy());
-                            m.is_match(basename.as_ref())
+            // 遍历 + 匹配整体移入阻塞线程池（按路径字典序确定性遍历，防止命中 head_limit/字节上限时结果抖动）。
+            let (out, hit_cap) =
+                tokio::task::spawn_blocking(move || -> Result<(String, bool), ToolError> {
+                    let mut out = String::new();
+                    let mut matches_emitted = 0usize;
+                    let mut hit_cap = false;
+                    let max_file_bytes = u64::try_from(max_read_bytes).unwrap_or(u64::MAX);
+                    let walker = ignore::WalkBuilder::new(&base)
+                        .sort_by_file_path(std::cmp::Ord::cmp)
+                        .build();
+                    for entry in walker {
+                        if canceller.is_cancelled() {
+                            return Err(ToolError::Cancelled);
+                        }
+                        if out.len() > max_output_bytes {
+                            hit_cap = true;
+                            break;
+                        }
+                        let Ok(entry) = entry else {
+                            continue;
                         };
-                        if !matched {
+                        let Some(ft) = entry.file_type() else {
+                            continue;
+                        };
+                        if !ft.is_file() {
                             continue;
                         }
-                    }
-                    let Some(content) =
-                        read_text_file_bounded_skip_binary(entry.path(), max_read_bytes)
-                    else {
-                        continue;
-                    };
-                    // 敏感文件（.env/credentials/*.pem 等）的匹配输出同样
-                    // 对敏感文件先脱敏再匹配，防止密钥内容经 grep 泄露（C-04）。
-                    let path_utf8 = camino::Utf8PathBuf::from_path_buf(entry.path().to_path_buf())
-                        .unwrap_or_else(|p| {
-                            camino::Utf8PathBuf::from(p.to_string_lossy().as_ref())
-                        });
-                    let content = if crate::fs::is_sensitive_path(&path_utf8) {
-                        minicoding_core::policy::redact(&content)
-                    } else {
-                        content
-                    };
-
-                    if ctx_lines == 0 {
-                        for (i, line) in content.lines().enumerate() {
-                            if i.trailing_zeros() >= 8 && canceller.is_cancelled() {
-                                return Err(ToolError::Cancelled);
+                        // 跳过无法读取元数据或超大文件（如未忽略的数百 MB 日志/数据文件），fail-closed 防止整文件读入内存 OOM（C-07）。
+                        let Ok(meta) = entry.metadata() else {
+                            continue;
+                        };
+                        if meta.len() > max_file_bytes {
+                            continue;
+                        }
+                        let rel = match entry.path().strip_prefix(base.as_std_path()) {
+                            Ok(p) => p.to_string_lossy().replace('\\', "/"),
+                            Err(_) => entry.path().to_string_lossy().replace('\\', "/"),
+                        };
+                        if let Some(m) = &include_matcher {
+                            let matched = if include_is_path {
+                                m.is_match(&rel)
+                            } else {
+                                let basename = entry
+                                    .path()
+                                    .file_name()
+                                    .map_or_default(|n| n.to_string_lossy());
+                                m.is_match(basename.as_ref())
+                            };
+                            if !matched {
+                                continue;
                             }
-                            if re.is_match(line) {
-                                match head_limit {
-                                    Some(limit) if matches_emitted >= limit => {
-                                        return Ok(out);
+                        }
+                        let Some(content) =
+                            read_text_file_bounded_skip_binary(entry.path(), max_read_bytes)
+                        else {
+                            continue;
+                        };
+                        // 敏感文件（.env/credentials/*.pem 等）先脱敏再匹配，防止密钥内容经 grep 泄露（C-04）。
+                        let path_utf8 =
+                            camino::Utf8PathBuf::from_path_buf(entry.path().to_path_buf())
+                                .unwrap_or_else(|p| {
+                                    camino::Utf8PathBuf::from(p.to_string_lossy().as_ref())
+                                });
+                        let content = if crate::fs::is_sensitive_path(&path_utf8) {
+                            minicoding_core::policy::redact(&content)
+                        } else {
+                            content
+                        };
+
+                        if ctx_lines == 0 {
+                            for (i, line) in content.lines().enumerate() {
+                                if i.trailing_zeros() >= 8 && canceller.is_cancelled() {
+                                    return Err(ToolError::Cancelled);
+                                }
+                                if re.is_match(line) {
+                                    match head_limit {
+                                        Some(limit) if matches_emitted >= limit => {
+                                            return Ok((out, true));
+                                        }
+                                        _ => {}
                                     }
-                                    _ => {}
-                                }
-                                let _ = writeln!(out, "{rel}:{}:{}", i + 1, line);
-                                matches_emitted += 1;
-                                if out.len() > max_output_bytes {
-                                    return Ok(out);
-                                }
-                            }
-                        }
-                    } else {
-                        // 带上下文行（grep -C 语义）：先按 head_limit 截断命中行，再合并区间并输出
-                        // 完整前后上下文（保证第 N 个命中行仍保留完整 trailing context）。
-                        let lines: Vec<&str> = content.lines().collect();
-                        let mut matched_lines: Vec<bool> = vec![false; lines.len()];
-                        let mut ranges: Vec<(usize, usize)> = Vec::new();
-                        let mut file_hits = 0usize;
-                        for (i, line) in lines.iter().enumerate() {
-                            if i.trailing_zeros() >= 8 && canceller.is_cancelled() {
-                                return Err(ToolError::Cancelled);
-                            }
-                            if let Some(limit) = head_limit
-                                && matches_emitted + file_hits >= limit
-                            {
-                                break;
-                            }
-                            if re.is_match(line) {
-                                matched_lines[i] = true;
-                                file_hits += 1;
-                                let start = i.saturating_sub(ctx_lines);
-                                let end = (i + ctx_lines).min(lines.len().saturating_sub(1));
-                                if let Some(last) = ranges.last_mut()
-                                    && start <= last.1.saturating_add(1)
-                                {
-                                    last.1 = last.1.max(end);
-                                } else {
-                                    ranges.push((start, end));
-                                }
-                            }
-                        }
-                        for (start, end) in ranges {
-                            for (i, line) in
-                                lines.iter().enumerate().skip(start).take(end - start + 1)
-                            {
-                                let is_hit = matched_lines[i];
-                                let marker = if is_hit { ':' } else { '-' };
-                                let _ = writeln!(out, "{rel}:{}{marker}{}", i + 1, line);
-                                if is_hit {
+                                    let _ = writeln!(out, "{rel}:{}:{}", i + 1, line);
                                     matches_emitted += 1;
-                                }
-                                if out.len() > max_output_bytes {
-                                    return Ok(out);
+                                    if out.len() > max_output_bytes {
+                                        return Ok((out, true));
+                                    }
                                 }
                             }
-                            if end < lines.len().saturating_sub(1) {
-                                let _ = writeln!(out, "--");
+                        } else {
+                            // 带上下文行（grep -C 语义）：先按 head_limit 截断命中行，再合并区间并输出
+                            // 完整前后上下文（保证第 N 个命中行仍保留完整 trailing context）。
+                            let lines: Vec<&str> = content.lines().collect();
+                            let mut matched_lines: Vec<bool> = vec![false; lines.len()];
+                            let mut ranges: Vec<(usize, usize)> = Vec::new();
+                            let mut file_hits = 0usize;
+                            let mut hit_limit_in_file = false;
+                            for (i, line) in lines.iter().enumerate() {
+                                if i.trailing_zeros() >= 8 && canceller.is_cancelled() {
+                                    return Err(ToolError::Cancelled);
+                                }
+                                if re.is_match(line) {
+                                    if let Some(limit) = head_limit
+                                        && matches_emitted + file_hits >= limit
+                                    {
+                                        hit_limit_in_file = true;
+                                        break;
+                                    }
+                                    matched_lines[i] = true;
+                                    file_hits += 1;
+                                    let start = i.saturating_sub(ctx_lines);
+                                    let end = (i + ctx_lines).min(lines.len().saturating_sub(1));
+                                    if let Some(last) = ranges.last_mut()
+                                        && start <= last.1.saturating_add(1)
+                                    {
+                                        last.1 = last.1.max(end);
+                                    } else {
+                                        ranges.push((start, end));
+                                    }
+                                }
                             }
-                        }
-                        if let Some(limit) = head_limit
-                            && matches_emitted >= limit
-                        {
-                            return Ok(out);
+                            for (start, end) in ranges {
+                                for (i, line) in
+                                    lines.iter().enumerate().skip(start).take(end - start + 1)
+                                {
+                                    let is_hit = matched_lines[i];
+                                    let marker = if is_hit { ':' } else { '-' };
+                                    let _ = writeln!(out, "{rel}:{}{marker}{}", i + 1, line);
+                                    if is_hit {
+                                        matches_emitted += 1;
+                                    }
+                                    if out.len() > max_output_bytes {
+                                        return Ok((out, true));
+                                    }
+                                }
+                                if end < lines.len().saturating_sub(1) {
+                                    let _ = writeln!(out, "--");
+                                }
+                            }
+                            if hit_limit_in_file {
+                                return Ok((out, true));
+                            }
                         }
                     }
-                }
-                Ok(out)
-            })
-            .await
-            .map_err(|e| {
-                ToolError::Io(std::io::Error::other(format!("fs.grep 后台遍历失败: {e}")))
-            })??;
+                    Ok((out, hit_cap))
+                })
+                .await
+                .map_err(|e| {
+                    ToolError::Io(std::io::Error::other(format!("fs.grep 后台遍历失败: {e}")))
+                })??;
 
-            Ok(finish(out, max_output_bytes))
+            Ok(finish(out, max_output_bytes, hit_cap))
         })
     }
 
@@ -536,6 +544,23 @@ mod tests {
             !text.contains("a.txt:3:m3"),
             "超出 head_limit 的匹配应被截断"
         );
+        assert!(
+            result.metadata.truncated,
+            "命中 head_limit 截断时 metadata.truncated 必须为 true"
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_rejects_oversized_compiled_regex() {
+        let (_tmp, workdir) = make_workdir();
+        let ctx = ToolContext::new(workdir, "test".to_string());
+        let tool = FsGrep::new();
+        // 巨大重复量词展开会超过 2 MiB 编译上限，应以 InvalidInput 拒绝而非 OOM
+        let err = tool
+            .execute(json!({"pattern": "a{1000}{1000}"}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidInput(_)));
     }
 
     #[test]

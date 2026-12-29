@@ -1,6 +1,6 @@
 //! Auto memory：跨会话统一结构化记忆（必选 SQLite `state.db::auto_memories` 单一真相源，零 `auto.md` 磁盘双写）。
 //!
-//! 设计要点（见 `design.md` §8.7、`docs/rules.md` C-27）：
+//! 设计要点（见 `docs/data-model.md` 与 `docs/rules.md` C-27）：
 //! - **单一真相源**：统一收口原 `long_term.md` 与 `auto.md` 双写，所有读写直连 SQLite `auto_memories`；首次空表时自动幂等迁移历史 `auto.index.json` / `long_term.md`；
 //! - **按需渐进披露**：默认提供紧凑主题索引指针表（`load_index`：topic + category + 一行摘要），全文由 `memory.read` 或 `@memory` FTS5 BM25 按需拉取；
 //! - **容量控制**：上限 200 行或 25KB（先到者为准），超限按 `confidence asc, updated asc` 淘汰低置信度旧条目；
@@ -22,14 +22,14 @@ const LEGACY_AUTO_FILE: &str = "auto.md";
 const AUTO_INDEX_FILE: &str = "auto.index.json";
 /// 历史手写长期记忆文件名（仅作一次性只读迁移源，自动导入 SQLite `auto_memories`）。
 const LEGACY_LONG_TERM_FILE: &str = "long_term.md";
-/// 行数上限（见 `design.md` §8.7）。
+/// 行数上限。
 const MAX_LINES: usize = 200;
-/// 字节上限（25KB，见 `design.md` §8.7）。
+/// 字节上限（25 KiB）。
 const MAX_BYTES: usize = 25_600;
 /// 主题索引指针表中每条记忆的单行摘要最大字符数。
 const INDEX_SUMMARY_MAX_CHARS: usize = 100;
 
-/// Auto memory 条目类别（对应 `design.md` §8.7 触发场景）。
+/// Auto memory 条目类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutoCategory {
@@ -130,16 +130,18 @@ pub struct AutoMemory {
 }
 
 impl AutoMemory {
-    /// 从默认 `MINICODING_HOME/memory/` 目录构造（独立内存 SQLite 兜底；生产请优先使用 [`Self::default_with_bundle`]）。
+    /// 从默认 `MINICODING_HOME/memory/` 目录构造（独立内存 SQLite 兜底，零 panic；生产请优先使用 [`Self::default_with_bundle`]）。
     ///
     /// # Errors
-    /// 当 home 目录无法确定时返回 `MemoryError`。
+    /// 当 home 目录无法确定或内置内存 SQLite 初始化失败时返回 `MemoryError`。
     pub fn new() -> Result<Self, MemoryError> {
         let dir = paths::memory_dir()?;
-        Ok(Self::with_dir(&dir))
+        let sqlite = crate::SqliteStore::in_memory()
+            .map_err(|e| MemoryError::Io(std::io::Error::other(e.to_string())))?;
+        Ok(Self::with_sqlite(&dir, std::sync::Arc::new(sqlite)))
     }
 
-    /// 从指定目录构造（使用隔离的内存 SQLite 主存储，保留 `dir/auto.md` 只读导出与历史 `auto.index.json` 一次性导入）。
+    /// 从指定目录构造（使用隔离的内存 SQLite 主存储，保留历史 `auto.index.json` / `long_term.md` 一次性只读导入）。
     ///
     /// # Panics
     /// 当内置内存 SQLite 实例无法初始化时 panic（仅发生在进程内存耗尽等极端故障）。

@@ -67,7 +67,7 @@ cargo doc --workspace --exclude minicoding-desktop --no-deps
 cargo test --workspace --exclude minicoding-desktop --all-features
 cargo deny check licenses
 
-# 架构/安全不变量门禁（166 项 / 170 用例）与 eval 静态检查
+# 架构/安全不变量门禁（167 项 / 171 用例）与 eval 静态检查
 python -m pytest -q --tb=short eval/test_arch_invariants.py
 ruff check eval/
 

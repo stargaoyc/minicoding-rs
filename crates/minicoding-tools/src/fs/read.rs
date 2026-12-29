@@ -153,9 +153,7 @@ impl Tool for FsRead {
                 ))));
             };
 
-            //  可读性修复：二进制文件（.crate/.tar.gz/.so 等）直接 read_to_string
-            // 会得到乱码字节流（无效 UTF-8 被替换为 U+FFFD），此前整屏乱码。改为
-            // 检测并返回明确提示（带文件大小），不再回灌乱码内容（C-07 输出边界）。
+            // 检测非 UTF-8 二进制文件并返回明确提示，避免回灌乱码字节流（C-07）。
             let content = match std::str::from_utf8(&bytes) {
                 Ok(s) => s.to_string(),
                 Err(_) => {
@@ -216,8 +214,7 @@ impl Tool for FsRead {
         })
     }
 
-    /// 渲染意图：文件内容 → 代码片段（未知语言）。不提供
-    /// `output_schema`（自由文本，：仅 JSON 输出工具提供）。
+    /// 渲染意图：文件内容 → 代码片段（自由文本输出，不提供 `output_schema`）。
     fn render_output(&self, result: &ToolResult) -> RenderIntent {
         match &result.content {
             minicoding_core::model::ToolContent::Text(text) => RenderIntent::Code {
@@ -307,6 +304,7 @@ async fn read_large_file_segment(
     let sensitive =
         is_sensitive_path(camino::Utf8Path::new(display_path)) || is_sensitive_path(path);
     let mut in_pem_block = false;
+    let mut hit_byte_cap = false;
 
     while selected.len() < limit {
         let n = match read_line_capped(&mut reader, &mut raw_line, per_line_cap)
@@ -349,6 +347,7 @@ async fn read_large_file_segment(
             collected_bytes = collected_bytes.saturating_add(safe_line.len() + 1);
             selected.push(safe_line);
             if collected_bytes > max_output_bytes {
+                hit_byte_cap = true;
                 break;
             }
         } else if sensitive {
@@ -360,7 +359,7 @@ async fn read_large_file_segment(
     let (text, truncated) = truncate_output(selected.join("\n"), max_output_bytes);
     let bytes = text.len();
     let mut result = ToolResult::ok_text(text);
-    result.metadata.truncated = truncated;
+    result.metadata.truncated = hit_byte_cap || truncated;
     result.metadata.bytes = bytes;
     Ok(result)
 }

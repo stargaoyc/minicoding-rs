@@ -3730,6 +3730,33 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #166 failed: must redact & UTF-8 trim error bodies in stream_runner.rs, cap/redact retry reason in retry.rs, fail over on HTTP 402 in router.rs, block dangling symlinks in util::assert_within_workdir, cancel & redact MCP calls in wrapper.rs, and reject empty edits in multiedit.rs",
     )
 
+    # 167. Fifty-Eighth-Pass Bounded/Deterministic `fs.grep`, Race-Free `init_event_stream`,
+    # Large-File `fs.read` Cap Flag, Panic-Free `AutoMemory::new` & `data-model.md` Sync:
+    # - Enforce 2 MiB regex NFA/DFA size limits (`RegexBuilder`), deterministic `.sort_by_file_path`, and early-cap
+    #   `metadata.truncated` propagation in `tools/src/fs/grep.rs`;
+    # - Hold `self.event_seq.lock().await` with double-checked `event_stream_initialized` in
+    #   `core/src/runtime/sourcing.rs::init_event_stream` to eliminate concurrent `seq=1` PK races;
+    # - Propagate `hit_byte_cap` into `result.metadata.truncated` in `tools/src/fs/read.rs::read_large_file_segment`;
+    # - Return `Result` without `panic!` in `store/src/memory/auto.rs::AutoMemory::new` and remove obsolete
+    #   `auto.md` export claims from `docs/data-model.md`.
+    grep_58 = strip_test_module(read_text("crates/minicoding-tools/src/fs/grep.rs"))
+    sourcing_58 = strip_test_module(read_text("crates/minicoding-core/src/runtime/sourcing.rs"))
+    read_58 = strip_test_module(read_text("crates/minicoding-tools/src/fs/read.rs"))
+    auto_58 = strip_test_module(read_text("crates/minicoding-store/src/memory/auto.rs"))
+    data_model_58 = read_text("docs/data-model.md")
+    record(
+        "fifty_eighth_pass_grep_regex_cap_sort_sourcing_init_lock_read_cap_flag_auto_new_no_panic_and_doc_sync",
+        "const MAX_GREP_REGEX_BYTES: usize = 2 * 1024 * 1024;" in grep_58
+        and "regex::RegexBuilder::new(&args.pattern)" in grep_58
+        and ".sort_by_file_path(" in grep_58
+        and "result.metadata.truncated = hit_cap || truncated;" in grep_58
+        and "let mut seq_guard = self.event_seq.lock().await;" in sourcing_58
+        and "result.metadata.truncated = hit_byte_cap || truncated;" in read_58
+        and "let sqlite = crate::SqliteStore::in_memory()" in auto_58
+        and "导出只读 `auto.md`" not in data_model_58,
+        "Invariant #167 failed: must bound compiled regex & sort paths & propagate truncation in fs/grep.rs, guard init_event_stream with event_seq lock in sourcing.rs, propagate hit_byte_cap in fs/read.rs, avoid panic in AutoMemory::new, and sync docs/data-model.md",
+    )
+
     return checks
 
 

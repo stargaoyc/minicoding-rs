@@ -16,7 +16,7 @@ $MINICODING_HOME/                    # 默认 ~/.minicoding/（Unix 0700）
 ├── state.db                         # SQLite WAL 主存储（sessions / messages / events / snapshots / session_tasks / auto_memories / FTS5）
 ├── sessions/                        # 历史只读 JSONL 目录（仅显式执行 session migrate 时读取，不主动创建）
 ├── checkpoints/<session_hash>/      # 独立 Shadow Git 裸仓库（不触碰用户 .git）
-├── memory/                          # auto.md（只读导出视图；旧 long_term.md 首次启动自动迁入 state.db）
+├── memory/                          # 历史遗留目录（旧 long_term.md / auto.index.json 首次空表自动迁入 state.db，不再写 auto.md）
 ├── skills/                          # 用户级 SKILL.md 技能包
 ├── mcp.json / mcp_choices.toml      # MCP 配置与项目级 server 审批指纹记录（0600）
 └── tmp/<session>/<call_id>.log      # 大工具输出溢出日志（0600，仅 spill.read 可按会话读取）
@@ -69,5 +69,5 @@ $MINICODING_HOME/                    # 默认 ~/.minicoding/（Unix 0700）
 ## 5. 规则、记忆与模型目录
 
 - **项目规范**：`AGENTS.md` 按全局 `~/.minicoding/AGENTS.md` → 仓库祖先目录 → 当前目录分层加载（兼容 `AGENTS.override.md`、`CLAUDE.md`、`.cursorrules`、`.clinerules`），置顶于可缓存系统前缀；专题约束通过 `.minicoding/rules/*.md` 与 `.agents/rules/*.md` 按活跃路径按需加载。
-- **单一源记忆**：SQLite `auto_memories` 是唯一记忆真相源（首次打开自动幂等迁入历史 `long_term.md` 并导出只读 `auto.md`），由 `AutoMemoryContributor` 实时注入并支持 `@memory` FTS5 BM25 检索；含祈使指令的写入触发 C-27 受限审批。
+- **单一源记忆**：SQLite `state.db::auto_memories` 是唯一记忆真相源（首次空表时自动幂等迁入历史 `long_term.md` / `auto.index.json`，不再产生 `auto.md` 磁盘双写），由 `AutoMemoryContributor` 实时注入并支持 `@memory` FTS5 BM25 检索；含祈使指令的写入触发 C-27 受限审批。
 - **模型覆盖表（`~/.minicoding/models.json`）**：JSON 映射 `model_name -> ModelSpec`（`context_window`、`max_output`、`supports_vision` 与每百万 token 定价，可通过 `minicoding models sync` 同步并按 `(path, mtime, len)` 自动热更新），优先级高于内置目录，低于 `MINICODING_CONTEXT_WINDOW` 环境变量。

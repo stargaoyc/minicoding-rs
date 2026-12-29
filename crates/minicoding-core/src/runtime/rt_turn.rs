@@ -1,4 +1,4 @@
-//! `Runtime` 单轮对话主循环与悬空工具调用回填子模块（RFC-0010 Wave 2，自 `rt.rs` 拆分）。
+//! `Runtime` 单轮对话主循环与悬空工具调用回填子模块。
 
 use super::repeat_guard;
 use super::rt::TurnPhaseGuard;
@@ -17,7 +17,7 @@ use tracing::Instrument;
 impl Runtime {
     /// 驱动单轮对话（用户输入 → 最终回复或失败）。
     ///
-    /// 循环不变量（见 `design.md` §2.1）：
+    /// 循环不变量（见 `docs/architecture.md`）：
     /// 1. 消息先写盘（`storage.append`）再入上下文（`ctx.append`）再广播
     /// 2. 无工具调用时立即 `TurnEnd` 退出
     /// 3. 有工具调用则执行后回到步骤 2

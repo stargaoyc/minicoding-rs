@@ -1,4 +1,4 @@
-//! 权限决策 + Hook 管道（自 rt.rs 抽出，见 `design.md` §9、`hooks.md` §4）。
+//! 权限决策与 Hook 管道（见 `docs/security.md` 与 `docs/hooks.md`）。
 //!
 //! 副作用工具的完整因果链：策略判定（C-02 黑名单最高优先级）→ `PreToolUse` Hook →
 //! 改写输入重查取严（C-21）→ 决策解析（Ask→PermissionRequest Hook→prompter）
@@ -70,7 +70,7 @@ impl Runtime {
             .get(&call.name)
             .map_or(SideEffect::None, |t| t.side_effect());
 
-        // `permission` span（design.md §15.1）：包裹权限决策流程（策略判定 →
+        // `permission` span（见 `docs/observability.md`）：包裹权限决策流程（策略判定 →
         // Hook → prompter 交互 → 审计落盘）。字段不含 input 原文（C-04）。
         // `permission.verdict` 在决策确定后通过 `Span::current().record()` 填充。
         //
