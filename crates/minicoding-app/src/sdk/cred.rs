@@ -108,7 +108,7 @@ fn try_keyring_get() -> Result<Option<String>> {
 
 /// 统一解析当前请求/子命令应使用的有效 API Key（单一事实源，C-04 环回防泄密）：
 ///
-/// - 当 `effective_base` 为本机环回端点（如本地 Ollama/vLLM）时：
+/// - 当 `effective_base` 为本机环回端点（如本地 vLLM / LM Studio）时：
 ///   - 绝不继承远端 `config.toml` 密钥；
 ///   - 绝不继承未指向环回的宿主环境变量 `OPENAI_API_KEY`（`clap` `env = "OPENAI_API_KEY"` 自动回填场景）；
 ///   - 绝不回退读取 OS Keyring / `~/.minicoding/credentials`；
@@ -189,10 +189,10 @@ mod tests {
 
     #[test]
     fn resolve_effective_api_key_blocks_cloud_env_and_keyring_on_loopback() {
-        // 1. CLI clap inherited cloud OPENAI_API_KEY while targeting local Ollama -> stripped
+        // 1. CLI clap inherited cloud OPENAI_API_KEY while targeting local loopback -> stripped
         let k = resolve_effective_api_key_with(
             Some("sk-cloud-123"),
-            "http://127.0.0.1:11434/v1",
+            "http://127.0.0.1:8000/v1",
             "https://api.openai.com/v1",
             "sk-file-cloud",
             Some("sk-cloud-123"),

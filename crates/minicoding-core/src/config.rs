@@ -81,7 +81,7 @@ pub struct ProviderConfig {
     /// 自定义 provider 显示名（用于日志/metrics/UI，不影响协议分派）。
     ///
     /// 未设置（`None`）时回退到 `default`（`"openai"` 或 `"openai-responses"`）。
-    /// 设置后允许用户为 `OpenAI` 兼容网关（`DeepSeek`/`OpenRouter`/`Ollama`/`vLLM` 等）指定可读名称，
+    /// 设置后允许用户为 `OpenAI` 兼容网关（`DeepSeek`/`OpenRouter`/vLLM 等）指定可读名称，
     /// 如 `name = "deepseek"` → 日志显示 `provider=deepseek` 而非 `provider=openai`。
     pub name: Option<String>,
     pub api_base: String,

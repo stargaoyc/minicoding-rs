@@ -1,11 +1,10 @@
-//! 30 秒开箱引导向导（`minicoding init [--yes]`，RFC-0004 Track 4）。
+//! 初始化配置向导（`minicoding init [--yes]`）。
 //!
-//! 解决新用户首次上手配置摩擦力过高的问题：
-//! 1. 自动探测环境变量中的 API Key（`OPENAI_API_KEY` / `DEEPSEEK_API_KEY`）
-//!    或本机 Ollama `OpenAI` 兼容服务（`http://localhost:11434/v1`）；
-//! 2. 以 `0600` 权限生成 `~/.minicoding/config.toml`（严守 C-04：只写 `env:VAR` 引用或存系统 Keyring，
-//!    绝不落明文密钥；默认开启 `[storage] backend = "sqlite"` 与正交 V2 压缩参数；不硬编码过时模型名）；
-//! 3. 可选在当前工作区生成 `AGENTS.md` 项目约束骨架（已有文件绝不覆盖，除非显式 `--force`）。
+//! 职责：
+//! 1. 自动探测环境变量中的 API Key（`OPENAI_API_KEY` / `DEEPSEEK_API_KEY`），或在交互模式下引导选择 `OpenAI` 兼容网关；
+//! 2. 以 `0600` 权限生成 `~/.minicoding/config.toml`（严守 C-04：仅写 `env:VAR` 引用或存入系统 Keyring，
+//!    绝不落明文密钥；默认启用 SQLite WAL 存储与上下文压缩，不硬编码模型名）；
+//! 3. 按项目技术栈生成 `<workdir>/.minicoding/permissions.toml` 与可选 `AGENTS.md`（已有文件默认不覆盖，传 `--force` 除外）。
 
 use anyhow::{Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -13,11 +12,10 @@ use clap::Args;
 use minicoding_core::paths;
 use minicoding_core::util::fs_private::write_private;
 use minicoding_providers::is_loopback_api_base;
-use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
-/// 本地 Ollama `OpenAI` 兼容端点地址（通过 `default = "openai"` 统一接入，无需独立协议实现）。
-const OLLAMA_OPENAI_API_BASE: &str = "http://localhost:11434/v1";
+/// 本机环回 `OpenAI` 兼容网关默认预设地址（vLLM / LM Studio / `llama.cpp` 等，免 API Key）。
+const LOCAL_OPENAI_API_BASE: &str = "http://127.0.0.1:8000/v1";
 
 /// `minicoding init` 子命令选项。
 #[derive(Args, Debug)]
@@ -50,9 +48,9 @@ pub struct DetectedProvider {
     pub reason: &'static str,
 }
 
-/// 按优先级自动探测当前宿主机可用的 `OpenAI` 兼容端点（纯探测，不外泄凭证，不硬编码过时模型名）。
+/// 按优先级从环境变量自动探测 `OpenAI` 兼容端点配置（不外泄凭证，不硬编码模型名）。
 #[must_use]
-pub fn detect_provider_from_env_with<F>(env_lookup: F, ollama_reachable: bool) -> DetectedProvider
+pub fn detect_provider_from_env_with<F>(env_lookup: F) -> DetectedProvider
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -76,29 +74,14 @@ where
             reason: "detected DEEPSEEK_API_KEY in environment",
         };
     }
-    if ollama_reachable {
-        return DetectedProvider {
-            default_kind: "openai",
-            name: Some("ollama"),
-            api_base: OLLAMA_OPENAI_API_BASE,
-            api_key_ref: "",
-            model: "",
-            reason: "detected local Ollama OpenAI-compatible server on port 11434",
-        };
-    }
     DetectedProvider {
         default_kind: "openai",
         name: None,
         api_base: "https://api.openai.com/v1",
         api_key_ref: "env:OPENAI_API_KEY",
         model: "",
-        reason: "no API key or local Ollama detected; generated OpenAI env-ref template",
+        reason: "no API key detected in environment; generated OpenAI env-ref template",
     }
-}
-
-fn probe_local_ollama() -> bool {
-    let addr: SocketAddr = ([127, 0, 0, 1], 11434).into();
-    TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
 }
 
 /// 自动探测工作区项目技术栈与推荐校验命令（RFC-0005 Track E）。
@@ -318,7 +301,7 @@ fn run_interactive_provider_wizard()
     println!("  [1] OpenAI / 兼容网关（/v1/chat/completions，默认）");
     println!("  [2] OpenAI Responses API（/v1/responses）");
     println!("  [3] DeepSeek（OpenAI 兼容）");
-    println!("  [4] 本机 Ollama / vLLM / LM Studio（http://localhost:11434/v1，免 API Key）");
+    println!("  [4] 本机环回 OpenAI 兼容网关（vLLM / LM Studio / llama.cpp 等，免 API Key）");
     let choice = prompt_line("请输入编号 [1-4，回车默认 1]: ")?;
     let mut detected = match choice.trim() {
         "2" => DetectedProvider {
@@ -339,11 +322,11 @@ fn run_interactive_provider_wizard()
         },
         "4" => DetectedProvider {
             default_kind: "openai",
-            name: Some("ollama"),
-            api_base: OLLAMA_OPENAI_API_BASE,
+            name: Some("local"),
+            api_base: LOCAL_OPENAI_API_BASE,
             api_key_ref: "",
             model: "",
-            reason: "selected local Ollama OpenAI-compatible preset interactively",
+            reason: "selected local loopback OpenAI-compatible preset interactively",
         },
         _ => DetectedProvider {
             default_kind: "openai",
@@ -363,7 +346,7 @@ fn run_interactive_provider_wizard()
 
     if is_loopback_api_base(effective_base) {
         println!(
-            "提示：本机 Ollama 兼容 OpenAI 协议时建议设置环境变量 OLLAMA_CONTEXT_LENGTH=32768 以避免默认 4K 截断。"
+            "提示：本机环回 OpenAI 兼容端点免 API Key；建议将服务端上下文窗口设为 ≥ 32768 以避免长对话截断。"
         );
     } else {
         let secret = rpassword::prompt_password(
@@ -470,8 +453,7 @@ fn resolve_probed_model_choice(input: &str, candidates: &[&str]) -> Option<Strin
 pub fn run_init_command(cmd: &InitCommand) -> Result<()> {
     use std::io::IsTerminal;
 
-    let mut detected =
-        detect_provider_from_env_with(|k| std::env::var(k).ok(), probe_local_ollama());
+    let mut detected = detect_provider_from_env_with(|k| std::env::var(k).ok());
     let config_path =
         paths::config_path().context("failed to resolve ~/.minicoding/config.toml")?;
     let workdir = Utf8PathBuf::from(&cmd.workdir);
@@ -601,19 +583,25 @@ mod tests {
 
     #[test]
     fn detects_provider_priority_and_renders_valid_runtime_config() {
-        let openai = detect_provider_from_env_with(
-            |k| (k == "OPENAI_API_KEY").then(|| "sk-openai".into()),
-            true,
-        );
+        let openai =
+            detect_provider_from_env_with(|k| (k == "OPENAI_API_KEY").then(|| "sk-openai".into()));
         assert_eq!(openai.default_kind, "openai");
         assert_eq!(openai.api_key_ref, "env:OPENAI_API_KEY");
         assert!(openai.model.is_empty(), "must not hardcode outdated model");
 
-        let ollama = detect_provider_from_env_with(|_| None, true);
-        assert_eq!(ollama.default_kind, "openai");
-        assert_eq!(ollama.name, Some("ollama"));
-        assert_eq!(ollama.api_base, OLLAMA_OPENAI_API_BASE);
-        assert!(ollama.model.is_empty());
+        let deepseek = detect_provider_from_env_with(|k| {
+            (k == "DEEPSEEK_API_KEY").then(|| "sk-deepseek".into())
+        });
+        assert_eq!(deepseek.default_kind, "openai");
+        assert_eq!(deepseek.name, Some("deepseek"));
+        assert_eq!(deepseek.api_key_ref, "env:DEEPSEEK_API_KEY");
+        assert!(deepseek.model.is_empty());
+
+        let fallback = detect_provider_from_env_with(|_| None);
+        assert_eq!(fallback.default_kind, "openai");
+        assert_eq!(fallback.name, None);
+        assert_eq!(fallback.api_base, "https://api.openai.com/v1");
+        assert!(fallback.model.is_empty());
 
         let rendered = render_starter_config(&openai);
         let parsed: minicoding_core::config::RuntimeConfig =
@@ -639,7 +627,7 @@ mod tests {
         )
         .unwrap();
 
-        let detected = detect_provider_from_env_with(|_| None, false);
+        let detected = detect_provider_from_env_with(|_| None);
         let (w_cfg, w_agents) =
             write_init_files(&cfg_path, &workdir, &detected, false, true).expect("init write");
         assert!(w_cfg);
@@ -672,7 +660,7 @@ mod tests {
         let workdir = root.join("repo");
         std::fs::create_dir_all(workdir.as_std_path()).unwrap();
 
-        let detected = detect_provider_from_env_with(|_| None, false);
+        let detected = detect_provider_from_env_with(|_| None);
         let (wrote, _) = write_init_files_with_overrides(
             &cfg_path,
             &workdir,

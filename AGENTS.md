@@ -8,17 +8,17 @@ Cargo workspace 包含 7 个核心/能力/应用 Crate 与 1 个独立桌面壳�
 
 ```text
 L1 协议与核心
-├── minicoding-core        # 模型、Trait、Runtime、Actor、V2 增量压缩、Shell AST、Policy/Auto Mode、Hooks、PromptPipeline、tool.search
+├── minicoding-core        # 模型、Trait、Runtime、Actor、增量压缩、Shell AST、Policy/Auto Mode、Hooks、PromptPipeline、tool.search
 └── minicoding-protocol    # 线协议（JSON-RPC 2.0 帧、EventDto/EventKind、SSE EventCursor、ts-rs 导出）
 
 L2 能力实现（仅依赖 minicoding-core，互不依赖）
 ├── minicoding-sandbox     # OS 沙箱：Linux Landlock/bwrap/seccomp、macOS Seatbelt、Windows Job/Low MIC/AppContainer/LPAC
-├── minicoding-providers   # OpenAI Chat/Responses、Anthropic、Ollama、Transform、Retry(+LlmRetrying)、Fallback、RoleRouter
+├── minicoding-providers   # 纯 OpenAI 协议栈（Chat Completions + Responses API）、Transform、Retry、Fallback、RoleRouter
 ├── minicoding-store       # 必选 SQLite WAL/FTS5/AtomicOutbox、只读 legacy_jsonl.rs、Shadow Git、Memory、Skills、Audit
-└── minicoding-tools       # fs(Hashline)、shell、web、git、repo.map、repo.symbol、LSP Client、task/plan、worktree、MCP
+└── minicoding-tools       # fs（Hashline）、shell、web、git、repo.map（骨架 + 离线符号索引）、LSP Client、task/plan、worktree、MCP Client
 
 L3 应用宿主与前端
-├── minicoding-app         # 唯一装配根与二进制宿主（minicoding / minicoding-server / minicoding-tui / SDK / ACP / MCP Server）
+├── minicoding-app         # 唯一装配根与二进制宿主（minicoding / minicoding-tui / SDK / HTTP/SSE / ACP v1）
 ├── minicoding-desktop     # Tauri 2.x 桌面壳（feature `desktop`，默认不随 `--all-features` 编译）
 └── minicoding-web/        # React 19 + TypeScript 7 + Vite 8 + Tailwind v4（独立 pnpm 项目）
 ```
@@ -42,10 +42,10 @@ L3 应用宿主与前端
 
 1. **L0 硬约束优先于一切配置与 Hook**：
    - `BuiltinPolicy` 黑名单不可被用户策略、`.minicoding/permissions.toml` 或 `PreToolUse` / `PermissionRequest` Hook 覆盖；
-   - 受保护目标包括：`.git` / `.hg` / `.svn`、项目规则文件（`AGENTS.md` / `CLAUDE.md` / `.cursorrules` / `.clinerules`）、`.minicoding/` 目录，以及 Host-Side Handoff 执行配置（`.cargo/config*` / `.vscode/*` / `.github/workflows/*` / `.husky/*` / `.gitmodules` / `.envrc` / `.npmrc` / `.pypirc` / `.pre-commit-config.*`）；
-   - Shell 安全分析统一走纯 Rust `shell_ast`（递归解析 `-c`/`eval`/`find -exec`，拦截编码管道 `base64/xxd/... | sh` 与 PowerShell `-enc`）。
+   - 受保护目标包括：`.git` / `.hg` / `.svn`、项目规则文件（`AGENTS.md` / `CLAUDE.md` / `.cursorrules` / `.clinerules`）、`.minicoding/` / `.agents/` 目录，以及 Host-Side Handoff 执行配置（`.cargo/config*` / `.vscode/*` / `.github/workflows/*` / `.husky/*` / `.gitmodules` / `.envrc` / `.npmrc` / `.pypirc` / `.pre-commit-config.*` / `.mcp.json` / `.claude/*` / `.cursor/*` / `.idea/*` / `.venv/bin/*` / `node_modules/.bin/*`）；
+   - Shell 安全分析统一走纯 Rust `shell_ast`（递归解析 `-c`/`eval`/`find -exec`/`${...}`/`case` 模式替换，拦截编码管道 `base64/xxd/... | sh`、PowerShell `-enc`、容器逃逸与受保护路径写改）。
 2. **路径与凭证隔离**：所有读写路径必须经 `resolve_under(&workdir)`；凭证仅从环境变量或 OS keyring 读取，不下传子进程、不落明文、不进日志与 trace，`.last-known-good.toml` 写入前经 `scrubbed_for_lkg` 脱敏。
-3. **本机 Server 零信任**：HTTP API 默认强制 Bearer 鉴权、`Host` 头 DNS Rebinding 守卫、严格 CORS 白名单与 8 MiB 请求体上限。
+3. **本机 Server 零信任**：HTTP API 默认强制 Bearer 鉴权、`Host` 头 DNS Rebinding 守卫、跨源外部 `api_base` 拦截、严格 CORS 白名单与 8 MiB 请求体上限。
 4. **测试隔离**：所有测试必须离线可运行（`wiremock` / mock stdio / `tempfile`），涉及 `MINICODING_HOME` 或 `SessionManager::new` 的测试必须持有 `ENV_LOCK` + `EnvGuard` 隔离在临时目录，禁止连接外部 LLM 或污染真实 `~/.minicoding/`。
 
 ## 4. 前端规范（`crates/minicoding-web/`）
@@ -67,8 +67,8 @@ cargo doc --workspace --exclude minicoding-desktop --no-deps
 cargo test --workspace --exclude minicoding-desktop --all-features
 cargo deny check licenses
 
-# 架构/安全不变量门禁（106 项 / 110 用例）与 eval 静态检查
-python -m pytest eval/test_arch_invariants.py
+# 架构/安全不变量门禁（162 项 / 166 用例）与 eval 静态检查
+python -m pytest -q --tb=short eval/test_arch_invariants.py
 ruff check eval/
 
 # Web 前端校验（变更前端或 Wire DTO 时）

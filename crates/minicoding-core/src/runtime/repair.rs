@@ -259,13 +259,10 @@ mod proptests {
 ///    result block 被移除（所在消息因此变空的整条移除）；
 /// 2. **回填悬空 `tool_calls`**：委托 [`repair_dangling_tool_calls`] 补合成
 ///    `is_error` 结果；
-/// 3. **剥离夹层 `System` 消息**：旧版软重复提醒曾以 `System` 消息
-///    插入 `assistant(tool_calls)` 与 `tool_result` 之间并随 snapshot 落盘——
-///    `OpenAI` 要求 tool 消息紧跟 `assistant(tool_calls)`、`Anthropic` 要求
-///    `tool_result` 紧随 `tool_use` 所在 user 消息，夹层 `System` 持续 400 且压缩
-///    管道永不丢弃 System，污染不可自愈。本项目的 system 指令走 `ChatRequest`
-///    独立字段，消息数组内任何 `System` 均为历史污染（或明确非法的内联形态），
-///    统一剥离使最后防线对存量数据幂等生效。
+/// 3. **剥离夹层 `System` 消息**：历史版本曾在 `assistant(tool_calls)` 与 `tool_result`
+///    之间写入 `System` 提醒消息并落盘——`OpenAI` 协议要求 `tool` 消息紧跟
+///    `assistant(tool_calls)`，夹层 `System` 会导致持续 400。本项目的系统指令走
+///    `ChatRequest.system` 独立字段，消息数组内任何 `System` 均为非法夹层，统一剥离。
 ///
 /// 幂等、纯函数、无 IO。注意：修复仅作用于本次请求的消息副本，不回写
 /// storage/ctx（会话事实源保持不变）。
@@ -295,9 +292,8 @@ pub fn repair_request_messages(msgs: Vec<Message>) -> Vec<Message> {
         })
         .collect();
     let repaired = repair_dangling_tool_calls(cleaned);
-    //  P1-附加：首消息角色归一化——L2 摘要把首条消息变成 assistant 时，
-    // Anthropic API 要求首条必须为 user，否则 400（压缩路径此前绕开此检查）。
-    // 插入占位 user 消息（空文本）作为首条，保证发送侧对 Anthropic 合法。
+    // 首消息角色归一化：压缩摘要使首条消息为 assistant 时，补一条占位 user 消息，
+    // 确保兼容要求对话以 user 开头的上游网关。
     if repaired.first().is_some_and(|m| m.role == Role::Assistant) {
         let mut with_user = Vec::with_capacity(repaired.len() + 1);
         with_user.push(Message::user_text("（上下文压缩摘要后继续）"));

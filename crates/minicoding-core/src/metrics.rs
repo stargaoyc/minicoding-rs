@@ -89,7 +89,7 @@ pub fn reset_metrics() {
 /// LLM token 消耗计数。
 ///
 /// # 参数
-/// - `provider`：LLM provider 名（`openai`/`anthropic`/`ollama`）
+/// - `provider`：LLM provider 标识（如 `openai` / `openai-responses` 或自定义网关名）
 /// - `direction`：方向（`input`/`output`/`cached`）
 /// - `count`：token 数量
 pub fn record_llm_tokens(provider: &str, direction: &str, count: u64) {

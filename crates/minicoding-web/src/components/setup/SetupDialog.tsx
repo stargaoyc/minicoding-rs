@@ -207,7 +207,7 @@ export function SetupDialog() {
     // Web 模式无需 API key（由 server 端持有，C-04）
     // Tauri 模式：非本机环回端点必须填 API key（首次启动时），编辑模式允许留空
     if (!webMode && !isLoopbackApiBase(apiBase) && !apiKey.trim() && !isEditMode) {
-      setFormError("请填写 API Key（本机 Ollama / vLLM 环回地址可留空）");
+      setFormError("请填写 API Key（本机环回 OpenAI 兼容网关可留空）");
       return;
     }
     if (!apiBase.trim() || !model.trim()) {
@@ -424,7 +424,7 @@ export function SetupDialog() {
                       label="API Key"
                       hint={
                         isLoopbackApiBase(apiBase)
-                          ? "本机环回端点（如 Ollama / vLLM）可留空"
+                          ? "本机环回 OpenAI 兼容端点可留空"
                           : isEditMode
                             ? "存入 OS keyring，不落明文（C-04）。留空表示不修改"
                             : "存入 OS keyring，不落明文（C-04）"

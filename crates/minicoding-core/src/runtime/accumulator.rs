@@ -40,9 +40,8 @@ impl DeltaAccumulator {
             Delta::Reasoning(s) => self.thinking.push_str(&s),
             Delta::ThinkingSignature(sig) => self.thinking_signature.push_str(&sig),
             Delta::ToolCall(tc) => self.push_tool_call(tc),
-            // 合并语义而非替换——Anthropic 的
-            // `message_delta` 只携带 output_tokens，若整包替换会把
-            // `message_start` 给出的 input_tokens/cache 计量覆盖为 0。
+            // 增量合并而非整包替换：部分流式网关会分帧上报 input/cache 与 output_tokens，
+            // 整包替换会把较早帧记录的 input_tokens/cache 计量覆盖为 0。
             Delta::Usage(u) => match &mut self.usage {
                 Some(prev) => prev.merge_incremental(&u),
                 None => self.usage = Some(u),

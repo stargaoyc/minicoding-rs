@@ -402,7 +402,7 @@ pub fn resolve_context_window(model: &str, fallback: usize) -> usize {
     resolve_context_window_with_override(model, None, fallback)
 }
 
-/// 解析模型上下文窗口（支持显式运行期覆盖，如 `OLLAMA_NUM_CTX`）：
+/// 解析模型上下文窗口（支持显式运行期覆盖）：
 /// 优先级 `MINICODING_CONTEXT_WINDOW` > `explicit_override` > 动态模型目录 > `fallback`。
 #[must_use]
 pub fn resolve_context_window_with_override(

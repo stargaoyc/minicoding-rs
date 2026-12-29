@@ -1,6 +1,6 @@
 [package]
 name = "minicoding-providers"
-description = "LLM Provider 实现（OpenAI/Anthropic/Ollama）"
+description = "LLM Provider 实现（纯 OpenAI Chat Completions 与 Responses API 协议栈）"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

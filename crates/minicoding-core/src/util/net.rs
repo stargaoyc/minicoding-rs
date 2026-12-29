@@ -1,6 +1,6 @@
 //! 零外部依赖的网络地址 SSRF 守卫单一事实来源（供 MCP HTTP 与 Server `api_base` 复用）。
 //!
-//! 面向需要放行本机环回/私网开发服务（如本地 Ollama / MCP 开发服务器），但必须拦截
+//! 面向需要放行本机环回/私网开发服务（如本机模型网关 / MCP 开发服务器），但必须拦截
 //! 云元数据端点、链路本地、未指定、多播及 IPv6 隧道封装（IPv4-mapped / IPv4-compatible /
 //! NAT64 / 6to4 / Teredo / AWS IMDSv2）的网关校验场景。
 

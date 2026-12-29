@@ -1,5 +1,5 @@
 //! `minicoding models list|sync|probe` 子命令：查看本地/内置模型目录、从 Models.dev 同步，
-//! 或直接探测当前 `OpenAI` 兼容网关（云端 / 本地 Ollama / vLLM）实时可用模型 ID。
+//! 或直接探测当前 `OpenAI` 兼容网关（云端或本机环回服务）实时可用模型 ID。
 
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};

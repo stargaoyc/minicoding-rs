@@ -174,7 +174,7 @@ pub(super) async fn resolve_session_workdir(
 
 /// 校验 `POST /sessions` 传入的自定义 `api_base`（防 SSRF 与云元数据/非 HTTP 协议注入）。
 ///
-/// 放行 `http://` 与 `https://`（含本机 Ollama/vLLM 环回与私网代理），拦截非 HTTP scheme、
+/// 放行 `http://` 与 `https://`（含本机环回兼容网关与私网代理），拦截非 HTTP scheme、
 /// 缺失 host、云元数据域名、链路本地/未指定/多播 IP 及 IPv6 隧道封装变体（复用 `minicoding_core::util::net` 单一事实源）。
 pub(super) fn validate_session_api_base(raw_url: &str) -> Result<(), String> {
     let trimmed = raw_url.trim();

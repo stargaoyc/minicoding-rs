@@ -1,4 +1,4 @@
-//! `OpenAI` 兼容 provider（支持 `OpenAI` / Azure `OpenAI` / Ollama 等 `OpenAI` 风格 API）。
+//! `OpenAI` 兼容 provider（支持 `OpenAI` 官方、Azure `OpenAI` 及各类 `OpenAI` 兼容云端/本地网关）。
 //!
 //! 通过 `reqwest` 发起 POST `{api_base}/chat/completions`，`stream: true`，按 SSE
 //! 协议解析响应，转换为 [`Delta`]。HTTP 状态码映射到 [`LlmError`]：
@@ -90,7 +90,7 @@ impl OpenAiProvider {
         let key = api_key.into();
         let resolver = if key.is_empty() {
             if crate::common::is_loopback_api_base(&api_base_str) {
-                // 本机环回 OpenAI 兼容服务（Ollama / vLLM / LM Studio）免鉴权，绝不泄漏宿主 OPENAI_API_KEY（C-04）。
+                // 本机环回 OpenAI 兼容服务（vLLM / LM Studio / llama.cpp 等）免鉴权，绝不泄漏宿主 OPENAI_API_KEY（C-04）。
                 crate::common::CredentialResolver::new(
                     crate::common::credential::DEFAULT_TTL,
                     Arc::new(|_| Ok(None)),
@@ -211,7 +211,7 @@ impl OpenAiProvider {
         if req.params.thinking_budget_tokens.is_some() {
             tracing::warn!(
                 model,
-                "OpenAI 兼容 API 不支持 `thinking_budget_tokens`（Anthropic 概念），已忽略"
+                "OpenAI Chat Completions 不支持 `thinking_budget_tokens`，已忽略"
             );
         }
         body
@@ -266,7 +266,7 @@ impl LlmProvider for OpenAiProvider {
         mut req: ChatRequest,
     ) -> BoxFuture<'_, Result<BoxStream<'static, Result<Delta, LlmError>>, LlmError>> {
         Box::pin(async move {
-            // 统一请求规整：清洗超长/非法 tool_call_id、剥离 Anthropic thinking 块并为推理模型剥离不支持的采样参数。
+            // 统一请求规整：清洗超长/非法 tool_call_id、剥离持久化的 Thinking 块并为推理模型剥离不支持的采样参数。
             crate::common::apply_request_transforms(
                 &mut req,
                 &crate::common::TransformConfig {

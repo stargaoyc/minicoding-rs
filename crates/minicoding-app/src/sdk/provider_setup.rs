@@ -130,7 +130,7 @@ fn load_identity_from_path(path: &std::path::Path) -> String {
 
 /// 解析派生 provider（fallback / small / role）的有效 API key：
 /// 当未显式配置 `override_key` 且 `effective_base` 指向本机环回端点而主端点为远端云服务时，
-/// 返回空串，绝不将云端 `OPENAI_API_KEY` 外发至本机 Ollama/vLLM（C-04）。
+/// 返回空串，绝不将云端 `OPENAI_API_KEY` 外发至本机环回模型服务（C-04）。
 fn resolve_derived_api_key<'a>(
     override_key: Option<&'a str>,
     effective_base: &str,
@@ -187,7 +187,7 @@ fn build_single_provider(
         other => Err(minicoding_core::model::LlmError::Client {
             status: 400,
             body: format!(
-                "不支持的 provider 协议 `{other}`：已统一为纯 OpenAI 协议栈（支持 `openai` 或 `openai-responses`；本地 Ollama/vLLM 请配置 `default = \"openai\"` 且 `api_base = \"http://localhost:11434/v1\"`）"
+                "不支持的 provider 协议 `{other}`：已统一为纯 OpenAI 协议栈（支持 `openai` 或 `openai-responses`；本地兼容网关请配置 `default = \"openai\"` 与对应的 `api_base`）"
             ),
         }),
     }

@@ -66,9 +66,8 @@ pub enum LlmError {
     Server { status: u16, body: String },
     #[error("client {status}: {body}")]
     Client { status: u16, body: String },
-    /// 上下文超长（OpenAI
-    /// `context_length_exceeded` / Anthropic `prompt is too long`）——Runtime
-    /// 可据此结构化识别"该压缩了"，而非落入裸 400。
+    /// 上下文超长（如 `context_length_exceeded` / `prompt is too long`），
+    /// Runtime 据此结构化触发压缩重试而非落入普通 400。
     #[error("context length exceeded: {0}")]
     ContextLength(String),
     /// API key 无效/无权限（401/403）——上层可区分"换 key 可恢复"。

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "hygiene": {
     "rust_file_count": 352,
-    "total_rust_loc": 110005,
+    "total_rust_loc": 109994,
     "god_files_gt_1000_loc": 0,
     "prod_god_files_gt_1000_loc": 0,
     "prod_god_files_list": [],
@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 161,
-    "total": 161,
+    "passed": 162,
+    "total": 162,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -665,6 +665,10 @@
       "fifty_second_pass_shell_ast_brace_case_sub_bypass_win_lpac_thread_and_lsp_header_cap": {
         "passed": true,
         "detail": "Invariant #161 failed: must extract substitutions in shell_ast/lexer.rs::read_brace_expansion & parser.rs::parse_case patterns, pass self.lpac_enabled via spawn_in_appcontainer_with_lpac in windows.rs, and cap LSP header lines in lsp/transport.rs"
+      },
+      "fifty_third_pass_write_verbs_cp_ln_zero_ollama_and_synced_chinese_docs": {
+        "passed": true,
+        "detail": "Invariant #162 failed: WRITE_VERBS must cover cp/ln/install/chmod, zero ollama references may remain in production Rust ([]) or init.rs, docs/rfcs must be archived under docs/archive/rfcs, and active docs must be free of stale Anthropic/repo.symbol wording"
       }
     }
   }

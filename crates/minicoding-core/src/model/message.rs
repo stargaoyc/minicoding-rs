@@ -1,7 +1,6 @@
 //! 消息模型：`Message` / `Role` / `ContentBlock` / `MessageMeta`。
 //!
-//! 与 `OpenAI` / `Anthropic` 消息格式兼容，跨 provider 共享。所有类型支持 `serde`
-//! 序列化，用于 JSONL 持久化与跨进程协议。
+//! 跨组件共享的结构化消息定义，支持 `serde` 序列化用于 SQLite 持久化与跨进程协议。
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -25,8 +24,7 @@ pub enum ContentBlock {
     Text {
         text: String,
     },
-    /// 思考过程持久化块（支持 Anthropic extended thinking + `tool_use` 交错多跳回传；
-    /// 非 Anthropic 通道由 `ProviderTransform` 自动剥离）。
+    /// 思考过程持久化块（推理模型多跳推理链持久化；不支持回传的端点由 `ProviderTransform` 自动剥离）。
     Thinking {
         thinking: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

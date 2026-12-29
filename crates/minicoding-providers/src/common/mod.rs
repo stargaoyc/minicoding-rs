@@ -25,7 +25,7 @@ pub use transform::{
 
 /// 判断 `api_base` 是否指向本机环回地址（`localhost` / `127.0.0.1` / `[::1]`）。
 ///
-/// 本地 `OpenAI` 兼容端点（Ollama `/v1`、vLLM、LM Studio、`llama.cpp`）免 API Key 即可访问，
+/// 本地 `OpenAI` 兼容端点（vLLM、LM Studio、`llama.cpp` 等本机环回服务）免 API Key 即可访问，
 /// 且在未显式提供密钥时绝不应读取并外发宿主 `OPENAI_API_KEY`（C-04）。
 #[must_use]
 pub fn is_loopback_api_base(api_base: &str) -> bool {
@@ -70,8 +70,8 @@ pub(crate) fn shared_http_client() -> Result<reqwest::Client, minicoding_core::m
 /// 提取 tool 结果消息的 call id（`Role::Tool` 消息回灌 LLM 前的 `tool_call_id` 取值）。
 ///
 /// 运行时构造的 tool 结果消息只在内容块中携带 call id，而消息自带的 `tool_call_id` 字段
-/// 为空（见 `rt.rs tool_result_message`），两者都取不到时返回 `None` 由调用方决定行为
-/// （OpenAI/Ollama 缺字段会被上游拒绝；Anthropic 用空串兜底）。
+/// 为空（见 `rt.rs tool_result_message`），两者都取不到时返回 `None` 由调用方处理
+/// （`OpenAI` 协议缺该字段会被上游拒绝）。
 #[must_use]
 pub fn tool_call_id_of(m: &minicoding_core::model::Message) -> Option<String> {
     m.tool_call_id.clone().or_else(|| {

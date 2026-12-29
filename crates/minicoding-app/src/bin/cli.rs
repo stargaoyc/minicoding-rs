@@ -73,7 +73,7 @@ enum Command {
     #[cfg(feature = "serve")]
     #[command(name = "acp")]
     Acp(ServeCommand),
-    /// 30 秒开箱配置向导（探测 API Key / Ollama，默认生成 SQLite 配置与 AGENTS.md 骨架）。
+    /// 初始化配置向导（探测环境变量 API Key，默认生成 SQLite 配置与 AGENTS.md 骨架）。
     #[command(name = "init")]
     Init(InitCommand),
     /// 独立上下文只读 Code Review Sensor（审查当前工作区或相对基线的 git diff）。
@@ -122,8 +122,8 @@ struct Cli {
     /// LLM provider 协议类型（`openai` / `openai-responses`，覆盖 `config.provider.default`）
     ///
     /// 已统一为纯 `OpenAI` 协议栈：`openai` 走 `/v1/chat/completions` SSE，
-    /// `openai-responses` 走 `/v1/responses` SSE；本地 Ollama/vLLM 等兼容服务请使用
-    /// `--provider openai --api-base http://localhost:11434/v1`（本机环回自动免 Key）。
+    /// `openai-responses` 走 `/v1/responses` SSE；本机 vLLM / LM Studio 等兼容服务请使用
+    /// `--provider openai --api-base http://127.0.0.1:8000/v1`（本机环回自动免 Key）。
     #[arg(long)]
     provider: Option<String>,
 
@@ -383,7 +383,9 @@ fn run_cli() -> Result<u8> {
         cli.plan,
         None,
     )
-    .context("构建 Runtime 失败（首次使用可先运行 `minicoding init` 自动配置 Provider 或检测本机 Ollama）")?;
+    .context(
+        "构建 Runtime 失败（首次使用可先运行 `minicoding init` 配置 OpenAI 兼容网关与凭证）",
+    )?;
 
     if cli.plan {
         anstream::eprintln!(

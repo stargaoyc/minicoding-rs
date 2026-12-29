@@ -21,11 +21,11 @@ Hooks 允许在不修改内核的前提下，通过外部脚本（JSON over stdi
 
 > **安全边界（C-21 / C-23 / C-26）**：
 > - `PreToolUse` / `PermissionRequest` 不可覆盖 L0 内置黑名单的 `Deny`；改写后的工具入参仍需通过路径沙箱与策略复验。
-> - `inject_context` 内容由运行时包裹 `<hook_context>` 并置于瞬态系统尾段（`EPHEMERAL_SYSTEM_DELIMITER` 之后），不破坏 Prompt Cache 与 `tool_use`/`tool_result` 配对。
-> - 所有外部脚本 Hook 同步执行并受超时进程组清理约束，继承 `SAFE_ENV_WHITELIST` 凭证隔离与 OS 沙箱。
+> - `inject_context` 内容由运行时包裹 `<hook_context>` 并置于瞬态系统尾段（`EPHEMERAL_SYSTEM_DELIMITER` 之后），不破坏前缀缓存与 `tool_use`/`tool_result` 配对。
+> - 所有外部脚本 Hook 同步有界执行并受超时进程组清理约束，继承 `SAFE_ENV_WHITELIST` 凭证隔离与 OS 沙箱。
 
 ### 内置安全 Hook
-- **`ScanMcpInjection`**（默认启用，`PostToolUse(mcp__*)`）：自动扫描所有远端 MCP 工具返回载荷中的常见间接提示注入模式，发现可疑内容时向模型注入显式数据边界告警并记录审计。
+- **`ScanMcpInjection`**（默认启用，`PostToolUse(mcp__*)`）：自动扫描远端 MCP 工具返回载荷中的常见间接提示注入模式，发现可疑内容时向模型注入显式数据边界告警并记录审计。
 
 ---
 
@@ -66,44 +66,44 @@ Hooks 允许在不修改内核的前提下，通过外部脚本（JSON over stdi
 
 ---
 
-## 3. 配置方式与常用声明式模板
+## 3. 配置方式与常用声明式示例
 
-在 `~/.minicoding/config.toml` 配置全局容错、超时与脚本 Hook（项目级 `<workdir>/.minicoding/` 与 `<workdir>/.agents/` 均受 C-23 写保护，Agent 无法静默修改）：
+在 `~/.minicoding/config.toml` 中配置全局容错、超时与脚本 Hook（项目级 `<workdir>/.minicoding/` 与 `<workdir>/.agents/` 均受 C-23 写保护，Agent 无法静默修改）：
 
 ```toml
 [hooks]
 on_hook_error = "continue"   # continue | deny | fail
 default_timeout_sec = 30
 
-# 1. 写后自动格式化（替代原 FmtOnWrite）
+# 写后自动格式化
 [[hooks.PostToolUse]]
 matcher = "fs.write|fs.edit|fs.multiedit"
 command = "cargo fmt --all"
 timeout_sec = 15
 
-# 2. 自动放行安全测试命令（替代原 AutoApproveTests）
+# 自动放行安全测试命令
 [[hooks.PreToolUse]]
 matcher = "shell.run"
 command = "~/.minicoding/hooks/auto-approve-tests.sh"
 timeout_sec = 5
 
-# 3. 拦截疑似密钥写入（替代原 BlockSecrets）
+# 拦截疑似密钥写入
 [[hooks.PreToolUse]]
 matcher = "fs.write|fs.edit|fs.multiedit"
 command = "~/.minicoding/hooks/block-secrets.sh"
 timeout_sec = 5
 
-# 4. 会话启动注入 git 摘要（替代原 GitStatusInject）
+# 会话启动注入 git 摘要
 [[hooks.SessionStart]]
 command = "git status --short"
 timeout_sec = 5
 
-# 5. 压缩前备份会话记录（替代原 BackupBeforeCompact）
+# 压缩前备份会话记录
 [[hooks.PreCompact]]
 command = "~/.minicoding/hooks/backup-before-compact.sh"
 timeout_sec = 10
 
-# 6. 结束前运行快速单测检查（替代原 TestOnStop）
+# 结束前运行快速单测检查
 [[hooks.Stop]]
 command = "cargo test --lib --quiet"
 timeout_sec = 60

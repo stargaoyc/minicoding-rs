@@ -1,6 +1,6 @@
 # 快速上手指南
 
-本文说明如何构建、初始化并运行 `minicoding-rs` 的 CLI、TUI、Headless CI、代码审查、路径规则与 Web/Desktop 形态。
+本文说明如何构建、初始化并运行 `minicoding-rs` 的 CLI、TUI、无头 CI、代码审查、路径规则与 Web/Desktop 形态。
 
 ---
 
@@ -9,14 +9,14 @@
 - **Rust**：`stable` 工具链，rustc `>= 1.99`（edition 2024），`rust-toolchain.toml` 自动配置 `rustfmt` 与 `clippy`。
 - **Git**：用于 `git.diff` / `git.apply`、Shadow Git 检查点与 `minicoding review`。
 - **可选系统依赖**：
-  - Linux 仅在显式开启 `--features seccomp` 时需要 `libseccomp-dev`；默认 Landlock + Bubblewrap 无需 C 依赖。
+  - Linux 仅在显式开启 `--features seccomp` 时需要 `libseccomp-dev`；默认 Landlock + Bubblewrap 无 C 依赖。
   - 构建 Tauri 桌面壳 `minicoding-desktop --features desktop` 时需要系统 WebView 依赖（见 [`build-guide.md`](build-guide.md)）。
 
 ```bash
-# 方式 1：通过 cargo-binstall 直接拉取 GitHub Release 预编译二进制
+# 方式一：通过 cargo-binstall 安装预编译二进制
 cargo binstall minicoding-app
 
-# 方式 2：从源码构建（minicoding / minicoding-tui）
+# 方式二：从源码构建（minicoding 与 minicoding-tui）
 git clone <repo-url> minicoding-rs
 cd minicoding-rs
 cargo build --release -p minicoding-app
@@ -26,7 +26,7 @@ cargo build --release -p minicoding-app
 
 ## 2. 初始化配置
 
-首次无配置直接运行 `minicoding` 会自动进入初始化向导，也可手动执行 `minicoding init`（自动探测 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `DEEPSEEK_API_KEY` 或本机 Ollama，并识别仓库技术栈）：
+首次无配置直接运行 `minicoding` 会自动进入初始化向导，也可手动执行 `minicoding init`（自动探测环境变量中的 `OPENAI_API_KEY` / `DEEPSEEK_API_KEY` 并识别仓库技术栈；交互模式下可选 OpenAI、Responses API、DeepSeek 或本机环回 OpenAI 兼容网关）：
 
 ```bash
 # 导出 API Key（推荐环境变量，不落明文）
@@ -34,12 +34,12 @@ export OPENAI_API_KEY="sk-..."
 # 或写入系统钥匙串
 minicoding cred store
 
-# 一键初始化
+# 一键非交互初始化
 minicoding init --yes
 ```
 
 `init` 默认生成三份文件（已存在时保留，传 `--force` 覆盖）：
-1. `~/.minicoding/config.toml`（权限 `0600`）：核心 Provider、Verify 命令与 SQLite WAL 存储配置；
+1. `~/.minicoding/config.toml`（权限 `0600`）：Provider 端点、验证命令与 SQLite WAL 存储配置；
 2. `<workdir>/.minicoding/permissions.toml`：按技术栈预填的安全测试命令白名单与高危拒止规则；
 3. `<workdir>/AGENTS.md`：项目构建/测试命令与编码约定骨架（传 `--no-agents-md` 可跳过）。
 
@@ -47,7 +47,7 @@ minicoding init --yes
 
 ## 3. 核心使用模式
 
-### 3.1 交互式终端（CLI REPL & TUI）
+### 3.1 交互式终端（CLI REPL 与 TUI）
 
 ```bash
 # 命令行多轮 REPL
@@ -74,11 +74,13 @@ minicoding-tui
 | `/cost` | 查看累计 token、Prompt Cache 命中率与实时估算费用 |
 | `/rewind [steps]` | 经 Shadow Git 检查点回溯工作区代码与对话历史 |
 | `/redo-rewind` | 撤销最近一次 `/rewind` |
-| `/undo [steps]` | 撤销最近工作区文件改动（优先 Shadow Git 检查点，跨重启有效） |
+| `/undo [steps]` | 撤销最近工作区文件改动（跨重启有效） |
 | `/model [name]` | 查看或切换模型（切向更小窗口模型时自动预压缩） |
+| `/handoff [slug]` | 生成当前会话交接摘要至 `.minicoding/handoff/`（CLI REPL） |
+| `!<cmd>` | 在工作区直接执行本地只读/开发命令（CLI REPL） |
 | `/status` / `/tokens` / `/summary` | 查看状态摘要、token 计数或生成会话总结 |
 
-### 3.2 Headless CI 执行与只读审查
+### 3.2 无头 CI 执行与只读审查
 
 `minicoding exec` 强制非交互 `NonInteractivePrompter`（fail-closed），默认 `read-only` 沙箱：
 
@@ -101,7 +103,7 @@ minicoding review --base main
 
 ### 3.3 路径作用域规则与声明式技能
 
-- **路径作用域规则（`.minicoding/rules/*.md` 与 `.agents/rules/*.md`）**：按文件通配符动态注入专题约束，支持 `priority: critical | high | normal | low` 显式置顶排序：
+- **路径作用域规则（`.minicoding/rules/*.md` 与 `.agents/rules/*.md`）**：按文件通配符动态注入专题约束，支持 `priority: critical | high | normal | low` 置顶排序：
 
 ```markdown
 ---
@@ -114,10 +116,10 @@ description: Web 前端状态与类型约定
 
 - **声明式技能（`SKILL.md`）**：在 `~/.minicoding/skills/<name>/SKILL.md` 或 `<workdir>/.minicoding/skills/<name>/SKILL.md` 定义技能，通过 `skill.list` / `skill.read` 渐进加载，或用 `minicoding exec --list-skills` / `minicoding exec --skill <name> --param k=v` 参数化执行。
 
-### 3.4 HTTP/SSE Server、Web UI 与 ACP v1
+### 3.4 HTTP/SSE 服务、Web 界面与 ACP v1
 
 ```bash
-# 构建并托管 Web 前端（默认打印随机 SERVER_TOKEN；本地调试可加 --no-auth）
+# 构建并托管 Web 前端（默认打印随机 SERVER_TOKEN；本机调试可加 --no-auth）
 pnpm --dir crates/minicoding-web install --frozen-lockfile
 pnpm --dir crates/minicoding-web run build
 minicoding serve --bind 127.0.0.1:8080 --web ./crates/minicoding-web/dist
@@ -126,15 +128,16 @@ minicoding serve --bind 127.0.0.1:8080 --web ./crates/minicoding-web/dist
 minicoding serve --acp
 ```
 
-Web 端提供 3 档主权限模式（规划 / 智能自动 / 严格审批）与独立的「容器全自动」开关，支持 `Ctrl/⌘ K` 全局命令面板、键盘审批（`Y` / `A` / `N` / `Esc`）、运行中随时停止（红色停止按钮或 `Esc`）与 429 限流实时倒计时提示。
+Web 端提供 3 档主权限模式（规划 / 智能自动 / 严格审批）与独立的「容器全自动」开关，支持 `Ctrl/⌘ K` 全局命令面板、键盘审批（`Y` 允许 / `A` 永久允许 / `N` 拒绝 / `D` 永久拒绝 / `Esc` 取消）、运行中随时停止与 429 限流实时倒计时提示。
 
 ---
 
 ## 4. 常用维护与诊断命令
 
 ```bash
-# 查看或从 Models.dev 同步最新模型上下文窗口与价格至 ~/.minicoding/models.json
+# 查看、实时探测或从 Models.dev 同步模型上下文窗口与价格至 ~/.minicoding/models.json
 minicoding models list
+minicoding models probe
 minicoding models sync
 
 # 检查 OS 沙箱硬化状态（Linux Landlock/bwrap/seccomp、macOS Seatbelt、Windows Job/AppContainer/LPAC）

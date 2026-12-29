@@ -5,7 +5,7 @@ Produces a deterministic JSON report evaluating:
 - Workspace size, crate count, god-file distribution (>500 / >1000 LOC)
 - AI patch-diary comment density across Rust source files
 - Non-test unwrap()/expect() usage and cross-await span.enter() smells
-- Security, lifecycle, and protocol invariant checks defined in docs/rfcs/0001-v2-architecture.md .. 0005-v2-3-harness-excellence.md
+- Security, lifecycle, and protocol invariant checks defined in docs/archive/rfcs/0001-v2-architecture.md .. 0010-internal-structural-debt-reduction.md
 """
 from __future__ import annotations
 
@@ -3578,6 +3578,42 @@ def evaluate_invariants() -> dict[str, dict]:
         and "const MAX_HEADER_LINES: usize = 64;" in lsp_tx_52
         and "header_count > MAX_HEADER_LINES" in lsp_tx_52,
         "Invariant #161 failed: must extract substitutions in shell_ast/lexer.rs::read_brace_expansion & parser.rs::parse_case patterns, pass self.lpac_enabled via spawn_in_appcontainer_with_lpac in windows.rs, and cap LSP header lines in lsp/transport.rs",
+    )
+
+    # 162. Fifty-Third-Pass Unix Write-Verb Shim Protection, Complete `ollama` Cleanup & Archived RFCs/Synced Chinese Docs:
+    # - Include `cp`/`ln`/`install`/`chmod`/`chown`/`touch` in `shell_ast/analyzer_tables.rs::WRITE_VERBS`;
+    # - Ensure zero `ollama` references remain in production Rust code under `crates/` and in `cli/commands/init.rs`;
+    # - Ensure historical `docs/rfcs/` is archived under `docs/archive/rfcs/` and active docs carry no stale
+    #   `AnthropicProvider`, `ANTHROPIC_API_KEY`, or `repo.symbol` drift.
+    tables_53 = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/analyzer_tables.rs"))
+    init_53_full = read_text("crates/minicoding-app/src/cli/commands/init.rs")
+    prod_ollama_hits = [
+        p.relative_to(REPO_ROOT).as_posix()
+        for p in sorted(CRATES_DIR.rglob("*.rs"))
+        if "ollama" in strip_test_module(p.read_text(encoding="utf-8", errors="replace")).lower()
+    ]
+    arch_md_53 = read_text("docs/architecture.md")
+    api_md_53 = read_text("docs/api.md")
+    gs_md_53 = read_text("docs/getting-started.md")
+    obs_md_53 = read_text("docs/observability.md")
+    rules_md_53 = read_text("docs/rules.md")
+    record(
+        "fifty_third_pass_write_verbs_cp_ln_zero_ollama_and_synced_chinese_docs",
+        '"cp"' in tables_53
+        and '"ln"' in tables_53
+        and '"install"' in tables_53
+        and '"chmod"' in tables_53
+        and "ollama" not in init_53_full.lower()
+        and len(prod_ollama_hits) == 0
+        and not (REPO_ROOT / "docs/rfcs").exists()
+        and (REPO_ROOT / "docs/archive/rfcs/README.md").is_file()
+        and "AnthropicProvider" not in arch_md_53
+        and "repo.symbol" not in arch_md_53
+        and "Anthropic" not in api_md_53
+        and "ANTHROPIC_API_KEY" not in gs_md_53
+        and "Anthropic" not in obs_md_53
+        and "repo.symbol" not in rules_md_53,
+        f"Invariant #162 failed: WRITE_VERBS must cover cp/ln/install/chmod, zero ollama references may remain in production Rust ({prod_ollama_hits}) or init.rs, docs/rfcs must be archived under docs/archive/rfcs, and active docs must be free of stale Anthropic/repo.symbol wording",
     )
 
     return checks

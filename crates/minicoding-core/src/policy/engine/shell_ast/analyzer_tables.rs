@@ -13,6 +13,12 @@ pub(super) const READONLY_VERBS: &[&str] = &[
 pub(super) const WRITE_VERBS: &[&str] = &[
     "rm",
     "mv",
+    "cp",
+    "ln",
+    "install",
+    "chmod",
+    "chown",
+    "touch",
     "truncate",
     "dd",
     "unlink",

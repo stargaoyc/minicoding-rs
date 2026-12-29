@@ -21,7 +21,7 @@ export const PROVIDER_OPTIONS: {
   },
 ];
 
-/** 本机环回 OpenAI 兼容网关免 API Key 判定（Ollama `/v1`、vLLM、LM Studio）。 */
+/** 本机环回 OpenAI 兼容网关免 API Key 判定（vLLM、LM Studio、llama.cpp 等）。 */
 export function isLoopbackApiBase(apiBase: string): boolean {
   const trimmed = apiBase.trim();
   const rest = trimmed.replace(/^https?:\/\//i, "");

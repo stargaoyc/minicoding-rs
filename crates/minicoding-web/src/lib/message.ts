@@ -21,7 +21,7 @@ export function extractText(message: Pick<Message, "content">): string {
     .join("\n");
 }
 
-/** 从消息 content 块提取持久化思考过程（Anthropic/推理模型 `ContentBlock::Thinking`）。 */
+/** 从消息 content 块提取持久化思考过程（推理模型 `ContentBlock::Thinking`）。 */
 export function extractThinking(message: Pick<Message, "content">): string {
   return message.content
     .filter((b): b is Extract<ContentBlock, { type: "thinking" }> => b.type === "thinking")

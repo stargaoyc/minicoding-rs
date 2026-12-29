@@ -4,7 +4,7 @@
 //!
 //! 统一采用纯 `OpenAI` 协议栈（`/v1/chat/completions` 与 `/v1/responses`），
 //! 覆盖 `OpenAI` 官方、`DeepSeek` / `OpenRouter` / `LiteLLM` 等兼容网关，以及本机环回免鉴权的
-//! Ollama (`/v1`) / vLLM / LM Studio。
+//! vLLM / LM Studio / `llama.cpp` 等本地服务。
 //!
 //! ## 设计要点
 //!
@@ -15,7 +15,7 @@
 //!   包裹 stream；
 //! - **`SSE` 解析**：`common::sse` 处理流式响应边界（分片、空 data、`[DONE]`）。
 //!
-//! 详见 `docs/modules.md` §10、`docs/design.md` §4。
+//! 详见 `docs/architecture.md`。
 
 pub mod catalog_sync;
 mod common;

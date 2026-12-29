@@ -37,7 +37,7 @@ cargo deny check licenses
 | Feature | 默认开启 | 说明 |
 | :--- | :---: | :--- |
 | `sandbox` | 是 | OS 沙箱（Linux Landlock/bwrap、macOS Seatbelt、Windows Job/AppContainer） |
-| `mcp` | 是 | MCP Client（含 SHA-256 校验）与 `serve --as-mcp-server` |
+| `mcp` | 是 | MCP Client（含 SHA-256 二进制锁定与首次审批） |
 | `web` | 是 | `web.fetch` / `web.search`（含 SSRF 校验） |
 | `lsp-client` | 是 | Agent 侧 LSP Client 与写后诊断中间件 |
 | `serve` | 是 | `minicoding serve` HTTP/SSE/ACP 服务 |
@@ -96,7 +96,7 @@ cargo check -p minicoding-desktop --features desktop
 ## 5. 架构不变量与 Eval 门禁
 
 ```bash
-# 刷新代码卫生与 161 项架构/安全不变量快照，并运行 165 项 pytest 门禁
+# 刷新代码卫生与 162 项架构/安全不变量快照，并运行 166 项 pytest 门禁
 python eval/arch_metrics.py --output eval/arch_metrics_report.json
 python -m pytest -v eval/test_arch_invariants.py
 ruff check eval/

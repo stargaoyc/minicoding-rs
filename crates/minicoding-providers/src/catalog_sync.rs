@@ -298,7 +298,7 @@ pub fn merge_and_save_local_models(
 /// 单次 `/models` 端点探测最大响应体上限（2 MiB，防恶意超大响应 OOM，C-07）。
 const MAX_PROBE_MODELS_BYTES: usize = 2 * 1024 * 1024;
 
-/// 解析 `OpenAI` 兼容 `/v1/models`（`{ "data": [{ "id": "..." }] }`）或 Ollama 风格
+/// 解析 `OpenAI` 兼容 `/v1/models`（`{ "data": [{ "id": "..." }] }`）及常见本地兼容网关
 /// `{ "models": [{ "name" | "id": "..." }] }` 响应，返回去重且字典序排序的模型 ID 列表。
 #[must_use]
 pub fn parse_openai_models_response(raw: &str) -> Vec<String> {
@@ -336,7 +336,7 @@ pub fn parse_openai_models_response(raw: &str) -> Vec<String> {
     ids.into_iter().collect()
 }
 
-/// 探测任意 `OpenAI` 兼容网关（云端或本机环回 Ollama/vLLM）的 `GET <api_base>/models` 端点，
+/// 探测任意 `OpenAI` 兼容网关（云端或本机环回服务）的 `GET <api_base>/models` 端点，
 /// 返回当前可用模型 ID 列表（受短超时、2 MiB 响应上限与逐跳 SSRF 校验保护，C-04/C-07）。
 ///
 /// # Errors
@@ -472,16 +472,16 @@ mod tests {
     }
 
     #[test]
-    fn parse_openai_models_response_supports_openai_and_ollama_shapes() {
+    fn parse_openai_models_response_supports_data_and_models_shapes() {
         let openai = r#"{"object":"list","data":[{"id":"gpt-5"},{"id":"gpt-4o"},{"id":"gpt-5"},{"id":" "}]}"#;
         assert_eq!(
             parse_openai_models_response(openai),
             vec!["gpt-4o".to_string(), "gpt-5".to_string()]
         );
 
-        let ollama = r#"{"models":[{"name":"qwen2.5-coder:14b"},{"name":"llama3.3:70b"}]}"#;
+        let local_models = r#"{"models":[{"name":"qwen2.5-coder:14b"},{"name":"llama3.3:70b"}]}"#;
         assert_eq!(
-            parse_openai_models_response(ollama),
+            parse_openai_models_response(local_models),
             vec!["llama3.3:70b".to_string(), "qwen2.5-coder:14b".to_string()]
         );
     }

@@ -9,9 +9,9 @@ use std::sync::{Arc, RwLock};
 /// 工具注册表。
 ///
 /// 内部使用 `BTreeMap<String, Arc<dyn Tool>>` 保证 `schemas()` 按工具名字典序确定性输出，
-/// 避免随机哈希遍历顺序破坏 Anthropic/OpenAI 的 prompt cache 前缀命中率。
+/// 避免随机哈希遍历顺序破坏上游 Prompt Cache 前缀命中率。
 /// 同时维护共享的纯值 `catalog` 与 `expanded_deferred` 集合，支撑按需展开延迟工具 Schema
-/// （`tool.search`，RFC-0008 Track 1）且零 `Arc` 引用环。
+/// （`tool.search`）且零 `Arc` 引用环。
 #[derive(Clone)]
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn Tool>>,

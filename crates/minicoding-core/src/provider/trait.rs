@@ -41,16 +41,12 @@ pub struct GenerationParams {
     pub max_output_tokens: Option<usize>,
     pub stop: Vec<String>,
     pub seed: Option<u64>,
-    /// Extended thinking 预算（token）。
+    /// 推理思考预算（token）。
     ///
-    /// `Some(n)` 且 provider 支持时启用思考模式（Anthropic `thinking.budget_tokens`，
-    /// `OpenAI` 映射为 `reasoning_effort` 由各实现自行决策）；`None` 保持默认。
-    /// 注意：budget 应显著小于 `max_output_tokens`（Anthropic 要求 thinking
-    /// 计入输出预算）。
+    /// `Some(n)` 且上游网关支持时映射到对应推理强度参数（如 `reasoning_effort`）；`None` 保持默认。
     pub thinking_budget_tokens: Option<u32>,
-    /// 会话级稳定缓存路由键（OpenAI
-    /// `prompt_cache_key`）。`Some` 时 provider 下发以提升 prompt cache 命中；
-    /// `None` 不发送（Ollama 等无此概念的 provider 忽略）。
+    /// 会话级稳定缓存路由键（OpenAI `prompt_cache_key`）。
+    /// `Some` 时随请求下发以提升前缀缓存命中率；`None` 不发送。
     #[doc(hidden)]
     pub cache_key: Option<String>,
 }
@@ -71,7 +67,7 @@ pub enum Delta {
     Text(String),
     /// 思考过程增量（reasoning/thinking，与正文分开下发；可同步持久化为 `ContentBlock::Thinking`）。
     Reasoning(String),
-    /// 思考块签名增量（Anthropic `signature_delta`，与前导思考内容共同持久化供多跳工具调用回传）。
+    /// 思考块签名增量（供支持推理签名的上游多跳工具调用回传）。
     ThinkingSignature(String),
     /// 工具调用增量（分片聚合）。
     ToolCall(ToolCallDelta),
@@ -93,9 +89,8 @@ pub struct ToolCallDelta {
 
 /// token 用量统计（跨 Provider 统一口径）。
 ///
-/// `input_tokens` 为本轮总输入 token（已包含 `cache_read` 与 `cache_write`，与 `OpenAI` /
-/// Responses API 口径一致；Anthropic 适配器在解析时自动将 `cache_read_input_tokens` 与
-/// `cache_creation_input_tokens` 折算入 `input_tokens`），确保上下文校准、缓存命中率与成本核算全链一致。
+/// `input_tokens` 为本轮总输入 token（已包含 `cache_read` 与 `cache_write`，与 `OpenAI`
+/// Chat Completions / Responses API 口径一致），确保上下文校准、缓存命中率与成本核算全链一致。
 #[derive(Debug, Clone, Default)]
 pub struct Usage {
     pub input_tokens: usize,
@@ -107,10 +102,9 @@ pub struct Usage {
 impl Usage {
     /// 流式 Usage 合并语义。
     ///
-    /// Anthropic `message_start` 携带完整 input/cache 计量，而后续
-    /// `message_delta` 只带 `output_tokens`——若整包替换会把输入侧计量覆盖
-    /// 为 0。合并规则：`output_tokens` 取较大值（增量累计型）；`input_tokens`
-    /// 与 cache 字段取"新值非零/非 None 则替换，否则保留旧值"（快照型）。
+    /// 部分流式接口会分帧上报输入/输出计量，整包覆盖可能把早期输入计量归零。
+    /// 合并规则：`output_tokens` 取较大值（增量累计型）；`input_tokens` 与 cache 字段
+    /// 取"新值非零/非 None 则替换，否则保留旧值"（快照型）。
     pub fn merge_incremental(&mut self, newer: &Usage) {
         self.output_tokens = self.output_tokens.max(newer.output_tokens);
         if newer.input_tokens > 0 {
@@ -130,7 +124,7 @@ impl Usage {
 /// 实现者写 `impl LlmProvider for MyProvider`，方法体用 `Box::pin(async move { ... })`。
 /// Runtime 持有 `Arc<dyn LlmProvider>`。详见 `api.md` §3 dyn-compatibility 约定。
 pub trait LlmProvider: Send + Sync {
-    /// provider 显示名（如 `"openai"`/`"anthropic"`/`"deepseek"`）。
+    /// provider 显示名（如 `"openai"` / `"openai-responses"` / `"deepseek"`）。
     ///
     /// 返回 `&str` 而非 `&'static str`，允许实现者存储用户配置的自定义名称
     /// （`ProviderConfig::name`）。未配置自定义名称时回退到 provider 类型常量

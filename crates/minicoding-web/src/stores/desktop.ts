@@ -87,7 +87,7 @@ const DEFAULT_PROVIDER: ProviderConfig = {
 /**
  * 判定是否需要首次配置。
  *
- * 本机环回 OpenAI 兼容端点（如 Ollama `http://localhost:11434/v1` / vLLM / LM Studio）免 API Key；
+ * 本机环回 OpenAI 兼容端点（如 vLLM / LM Studio / llama.cpp）免 API Key；
  * 其他远端端点需在 OS keyring 中配置 API Key。
  */
 function isProviderUnconfigured(provider: ProviderConfig, apiKey: string | null): boolean {
@@ -237,7 +237,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       contextRevision,
     );
 
-    // API key 单独走 keyring / 0600 credentials（ollama 无 key 时跳过）
+    // API key 单独走 keyring / 0600 credentials（本机环回无 key 时跳过）
     if (input.apiKey.length > 0) {
       await storeApiKey(input.apiKey);
     }

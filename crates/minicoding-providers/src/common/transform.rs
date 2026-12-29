@@ -1,6 +1,6 @@
-//! 纯函数 Provider 请求标准化转换管道（`ProviderTransform`，RFC-0003 Stage 6）。
+//! 纯函数 Provider 请求标准化转换管道（`ProviderTransform`）。
 //!
-//! 吸收不同 `OpenAI` 兼容网关（`OpenAI` 官方 / `DeepSeek` / `OpenRouter` / `LiteLLM` / Ollama / vLLM）
+//! 吸收不同 `OpenAI` 兼容网关（`OpenAI` 官方 / `DeepSeek` / `OpenRouter` / `LiteLLM` / vLLM 等）
 //! 的协议细节差异，避免各 Provider 主文件膨胀：
 //! - [`sanitize_tool_call_ids`]：将任意 `call_id` 规范化为安全 ASCII 字母/数字/`_`/`-` 字符集并限定最大长度
 //!   （默认 40 字节，兼容主流兼容网关最严约束），通过映射表与防碰撞去重集合保证 `assistant.tool_calls`

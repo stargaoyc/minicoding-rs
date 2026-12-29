@@ -181,7 +181,7 @@ fn inner_build_runtime(
     };
     // 1b. 先解析最终 `api_base`（CLI > 环境变量 > config.toml），再经单一事实源
     //     `sdk::cred::resolve_effective_api_key` 解析有效密钥：
-    //     若目标指向本机环回 OpenAI 兼容服务（如本地 Ollama `/v1` / vLLM），绝不将 `config.toml` 云端密钥、
+    //     若目标指向本机环回 OpenAI 兼容服务（如 vLLM / LM Studio），绝不将 `config.toml` 云端密钥、
     //     `clap` 自动回填的宿主 `OPENAI_API_KEY` 或 OS Keyring 外发至本机服务（C-04）。
     let file_api_base = if config.provider.api_base.trim().is_empty() {
         "https://api.openai.com/v1".to_string()
@@ -230,7 +230,7 @@ fn inner_build_runtime(
     }
 
     // 2. 校验 API key：CLI/env 未提供时尝试 OS keyring / 文件 fallback（C-04）
-    //    本机环回 OpenAI 兼容服务（如 Ollama `/v1`、vLLM、LM Studio）免鉴权，跳过密钥校验。
+    //    本机环回 OpenAI 兼容服务（如 vLLM、LM Studio、`llama.cpp`）免鉴权，跳过密钥校验。
     let provider_kind = config.provider.default.as_str();
     if !is_local_endpoint
         && config.provider.api_key.is_empty()
