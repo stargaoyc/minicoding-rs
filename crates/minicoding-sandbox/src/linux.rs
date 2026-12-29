@@ -287,14 +287,9 @@ fn build_ruleset(policy: &SandboxPolicy) -> Result<landlock::RulesetCreated, San
             ))
             .map_err(|e| SandboxError::Sandbox(e.to_string()))?;
     }
-    // Restrict TMPDIR write allowance to known temporary roots; reject broad paths like "/".
-    let tmpdir = std::env::var("TMPDIR")
-        .ok()
-        .filter(|d| {
-            let p = std::path::Path::new(d);
-            p.is_absolute() && (p.starts_with("/tmp") || p.starts_with("/var/tmp")) && p.exists()
-        })
-        .unwrap_or_else(|| "/tmp".to_string());
+    // Restrict TMPDIR write allowance to canonicalized temporary roots under `/tmp` or `/var/tmp`;
+    // reject symlinks, `..` traversal, and arbitrary host paths (C-03).
+    let tmpdir = resolve_safe_landlock_tmpdir(std::env::var("TMPDIR").ok().as_deref());
     ruleset = ruleset
         .add_rules(path_beneath_rules([tmpdir.as_str()], write_access))
         .map_err(|e| SandboxError::Sandbox(e.to_string()))?;
@@ -367,6 +362,42 @@ fn build_ruleset(policy: &SandboxPolicy) -> Result<landlock::RulesetCreated, San
     }
 
     Ok(ruleset)
+}
+
+/// 严格解析 Landlock 可写临时目录：仅接受绝对、无 `..` 组件、非符号链接且规范化后仍位于
+/// `/tmp` 或 `/var/tmp` 下的真实目录，否则安全回退 `"/tmp"`（防 `TMPDIR=/tmp/../etc` 或符号链接写逃逸）。
+fn resolve_safe_landlock_tmpdir(raw: Option<&str>) -> String {
+    let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "/tmp".to_string();
+    };
+    let p = std::path::Path::new(candidate);
+    if !p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return "/tmp".to_string();
+    }
+    let Ok(meta) = std::fs::symlink_metadata(p) else {
+        return "/tmp".to_string();
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return "/tmp".to_string();
+    }
+    let Ok(canon) = std::fs::canonicalize(p) else {
+        return "/tmp".to_string();
+    };
+    let allowed_roots: Vec<PathBuf> = ["/tmp", "/var/tmp"]
+        .into_iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect();
+    let within_tmp = canon.starts_with("/tmp")
+        || canon.starts_with("/var/tmp")
+        || allowed_roots.iter().any(|root| canon.starts_with(root));
+    if within_tmp {
+        canon.to_string_lossy().into_owned()
+    } else {
+        "/tmp".to_string()
+    }
 }
 
 /// 构造基础 Ruleset：fs handle 全量 + 可选 TCP 网络拒绝（`restrict_net`）。

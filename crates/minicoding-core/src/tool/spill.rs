@@ -376,6 +376,13 @@ async fn read_spilled_page_streaming(
         }
         if line_overflowed {
             truncated = true;
+            // 若窗口首行本身超过 byte_cap（如单行压缩 JSON），仍返回安全截断后的前缀避免返回空内容。
+            if emitted_lines == 0 && !line_buf.is_empty() {
+                let valid_len = crate::util::trim_incomplete_utf8_tail_len(&line_buf, true);
+                let line = String::from_utf8_lossy(&line_buf[..valid_len]);
+                append_truncated_single_line(&mut out, idx + 1, &line, byte_cap);
+                emitted_lines += 1;
+            }
             continue;
         }
         if line_buf.last() == Some(&b'\n') {
@@ -389,6 +396,10 @@ async fn read_spilled_page_streaming(
         let formatted = format!("L{line_no}: {line}\n");
         if out.len().saturating_add(formatted.len()) > byte_cap {
             truncated = true;
+            if emitted_lines == 0 {
+                append_truncated_single_line(&mut out, line_no, &line, byte_cap);
+                emitted_lines += 1;
+            }
             continue;
         }
         let _ = write!(out, "{formatted}");
@@ -414,6 +425,21 @@ async fn read_spilled_page_streaming(
     Ok(res)
 }
 
+/// 当窗口首行本身超过 `byte_cap` 时，在 UTF-8 字符边界处安全截断并附加截断标记，避免 `spill.read` 返回空内容。
+fn append_truncated_single_line(out: &mut String, line_no: usize, line: &str, byte_cap: usize) {
+    use std::fmt::Write as _;
+    let prefix_tag = format!("L{line_no}: ");
+    let suffix_tag = "... [line truncated]\n";
+    let body_budget = byte_cap
+        .saturating_sub(prefix_tag.len())
+        .saturating_sub(suffix_tag.len());
+    let mut end = line.len().min(body_budget);
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let _ = write!(out, "{prefix_tag}{}{suffix_tag}", &line[..end]);
+}
+
 /// 从 `BufReader` 消费一整行（至 `\n` 或 EOF）：仅在 `copy_cap > 0` 且未超限时拷贝至 `out`，
 /// 其余字节原地跳过不分配堆内存。返回 `(是否读到任意字节, 是否超过 copy_cap)`。
 async fn read_or_skip_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
@@ -435,9 +461,10 @@ async fn read_or_skip_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
             None => (buf.len(), false),
         };
         if copy_cap > 0 && !overflowed {
-            if out.len().saturating_add(consume_len) > copy_cap {
+            let remain = copy_cap.saturating_sub(out.len());
+            if consume_len > remain {
+                out.extend_from_slice(&buf[..remain]);
                 overflowed = true;
-                out.clear();
             } else {
                 out.extend_from_slice(&buf[..consume_len]);
             }
@@ -732,5 +759,47 @@ mod tests {
         // Non-zero exit code prefix from shell.run (`is_error == false`) must NEVER be compacted
         let nonzero_log = format!("[exit code: 1]\n{pass_log}");
         assert!(try_compact_passing_test_output(&nonzero_log).is_none());
+    }
+
+    #[tokio::test]
+    async fn spill_read_emits_bounded_prefix_for_single_oversized_line() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8");
+        let mw = ToolOutputSpillMiddleware::new(1024, 300).with_base_dir(base.clone());
+        let pipe = ToolPipeline::new().with_middleware(Arc::new(mw));
+
+        let single_huge_line = format!("{{\"head\":\"ok\",\"pad\":\"{}\"}}", "x".repeat(4096));
+        let call = ToolCall {
+            id: "call_huge_line".into(),
+            name: "shell.run".into(),
+            input: json!({}),
+        };
+        let mut ctx = ToolContext::new(base.clone(), "sess_huge".into());
+        ctx.max_output_bytes = 256;
+        ctx.max_read_bytes = 256;
+        let body_clone = single_huge_line.clone();
+        let _ = pipe
+            .execute_with(
+                ToolCallRequest::new(call, ctx.clone(), SideEffect::Command),
+                move |_| Box::pin(async move { Ok(ToolResult::ok_text(body_clone)) }),
+            )
+            .await
+            .expect("spill ok");
+
+        let reader = SpillRead::new().with_base_dir(base);
+        let page = reader
+            .execute(
+                json!({"call_id": "call_huge_line", "offset": 1, "limit": 5}),
+                &ctx,
+            )
+            .await
+            .expect("spill.read ok");
+        assert!(page.metadata.truncated);
+        let ToolContent::Text(txt) = page.content else {
+            panic!("expected text");
+        };
+        assert!(txt.contains("L1: {\"head\":\"ok\""), "{txt}");
+        assert!(txt.contains("[line truncated]"), "{txt}");
+        assert!(txt.contains("lines 1-1 of 1 (byte limit reached)"), "{txt}");
     }
 }

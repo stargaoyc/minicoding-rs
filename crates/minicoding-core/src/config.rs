@@ -507,7 +507,7 @@ fn read_config_file_safe(path: &std::path::Path) -> Result<Option<String>, Runti
             path.display()
         )));
     }
-    let raw = crate::util::read_file_bounded_utf8(
+    let raw = crate::util::read_file_strict_bounded_utf8(
         path,
         usize::try_from(MAX_CONFIG_FILE_BYTES).unwrap_or(256 * 1024),
     )

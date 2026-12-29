@@ -130,7 +130,7 @@ impl PolicyPersist {
         {
             return Some(std::sync::Arc::clone(&hit.file));
         }
-        let Ok(text) = crate::util::read_file_bounded_utf8(
+        let Ok(text) = crate::util::read_file_strict_bounded_utf8(
             self.path.as_std_path(),
             usize::try_from(MAX_POLICY_FILE_BYTES).unwrap_or(512 * 1024),
         ) else {
@@ -392,7 +392,7 @@ impl PolicyPersist {
                         ),
                     )));
                 }
-                let text = crate::util::read_file_bounded_utf8(
+                let text = crate::util::read_file_strict_bounded_utf8(
                     self.path.as_std_path(),
                     usize::try_from(MAX_POLICY_FILE_BYTES).unwrap_or(512 * 1024),
                 )

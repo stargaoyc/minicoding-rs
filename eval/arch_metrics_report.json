@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 158,
-    "total": 158,
+    "passed": 159,
+    "total": 159,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -653,6 +653,10 @@
       "forty_ninth_pass_cursor_post_restart_durable_worktree_strict_hook_glob_cap_and_tui_deny_always": {
         "passed": true,
         "detail": "Invariant #158 failed: must route post-restart cursor < seeded_durable to NeedsDurable + append buffered_after, harden worktree.rs setup hook with strict read/2s stderr timeout/git stderr redaction, sort & report early cap in fs/glob.rs, and wire d/D DenyAlways in tui/app.rs"
+      },
+      "fiftieth_pass_landlock_canonical_tmpdir_strict_policy_config_reads_and_spill_single_line_prefix": {
+        "passed": true,
+        "detail": "Invariant #159 failed: must canonicalize & reject symlinks/.. in linux.rs TMPDIR, use fail-closed read_file_strict_bounded_utf8 across all 7 policy/config/migration parsers, and emit bounded prefix for oversized first lines in spill.rs"
       }
     }
   }

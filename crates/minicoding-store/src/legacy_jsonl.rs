@@ -40,7 +40,7 @@ fn read_legacy_file_safe(path: &std::path::Path) -> Result<Option<String>, Stora
             ),
         )));
     }
-    let text = minicoding_core::util::read_file_bounded_utf8(
+    let text = minicoding_core::util::read_file_strict_bounded_utf8(
         path,
         usize::try_from(MAX_LEGACY_FILE_BYTES).unwrap_or(64 * 1024 * 1024),
     )?;

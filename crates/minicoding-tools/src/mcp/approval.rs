@@ -138,7 +138,7 @@ impl ChoicesStore for FileChoicesStore {
                 meta.len()
             )));
         }
-        let text = minicoding_core::util::read_file_bounded_utf8(
+        let text = minicoding_core::util::read_file_strict_bounded_utf8(
             self.path.as_std_path(),
             usize::try_from(MAX_CHOICES_FILE_BYTES).unwrap_or(512 * 1024),
         )

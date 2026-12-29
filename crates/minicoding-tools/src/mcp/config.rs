@@ -47,7 +47,7 @@ fn read_mcp_config_safe(
             meta.len()
         )));
     }
-    let text = minicoding_core::util::read_file_bounded_utf8(
+    let text = minicoding_core::util::read_file_strict_bounded_utf8(
         std_path,
         usize::try_from(MAX_MCP_CONFIG_BYTES).unwrap_or(256 * 1024),
     )

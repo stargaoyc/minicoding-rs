@@ -157,7 +157,7 @@ fn load_persisted_state(path: &Utf8Path) -> SessionCheckpointState {
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CHECKPOINT_INDEX_BYTES {
         return SessionCheckpointState::default();
     }
-    let Ok(raw) = minicoding_core::util::read_file_bounded_utf8(
+    let Ok(raw) = minicoding_core::util::read_file_strict_bounded_utf8(
         std_path,
         usize::try_from(MAX_CHECKPOINT_INDEX_BYTES).unwrap_or(2 * 1024 * 1024),
     ) else {

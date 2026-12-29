@@ -3053,9 +3053,9 @@ def evaluate_invariants() -> dict[str, dict]:
         "thirty_seventh_pass_project_rules_parent_symlink_cache_evict_xml_attrs_bounded_index_legacy_mem_and_actor_split",
         "symlink_metadata(minicoding_dir.as_std_path())" in proj_rules_37
         and "evict_cached();" in proj_rules_37
-        and "read_file_bounded_utf8(" in proj_rules_37
+        and "read_file_strict_bounded_utf8(" in proj_rules_37
         and "clear_cache();" in persist_37
-        and "read_file_bounded_utf8(" in persist_37
+        and "read_file_strict_bounded_utf8(" in persist_37
         and "util::sanitize_xml_attr(&path_str)" in lsp_mw_37
         and "util::sanitize_xml_attr(&path_ref)" in interactive_37
         and "util::read_file_bounded_utf8(" in sym_idx_37
@@ -3261,8 +3261,8 @@ def evaluate_invariants() -> dict[str, dict]:
         and "minicoding_core::policy::redact(&raw)" in mcp_cmd_43
         and "配置格式（JSON）" in mcp_cmd_43
         and mcp_cmd_43.count("load_all_configs(") == 1
-        and "util::read_file_bounded_utf8(" in mcp_cfg_43
-        and "util::read_file_bounded_utf8(" in mcp_app_43
+        and "util::read_file_strict_bounded_utf8(" in mcp_cfg_43
+        and "util::read_file_strict_bounded_utf8(" in mcp_app_43
         and "pub fn execute_review_sensor(" in review_43
         and "execute_review_sensor(" in exec_43
         and '"review_exit_code"' in exec_43
@@ -3354,7 +3354,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and "if ft.is_symlink()" in fs_list_46
         and "file.take(limit)" in fs_mod_46
         and "tokio::fs::read_to_string(" not in fs_mod_46
-        and "util::read_file_bounded_utf8(" in cp_46
+        and "util::read_file_strict_bounded_utf8(" in cp_46
         and "refusing to overwrite symlink shadow checkpoint index" in cp_46
         and "async fn drain_diff_pipe(" in git_diff_46
         and "util::trim_incomplete_utf8_tail_len(" in git_diff_46
@@ -3489,6 +3489,43 @@ def evaluate_invariants() -> dict[str, dict]:
         and "PromptOption::DenyAlways" in tui_app_49
         and "Decision::DenyAlways(" in tui_app_49,
         "Invariant #158 failed: must route post-restart cursor < seeded_durable to NeedsDurable + append buffered_after, harden worktree.rs setup hook with strict read/2s stderr timeout/git stderr redaction, sort & report early cap in fs/glob.rs, and wire d/D DenyAlways in tui/app.rs",
+    )
+
+    # 159. Fiftieth-Pass Landlock Canonical `TMPDIR` Containment, Strict Fail-Closed Policy/Config/Migration Reads
+    # & `spill.read` Single-Oversized-Line Bounded Prefix:
+    # - Canonicalize & reject symlinks/`..` on `TMPDIR` in `sandbox/src/linux.rs::resolve_safe_landlock_tmpdir`;
+    # - Upgrade all 7 structured policy/config/migration parsers (`config.rs`, `project_rules.rs`, `persist.rs`,
+    #   `mcp/config.rs`, `mcp/approval.rs`, `checkpoint.rs`, `legacy_jsonl.rs`) from truncating
+    #   `read_file_bounded_utf8` to fail-closed `read_file_strict_bounded_utf8` (no silent rule/message truncation);
+    # - Emit a UTF-8-safe bounded prefix (`append_truncated_single_line`) in `tool/spill.rs` when the first window
+    #   line exceeds `byte_cap` instead of returning empty content.
+    linux_50 = strip_test_module(read_text("crates/minicoding-sandbox/src/linux.rs"))
+    config_50 = strip_test_module(read_text("crates/minicoding-core/src/config.rs"))
+    proj_rules_50 = strip_test_module(read_text("crates/minicoding-core/src/policy/project_rules.rs"))
+    persist_50 = strip_test_module(read_text("crates/minicoding-core/src/policy/persist.rs"))
+    mcp_cfg_50 = strip_test_module(read_text("crates/minicoding-tools/src/mcp/config.rs"))
+    mcp_app_50 = strip_test_module(read_text("crates/minicoding-tools/src/mcp/approval.rs"))
+    cp_50 = strip_test_module(read_text("crates/minicoding-store/src/checkpoint.rs"))
+    legacy_50 = strip_test_module(read_text("crates/minicoding-store/src/legacy_jsonl.rs"))
+    spill_50 = strip_test_module(read_text("crates/minicoding-core/src/tool/spill.rs"))
+    record(
+        "fiftieth_pass_landlock_canonical_tmpdir_strict_policy_config_reads_and_spill_single_line_prefix",
+        "fn resolve_safe_landlock_tmpdir(" in linux_50
+        and "std::fs::symlink_metadata(p)" in linux_50
+        and "std::fs::canonicalize(p)" in linux_50
+        and "read_file_strict_bounded_utf8(" in config_50
+        and "read_file_bounded_utf8(" not in config_50
+        and "read_file_strict_bounded_utf8(" in proj_rules_50
+        and "read_file_bounded_utf8(" not in proj_rules_50
+        and "read_file_strict_bounded_utf8(" in persist_50
+        and "read_file_bounded_utf8(" not in persist_50
+        and "read_file_strict_bounded_utf8(" in mcp_cfg_50
+        and "read_file_strict_bounded_utf8(" in mcp_app_50
+        and "read_file_strict_bounded_utf8(" in cp_50
+        and "read_file_strict_bounded_utf8(" in legacy_50
+        and "fn append_truncated_single_line(" in spill_50
+        and "trim_incomplete_utf8_tail_len(&line_buf, true)" in spill_50,
+        "Invariant #159 failed: must canonicalize & reject symlinks/.. in linux.rs TMPDIR, use fail-closed read_file_strict_bounded_utf8 across all 7 policy/config/migration parsers, and emit bounded prefix for oversized first lines in spill.rs",
     )
 
     return checks
