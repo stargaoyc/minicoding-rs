@@ -1,14 +1,12 @@
-//! 任务管理工具（`task.create`/`task.update`/`task.list`，见 `design.md` §18）。
+//! 任务管理工具（`task.create` / `task.update` / `task.list`）。
 //!
-//! 采用 Claude Code v2.1.142+ 的增量模型：按 `task_id` 创建/更新，状态机
-//! `Pending → InProgress → Completed`/`Cancelled` 单向不可跳跃（C-31）。
-//! 三个工具均属 `Task` 工具组，`SideEffect::None`（仅更新内存状态）。
+//! 按 `task_id` 增量创建与更新任务，状态机 `Pending -> InProgress -> Completed / Cancelled`
+//! 单向不可跳跃（C-31）。三个工具均标记为 `SideEffect::None`（只读沙箱下不向工作区写盘）。
 //!
 //! ## 任务存储
 //!
-//! `ToolContext` 不承载会话级可变状态，故任务列表由 [`TaskStore`] 抽象管理；
-//! 默认实现 [`InMemoryTaskStore`] 持有 `tokio::sync::Mutex<Vec<Task>>`。Runtime
-//! 可注入 `SessionMeta` 持久化实现（任务列表跨压缩保留，见 `design.md` §18.5）。
+//! 任务列表由 [`TaskStore`] 抽象管理；默认实现 [`InMemoryTaskStore`] 持有内存列表，
+//! 生产运行时由 `minicoding-store::SqliteTaskStore` 持久化至 `state.db::session_tasks`。
 
 mod create;
 mod list;

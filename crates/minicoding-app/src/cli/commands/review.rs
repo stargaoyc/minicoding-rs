@@ -1,4 +1,4 @@
-//! 独立上下文只读代码审查传感器（`minicoding review` & `exec --review`，RFC-0004 Track 3）。
+//! 独立上下文只读代码审查传感器（`minicoding review` 与 `exec --review`）。
 //!
 //! 践行 Outer Harness 架构原则，将“写代码”与“审代码”完全隔离：
 //! 1. 使用 `SAFE_ENV_WHITELIST` 采集当前工作区 `git diff`（支持 `--base <ref>`，拒绝选项注入）；
@@ -20,6 +20,8 @@ use crate::cli::commands::exec::OutputFormat;
 
 /// 传入 Code Review Sensor 的最大 diff 字节数（64 KiB，防超窗）。
 const MAX_REVIEW_DIFF_BYTES: usize = 64 * 1024;
+/// `git diff` 采集硬超时（30s，防异常仓库锁死或超大仓库无限挂起，C-07）。
+const REVIEW_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// `minicoding review` 子命令选项。
 #[derive(Args, Debug)]
@@ -109,18 +111,40 @@ pub fn collect_sanitized_diff(workdir: &Utf8Path, base: Option<&str>) -> Result<
     let mut child = cmd.spawn().context("failed to spawn git diff")?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    // 有界读取 stdout（上限 256 KiB）与 stderr（上限 32 KiB），同时并排消费双管道防大 diff 死锁或 OOM（C-07）。
+    // 有界读取 stdout（上限 256 KiB）与 stderr（上限 32 KiB），并加 30s 硬超时防子进程无限挂起（C-07）。
     let cap = MAX_REVIEW_DIFF_BYTES.saturating_mul(4);
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let out_thread = std::thread::spawn(move || {
+        let _ = out_tx.send(read_std_pipe_capped(stdout_pipe, cap));
+    });
     let err_thread = std::thread::spawn(move || read_std_pipe_capped(stderr_pipe, 32 * 1024).0);
-    let (stdout_buf, stream_capped) = read_std_pipe_capped(stdout_pipe, cap);
-    let status = child.wait().context("failed to wait for git diff")?;
+    let Ok((stdout_buf, stream_capped)) = out_rx.recv_timeout(REVIEW_GIT_TIMEOUT) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("git diff timed out after {}s", REVIEW_GIT_TIMEOUT.as_secs());
+    };
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(st) = child.try_wait().context("failed to poll git diff status")? {
+            break st;
+        }
+        if std::time::Instant::now() >= wait_deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("git diff failed to exit promptly after closing stdout");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let _ = out_thread.join();
     let stderr_buf = err_thread.join().unwrap_or_default();
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr_buf);
         bail!("git diff failed: {}", redact(stderr.trim()));
     }
 
-    let raw = String::from_utf8_lossy(&stdout_buf);
+    let valid_stdout_len =
+        minicoding_core::util::trim_incomplete_utf8_tail_len(&stdout_buf, stream_capped);
+    let raw = String::from_utf8_lossy(&stdout_buf[..valid_stdout_len]);
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(String::new());

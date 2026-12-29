@@ -1,4 +1,4 @@
-//! SQLite WAL + FTS5 单一真相源存储后端（RFC-001 Phase 3）。
+//! SQLite WAL + FTS5 单一真相源存储后端。
 //!
 //! 统一承载 `Storage`、`EventStore`、`SnapshotStore`、`AuditSink` 四大核心契约，
 //! 并内置 FTS5 虚拟表用于长期/自动记忆与历史消息的原生全文检索。
@@ -151,6 +151,12 @@ impl SqliteStore {
     /// # Errors
     /// 目录创建失败、数据库打开失败或 schema 初始化失败时返回 `StorageError`。
     pub fn open(path: &Utf8Path) -> Result<Self, StorageError> {
+        if std::fs::symlink_metadata(path.as_std_path()).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to open symlink sqlite database: {path}"),
+            )));
+        }
         if let Some(parent) = path.parent()
             && !parent.as_str().is_empty()
         {
@@ -163,11 +169,17 @@ impl SqliteStore {
         {
             use std::os::unix::fs::PermissionsExt;
             let perm = std::fs::Permissions::from_mode(0o600);
-            let _ = std::fs::set_permissions(path.as_std_path(), perm.clone());
+            if std::fs::symlink_metadata(path.as_std_path())
+                .is_ok_and(|m| !m.file_type().is_symlink())
+            {
+                let _ = std::fs::set_permissions(path.as_std_path(), perm.clone());
+            }
             for suffix in ["-wal", "-shm"] {
                 let sidecar = format!("{path}{suffix}");
                 let sidecar_path = std::path::Path::new(&sidecar);
-                if sidecar_path.exists() {
+                if std::fs::symlink_metadata(sidecar_path)
+                    .is_ok_and(|m| !m.file_type().is_symlink())
+                {
                     let _ = std::fs::set_permissions(sidecar_path, perm.clone());
                 }
             }

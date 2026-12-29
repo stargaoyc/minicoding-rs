@@ -24,7 +24,7 @@ import {
 export type { ActiveTool, WaitingPermission } from "./chatReducer";
 
 /**
- * 对话 hook：消息快照 + SSE 流式增量（见 AGENTS.md §8.5）。
+ * 对话 hook：消息快照 + SSE 流式增量。
  *
  * - `useMessages`：TanStack Query 拉取历史消息快照（`GET /sessions/{id}`），
  *   并在同一响应顺带写入 `["turn-running", sessionId]`，消除打开会话时的双倍 `GET /sessions/{id}` 请求。

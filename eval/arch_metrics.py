@@ -3616,6 +3616,37 @@ def evaluate_invariants() -> dict[str, dict]:
         f"Invariant #162 failed: WRITE_VERBS must cover cp/ln/install/chmod, zero ollama references may remain in production Rust ({prod_ollama_hits}) or init.rs, docs/rfcs must be archived under docs/archive/rfcs, and active docs must be free of stale Anthropic/repo.symbol wording",
     )
 
+    # 163. Fifty-Fourth-Pass `<hook_context>` Escape, `SKILL.md` Sandbox Tightening, Review Diff Timeout,
+    # ReadOnly Task Progress Guard, SQLite Symlink Guard & Cache-Hit Ratio Metric Fix:
+    # - Escape `</hook_context>` in `rt_stream.rs::append_hook_contexts_to_system` (C-05) and sanitize `<hook name>`
+    #   via `util::sanitize_xml_attr` in `hooks/engine/registry.rs`;
+    # - Forbid `external-sandbox` in declarative `SKILL.md` (`cli/commands/exec.rs::parse_skill_sandbox`, C-22);
+    # - Enforce 30s hard timeout (`REVIEW_GIT_TIMEOUT`) + UTF-8 tail trim in `cli/commands/review.rs`;
+    # - Skip writing `.minicoding/progress.md` under `SandboxPolicy::ReadOnly` in `task/{create,update}.rs`;
+    # - Refuse symlink DBs & sidecars before open/chmod in `store/src/sqlite/mod.rs::SqliteStore::open`;
+    # - Fix total-input denominator (`input_tokens.max(cache_read_tokens)`) in `metrics.rs::record_llm_cache_hit_ratio`.
+    rt_stream_54 = strip_test_module(read_text("crates/minicoding-core/src/runtime/rt_stream.rs"))
+    hook_reg_54 = strip_test_module(read_text("crates/minicoding-core/src/hooks/engine/registry.rs"))
+    exec_54 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/exec.rs"))
+    review_54 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/review.rs"))
+    task_create_54 = strip_test_module(read_text("crates/minicoding-tools/src/task/create.rs"))
+    task_update_54 = strip_test_module(read_text("crates/minicoding-tools/src/task/update.rs"))
+    sqlite_54 = strip_test_module(read_text("crates/minicoding-store/src/sqlite/mod.rs"))
+    metrics_54 = strip_test_module(read_text("crates/minicoding-core/src/metrics.rs"))
+    record(
+        "fifty_fourth_pass_hook_context_escape_skill_sandbox_review_timeout_readonly_task_sqlite_symlink_and_cache_metric",
+        'escape_closing_tag_ci(c, "</hook_context>")' in rt_stream_54
+        and "util::sanitize_xml_attr(&hook_name)" in hook_reg_54
+        and '"external-sandbox" =>' not in exec_54
+        and "const REVIEW_GIT_TIMEOUT:" in review_54
+        and "trim_incomplete_utf8_tail_len(&stdout_buf, stream_capped)" in review_54
+        and "SandboxPolicy::ReadOnly" in task_create_54
+        and "SandboxPolicy::ReadOnly" in task_update_54
+        and "refusing to open symlink sqlite database" in sqlite_54
+        and "input_tokens.max(cache_read_tokens)" in metrics_54,
+        "Invariant #163 failed: must escape </hook_context> in rt_stream.rs, use sanitize_xml_attr in hooks/registry.rs, reject external-sandbox in SKILL.md, enforce REVIEW_GIT_TIMEOUT + UTF-8 tail trim in review.rs, skip progress write under ReadOnly in task/{create,update}.rs, refuse symlink DB in sqlite/mod.rs, and fix cache hit ratio denominator in metrics.rs",
+    )
+
     return checks
 
 

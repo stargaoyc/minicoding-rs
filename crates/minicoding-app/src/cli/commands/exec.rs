@@ -192,9 +192,8 @@ fn parse_skill_sandbox(raw: &str) -> Result<SandboxArg> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "read-only" | "readonly" => Ok(SandboxArg::ReadOnly),
         "workspace-write" => Ok(SandboxArg::WorkspaceWrite),
-        "external-sandbox" => Ok(SandboxArg::ExternalSandbox),
         other => bail!(
-            "unsupported skill sandbox `{other}` (danger-full-access is forbidden in declarative SKILL.md)"
+            "unsupported skill sandbox `{other}` (only `read-only` and `workspace-write` are allowed in declarative SKILL.md; high-risk modes must be passed explicitly via CLI `--sandbox`, C-22)"
         ),
     }
 }
@@ -551,7 +550,12 @@ mod tests {
         let missing = render_skill_exec_prompt(spec, &HashMap::new());
         assert!(missing.is_err());
 
-        // 禁止在声明式 SKILL.md 中声明 danger-full-access
+        // 禁止在声明式 SKILL.md 中声明高危降级沙箱（C-22）
         assert!(parse_skill_sandbox("danger-full-access").is_err());
+        assert!(parse_skill_sandbox("external-sandbox").is_err());
+        assert!(matches!(
+            parse_skill_sandbox("read-only").expect("read-only ok"),
+            SandboxArg::ReadOnly
+        ));
     }
 }

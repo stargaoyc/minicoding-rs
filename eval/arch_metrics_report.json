@@ -2,7 +2,7 @@
   "schema_version": 1,
   "hygiene": {
     "rust_file_count": 352,
-    "total_rust_loc": 109994,
+    "total_rust_loc": 110061,
     "god_files_gt_1000_loc": 0,
     "prod_god_files_gt_1000_loc": 0,
     "prod_god_files_list": [],
@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 162,
-    "total": 162,
+    "passed": 163,
+    "total": 163,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -436,7 +436,7 @@
       },
       "rfc0010_legacy_jsonl_consolidation_god_file_split_sse_sync_and_unwrap_hygiene": {
         "passed": true,
-        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (678 LOC) and sqlite/mod.rs (765 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 0: [])"
+        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (678 LOC) and sqlite/mod.rs (777 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 0: [])"
       },
       "production_hardening_retry_countdown_symbol_index_micro_compact_and_unified_memory": {
         "passed": true,
@@ -669,6 +669,10 @@
       "fifty_third_pass_write_verbs_cp_ln_zero_ollama_and_synced_chinese_docs": {
         "passed": true,
         "detail": "Invariant #162 failed: WRITE_VERBS must cover cp/ln/install/chmod, zero ollama references may remain in production Rust ([]) or init.rs, docs/rfcs must be archived under docs/archive/rfcs, and active docs must be free of stale Anthropic/repo.symbol wording"
+      },
+      "fifty_fourth_pass_hook_context_escape_skill_sandbox_review_timeout_readonly_task_sqlite_symlink_and_cache_metric": {
+        "passed": true,
+        "detail": "Invariant #163 failed: must escape </hook_context> in rt_stream.rs, use sanitize_xml_attr in hooks/registry.rs, reject external-sandbox in SKILL.md, enforce REVIEW_GIT_TIMEOUT + UTF-8 tail trim in review.rs, skip progress write under ReadOnly in task/{create,update}.rs, refuse symlink DB in sqlite/mod.rs, and fix cache hit ratio denominator in metrics.rs"
       }
     }
   }

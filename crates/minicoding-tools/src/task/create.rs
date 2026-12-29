@@ -81,11 +81,17 @@ impl Tool for TaskCreate {
     ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
         let store = self.store.clone();
         let workdir = ctx.workdir.clone();
+        let read_only = matches!(
+            ctx.sandbox_policy,
+            Some(minicoding_core::sandbox::SandboxPolicy::ReadOnly)
+        );
         Box::pin(async move {
             let args: CreateInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
             let task = store.create(args.content).await?;
-            crate::task::sync_tasks_to_progress(&workdir, &store).await;
+            if !read_only {
+                crate::task::sync_tasks_to_progress(&workdir, &store).await;
+            }
             Ok(ToolResult::ok_json(
                 json!({ "task_id": task.id, "status": task.status }),
             ))

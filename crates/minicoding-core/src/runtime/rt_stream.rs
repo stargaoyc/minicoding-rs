@@ -1,4 +1,4 @@
-//! `Runtime` 流式推理、自动验证门与瞬态上下文注入子模块（RFC-0010 Wave 2，自 `rt.rs` 拆分）。
+//! `Runtime` 流式推理、自动验证门与瞬态上下文注入子模块。
 
 use crate::metrics;
 use crate::model::{Message, RuntimeError, StopReason, UserInput};
@@ -33,7 +33,9 @@ impl Runtime {
             system.push_str(crate::prompt::EPHEMERAL_SYSTEM_DELIMITER);
         }
         for c in contexts {
-            let _ = writeln!(system, "<hook_context>\n{c}\n</hook_context>");
+            // C-05：大小写不敏感转义内部 `</hook_context>` 闭合标签，防止不可信 Hook 输出逃逸数据边界。
+            let safe_c = crate::util::escape_closing_tag_ci(c, "</hook_context>");
+            let _ = writeln!(system, "<hook_context>\n{safe_c}\n</hook_context>");
         }
     }
 
@@ -80,7 +82,7 @@ impl Runtime {
         Ok(injected)
     }
 
-    /// 完成前自动验证门（Verification Gate，RFC-0003 Stage 6）：
+    /// 完成前自动验证门（Verification Gate）：
     /// 先经 Shell AST L0 黑名单拦截危险命令，再经 `shell.run`（复用 OS 沙箱 + `SAFE_ENV_WHITELIST`）
     /// 执行校验命令；通过返回 `None`，失败返回 `<verification_failed>` 反馈供模型自修。
     pub(super) async fn run_verification_gate(

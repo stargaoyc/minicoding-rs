@@ -7,18 +7,18 @@ use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
-/// 写入目标（默认统一写入 `Auto` 结构化记忆池，按 C-27 指令检测自动触发审批；显式 `long_term` 保留作兼容全量覆盖）。
+/// 写入目标（默认统一写入 `Auto` 结构化记忆池，按 C-27 指令检测自动触发审批；`long_term` 作为高置信度兼容别名）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryWriteTarget {
-    /// 长期记忆（兼容选项：全量覆盖 `long_term.md`，始终经 `Ask` 权限）。
+    /// 长期记忆（兼容选项：以高置信度写入统一结构化记忆池，始终经 `Ask` 权限）。
     LongTerm,
     /// 统一默认记忆池（结构化条目按 `topic` 去重落库 SQLite `auto_memories`，非指令内容 `Allow`，指令性内容经 C-27 降级 `Ask`）。
     #[default]
     Auto,
 }
 
-/// Auto memory 条目类别（对应 `design.md` §8.7 触发场景）。
+/// Auto memory 条目类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryCategory {
@@ -34,8 +34,8 @@ pub enum MemoryCategory {
 
 /// Auto memory 写入抽象（`dyn` 兼容）。
 ///
-/// 默认实现 [`InMemoryAutoMemory`] 非持久化；Runtime 可注入来自 `minicoding-memory`
-/// 的 `AutoMemory` 持久化实现。
+/// 默认实现 [`InMemoryAutoMemory`] 非持久化；生产运行时由 `minicoding-store`
+/// 注入 `AutoMemory`（SQLite WAL 持久化实现）。
 pub trait AutoMemoryWriter: Send + Sync {
     /// 添加/更新条目（按 `topic` 去重），返回写入后条目数。
     ///

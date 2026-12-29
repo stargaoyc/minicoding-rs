@@ -7,7 +7,7 @@
 //! 线程安全：`register` 用 `std::sync::Mutex<Vec<...>>` 保护（注册阶段短锁，
 //! `for_event` 返回克隆的 `Vec`，`dispatch` 不持锁）。`Arc<dyn Hook>` 本身 `Send+Sync`。
 //!
-//! 详见 `docs/hooks.md` §5、`docs/modules.md` §5。
+//! 详见 `docs/hooks.md`。
 
 use minicoding_core::hooks::{
     DispatchConfig, DispatchResult, Hook, HookDecision, HookError, HookEvent, HookInput,
@@ -97,10 +97,7 @@ async fn dispatch_hooks(
             event = ?event,
             otel.name = "hook.run",
         );
-        // `span.instrument` 替代 `span.enter()`——hook 可能跨
-        // await 等待子进程完成，`Entered` guard 存活跨越 await 点，多线程
-        // tokio runtime 下 future 会在 worker 线程间迁移，线程局部 span 语义
-        // 失真/串号（与同型漏网实例）。
+        // 使用 `span.instrument` 绑定异步上下文，避免 `Entered` guard 跨 `.await` 在多线程 Tokio 间串号。
         let hook_timer = metrics::start_timer();
 
         match run_hook_once(hook.as_ref(), &input, &config)
@@ -144,7 +141,7 @@ async fn dispatch_hooks(
                     };
                     let safe_ctx =
                         minicoding_core::util::escape_closing_tag_ci(&clipped, "</hook>");
-                    let safe_name = hook_name.replace(['"', '<', '>'], "_");
+                    let safe_name = minicoding_core::util::sanitize_xml_attr(&hook_name);
                     result
                         .inject_contexts
                         .push(format!("<hook name=\"{safe_name}\">\n{safe_ctx}\n</hook>"));

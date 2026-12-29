@@ -3,7 +3,7 @@ import { resolvePermission } from "../api/client";
 import type { Decision, Risk } from "../api/generated";
 
 /**
- * 权限请求管理 hook（见 AGENTS.md §8.6、design.md §9.1）。
+ * 权限请求管理 hook。
  *
  * SSE 推送 `PermissionRequested` 事件 → 前端弹 Dialog → 用户决策 →
  * `POST /sessions/{id}/permissions/{pid}` 回传 → 后端继续/中止工具调用。

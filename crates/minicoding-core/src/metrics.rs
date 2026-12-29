@@ -111,9 +111,10 @@ pub fn record_llm_tokens(provider: &str, direction: &str, count: u64) {
 
 /// 记录本轮 LLM 请求的 Prompt Cache 命中率百分比（0–100，Gauge 覆盖语义）。
 ///
-/// 计算口径：`cache_read * 100 / (input_tokens + cache_read)`（当分母 > 0 时更新）。
+/// `input_tokens` 为统一总输入口径（已包含 `cache_read_tokens`），因此分母取
+/// `input_tokens.max(cache_read_tokens)`，确保 100% 缓存命中时指标正确上报为 100 而非 50。
 pub fn record_llm_cache_hit_ratio(provider: &str, input_tokens: u64, cache_read_tokens: u64) {
-    let denom = input_tokens.saturating_add(cache_read_tokens);
+    let denom = input_tokens.max(cache_read_tokens);
     if denom == 0 {
         return;
     }
@@ -121,7 +122,7 @@ pub fn record_llm_cache_hit_ratio(provider: &str, input_tokens: u64, cache_read_
     set_gauge(
         "minicoding_llm_cache_hit_ratio_pct",
         &format!("{{provider=\"{provider}\"}}"),
-        ratio_pct,
+        ratio_pct.min(100),
     );
     tracing::debug!(
         target: "metrics::llm_cache_hit_ratio_pct",
@@ -449,5 +450,22 @@ mod tests {
 
     fn snap_prometheus_contains_mcp() -> bool {
         snapshot_prometheus().contains("minicoding_mcp_tool_calls_total")
+    }
+
+    #[test]
+    fn cache_hit_ratio_uses_total_input_tokens_without_double_counting() {
+        record_llm_cache_hit_ratio("openai-hit-test", 1000, 1000);
+        let snap = snapshot_prometheus();
+        assert!(
+            snap.contains(r#"minicoding_llm_cache_hit_ratio_pct{provider="openai-hit-test"} 100"#),
+            "full cache hit must report 100% (not 50%): {snap}"
+        );
+
+        record_llm_cache_hit_ratio("openai-hit-test", 1000, 750);
+        let snap2 = snapshot_prometheus();
+        assert!(
+            snap2.contains(r#"minicoding_llm_cache_hit_ratio_pct{provider="openai-hit-test"} 75"#),
+            "750/1000 total input must report 75%: {snap2}"
+        );
     }
 }
