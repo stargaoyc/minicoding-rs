@@ -1,29 +1,19 @@
 //! # minicoding-sandbox
 //!
-//! `OS` 级沙箱驱动：实现 `core::sandbox::SandboxDriver` trait（2/3）。
+//! OS 级沙箱驱动层（L2）：实现 `minicoding_core::sandbox::SandboxDriver`。
 //!
-//! ## 技术选型
+//! ## 平台实现
 //!
-//! - **Linux**：`landlock` crate（Landlock LSM，MIT/Apache-2.0）——文件系统隔离；
-//!   可选 feature `seccomp` 追加危险 syscall 拒绝过滤器（`libseccomp` crate，
-//!   默认不开——需系统 libseccomp C 库头文件，见 `seccomp` 模块文档）；
-//! - **macOS**：`sandbox_init(3)` FFI（Seatbelt，10.5+ 内置）——文件系统隔离；
-//! - **Windows**：`windows-sys` crate（Job Object + UI 限制，MIT/Apache-2.0）——
-//!   进程级遏制（文件系统隔离需 `AppContainer`，作为后续增强）。
+//! - **Linux**：`landlock`（Landlock LSM，内核 5.13+ 文件系统隔离，6.7+ TCP 限制）、
+//!   `bubblewrap`（`bwrap --unshare-net` 命名空间断网与只读 VCS/Harness 覆盖）及可选 `seccomp` feature；
+//! - **macOS**：`sandbox_init(3)` Seatbelt 隔离（默认断网、工作区可写 + 宿主机凭证/VCS/Harness 拒写）；
+//! - **Windows**：默认 Tier 3（Job Object 64 进程/4 GiB/UI 隔离 + 特权剥离 + `ReadOnly` Low Integrity MIC），
+//!   开启 `MINICODING_WINDOWS_APPCONTAINER=1` / `MINICODING_WINDOWS_LPAC=1` 后激活 Tier 2 原生 `AppContainer`/LPAC 强隔离。
 //!
-//! **不使用** `sandbox-run`（EUPL-1.2 许可证不合规，违反 AGENTS.md §2.7）。
+//! `detect_driver()` 按目标平台在运行期探测实际可用隔离能力；无内核强隔离时如实报告 `is_hardened() == false`
+//! 并提示在容器/WSL 中使用 `ExternalSandbox`（C-22）。
 //!
-//! ## 平台支持
-//!
-//! - Linux：Landlock（内核 5.13+），旧内核降级 `NoopDriver` + warn；
-//! - macOS：Seatbelt（10.5+），全版本支持；
-//! - Windows：Job Object（Vista+），提供进程遏制与 UI 隔离。
-//!
-//! `detect_driver()` 编译期按 `cfg!(target_os)` 选实现，运行期探测内核支持。
-//! 无可用硬隔离时返回 `NoopDriver`（来自 core）并打 `warn`，依赖容器自身隔离
-//! （对应 `ExternalSandbox` 策略，C-22）。
-//!
-//! 详见 `docs/modules.md` §7、`docs/security.md` §8。
+//! 详见 `docs/security.md`。
 
 pub mod bwrap;
 mod denial;

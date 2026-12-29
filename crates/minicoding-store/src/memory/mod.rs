@@ -1,15 +1,11 @@
-//! # minicoding-memory
+//! # 记忆与技能存储子模块
 //!
-//! 记忆实现：实现 `core::memory::ProjectDocLoader` 与 SQLite 统一跨会话记忆（`AutoMemory`）。
+//! 实现 `minicoding_core::memory::ProjectDocLoader`、`SkillStore` 与基于 SQLite 的跨会话记忆（`AutoMemory`）。
 //!
-//! 职责：SQLite `auto_memories` 统一跨会话记忆（历史 `long_term.md` / `auto.index.json` 自动一次性迁移 + `auto.md` 只读导出）、
-//! `AGENTS.md` 分层加载与记忆注入 system 段。
+//! 职责：SQLite `state.db::auto_memories` 单一真相源（首次空表自动幂等迁入历史 `long_term.md` / `auto.index.json`，
+//! 不再写 `auto.md`）、`AGENTS.md` 分层加载、FTS5 BM25 检索与 `<auto_memory>` 边界注入。
 //!
-//! 设计要点：
-//! - 单一真相源：条目主存储恒为 `state.db::auto_memories`，`auto.md` 仅为只读导出视图；
-//! - 指令性内容检测：含指令性规范文本时降级 `Ask`（防绕过 C-23 / C-27）。
-//!
-//! 详见 `docs/modules.md` §4、`docs/design.md` §8。
+//! 详见 `docs/data-model.md`。
 
 pub mod auto;
 pub mod auto_contributor;

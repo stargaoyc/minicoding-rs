@@ -3840,6 +3840,29 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #170 failed: must display all 16 plan.exit allowed_prompts + overflow in builtin.rs, audit readonly interactive allows & guard restricted prompts in dispatch.rs, redact/cap/cancel LSP tools & repo.map/symbol_index, and cap LSP diagnostic URIs + saturating_add in lsp/manager.rs",
     )
 
+    # 171. Sixty-Second-Pass `spill.read` Session-Dir Symlink Guard & Cancellation, TUI Bridge Error Propagation,
+    # and Zero Obsolete `docs/{design,modules,features,tech-stack,roadmap}.md` References Across Workspace:
+    # - Check session subdir `symlink_metadata` and honor `ctx.canceller` in `core/src/tool/spill.rs::SpillRead`;
+    # - Propagate errors instead of discarding them in `tui/runtime_bridge.rs` (`set_model` & `set_permission_mode`);
+    # - Eliminate all remaining obsolete `docs/(design|modules|features|tech-stack|roadmap).md` links across `crates/**/*.rs`.
+    spill_62 = strip_test_module(read_text("crates/minicoding-core/src/tool/spill.rs"))
+    tui_bridge_62 = strip_test_module(read_text("crates/minicoding-app/src/tui/runtime_bridge.rs"))
+    obsolete_doc_re = re.compile(r"docs/(design|modules|features|tech-stack|roadmap)\.md", re.IGNORECASE)
+    obsolete_doc_hits = [
+        p.relative_to(REPO_ROOT).as_posix()
+        for p in sorted(CRATES_DIR.rglob("*.rs"))
+        if obsolete_doc_re.search(p.read_text(encoding="utf-8", errors="replace"))
+    ]
+    record(
+        "sixty_second_pass_spill_dir_symlink_cancel_tui_bridge_errors_and_zero_obsolete_doc_links",
+        "refusing to read spill directory symlink" in spill_62
+        and "canceller.cancelled()" in spill_62
+        and "/model 切换失败:" in tui_bridge_62
+        and "/plan 切换失败:" in tui_bridge_62
+        and len(obsolete_doc_hits) == 0,
+        f"Invariant #171 failed: must guard spill session dir symlink & canceller in spill.rs, surface set_model/set_permission_mode errors in tui/runtime_bridge.rs, and keep zero obsolete docs/(design|modules|features|tech-stack|roadmap).md links ({obsolete_doc_hits})",
+    )
+
     return checks
 
 

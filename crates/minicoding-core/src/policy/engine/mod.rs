@@ -1,17 +1,11 @@
-//! # minicoding-policy
+//! # 权限策略引擎
 //!
-//! 权限实现：实现 `core::policy::PermissionPolicy`/`PermissionPrompter` trait。
+//! 实现 `minicoding_core::policy::PermissionPolicy` / `PermissionPrompter` 与纯 Rust Shell AST 分析。
 //!
-//! 职责：决策引擎、内置黑名单（不可覆盖）、`ApprovalMode`/`Preset` 解析、决策持久化、
-//! 各 `Prompter` 实现（`Interactive`/`NonInteractive`/`Tui`/`Callback`）、命令风险解释、
-//! 应用层路径沙箱（`sandbox_path`，第一道防线）。
+//! 职责：副作用分级、不可覆盖 L0 黑名单、`ApprovalMode`/`Preset` 解析、项目与用户规则、
+//! 各 `Prompter` 实现（`Interactive`/`NonInteractive`/`Tui`/`Callback`）、凭证脱敏与应用层路径沙箱。
 //!
-//! 设计要点：
-//! - 黑名单最高优先级（C-02），任何用户配置与 `Hook` 都无法覆盖；
-//! - 决策（policy）与交互（prompter）分离，解决 broadcast 无法承载点对点回复；
-//! - 对 `AGENTS.md`/`CLAUDE.md` 写操作注入 `Verdict::Ask` 且不可 `AllowAlways`（C-23）。
-//!
-//! 详见 `docs/modules.md` §3、`docs/design.md` §9、`docs/security.md`。
+//! 详见 `docs/security.md` 与 `docs/rules.md`。
 
 mod builtin;
 mod mode;

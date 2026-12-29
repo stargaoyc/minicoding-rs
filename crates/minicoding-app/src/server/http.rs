@@ -1,7 +1,7 @@
 //! HTTP/SSE 路由与 handler。
 //!
 //! 基于 `axum` 0.8 实现 REST 风格 HTTP 接口，body 用 JSON（`serde_json::Value`）。
-//! 路由设计见 `docs/design.md` §24：
+//! 端点契约见 `docs/api.md`：
 //!
 //! ```text
 //! POST   /sessions                          → CreateSession
@@ -162,7 +162,7 @@ fn build_router(
             get(pending_permissions),
         )
         .route("/sessions/{id}/permissions/{pid}", post(resolve_permission))
-        //  项目工作区（见 `docs/design.md` §26.9）
+        // 项目工作区端点
         .route(
             "/sessions/{id}/workspace",
             get(crate::server::workspace::workspace_root)

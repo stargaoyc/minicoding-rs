@@ -1,12 +1,11 @@
-//! `ContextManagerImpl`：替代 `SimpleContextManager` 的完整实现（M3 ）。
+//! `ContextManagerImpl`：上下文预算、增量化压缩与提示词装配实现。
 //!
 //! 持有消息列表、系统提示词、注入的 `Tokenizer`、`TokenBudget`、可选的
 //! `LlmProvider`（供 L2 摘要使用）。在 `build_chat_request` 检查 token 是否超
-//! 压缩阈值，超了则调 `compress`（4 级压缩管道 +熔断/降级链）。
-//! `token_count` 用 `AtomicUsize` 缓存，`append` 增量更新、`restore`/`snapshot`
-//! 全量重算。
+//! 压缩阈值，超限时触发 3 级正交压缩管道（L1 观测遮罩 → L2 结构化摘要 → L3 硬截断）+ 熔断/降级链。
+//! `token_count` 用 `AtomicUsize` 缓存，`append` 增量更新、`restore`/`snapshot` 全量重算。
 //!
-//! 详见 `docs/design.md` §3、`docs/modules.md` §2。
+//! 详见 `docs/architecture.md`。
 
 use std::fmt;
 use std::sync::Arc;
@@ -156,13 +155,10 @@ impl ContextManagerImpl {
         self
     }
 
-    /// 压缩管道入口（含熔断/降级链）。
+    /// 压缩管道入口（L1 观测遮罩 → L2 增量摘要 → L3 硬截断，含熔断、降级链与状态保留）：
     ///
-    /// 按 `docs/design.md` §3.3 实现 4 级压缩（裁剪→摘要→滚动→硬截断），并集成
-    /// §3.6 熔断状态机与 §3.7 状态保留：
-    ///
-    /// 1. 快照跨压缩状态（`StateKeep`，§3.7）
-    /// 2. 调 `compress_pipeline`（含 L2 降级链，§3.8）
+    /// 1. 快照跨压缩状态（`StateKeep`）
+    /// 2. 调 `compress_pipeline`（含 L2 降级链，C-29）
     /// 3. 压缩成功且 token ≤ 阈值 → `record_success`
     /// 4. 压缩成功但 token 仍超阈值 → `record_oversize`；`is_thrashing` 时熔断
     /// 5. 压缩失败 → `record_failure`；`should_trip`/`should_force_end` 时熔断

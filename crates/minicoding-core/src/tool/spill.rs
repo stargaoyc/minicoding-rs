@@ -265,6 +265,7 @@ impl Tool for SpillRead {
     ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
         let base_override = self.base_dir_override.clone();
         let session_id = ctx.session_id.clone();
+        let canceller = ctx.canceller.clone();
         let read_cap = if ctx.max_read_bytes == 0 {
             64 * 1024
         } else {
@@ -303,7 +304,15 @@ impl Tool for SpillRead {
                 Some(dir) => dir,
                 None => paths::tmp_dir().map_err(ToolError::Io)?,
             };
-            let path = base.join(&safe_session).join(format!("{safe_call}.log"));
+            let session_dir = base.join(&safe_session);
+            if let Ok(dir_meta) = tokio::fs::symlink_metadata(session_dir.as_std_path()).await
+                && (dir_meta.file_type().is_symlink() || !dir_meta.is_dir())
+            {
+                return Err(ToolError::PathEscaped(format!(
+                    "refusing to read spill directory symlink for session `{safe_session}`"
+                )));
+            }
+            let path = session_dir.join(format!("{safe_call}.log"));
             let meta = match tokio::fs::symlink_metadata(path.as_std_path()).await {
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -328,9 +337,12 @@ impl Tool for SpillRead {
             let file = tokio::fs::File::open(path.as_std_path())
                 .await
                 .map_err(ToolError::Io)?;
-            read_spilled_page_streaming(file, &safe_call, offset, limit, byte_cap)
-                .await
-                .map_err(ToolError::Io)
+            tokio::select! {
+                () = canceller.cancelled() => Err(ToolError::Cancelled),
+                res = read_spilled_page_streaming(file, &safe_call, offset, limit, byte_cap) => {
+                    res.map_err(ToolError::Io)
+                }
+            }
         })
     }
 }

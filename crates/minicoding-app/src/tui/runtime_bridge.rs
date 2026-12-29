@@ -1,4 +1,4 @@
-//! 与 `SessionActor` 的异步通道桥接（RFC-0002 Track B：基于多线程 Tokio 与 `Send + Sync` 的 [`SessionHandle`]）。
+//! 与 `SessionActor` 的异步通道桥接（基于多线程 Tokio 与 `Send + Sync` 的 [`SessionHandle`]）。
 //!
 //! 在专用线程上启动 Tokio 运行时，并通过 `SessionHandle` 驱动单会话 Actor：
 //! - **event forwarder**（`tokio::spawn`）：订阅 `EventBus`，转发为 [`AppEvent::Runtime`]；
@@ -205,8 +205,10 @@ async fn handle_ui_command(
         }
         UiCommand::Model(Some(name)) => {
             let prev = handle.status().model;
-            let _ = handle.set_model(name.clone()).await;
-            let msg = format!("模型切换: {prev} → {name}");
+            let msg = match handle.set_model(name.clone()).await {
+                Ok(()) => format!("模型切换: {prev} → {name}"),
+                Err(e) => format!("/model 切换失败: {e}"),
+            };
             rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()
         }
         UiCommand::Model(None) => {
@@ -220,8 +222,10 @@ async fn handle_ui_command(
             } else {
                 minicoding_core::policy::PermissionMode::Plan
             };
-            let _ = handle.set_permission_mode(target).await;
-            let msg = format!("权限模式: {mode:?} → {target:?}");
+            let msg = match handle.set_permission_mode(target).await {
+                Ok(()) => format!("权限模式: {mode:?} → {target:?}"),
+                Err(e) => format!("/plan 切换失败: {e}"),
+            };
             rt_tx.send(AppEvent::CommandOutput(msg)).await.is_ok()
         }
         UiCommand::Undo { steps } => {

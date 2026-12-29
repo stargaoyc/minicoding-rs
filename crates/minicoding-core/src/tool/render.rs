@@ -4,7 +4,7 @@
 //! render 纯函数 + presentationMeta）。协议中立：前端可按工具名 + schema 本地
 //! 渲染，也可由服务端下发 `RenderIntent` 投影（零协议改动优先）。
 //!
-//! 设计见 `docs/design.md` §7、`docs/improvement-design.md` §3.2。
+//! 详见 `docs/api.md`。
 
 use crate::model::{ToolContent, ToolResult};
 

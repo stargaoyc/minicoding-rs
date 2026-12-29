@@ -74,8 +74,7 @@ impl From<TuiPermissionRequest> for PendingPermission {
 /// 输入缓冲状态：字符插入/光标移动/历史切换。
 ///
 /// `cursor` 为字节偏移，始终对齐 UTF-8 字符边界（通过 `char_indices` 计算）。
-/// 不引入 `reedline`：reedline 接管 stdin/stdout 行渲染，与 ratatui 全屏
-/// alternate screen 模式冲突（见 `design.md` §25 权衡）。
+/// 不引入 `reedline`：其接管 stdin/stdout 行渲染，与 ratatui 全屏 alternate screen 冲突。
 #[derive(Debug, Default)]
 pub struct InputState {
     buffer: String,
@@ -182,7 +181,7 @@ impl InputState {
 
 /// 底部面板模式。
 ///
-/// F3 切换工具面板，Ctrl+T 切换任务面板（见 `design.md` §18.4）。
+/// F3 切换工具面板，Ctrl+T 切换任务面板。
 /// 两者互斥：同一底部区域只显示一种面板，避免布局碎片化。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PanelMode {
@@ -381,9 +380,7 @@ impl App {
                 self.streaming.push_str(&text);
             }
             RuntimeEvent::ReasoningDelta(text) => {
-                // reasoning 增量进独立缓冲——此前
-                // TUI 丢弃该事件，思考过程仅 Web/SDK 可见。以暗色 System 行
-                // 前缀区分正文（不固化，turn 结束时随 streaming 一起落行）。
+                // 思考过程增量写入独立缓冲，以暗色前缀区分正文，turn 固化时清除。
                 self.reasoning.push_str(&text);
             }
             RuntimeEvent::MessageAppended(msg) => {
@@ -557,7 +554,7 @@ impl App {
                     PanelMode::Tool
                 };
             }
-            // Ctrl+T 切换任务面板（见 design.md §18.4）
+            // Ctrl+T 切换任务面板
             (KeyCode::Char('t'), KeyModifiers::CONTROL) => {
                 self.panel_mode = if self.panel_mode == PanelMode::Task {
                     PanelMode::Off

@@ -1,10 +1,7 @@
-//! 会话导出：Markdown / JSONL。
+//! 会话导出：Markdown 与 JSONL（见 `docs/data-model.md` 与 `docs/rules.md` C-04）。
 //!
-//! 设计意图（见 `docs/features.md` 、`rules.md` C-04）：
-//! - **不含凭证**：导出仅转录已入消息流的 `Message`，凭证由工具层保证不入消息
-//!   （见 AGENTS.md §5.3、`rules.md` C-04），导出层不做额外过滤；
-//! - **Markdown**：人类可读，按角色分节，标注时间戳；
-//! - **JSONL**：每行一条 `Message`（与 `.jsonl` 存储格式一致），便于回灌或迁移。
+//! - **Markdown**：人类可读，按角色分节并标注时间戳与会话摘要；
+//! - **JSONL**：每行一条 `Message`，便于归档或迁移；对外分享时可配合 CLI `--redact` 做二次脱敏。
 
 use minicoding_core::model::{Message, Role};
 use minicoding_core::storage::SessionListItem;

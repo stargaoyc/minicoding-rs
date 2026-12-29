@@ -3,9 +3,9 @@
 //! - [`NonInteractivePrompter`]：始终 `Deny`，CI/脚本的安全默认；
 //! - [`AutoApprovePrompter`]：始终 `Allow`，`exec` 批量执行模式（显式意图 + 审计记录）；
 //! - [`InteractivePrompter`]：stderr 打印风险摘要后从 stdin 读 `y/n` 确认；
-//! - [`CallbackPrompter`]：闭包注入，供 M8 SDK 嵌入使用。
+//! - [`CallbackPrompter`]：闭包注入，供嵌入式 SDK 使用。
 //!
-//! 决策（`PermissionPolicy`）与交互（`Prompter`）分离，见 `docs/design.md` §9.1。
+//! 决策（`PermissionPolicy`）与交互（`Prompter`）分离，见 `docs/security.md`。
 
 use minicoding_core::policy::{Decision, PermissionPrompt, PermissionPrompter};
 use minicoding_core::provider::BoxFuture;

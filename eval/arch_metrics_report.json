@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 170,
-    "total": 170,
+    "passed": 171,
+    "total": 171,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -701,6 +701,10 @@
       "sixty_first_pass_plan_exit_full_summary_readonly_allow_audit_bounded_lsp_repomap_and_diag_cap": {
         "passed": true,
         "detail": "Invariant #170 failed: must display all 16 plan.exit allowed_prompts + overflow in builtin.rs, audit readonly interactive allows & guard restricted prompts in dispatch.rs, redact/cap/cancel LSP tools & repo.map/symbol_index, and cap LSP diagnostic URIs + saturating_add in lsp/manager.rs"
+      },
+      "sixty_second_pass_spill_dir_symlink_cancel_tui_bridge_errors_and_zero_obsolete_doc_links": {
+        "passed": true,
+        "detail": "Invariant #171 failed: must guard spill session dir symlink & canceller in spill.rs, surface set_model/set_permission_mode errors in tui/runtime_bridge.rs, and keep zero obsolete docs/(design|modules|features|tech-stack|roadmap).md links ([])"
       }
     }
   }

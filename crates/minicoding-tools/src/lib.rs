@@ -1,32 +1,21 @@
 //! # minicoding-tools
 //!
-//! 内置 `Tool` 实现，组合层。
+//! 内置工具集合与扩展适配层（L2，仅单向依赖 `minicoding-core`）。
 //!
-//! 实现内置 `Tool` 集合（`fs`/`shell`/`web`/`git`/`task`/`plan`）；作为"组合层"，
-//! 依赖 core + policy（架构守卫白名单），沙箱/Journal/MCP 等领域能力由 Runtime 经
-//! core trait **注入 `ToolContext`**——本 crate 不直连领域 crate
-//! （原文描述的直连装配方式已被 trait 注入取代）。
+//! 提供文件系统（`fs.*`，含 Hashline 行寻址）、受沙箱约束的终端命令（`shell.*`）、
+//! 受 SSRF 防护的网络工具（`web.*`）、Git 工具（`git.diff`/`git.apply`）、
+//! 离线代码骨架与符号索引（`repo.map`）、Agent 侧 LSP Client 与写后诊断中间件（`lsp.*`）、
+//! 任务与子代理编排（`task.*`）、Plan 控制（`plan.*`）、Worktree 隔离、记忆与技能工具，
+//! 以及 MCP Client 工具包装（`mcp__*`）。
 //!
 //! ## 设计要点
 //!
-//! - **路径沙箱**：`util::resolve_path` 本地规范化校验（C-03）；委托
-//!   `minicoding-policy::path_sandbox::resolve_under`，不重复实现；
-//! - **shell.run**：执行前调 `ctx.sandbox_driver`（Runtime 注入的 `SandboxDriver`）
-//!   应用 OS 沙箱（第二道防线，C-22）；
-//! - **fs.write/edit/delete + Journal**：成功后调 `ctx.journal.record`（Runtime 注入，
-//!   仅 `file-undo` feature 时接线，C-28）；
-//! - **task.create/update/list**：增量模型，状态机 `Pending→InProgress→Completed`
-//!   不可跳跃（C-31）；
-//! - **plan.exit**：退出 Plan 模式 + 缓存预批准，`SideEffect::None` 可穿透 Plan 硬门（C-25）；
-//! - **mcp 工具包装**：见 `minicoding-mcp`（`naming`/wrapper 在该 crate，非此处）。
+//! - **路径沙箱**：统一经 `util::resolve_path` 委托 `minicoding_core::policy::resolve_under` 校验（C-03）；
+//! - **OS 沙箱注入**：`shell.*` / `git.apply` 从 `ToolContext` 获取 `SandboxDriver` 与 `SandboxPolicy`（C-22）；
+//! - **状态机与权限边界**：`task.*` 强制单向状态机与成环检测（C-31）；`plan.exit` 须经人工确认（C-25）；
+//! - **供应链与输出边界**：所有外部工具输出经 C-04 脱敏、C-05 边界转义与 C-07 体积截断。
 //!
-//! 当前阶段：已实现 fs 工具组——只读（`fs.read`/`fs.list`/`fs.glob`/`fs.grep`）
-//! 与写入（`fs.write`/`fs.edit`/`fs.multiedit`/`fs.delete`）；以及
-//! shell 工具组（`shell.run`）；task 工具组（`task.*`）；
-//! plan 工具组（`plan.exit`）；其余工具（web/git/mcp 包装）与领域 crate
-//! 依赖见 M3+/M4+。
-//!
-//! 详见 `docs/modules.md` §11、`docs/design.md` §6、§16、§18。
+//! 详见 `docs/architecture.md` 与 `docs/security.md`。
 
 mod fs;
 mod git;

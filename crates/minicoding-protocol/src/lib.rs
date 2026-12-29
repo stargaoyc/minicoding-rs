@@ -6,7 +6,7 @@
 //! 线协议类型。`Event` 携带 `seq: u64` 单调递增序列号，支持 SSE cursor 恢复；
 //! broadcast 溢出时发 `RehydrateRequired` 通知客户端重拉 snapshot。
 //!
-//! 详见 `docs/modules.md` §15、`docs/design.md` §24。
+//! 详见 `docs/api.md` 与 `docs/architecture.md`。
 
 pub mod cursor;
 pub mod event;

@@ -1,21 +1,17 @@
-//! OpenTelemetry span 辅助与采样配置。
+//! OpenTelemetry span 辅助与采样配置（见 `docs/observability.md`）。
 //!
-//! 设计意图（见 `docs/design.md` §15）：
-//! - **业务代码只写 `tracing` 宏**，由 subscriber 层桥接到 OTLP 或本地 fmt；
-//! - **core 保持轻量**：本模块只提供 span 名/属性常量与采样配置类型；
-//!   subscriber 安装（需 `tracing-subscriber`）与 OTLP 导出（需 `reqwest`）在
-//!   `minicoding-cli` 中完成，避免 core 引入网络/订阅器重依赖（AGENTS.md §3.5、
-//!   `modules.md` §18.6）。
-//! - **降级安全**：未配置 OTLP 端点时降级为纯本地 fmt 日志，不报错（M0 验收标准）。
+//! 设计要点：
+//! - **业务代码只写 `tracing` 宏**，由宿主层 subscriber 桥接到 OTLP 或本地结构化日志；
+//! - **core 保持轻量**：本模块仅提供 span 名、属性常量与采样配置类型，subscriber 安装与 OTLP 导出位于 `minicoding-app`；
+//! - **降级安全**：未配置 OTLP 端点时自动退回本地日志，不阻塞启动。
 //!
-//! 资源属性（§15.3）：`service.name = minicoding`、`service.version`、`host.name`。
-//! 采样策略：`AlwaysOn`（默认，本地调试）/ `TraceIdRatio 0.1`（生产，由
-//! `OTEL_TRACES_SAMPLER=traceidratio` 控制）。
+//! 资源属性：`service.name = minicoding`、`service.version`、`host.name`。
+//! 采样策略：`AlwaysOn`（默认，本地调试）/ `TraceIdRatio 0.1`（生产，由 `OTEL_TRACES_SAMPLER=traceidratio` 控制）。
 
 /// `service.name` 资源属性值。
 pub const SERVICE_NAME: &str = "minicoding";
 
-/// Span 名约定（见 `design.md` §15.1、`docs/observability.md` §4.1）。
+/// Span 名约定（见 `docs/observability.md` §1）。
 pub mod span_name {
     /// 会话级 span（会话开始到结束）。
     pub const SESSION: &str = "session";

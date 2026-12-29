@@ -1,8 +1,6 @@
-//! `Hook` trait + `HookRegistry` trait + 事件/输入输出 DTO。
-
-//! **已知豁免**：本模块手写 glob 匹配（`glob_match`），与 AGENTS.md §3.6
-//! "不自研 glob" 条目偏离——原因见 `docs/modules.md` §hooks（core 不引
-//! globset 重依赖），属已记录的架构决策而非遗漏。
+//! `Hook` trait、`HookRegistry` trait 与事件/输入输出 DTO。
+//!
+//! 为保持 `minicoding-core` 零重依赖，工具名通配符匹配在本模块以轻量纯 Rust `glob_match` 实现。
 
 use crate::model::{SideEffect, ToolCall};
 use crate::provider::BoxFuture;
@@ -10,10 +8,7 @@ use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// Hook 事件类型（10 类，见 `hooks.md` §2）。
-///
-/// 7 类纯同步 + 3 类同步/异步可选（`PostToolUse`/`PostToolUseFailure`/`Stop`）。
-/// `asyncRewake` 不是第 11 类事件，而是这 3 类事件的子模式（见 `hooks.md` §11）。
+/// Hook 生命周期事件类型（10 类，全部同步有界执行，见 `docs/hooks.md` §1）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum HookEvent {

@@ -1,17 +1,16 @@
 //! Workspace DTO（项目工作区，HTTP 端点响应类型）。
 //!
-//! 对应 `docs/design.md` §26.9 的端点契约：
+//! 对应 `docs/api.md` 中的工作区端点契约：
 //!
 //! ```text
-//! GET  /sessions/{id}/workspace/root   → WorkspaceRoot
+//! GET  /sessions/{id}/workspace        → WorkspaceRoot
 //! GET  /sessions/{id}/workspace/list   → WorkspaceListResponse
 //! GET  /sessions/{id}/workspace/read   → WorkspaceReadResponse
 //! GET  /sessions/{id}/workspace/diff   → WorkspaceDiffResponse
 //! POST /sessions/{id}/workspace        → WorkspaceSwitchResponse（切换需审批）
 //! ```
 //!
-//! 这些类型独立于 `Command`/`Response`（HTTP 端点不走 JSON-RPC），但通过
-//! `ts_rs` 导出到前端，与 JSON-RPC DTO 共用生成物（AGENTS.md §8.4）。
+//! 这些类型经 `ts-rs` 统一导出到 `crates/minicoding-web/src/api/generated/`。
 
 use serde::{Deserialize, Serialize};
 

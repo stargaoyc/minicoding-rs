@@ -1,10 +1,7 @@
-//! 架构守卫测试（step 4）：断言 core 不依赖任何领域 crate。
+//! 架构守卫测试：断言 `minicoding-core` 不依赖任何领域或重型网络/平台 crate。
 //!
-//! 依赖方向（`docs/modules.md` §0.2）：`core ◄── 领域 crate`。core 一旦引入
-//! `minicoding-sandbox`/`minicoding-tools` 等依赖即构成逆向依赖或循环依赖，
-//! 编译期无法直接断言，故本测试解析 `Cargo.toml` 做白名单检查。
-//!
-//! 新增 core 依赖时必须先通过本测试（且满足 AGENTS.md §2.7/§3.5 约束）。
+//! 依赖方向（见 `docs/architecture.md`）：`minicoding-core ◄── L2 能力 crate`。
+//! 通过解析 `Cargo.toml` 强制校验依赖白名单，防止误引入循环依赖或重依赖。
 
 use std::fs;
 use std::path::PathBuf;

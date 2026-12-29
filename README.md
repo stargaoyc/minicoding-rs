@@ -109,7 +109,7 @@ minicoding-rs/
 ├── Cargo.toml                   # 7 个核心/能力/应用 crate + 1 个桌面 crate（edition 2024，MSRV 1.99）
 ├── AGENTS.md                    # 工程规范与架构约束
 ├── docs/                        # 现行中文文档、config.schema.json 与 archive/（含历史 RFC 0001-0010）
-├── eval/                        # 10 项基准任务、消融脚本与 170 项架构安全不变量
+├── eval/                        # 10 项基准任务、消融脚本与 171 项架构安全不变量
 ├── deploy/observability/        # 本地观测栈（OTel Collector、Jaeger、Prometheus、Grafana）
 └── crates/
     ├── minicoding-core/         # L1：数据模型、Trait、Runtime、Actor、上下文压缩、Shell AST、策略、Hooks
