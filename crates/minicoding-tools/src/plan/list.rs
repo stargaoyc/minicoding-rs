@@ -1,4 +1,4 @@
-//! `plan.list`：列出当前 Plan 模式状态（新增，见 `design.md` §16.4）。
+//! `plan.list`：列出当前 Plan 模式状态（见 `docs/rules.md` C-25）。
 //!
 //! 输出当前 `PermissionMode` 与 `plan.exit` 缓存的预批准命令清单
 //! （`PlanModeController::snapshot`）。`SideEffect::None`，可穿透 Plan 模式

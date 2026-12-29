@@ -3809,6 +3809,37 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #169 failed: must require pgid > 0 before killpg in shell/background.rs, cap stdout/stderr in shell/output.rs, support bounded multi-brace expansion + sorted walk + header sanitization in scoped_rules.rs, and validate ALLOWED_ACP_IMAGE_MIMES before decoding in acp_wire.rs",
     )
 
+    # 170. Sixty-First-Pass Complete/Sanitized `plan.exit` Approval Summary, Read-Only Interactive Allow Audit &
+    # Restricted Prompt Hook Guard, Cancellable/Bounded/Redacted LSP & `repo.map` Tools & Overflow-Safe LSP Cache:
+    # - Display up to 16 `allowed_prompts` (plus overflow count) with control-char sanitization in
+    #   `policy/engine/builtin.rs::check_plan_exit` (C-25);
+    # - Record `AuditKind::PermissionResolved` ("allow") on readonly interactive approvals and prevent
+    #   `PreToolUse` `HookDecision::Allow` from bypassing restricted prompts after `modify_input` in `runtime/dispatch.rs`;
+    # - Honor `ctx.canceller`, apply C-04 JSON redaction, and cap `ctx.max_output_bytes` in `lsp/tools.rs`,
+    #   `repo_map.rs`, and `symbol_index.rs`;
+    # - Use `.saturating_add(1)` for LSP line/character/version and cap cached diagnostic URIs (`MAX_CACHED_DIAG_URIS`)
+    #   in `lsp/manager.rs`.
+    builtin_61 = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/builtin.rs"))
+    dispatch_61 = strip_test_module(read_text("crates/minicoding-core/src/runtime/dispatch.rs"))
+    lsp_tools_61 = strip_test_module(read_text("crates/minicoding-tools/src/lsp/tools.rs"))
+    lsp_mgr_61 = strip_test_module(read_text("crates/minicoding-tools/src/lsp/manager.rs"))
+    repo_map_61 = strip_test_module(read_text("crates/minicoding-tools/src/repo_map.rs"))
+    sym_idx_61 = strip_test_module(read_text("crates/minicoding-tools/src/symbol_index.rs"))
+    record(
+        "sixty_first_pass_plan_exit_full_summary_readonly_allow_audit_bounded_lsp_repomap_and_diag_cap",
+        "const MAX_DISPLAYED_PROMPTS: usize = 16;" in builtin_61
+        and "另有 {extra} 项未展示" in builtin_61
+        and "readonly interactive allow for" in dispatch_61
+        and "!prompt" in dispatch_61
+        and "fn finalize_lsp_json(" in lsp_tools_61
+        and "canceller.cancelled()" in lsp_tools_61
+        and "const MAX_CACHED_DIAG_URIS: usize = 512;" in lsp_mgr_61
+        and ".saturating_add(1)" in lsp_mgr_61
+        and "crate::util::truncate_output(map_text, max_output_bytes)" in repo_map_61
+        and "crate::util::truncate_output(rendered, ctx.max_output_bytes)" in sym_idx_61,
+        "Invariant #170 failed: must display all 16 plan.exit allowed_prompts + overflow in builtin.rs, audit readonly interactive allows & guard restricted prompts in dispatch.rs, redact/cap/cancel LSP tools & repo.map/symbol_index, and cap LSP diagnostic URIs + saturating_add in lsp/manager.rs",
+    )
+
     return checks
 
 

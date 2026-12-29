@@ -27,7 +27,7 @@ static PROMPT_ID: AtomicU64 = AtomicU64::new(0);
 
 /// 内置权限策略：副作用分级 + 不可覆盖黑名单。
 ///
-/// 见 `docs/rules.md` C-01/C-02/C-03/C-23 与 `docs/design.md` §9。
+/// 见 `docs/rules.md` C-01/C-02/C-03/C-23 与 `docs/security.md`。
 pub struct BuiltinPolicy;
 
 impl BuiltinPolicy {
@@ -173,37 +173,42 @@ fn check_memory_write(tool: &str, input: &Value) -> Verdict {
     }
 }
 
-/// `plan.exit` 权限路由（C-25）：强制人工确认退出 Plan 模式与预批准命令列表（禁止 `AllowAlways`）。
+/// `plan.exit` 权限路由（C-25）：强制人工确认退出 Plan 模式与完整预批准命令列表（禁止 `AllowAlways`）。
 fn check_plan_exit(tool: &str, input: &Value) -> Verdict {
-    let plan_path = input
-        .get("plan_path")
-        .and_then(Value::as_str)
-        .unwrap_or("(未指定)");
-    let target_mode = input
-        .get("target_mode")
-        .and_then(Value::as_str)
-        .unwrap_or("default");
-    let pre_approved: Vec<String> = input
+    const MAX_DISPLAYED_PROMPTS: usize = 16;
+    let clean = |s: &str| s.replace(char::is_control, " ");
+    let field = |k: &str, d: &str| clean(input.get(k).and_then(Value::as_str).unwrap_or(d));
+    let plan_path = field("plan_path", "(未指定)");
+    let target_mode = field("target_mode", "default");
+    let entries: Vec<String> = input
         .get("allowed_prompts")
         .and_then(Value::as_array)
         .map_or_default(|arr| {
             arr.iter()
                 .filter_map(|i| {
-                    Some(format!(
-                        "{}:{}",
-                        i.get("tool")?.as_str()?,
-                        i.get("prompt")?.as_str()?
-                    ))
+                    let t = clean(i.get("tool")?.as_str()?);
+                    let p = clean(i.get("prompt")?.as_str()?);
+                    Some(format!("{t}:{p}"))
                 })
-                .take(8)
                 .collect()
         });
-    let summary = if pre_approved.is_empty() {
+    let summary = if entries.is_empty() {
         format!("退出 Plan 模式 → `{target_mode}`（计划文件：{plan_path}）")
     } else {
+        let shown: Vec<&str> = entries
+            .iter()
+            .take(MAX_DISPLAYED_PROMPTS)
+            .map(String::as_str)
+            .collect();
+        let extra = entries.len().saturating_sub(MAX_DISPLAYED_PROMPTS);
+        let tail = if extra > 0 {
+            format!("，另有 {extra} 项未展示")
+        } else {
+            String::new()
+        };
         format!(
-            "退出 Plan 模式 → `{target_mode}`（计划文件：{plan_path}，预批准：{}）",
-            pre_approved.join(", ")
+            "退出 Plan 模式 → `{target_mode}`（计划文件：{plan_path}，预批准：{}{tail}）",
+            shown.join(", ")
         )
     };
     Verdict::Ask(make_prompt(

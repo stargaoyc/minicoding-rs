@@ -224,7 +224,25 @@ impl Runtime {
                             });
                             match decision {
                                 crate::policy::Decision::Allow
-                                | crate::policy::Decision::AllowAlways => None,
+                                | crate::policy::Decision::AllowAlways => {
+                                    // C-01：所有交互式权限批准（如 `plan.exit` / C-27 `memory.write`）同样落审计日志。
+                                    if let Err(e) = audit
+                                        .record(crate::storage::AuditRecord {
+                                            ts: time::OffsetDateTime::now_utc(),
+                                            session: session_id.clone(),
+                                            kind: crate::storage::AuditKind::PermissionResolved,
+                                            tool: Some(tool_name.clone()),
+                                            decision: Some("allow".to_string()),
+                                            detail: format!(
+                                                "readonly interactive allow for {tool_name}"
+                                            ),
+                                        })
+                                        .await
+                                    {
+                                        tracing::warn!(error = %e, tool = %tool_name, "readonly allow audit failed");
+                                    }
+                                    None
+                                }
                                 crate::policy::Decision::Deny(reason)
                                 | crate::policy::Decision::DenyAlways(reason) => {
                                     Some(format!("[user_denied] {reason}"))
@@ -291,7 +309,9 @@ impl Runtime {
                                     if !matches!(
                                         out.decision,
                                         crate::hooks::HookDecision::Allow
-                                    ) =>
+                                    ) || !prompt
+                                        .options
+                                        .contains(&crate::policy::PromptOption::AllowAlways) =>
                                 {
                                     let pid = prompt.id.clone();
                                     events.emit(Event::PermissionRequested {
@@ -313,7 +333,24 @@ impl Runtime {
                                     });
                                     match decision {
                                         crate::policy::Decision::Allow
-                                        | crate::policy::Decision::AllowAlways => None,
+                                        | crate::policy::Decision::AllowAlways => {
+                                            if let Err(e) = audit
+                                                .record(crate::storage::AuditRecord {
+                                                    ts: time::OffsetDateTime::now_utc(),
+                                                    session: session_id.clone(),
+                                                    kind: crate::storage::AuditKind::PermissionResolved,
+                                                    tool: Some(tool_name.clone()),
+                                                    decision: Some("allow".to_string()),
+                                                    detail: format!(
+                                                        "readonly interactive allow after hook modify for {tool_name}"
+                                                    ),
+                                                })
+                                                .await
+                                            {
+                                                tracing::warn!(error = %e, tool = %tool_name, "readonly allow audit failed");
+                                            }
+                                            None
+                                        }
                                         crate::policy::Decision::Deny(reason)
                                         | crate::policy::Decision::DenyAlways(reason) => {
                                             Some(format!("[user_denied] {reason}"))

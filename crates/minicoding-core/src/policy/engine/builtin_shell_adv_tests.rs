@@ -564,6 +564,46 @@ fn container_and_workspace_shim_escape_hardened() {
     }
 }
 
+#[test]
+fn plan_exit_summary_displays_all_16_entries_and_sanitizes_control_chars() {
+    let ctx = ctx_with_mode(SideEffect::None, PermissionMode::Plan);
+    let prompts: Vec<serde_json::Value> = (1..=18)
+        .map(|i| {
+            serde_json::json!({
+                "tool": "shell.run",
+                "prompt": format!("cmd_{i}\nspoof")
+            })
+        })
+        .collect();
+    let verdict = compute_verdict(
+        "plan.exit",
+        &serde_json::json!({
+            "plan_path": ".minicoding/plan.md\nFAKE",
+            "target_mode": "auto",
+            "allowed_prompts": prompts
+        }),
+        &ctx,
+    );
+    let Verdict::Ask(prompt) = verdict else {
+        panic!("expected Ask, got {verdict:?}");
+    };
+    assert!(
+        prompt.summary.contains("cmd_16"),
+        "entry #16 must not be hidden: {}",
+        prompt.summary
+    );
+    assert!(
+        prompt.summary.contains("另有 2 项未展示"),
+        "overflow entries must be explicitly disclosed: {}",
+        prompt.summary
+    );
+    assert!(
+        !prompt.summary.contains('\n'),
+        "control newlines must be stripped from summary: {}",
+        prompt.summary
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 

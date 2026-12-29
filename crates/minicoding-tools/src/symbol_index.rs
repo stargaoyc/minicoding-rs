@@ -1,4 +1,4 @@
-//! 增量大仓库代码符号索引与跨文件跳转闭环（统一 `repo.map` 后端 + LSP 零依赖回退，RFC-0011）。
+//! 增量大仓库代码符号索引与跨文件跳转引擎（`repo.map` 后端 + LSP 零依赖回退）。
 //!
 //! 解决大仓库下“未安装外部语言服务器 / 冷启动慢 / `fs.grep` 无法区分定义与引用”的痛点：
 //! - 纯 Rust、零 C 编译器 / `tree-sitter` 依赖，复用 `ignore` + `regex` 扫描最多 2,000 个受 `.gitignore` 约束的源码文件；
@@ -634,7 +634,12 @@ pub(crate) async fn execute_symbol_action(
                 res.map_err(|e| ToolError::Exec(format!("repo.map outline failed: {e}")))??
             }
         };
-        return Ok(ToolResult::ok_text(rendered));
+        let (text, truncated) = crate::util::truncate_output(rendered, ctx.max_output_bytes);
+        let bytes = text.len();
+        let mut res = ToolResult::ok_text(text);
+        res.metadata.truncated = truncated;
+        res.metadata.bytes = bytes;
+        return Ok(res);
     }
 
     let pre_resolved = match (
@@ -686,7 +691,12 @@ pub(crate) async fn execute_symbol_action(
         }
     };
 
-    Ok(ToolResult::ok_text(rendered))
+    let (text, truncated) = crate::util::truncate_output(rendered, ctx.max_output_bytes);
+    let bytes = text.len();
+    let mut res = ToolResult::ok_text(text);
+    res.metadata.truncated = truncated;
+    res.metadata.bytes = bytes;
+    Ok(res)
 }
 
 enum SymbolTarget {

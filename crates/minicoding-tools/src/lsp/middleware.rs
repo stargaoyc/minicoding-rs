@@ -1,4 +1,4 @@
-//! Post-Edit 自动诊断中间件（`LspDiagnosticsMiddleware`，RFC-0003 Stage 5）。
+//! Post-Edit 自动诊断中间件（`LspDiagnosticsMiddleware`）。
 //!
 //! 挂载在 `ToolPipeline` 中：当 `fs.edit` / `fs.write` / `fs.multiedit` 成功完成后，
 //! 通知 [`LspClientManager`] 同步文件变更并在短窗口内（默认 400ms）收集新增错误/警告，

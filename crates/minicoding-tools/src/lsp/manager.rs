@@ -1,4 +1,4 @@
-//! Agent 侧轻量 LSP Client 管理器（按语言扩展名懒启动 + 凭证白名单隔离，RFC-0003 Stage 5）。
+//! Agent 侧轻量 LSP Client 管理器（按语言扩展名懒启动 + 凭证白名单隔离）。
 //!
 //! 职责：
 //! - 根据文件扩展名解析对应语言服务器命令（`.rs` → `rust-analyzer`、`.ts/.tsx/.js/.jsx` →
@@ -112,6 +112,9 @@ fn normalize_uri_key(uri: &str) -> String {
     }
     decoded_colon
 }
+
+/// 单个语言服务器实例在内存中最多缓存的诊断文件 URI 数（防长驻服务内存无界增长，C-07）。
+const MAX_CACHED_DIAG_URIS: usize = 512;
 
 /// 归一化 URI 到 `(monotonic_generation, diagnostics)` 的共享诊断缓存表。
 type DiagnosticsMap = Arc<Mutex<HashMap<String, (u64, Vec<LspDiagnostic>)>>>;
@@ -261,6 +264,9 @@ impl RunningServer {
                     let parsed = parse_diagnostics(params.get("diagnostics"));
                     let key = normalize_uri_key(uri);
                     let mut guard = diag_bg.lock().await;
+                    if !guard.contains_key(&key) && guard.len() >= MAX_CACHED_DIAG_URIS {
+                        guard.clear();
+                    }
                     let next_gen = guard.get(&key).map_or(1, |(g, _)| g.saturating_add(1));
                     guard.insert(key, (next_gen, parsed));
                     drop(guard);
@@ -372,7 +378,7 @@ impl RunningServer {
         let uri = path_to_file_uri(path);
         let mut versions = self.doc_versions.lock().await;
         if let Some(ver) = versions.get_mut(&uri) {
-            *ver += 1;
+            *ver = ver.saturating_add(1);
             let next_ver = *ver;
             drop(versions);
             self.notify(
@@ -411,8 +417,12 @@ fn parse_diagnostics(raw: Option<&Value>) -> Vec<LspDiagnostic> {
         .filter_map(|item| {
             let message = item.get("message")?.as_str()?.to_string();
             let start = item.get("range")?.get("start")?;
-            let line = u32::try_from(start.get("line")?.as_u64()?).ok()? + 1;
-            let character = u32::try_from(start.get("character")?.as_u64()?).ok()? + 1;
+            let line = u32::try_from(start.get("line")?.as_u64()?)
+                .ok()?
+                .saturating_add(1);
+            let character = u32::try_from(start.get("character")?.as_u64()?)
+                .ok()?
+                .saturating_add(1);
             let severity = match item.get("severity").and_then(Value::as_u64) {
                 Some(1) => "error",
                 Some(2) => "warning",

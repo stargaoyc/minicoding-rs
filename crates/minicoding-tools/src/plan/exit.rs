@@ -1,4 +1,4 @@
-//! `plan.exit`：退出 Plan 模式并提交计划（见 `design.md` §16.4）。
+//! `plan.exit`：退出 Plan 模式并提交计划（见 `docs/security.md` 与 `docs/rules.md` C-25）。
 
 use minicoding_core::model::{SideEffect, ToolError, ToolResult, ToolSchema};
 use minicoding_core::policy::{PermissionMode, PlanModeController, PreApprovedPrompt};
@@ -86,7 +86,7 @@ impl PlanExit {
     }
 }
 
-/// `plan.exit` 工具的输入（见 `design.md` §16.4 `ExitPlanModeInput`）。
+/// `plan.exit` 工具的输入。
 #[derive(Debug, Deserialize)]
 struct ExitPlanModeInput {
     /// plan.md 路径（保留字段，Runtime 不强制校验存在，由用户在决策门检查）。

@@ -1,4 +1,4 @@
-//! 纯 Rust 增量代码骨架图工具（`repo.map`，RFC-0003 Stage 5）。
+//! 纯 Rust 增量代码骨架图与离线符号导航工具（`repo.map`）。
 //!
 //! 借鉴 Aider Repo Map 的符号图 + Personalized `PageRank` 思路，但完全基于已有纯 Rust 依赖
 //! （`ignore` + `regex`），零 C 编译器 / `tree-sitter` 依赖：
@@ -154,7 +154,13 @@ impl Tool for RepoMapTool {
                 }) => res.map_err(|e| ToolError::Exec(format!("repo.map task failed: {e}")))?,
             };
 
-            Ok(ToolResult::ok_text(map_text))
+            let max_output_bytes = ctx_cloned.max_output_bytes;
+            let (text, truncated) = crate::util::truncate_output(map_text, max_output_bytes);
+            let bytes = text.len();
+            let mut res = ToolResult::ok_text(text);
+            res.metadata.truncated = truncated;
+            res.metadata.bytes = bytes;
+            Ok(res)
         })
     }
 }

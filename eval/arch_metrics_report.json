@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 169,
-    "total": 169,
+    "passed": 170,
+    "total": 170,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -697,6 +697,10 @@
       "sixtieth_pass_safe_killpg_bounded_shell_output_multibrace_scoped_rules_and_acp_mime_precheck": {
         "passed": true,
         "detail": "Invariant #169 failed: must require pgid > 0 before killpg in shell/background.rs, cap stdout/stderr in shell/output.rs, support bounded multi-brace expansion + sorted walk + header sanitization in scoped_rules.rs, and validate ALLOWED_ACP_IMAGE_MIMES before decoding in acp_wire.rs"
+      },
+      "sixty_first_pass_plan_exit_full_summary_readonly_allow_audit_bounded_lsp_repomap_and_diag_cap": {
+        "passed": true,
+        "detail": "Invariant #170 failed: must display all 16 plan.exit allowed_prompts + overflow in builtin.rs, audit readonly interactive allows & guard restricted prompts in dispatch.rs, redact/cap/cancel LSP tools & repo.map/symbol_index, and cap LSP diagnostic URIs + saturating_add in lsp/manager.rs"
       }
     }
   }

@@ -1,4 +1,4 @@
-//! `repo.symbol` 输出渲染与代码上下文片段提取辅助（自 `symbol_index.rs` 拆分）。
+//! `repo.map` 符号查询输出渲染与代码上下文片段提取辅助（自 `symbol_index.rs` 拆分）。
 
 use super::{
     MAX_INDEX_FILE_BYTES, ensure_workspace_indexed, extract_file_symbols,
