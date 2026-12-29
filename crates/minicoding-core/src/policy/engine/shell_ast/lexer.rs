@@ -480,18 +480,12 @@ impl Lexer {
                             self.pos += 1;
                             raw.push('{');
                             unquoted.push('{');
-                            let mut closed = false;
-                            while let Some(bc) = self.next() {
-                                raw.push(bc);
-                                unquoted.push(bc);
-                                if bc == '}' {
-                                    closed = true;
-                                    break;
-                                }
-                            }
-                            if !closed {
-                                return Err(ParseError::UnterminatedSubstitution);
-                            }
+                            self.read_brace_expansion(
+                                &mut raw,
+                                &mut unquoted,
+                                &mut has_dynamic_expansion,
+                                &mut sub_sources,
+                            )?;
                         } else if next_c.is_ascii_alphanumeric()
                             || matches!(next_c, '_' | '@' | '*' | '#' | '?' | '$' | '!' | '-')
                         {
@@ -524,6 +518,94 @@ impl Lexer {
             proc_sub_sources,
             was_quoted,
         })
+    }
+
+    /// Parse a `${...}` parameter expansion body starting right after `${`,
+    /// tracking nested `{...}`, quotes, and extracting embedded `$(...)` / backtick substitutions
+    /// so `echo ${x:-$(rm -rf /)}` cannot hide commands from the L0 Shell AST analyzer.
+    fn read_brace_expansion(
+        &mut self,
+        raw: &mut String,
+        unquoted: &mut String,
+        has_dynamic_expansion: &mut bool,
+        sub_sources: &mut Vec<String>,
+    ) -> Result<(), ParseError> {
+        let mut depth = 1usize;
+        while let Some(bc) = self.next() {
+            match bc {
+                '\\' => {
+                    raw.push('\\');
+                    if let Some(esc) = self.next() {
+                        raw.push(esc);
+                        if esc != '\n' {
+                            unquoted.push(esc);
+                        }
+                    } else {
+                        return Err(ParseError::UnterminatedSubstitution);
+                    }
+                }
+                '\'' => {
+                    raw.push('\'');
+                    let mut closed = false;
+                    while let Some(sc) = self.next() {
+                        raw.push(sc);
+                        if sc == '\'' {
+                            closed = true;
+                            break;
+                        }
+                        unquoted.push(sc);
+                    }
+                    if !closed {
+                        return Err(ParseError::UnterminatedQuote);
+                    }
+                }
+                '"' => {
+                    raw.push('"');
+                    self.read_double_quoted(raw, unquoted, has_dynamic_expansion, sub_sources)?;
+                }
+                '$' if self.peek() == Some('(') => {
+                    self.pos += 1;
+                    let inner = self.read_balanced_parens()?;
+                    raw.push_str("$(");
+                    raw.push_str(&inner);
+                    raw.push(')');
+                    unquoted.push_str("$(");
+                    unquoted.push_str(&inner);
+                    unquoted.push(')');
+                    *has_dynamic_expansion = true;
+                    sub_sources.push(inner);
+                }
+                '`' => {
+                    let inner = self.read_backtick()?;
+                    raw.push('`');
+                    raw.push_str(&inner);
+                    raw.push('`');
+                    unquoted.push('`');
+                    unquoted.push_str(&inner);
+                    unquoted.push('`');
+                    *has_dynamic_expansion = true;
+                    sub_sources.push(inner);
+                }
+                '{' => {
+                    depth += 1;
+                    raw.push('{');
+                    unquoted.push('{');
+                }
+                '}' => {
+                    depth -= 1;
+                    raw.push('}');
+                    unquoted.push('}');
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
+                other => {
+                    raw.push(other);
+                    unquoted.push(other);
+                }
+            }
+        }
+        Err(ParseError::UnterminatedSubstitution)
     }
 
     fn read_double_quoted(

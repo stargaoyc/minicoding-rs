@@ -414,11 +414,35 @@ impl Parser {
             if matches!(self.peek(), Some(Token::LParen)) {
                 self.pos += 1;
             }
-            // Consume pattern list until ')'
+            // Consume pattern list until ')', preserving any embedded command/process substitutions
+            // so `case x in $(rm -rf /)) ... esac` cannot bypass the L0 Shell AST analyzer.
+            let mut pattern_words = Vec::new();
             while let Some(tok) = self.next() {
-                if matches!(tok, Token::RParen) {
-                    break;
+                match tok {
+                    Token::RParen => break,
+                    Token::Word(lw) => {
+                        let w = self.build_word(lw)?;
+                        if !w.substitutions.is_empty() || !w.process_subs.is_empty() {
+                            pattern_words.push(w);
+                        }
+                    }
+                    _ => {}
                 }
+            }
+            if !pattern_words.is_empty() {
+                body.push(Program {
+                    statements: vec![ListItem::AndOr(AndOrList {
+                        first: Pipeline {
+                            negated: false,
+                            commands: vec![CommandNode::Simple(SimpleCommand {
+                                assignments: Vec::new(),
+                                words: pattern_words,
+                                redirects: Vec::new(),
+                            })],
+                        },
+                        rest: Vec::new(),
+                    })],
+                });
             }
             let arm = self.parse_list(&["esac"])?;
             body.push(arm);

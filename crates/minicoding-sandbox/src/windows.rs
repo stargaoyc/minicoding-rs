@@ -282,7 +282,12 @@ impl SandboxDriver for WindowsJobDriver {
         }
         match policy {
             SandboxPolicy::ReadOnly | SandboxPolicy::WorkspaceWrite { .. } => {
-                crate::windows_appcontainer::spawn_in_appcontainer(policy, spec).map(Some)
+                crate::windows_appcontainer::spawn_in_appcontainer_with_lpac(
+                    policy,
+                    spec,
+                    self.lpac_enabled,
+                )
+                .map(Some)
             }
             SandboxPolicy::ExternalSandbox | SandboxPolicy::DangerFullAccess => Ok(None),
         }

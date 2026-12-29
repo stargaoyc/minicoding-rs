@@ -7,6 +7,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWr
 pub const MAX_LSP_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// 单个 HTTP 风格 header 行最大字节上限（8 KiB）。
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+/// 单帧允许的最大 header 行数（防恶意/异常语言服务器无限发送头部行耗尽 CPU，C-07）。
+const MAX_HEADER_LINES: usize = 64;
 
 /// 向 LSP 子进程 stdin 写入一条 `Content-Length` 帧。
 ///
@@ -72,6 +74,7 @@ pub async fn read_lsp_frame<R: AsyncBufRead + Unpin>(
 ) -> std::io::Result<Option<Value>> {
     let mut content_length: Option<usize> = None;
     let mut header_bytes = Vec::with_capacity(128);
+    let mut header_count = 0usize;
     loop {
         let n = read_header_line_bounded(reader, &mut header_bytes, MAX_HEADER_LINE_BYTES).await?;
         if n == 0 {
@@ -86,6 +89,13 @@ pub async fn read_lsp_frame<R: AsyncBufRead + Unpin>(
         let trimmed = header_line.trim();
         if trimmed.is_empty() {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADER_LINES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("LSP header line count exceeds limit ({MAX_HEADER_LINES})"),
+            ));
         }
         if let Some((k, v)) = trimmed.split_once(':')
             && k.trim().eq_ignore_ascii_case("content-length")
@@ -144,5 +154,11 @@ mod tests {
         let mut bad_hdr = tokio::io::BufReader::new(huge_no_newline.as_slice());
         let err = read_lsp_frame(&mut bad_hdr).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // 超过 MAX_HEADER_LINES 的无限头部行必须 fail-closed 拒绝（C-07 防 CPU DoS）
+        let many_headers = "X-Pad: 1\r\n".repeat(MAX_HEADER_LINES + 5);
+        let mut bad_many = tokio::io::BufReader::new(many_headers.as_bytes());
+        let err_many = read_lsp_frame(&mut bad_many).await.unwrap_err();
+        assert_eq!(err_many.kind(), std::io::ErrorKind::InvalidData);
     }
 }

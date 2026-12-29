@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 346,
-    "total_rust_loc": 105197,
+    "rust_file_count": 352,
+    "total_rust_loc": 110005,
     "god_files_gt_1000_loc": 0,
     "prod_god_files_gt_1000_loc": 0,
     "prod_god_files_list": [],
-    "large_files_501_1000_loc": 69,
+    "large_files_501_1000_loc": 75,
     "max_file": {
       "path": "crates/minicoding-core/src/policy/engine/builtin_tests.rs",
       "loc": 969
@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 160,
-    "total": 160,
+    "passed": 161,
+    "total": 161,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -436,7 +436,7 @@
       },
       "rfc0010_legacy_jsonl_consolidation_god_file_split_sse_sync_and_unwrap_hygiene": {
         "passed": true,
-        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (631 LOC) and sqlite/mod.rs (748 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 0: [])"
+        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (678 LOC) and sqlite/mod.rs (765 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 0: [])"
       },
       "production_hardening_retry_countdown_symbol_index_micro_compact_and_unified_memory": {
         "passed": true,
@@ -604,11 +604,11 @@
       },
       "thirty_seventh_pass_project_rules_parent_symlink_cache_evict_xml_attrs_bounded_index_legacy_mem_and_actor_split": {
         "passed": true,
-        "detail": "Invariant #146 failed: must guard .minicoding parent dir symlink & evict stale caches in project_rules.rs/persist.rs, sanitize XML attrs in lsp/middleware.rs & interactive.rs, bound symbol_index.rs & legacy auto.rs reads, clean repo.symbol docs, and split actor.rs tests into actor_tests.rs"
+        "detail": "Invariant #146 failed: must guard .minicoding parent dir symlink & evict stale caches in project_rules.rs/persist.rs, sanitize XML attrs in lsp/middleware.rs & interactive.rs, bound symbol_index.rs & legacy auto.rs reads, use escape_closing_tag_ci in memory/project_doc inject.rs, harden worktree setup hook (parent symlink/bounded read/CREATE_NO_WINDOW/read_pipe_capped/redact), clean repo.symbol docs, and split actor.rs tests into actor_tests.rs"
       },
       "thirty_eighth_pass_acp_set_title_shortcut_cli_help_ci_inject_worktree_and_skill_scoped_cache_hygiene": {
         "passed": true,
-        "detail": "Invariant #147 failed: must wire ACP session/set_title + minicoding acp shortcut, fix cli.rs --provider help, use escape_closing_tag_ci in memory/project_doc inject, harden worktree setup hooks, enforce symlink_metadata + bounded read in skills/mod.rs, evict deleted rule dirs in scoped_rules.rs, and clean stale Anthropic wording in prompt/pipeline.rs"
+        "detail": "Invariant #147 failed: must wire ACP session/set_title + minicoding acp shortcut, fix cli.rs --provider help, enforce symlink_metadata + bounded read in skills/mod.rs, evict deleted rule dirs in scoped_rules.rs, and clean stale Anthropic wording in prompt/pipeline.rs"
       },
       "thirty_ninth_pass_grep_binary_skip_hook_drain_killpg_title_locked_acp_usage_and_models_probe": {
         "passed": true,
@@ -661,6 +661,10 @@
       "fifty_first_pass_shell_ast_bare_wrapper_panic_process_sub_git_sensitive_and_home_allow_bounds": {
         "passed": true,
         "detail": "Invariant #160 failed: must guard verb_idx >= lowered.len() panic, check wrapped process_sub_fetches_remote + .mcp.json/.claude/.cursor/.idea in analyzer.rs, guard sensitive git paths/config in analyzer_allow.rs, and bound home_read_allow_paths via is_safe_home_allow_path in hardening.rs"
+      },
+      "fifty_second_pass_shell_ast_brace_case_sub_bypass_win_lpac_thread_and_lsp_header_cap": {
+        "passed": true,
+        "detail": "Invariant #161 failed: must extract substitutions in shell_ast/lexer.rs::read_brace_expansion & parser.rs::parse_case patterns, pass self.lpac_enabled via spawn_in_appcontainer_with_lpac in windows.rs, and cap LSP header lines in lsp/transport.rs"
       }
     }
   }

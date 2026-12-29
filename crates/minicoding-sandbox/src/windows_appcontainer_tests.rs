@@ -73,7 +73,7 @@ fn appcontainer_executes_with_kernel_token_isolation_and_scoped_write() {
         env,
         pipe_stdin: false,
     };
-    let mut proc = spawn_in_named_appcontainer(&profile, &policy, &spec)
+    let mut proc = spawn_in_named_appcontainer(&profile, &policy, &spec, false)
         .expect("spawn inside AppContainer should succeed on Win10/11");
     if let Ok(in_ac) = is_process_appcontainer(proc.pid) {
         assert!(in_ac, "child process must have TokenIsAppContainer == 1");

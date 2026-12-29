@@ -3554,6 +3554,32 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #160 failed: must guard verb_idx >= lowered.len() panic, check wrapped process_sub_fetches_remote + .mcp.json/.claude/.cursor/.idea in analyzer.rs, guard sensitive git paths/config in analyzer_allow.rs, and bound home_read_allow_paths via is_safe_home_allow_path in hardening.rs",
     )
 
+    # 161. Fifty-Second-Pass Shell AST `${...}` & `case` Pattern Substitution Bypass Fixes,
+    # Windows LPAC Explicit Threading & LSP Header-Count DoS Guard:
+    # - Extract embedded `$(...)` / backticks and track nested braces/quotes inside `${...}` via
+    #   `read_brace_expansion` in `shell_ast/lexer.rs` (blocking `echo ${x:-$(rm -rf /)}`);
+    # - Preserve command/process substitutions inside `case` pattern lists in `shell_ast/parser.rs::parse_case`
+    #   (blocking `case x in $(rm -rf /)) ... esac`);
+    # - Add `spawn_in_appcontainer_with_lpac` in `windows_appcontainer.rs` and pass `self.lpac_enabled` from
+    #   `windows.rs::spawn_sandboxed` so `WindowsJobDriver::with_lpac` matches actual execution;
+    # - Cap LSP frame header lines (`MAX_HEADER_LINES = 64`) in `tools/src/lsp/transport.rs` (C-07).
+    lexer_52 = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/lexer.rs"))
+    parser_52 = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/parser.rs"))
+    win_ac_52 = strip_test_module(read_text("crates/minicoding-sandbox/src/windows_appcontainer.rs"))
+    win_sb_52 = strip_test_module(read_text("crates/minicoding-sandbox/src/windows.rs"))
+    lsp_tx_52 = strip_test_module(read_text("crates/minicoding-tools/src/lsp/transport.rs"))
+    record(
+        "fifty_second_pass_shell_ast_brace_case_sub_bypass_win_lpac_thread_and_lsp_header_cap",
+        "fn read_brace_expansion(" in lexer_52
+        and "let mut pattern_words = Vec::new();" in parser_52
+        and "pub fn spawn_in_appcontainer_with_lpac(" in win_ac_52
+        and "spawn_in_appcontainer_with_lpac(" in win_sb_52
+        and "self.lpac_enabled" in win_sb_52
+        and "const MAX_HEADER_LINES: usize = 64;" in lsp_tx_52
+        and "header_count > MAX_HEADER_LINES" in lsp_tx_52,
+        "Invariant #161 failed: must extract substitutions in shell_ast/lexer.rs::read_brace_expansion & parser.rs::parse_case patterns, pass self.lpac_enabled via spawn_in_appcontainer_with_lpac in windows.rs, and cap LSP header lines in lsp/transport.rs",
+    )
+
     return checks
 
 

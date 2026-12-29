@@ -324,7 +324,7 @@ pub fn profile_name_for_workdir(workdir: &Utf8Path) -> String {
     format!("minicoding.ac.{hex}")
 }
 
-/// 在 Win10/11 `AppContainer` 内启动隔离进程（零网络 Capability + 作用域 NTFS ACE + Job Object）。
+/// 在 Win10/11 `AppContainer` 内启动隔离进程（零网络 Capability + 作用域 NTFS ACE + Job Object；LPAC 由环境变量决定）。
 ///
 /// # Errors
 /// Profile 创建、ACE 授权、管道构造、进程启动或 Job 绑定失败时返回 `SandboxError`。
@@ -332,8 +332,20 @@ pub fn spawn_in_appcontainer(
     policy: &SandboxPolicy,
     spec: &SandboxedCommandSpec,
 ) -> Result<SandboxedProcess, SandboxError> {
+    spawn_in_appcontainer_with_lpac(policy, spec, lpac_opt_in_enabled())
+}
+
+/// 在 Win10/11 `AppContainer` 内启动隔离进程并显式指定是否启用 LPAC（避免驱动配置 `with_lpac` 与环境变量脱节）。
+///
+/// # Errors
+/// Profile 创建、ACE 授权、管道构造、进程启动或 Job 绑定失败时返回 `SandboxError`。
+pub fn spawn_in_appcontainer_with_lpac(
+    policy: &SandboxPolicy,
+    spec: &SandboxedCommandSpec,
+    lpac_enabled: bool,
+) -> Result<SandboxedProcess, SandboxError> {
     let profile_name = profile_name_for_workdir(&spec.workdir);
-    spawn_in_named_appcontainer(&profile_name, policy, spec)
+    spawn_in_named_appcontainer(&profile_name, policy, spec, lpac_enabled)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -341,6 +353,7 @@ fn spawn_in_named_appcontainer(
     profile_name: &str,
     policy: &SandboxPolicy,
     spec: &SandboxedCommandSpec,
+    lpac_enabled: bool,
 ) -> Result<SandboxedProcess, SandboxError> {
     let api = UserenvApi::load()?;
     let sid = api.ensure_profile_sid(profile_name)?;
@@ -392,9 +405,8 @@ fn spawn_in_named_appcontainer(
     // 3. 构造多属性 STARTUPINFOEXW：
     //    - `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`（`AppContainer` SID + 零网络 Capability）；
     //    - `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`（仅允许子进程继承 3 个标准管道，杜绝并发线程句柄泄漏）；
-    //    - 可选 LPAC（`MINICODING_WINDOWS_LPAC=1`）：附加 `PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY`
-    //      剥离宽泛的 `ALL APPLICATION PACKAGES` SID，实现更紧的 Less Privileged `AppContainer`。
-    let lpac_enabled = lpac_opt_in_enabled();
+    //    - 可选 LPAC（由调用方显式透传 `lpac_enabled`，与 `WindowsJobDriver::with_lpac` 严格一致）：
+    //      附加 `PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY` 剥离宽泛 `ALL APPLICATION PACKAGES` SID。
     let attr_count: u32 = if lpac_enabled { 3 } else { 2 };
     let mut attr_size: usize = 0;
     unsafe {
