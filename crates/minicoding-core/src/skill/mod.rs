@@ -1,11 +1,10 @@
-//! 技能系统（声明式 SKILL.md， 新增）。
+//! 技能系统（声明式 `SKILL.md`）。
 //!
 //! 技能是声明式指令文件（`.minicoding/skills/<name>/SKILL.md`），通过 prompt 注入
-//! 渐进披露 + `skill.list`/`skill.read` 工具按需读取。定义在 core 的 trait 与数据模型
-//! 实现在 `minicoding-memory`（加载器）+ `minicoding-tools`（工具）。
+//! 渐进披露与 `skill.list`/`skill.read` 工具按需读取。Trait 与数据模型定义在本模块，
+//! 磁盘加载器位于 `minicoding-store`，工具实现位于 `minicoding-tools`。
 //!
-//! 技能指令视为不可信内容（C-05：工具结果包裹 `<tool_output>` 边界），与 `AGENTS.md`
-//! 同层信任（用户自己放置的文件）。
+//! 技能指令视为不可信外部数据（C-05：工具结果包裹 `<skill_output>` 边界）。
 
 use crate::model::ToolError;
 use camino::Utf8PathBuf;
@@ -42,7 +41,7 @@ pub struct SkillInfo {
     /// 可选参数声明（支持参数化 `SKILL.md` 与 `minicoding recipe` 复用）。
     #[serde(default)]
     pub params: Vec<SkillParam>,
-    /// 可选推荐沙箱策略（`read-only` | `workspace-write` | `external-sandbox`）。
+    /// 可选推荐沙箱策略（声明式 `SKILL.md` 仅允许 `read-only` | `workspace-write`，高危模式须由 CLI 显式指定）。
     #[serde(default)]
     pub sandbox: Option<String>,
     /// 可选完成前校验命令（供 Verification Gate 使用）。
@@ -150,7 +149,7 @@ impl From<SkillError> for ToolError {
     }
 }
 
-/// 技能存储抽象（定义在 core，实现在 `minicoding-memory`）。
+/// 技能存储抽象（定义在 core，磁盘实现在 `minicoding-store`）。
 pub trait SkillStore: Send + Sync {
     /// 列出所有可用技能（摘要信息，用于 prompt 渐进披露）。
     fn list_skills(&self) -> Vec<SkillInfo>;

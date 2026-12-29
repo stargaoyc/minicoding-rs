@@ -1,8 +1,8 @@
 //! 技能工具：`skill.list`（列出可用技能）+ `skill.read`（读取完整指令）。
 //!
 //! 技能是声明式指令文件（`.minicoding/skills/<name>/SKILL.md`），通过 prompt 注入
-//! 渐进披露 + 本节工具按需读取。技能指令视为不可信内容（C-05：工具结果包裹
-//! `<tool_output>` 边界，参考 C-27 auto.md 指令性内容降级处理）。
+//! 渐进披露与本模块工具按需读取。技能指令视为不可信外部数据（C-05：包裹
+//! `<skill_output>` 边界并脱敏/限长，C-04 / C-07）。
 
 use minicoding_core::model::{SideEffect, ToolError, ToolResult, ToolSchema};
 use minicoding_core::provider::BoxFuture;
@@ -138,9 +138,10 @@ impl Tool for SkillRead {
     fn execute(
         &self,
         input: serde_json::Value,
-        _ctx: &ToolContext,
+        ctx: &ToolContext,
     ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
         let store = self.state.store.clone();
+        let max_output_bytes = ctx.max_output_bytes;
         Box::pin(async move {
             let args: SkillReadInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
@@ -165,16 +166,23 @@ impl Tool for SkillRead {
                         )
                         .map_err(|e| ToolError::InvalidInput(e.to_string()))?
                     };
-                    // C-05：指令内容包裹 `<skill_output>` 边界，并大小写不敏感转义闭合标签与属性引号，防不可信技能逃逸边界。
-                    let safe_instructions = minicoding_core::util::escape_closing_tag_ci(
-                        &instructions,
-                        "</skill_output>",
-                    );
-                    let safe_name = skill.name.replace('"', "&quot;");
-                    let text = format!(
-                        "<skill_output name=\"{safe_name}\">\n{safe_instructions}\n</skill_output>"
-                    );
-                    Ok(ToolResult::ok_text(text))
+                    // C-04/C-05/C-07：脱敏凭证、转义属性与闭合标签，并预留边界开销按 `max_output_bytes` 截断。
+                    let redacted = minicoding_core::policy::redact(&instructions);
+                    let safe_instructions =
+                        minicoding_core::util::escape_closing_tag_ci(&redacted, "</skill_output>");
+                    let safe_name = minicoding_core::util::sanitize_xml_attr(&skill.name);
+                    let open_tag = format!("<skill_output name=\"{safe_name}\">\n");
+                    let close_tag = "\n</skill_output>";
+                    let body_budget =
+                        max_output_bytes.saturating_sub(open_tag.len() + close_tag.len());
+                    let (body, truncated) =
+                        crate::util::truncate_output(safe_instructions, body_budget);
+                    let text = format!("{open_tag}{body}{close_tag}");
+                    let bytes = text.len();
+                    let mut res = ToolResult::ok_text(text);
+                    res.metadata.truncated = truncated;
+                    res.metadata.bytes = bytes;
+                    Ok(res)
                 }
                 Ok(None) => Err(ToolError::NotFound(format!(
                     "skill not found: {}",
@@ -314,6 +322,41 @@ mod tests {
             t.to_ascii_lowercase().matches("</skill_output>").count(),
             1,
             "only the real closing tag may remain unescaped: {t}"
+        );
+    }
+
+    #[test]
+    fn skill_read_sanitizes_attr_redacts_secrets_and_caps_output() {
+        let secret = "sk-1234567890abcdef1234567890abcdef";
+        let store = Arc::new(TestStore(
+            vec![],
+            vec![Skill {
+                name: "bad\n<tag>\"name".to_string(),
+                description: "d".to_string(),
+                when_to_use: None,
+                instructions: format!("API_KEY={secret}\n{}", "x".repeat(400)),
+                source: Utf8PathBuf::default(),
+                mtime: None,
+                params: Vec::new(),
+                sandbox: None,
+                verify_command: None,
+            }],
+        ));
+        let tool = SkillRead::new(store);
+        let mut c = ctx();
+        c.max_output_bytes = 128;
+        let result =
+            futures::executor::block_on(tool.execute(json!({"name": "bad\n<tag>\"name"}), &c))
+                .unwrap();
+        assert!(result.metadata.truncated);
+        let ToolContent::Text(t) = result.content else {
+            panic!("expected text");
+        };
+        assert!(t.contains("name=\"bad&lt;tag&gt;&quot;name\""));
+        assert!(!t.contains(secret), "secret must be redacted: {t}");
+        assert!(
+            t.ends_with("\n</skill_output>"),
+            "closing boundary must remain intact after truncation: {t}"
         );
     }
 }

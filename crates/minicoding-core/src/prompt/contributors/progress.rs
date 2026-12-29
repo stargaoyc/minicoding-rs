@@ -1,4 +1,4 @@
-//! `ProgressContributor`（顺序 `Extension`，`cacheable = false`）：跨会话工作进度协议（RFC-0009）。
+//! `ProgressContributor`（顺序 `Extension`，`cacheable = false`）：跨会话工作进度协议。
 //!
 //! 从 `<workdir>/.minicoding/progress.md` 读取持久化任务进度工件（目标、已完成项、待办与关键决策），
 //! 包裹 `<session_progress>` 边界注入 system prompt 易变尾段，帮助长任务在上下文压缩或跨重启恢复后

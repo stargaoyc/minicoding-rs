@@ -1,10 +1,8 @@
-//! 配置加载与合并（单一 user 级文件：`MINICODING_HOME/config.toml`；project 层
-//! 分层加载为规划项，见 `roadmap.md`）。
+//! 配置加载与合并（用户级配置文件：`MINICODING_HOME/config.toml`）。
 //!
-//! 运行期优先级：CLI 参数 > 环境变量 > config.toml > 内置默认（env/flag 叠加在
-//! `load_config` 结果之上，由 frontend 完成）。
-//! 支持 `env:VAR_NAME` / `env:VAR:-fallback` 环境变量语法（见 `tech-stack.md` §12）。
-//! 支持 last-known-good 回退（解析失败时用上次成功的配置，见 `design.md` §12）。
+//! 运行期优先级：CLI 参数 > 环境变量 > `config.toml` > 内置默认（env/flag 叠加在
+//! `load_config` 结果之上，由宿主层完成）。
+//! 支持 `env:VAR_NAME` / `env:VAR:-fallback` 环境变量引用与 last-known-good 回退。
 
 use crate::hooks::OnHookError;
 use crate::model::RuntimeError;
@@ -27,7 +25,7 @@ pub struct RuntimeConfig {
     pub tools: ToolsConfig,
     pub storage: StorageConfig,
     pub hooks: HooksConfig,
-    /// 完成前自动验证门配置（Verification Gate，RFC-0003 Stage 6）。
+    /// 完成前自动验证门配置（Verification Gate）。
     pub verify: VerifyConfig,
 }
 
@@ -45,7 +43,7 @@ pub struct VerifyConfig {
     pub max_retries: u32,
     /// 单次校验命令超时秒数（默认 120）。
     pub timeout_sec: u64,
-    /// 启用独立上下文只读 Code Review Sensor（在任务结束后独立审查 `git diff`，默认 `false`，RFC-0004 Track 3）。
+    /// 启用独立上下文只读 Code Review Sensor（在任务结束后独立审查 `git diff`，默认 `false`）。
     #[serde(default)]
     pub review_diff: bool,
 }
@@ -61,7 +59,7 @@ impl Default for VerifyConfig {
     }
 }
 
-/// 角色化多模型路由分类（RFC-0003 Stage 6）。
+/// 角色化多模型路由分类。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelRole {
@@ -90,17 +88,17 @@ pub struct ProviderConfig {
     pub model: String,
     pub timeout_sec: u64,
     pub max_retries: u32,
-    /// 独立小 LLM 配置（摘要/compact/memory 提取用，见 `design.md` §3.8、`modules.md` §10.3）。
+    /// 独立小 LLM 配置（摘要/compact/memory 提取用）。
     ///
     /// 未设置（`None`）时与主 provider 相同；设置后可配更便宜模型降本。
     /// `api_base`/`api_key` 为 `None` 时继承主 provider。
     pub small: Option<SmallProviderConfig>,
-    /// 有序备选故障转移 provider 列表（`[[provider.fallbacks]]`，RFC-0004 Track 1）。
+    /// 有序备选故障转移 provider 列表（`[[provider.fallbacks]]`）。
     ///
-    /// 主模型遭遇 429 限流 / 5xx / 网络或超时故障时自动按序故障转移并置入冷却窗口。
+    /// 主模型遭遇 402/429/5xx/网络或超时故障时自动按序故障转移并置入冷却窗口。
     #[serde(default)]
     pub fallbacks: Vec<FallbackProviderConfig>,
-    /// 角色化多模型路由配置（`[provider.roles.<role>]`，RFC-0005 Track B）。
+    /// 角色化多模型路由配置（`[provider.roles.<role>]`）。
     ///
     /// 支持为 `summarizer` / `fast_search` / `planner` / `reviewer` 绑定专用低成本或强推理模型；
     /// 未配置的角色自动回退至主 provider。
@@ -132,7 +130,7 @@ pub struct FallbackProviderConfig {
 /// 角色化模型路由条目配置别名（与 [`FallbackProviderConfig`] 同构）。
 pub type RoleProviderConfig = FallbackProviderConfig;
 
-/// 小 LLM 配置（`[provider.small]`，M2）。
+/// 小 LLM 配置（`[provider.small]`）。
 ///
 /// 仅 `model` 必填；`api_base`/`api_key` 为 `None` 时继承主 `[provider]` 配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,7 +176,7 @@ pub struct ContextConfig {
     pub summarize_max_tokens: usize,
     /// L2 摘要 LLM 调用超时秒数（默认 30）。
     pub summarize_timeout_secs: u64,
-    /// 单会话最大美元费用预算上限（`None` = 无硬上限；超限时 fail-closed 终止新推理步，RFC-0004 Track 2）。
+    /// 单会话最大美元费用预算上限（`None` = 无硬上限；超限时 fail-closed 终止新推理步）。
     #[serde(default)]
     pub max_budget_usd: Option<f64>,
     /// 轻量级消息数软压缩阈值（默认 `80`，`0` = 关闭）：当历史消息数达到该阈值且距上次微压缩新增 ≥24 条时，

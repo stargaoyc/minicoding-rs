@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 167,
-    "total": 167,
+    "passed": 168,
+    "total": 168,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -689,6 +689,10 @@
       "fifty_eighth_pass_grep_regex_cap_sort_sourcing_init_lock_read_cap_flag_auto_new_no_panic_and_doc_sync": {
         "passed": true,
         "detail": "Invariant #167 failed: must bound compiled regex & sort paths & propagate truncation in fs/grep.rs, guard init_event_stream with event_seq lock in sourcing.rs, propagate hit_byte_cap in fs/read.rs, avoid panic in AutoMemory::new, and sync docs/data-model.md"
+      },
+      "fifty_ninth_pass_skill_read_redact_cap_prompt_sanitize_strict_sorted_skills_and_list_sort": {
+        "passed": true,
+        "detail": "Invariant #168 failed: must redact/sanitize/cap skill.read output, sanitize skill name & when_to_use in SkillContributor, sort & strictly read SKILL.md in DiskSkillStore, and sort WalkBuilder in fs/list.rs::list_recursive"
       }
     }
   }

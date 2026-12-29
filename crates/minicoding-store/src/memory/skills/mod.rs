@@ -6,7 +6,7 @@
 //!
 //! 按 `(mtime, len)` 做内存缓存：stat 比对未变直接返回缓存（零 IO）；
 //! 变化才重读重解析。frontmatter 解析为轻量手写解析器（`---` 定界 + `key: value`），
-//! 不引入 YAML 依赖（core/memory 依赖白名单见 `modules.md` §1.4）。
+//! 不引入 YAML 依赖（依赖白名单见 `docs/architecture.md`）。
 
 use camino::Utf8PathBuf;
 use minicoding_core::skill::{Skill, SkillError, SkillInfo, SkillParam, SkillStore};
@@ -96,6 +96,8 @@ impl DiskSkillStore {
                 }
             }
         }
+        // 按技能名字典序确定性排序，避免 `SkillsContributor` 拼入系统提示词的顺序随文件系统抖动。
+        names.sort_by(|a, b| a.0.cmp(&b.0));
         names
             .into_iter()
             .map(|(name, dir)| {
@@ -185,12 +187,16 @@ fn read_skill_file_safe(
         tracing::warn!(path = %file, bytes = meta.len(), "skip oversized SKILL.md");
         return Ok(None);
     }
-    let raw = match minicoding_core::util::read_file_bounded_utf8(
+    let raw = match minicoding_core::util::read_file_strict_bounded_utf8(
         file.as_std_path(),
         usize::try_from(MAX_SKILL_FILE_BYTES).unwrap_or(128 * 1024),
     ) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            tracing::warn!(path = %file, error = %e, "skip invalid or oversized SKILL.md");
+            return Ok(None);
+        }
         Err(e) => return Err(e.into()),
     };
     let mtime = meta.modified().ok().map(OffsetDateTime::from);

@@ -3098,7 +3098,7 @@ def evaluate_invariants() -> dict[str, dict]:
         and '"session/set_title"' in acp_38
         and "async fn handle_set_title(" in acp_h_38
         and '"title": {}' in acp_h_38
-        and "util::read_file_bounded_utf8(" in skills_38
+        and "util::read_file_strict_bounded_utf8(" in skills_38
         and "symlink_metadata(dir.join(SKILL_FILE)" in skills_38
         and "fn evict_rules_cache_dir(" in scoped_38
         and "Anthropic" not in pipeline_38,
@@ -3755,6 +3755,32 @@ def evaluate_invariants() -> dict[str, dict]:
         and "let sqlite = crate::SqliteStore::in_memory()" in auto_58
         and "导出只读 `auto.md`" not in data_model_58,
         "Invariant #167 failed: must bound compiled regex & sort paths & propagate truncation in fs/grep.rs, guard init_event_stream with event_seq lock in sourcing.rs, propagate hit_byte_cap in fs/read.rs, avoid panic in AutoMemory::new, and sync docs/data-model.md",
+    )
+
+    # 168. Fifty-Ninth-Pass `skill.read` Redact/Sanitize/Cap, Prompt `SkillContributor` Control/Backtick Sanitization,
+    # Deterministic Strict `DiskSkillStore` & Sorted Recursive `fs.list`:
+    # - Apply `policy::redact`, `util::sanitize_xml_attr`, `escape_closing_tag_ci`, and reserved-budget
+    #   `truncate_output` in `tools/src/skills/mod.rs::SkillRead` (C-04/C-05/C-07);
+    # - Sanitize `s.name` (control chars + backticks) and `when_to_use` (control chars) in
+    #   `core/src/prompt/contributors/skill_summary.rs`;
+    # - Sort discovered skills lexicographically and upgrade `read_skill_file_safe` to fail-closed
+    #   `read_file_strict_bounded_utf8` in `store/src/memory/skills/mod.rs`;
+    # - Sort `WalkBuilder` traversal in `tools/src/fs/list.rs::list_recursive`.
+    skill_tool_59 = strip_test_module(read_text("crates/minicoding-tools/src/skills/mod.rs"))
+    skill_sum_59 = strip_test_module(read_text("crates/minicoding-core/src/prompt/contributors/skill_summary.rs"))
+    skill_store_59 = strip_test_module(read_text("crates/minicoding-store/src/memory/skills/mod.rs"))
+    fs_list_59 = strip_test_module(read_text("crates/minicoding-tools/src/fs/list.rs"))
+    record(
+        "fifty_ninth_pass_skill_read_redact_cap_prompt_sanitize_strict_sorted_skills_and_list_sort",
+        "minicoding_core::policy::redact(&instructions)" in skill_tool_59
+        and "minicoding_core::util::sanitize_xml_attr(&skill.name)" in skill_tool_59
+        and "truncate_output(safe_instructions, body_budget)" in skill_tool_59
+        and "fn sanitize_skill_name(" in skill_sum_59
+        and "sanitize_description(w)" in skill_sum_59
+        and "names.sort_by(|a, b| a.0.cmp(&b.0));" in skill_store_59
+        and "read_file_strict_bounded_utf8(" in skill_store_59
+        and ".sort_by_file_path(std::cmp::Ord::cmp)" in fs_list_59,
+        "Invariant #168 failed: must redact/sanitize/cap skill.read output, sanitize skill name & when_to_use in SkillContributor, sort & strictly read SKILL.md in DiskSkillStore, and sort WalkBuilder in fs/list.rs::list_recursive",
     )
 
     return checks

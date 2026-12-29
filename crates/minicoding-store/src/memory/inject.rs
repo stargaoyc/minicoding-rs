@@ -5,7 +5,7 @@
 
 use minicoding_core::model::MemoryError;
 
-/// Auto memory 边界标签（与 `design.md` §8.7 一致）。
+/// Auto memory 边界标签（见 `docs/data-model.md` 与 `docs/rules.md` C-05）。
 pub const AUTO_MEMORY_BOUNDARY: &str = "auto_memory";
 
 /// 将统一记忆内容注入 system prompt 末尾。

@@ -1,4 +1,4 @@
-//! C-09：Post-compact 上下文恢复（见 `docs/design.md` §3.10）。
+//! Post-compact 上下文恢复（C-09，见 `docs/architecture.md`）。
 //!
 //! 压缩后从历史提取最近 read 过的文件路径，按预算截断重新注入 system 段，
 //! 避免模型在压缩后丢失文件上下文而重新 `fs.read`（减少工具调用 + token 消耗）。

@@ -1,10 +1,10 @@
-//! Token 预算计算（见 `docs/design.md` §3.4）。
+//! Token 预算计算（见 `docs/architecture.md`）。
 //!
 //! 预算分配：`budget_total = model.context_window`，
 //! `budget_reserved = output_tokens (默认 4096) + safety_margin (1024)`，
 //! `budget_usable = budget_total - budget_reserved`。
 //!
-//! 压缩触发阈值 = `budget_usable * 0.85`（见 `docs/design.md` §3.3）。
+//! 压缩触发阈值 = `budget_usable * ratio`（默认 `0.85`）。
 
 /// Token 预算配置。
 ///
@@ -17,8 +17,7 @@ pub struct TokenBudget {
     pub reserved_output: usize,
     /// 安全余量（默认 1024），防止计数误差越界。
     pub safety_margin: usize,
-    /// 压缩触发比例（此前硬编码 0.85，
-    /// `config.budget_ratio` 字段零消费——改为可配置，默认 0.85 保持原行为）。
+    /// 压缩触发比例（默认 `0.85`，由 `config.budget_ratio` 驱动）。
     pub ratio: f64,
 }
 
@@ -51,7 +50,7 @@ impl TokenBudget {
         self
     }
 
-    /// 设置压缩触发比例（builder，：由 `config.budget_ratio` 驱动）。
+    /// 设置压缩触发比例（由 `config.budget_ratio` 驱动，钳位到 `[0.1, 1.0]`）。
     #[must_use]
     pub fn with_ratio(mut self, ratio: f64) -> Self {
         self.ratio = ratio.clamp(0.1, 1.0);
@@ -60,7 +59,7 @@ impl TokenBudget {
 
     /// 可用预算 = 窗口 − 预留输出 − 安全余量。
     ///
-    /// 用 `saturating_sub` 避免窗口过小时下溢 panic（见 AGENTS.md §2.3 不 panic）。
+    /// 用 `saturating_sub` 避免窗口过小时下溢 panic。
     #[must_use]
     pub fn usable(&self) -> usize {
         self.context_window
@@ -72,7 +71,7 @@ impl TokenBudget {
     ///
     /// 当 `token_count` 超过此高水位时触发压缩管道。
     #[must_use]
-    // 上下文窗口远小于 f64 尾数精度，且结果恒非负；按 design.md §3.4 用比例系数。
+    // 上下文窗口远小于 f64 尾数精度，且结果恒非负。
     #[allow(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,

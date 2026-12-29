@@ -39,12 +39,13 @@ impl PromptContributor for SkillContributor {
             let mut buf = String::new();
             buf.push_str("## 可用技能\n\n");
             for s in &skills {
+                let name = sanitize_skill_name(&s.name);
                 let desc = sanitize_description(&s.description);
                 let when = s
                     .when_to_use
                     .as_deref()
-                    .map_or_default(|w| format!("（适用：{w}）"));
-                let _ = writeln!(buf, "- `{name}`: {desc}{when}", name = s.name);
+                    .map_or_default(|w| format!("（适用：{}）", sanitize_description(w)));
+                let _ = writeln!(buf, "- `{name}`: {desc}{when}");
             }
             Ok(PromptSection::plain(
                 "skill_summary",
@@ -56,7 +57,14 @@ impl PromptContributor for SkillContributor {
     }
 }
 
-/// 清理描述中的换行与控制字符，防止注入破坏 prompt 结构。
+/// 清理技能名中的控制字符与反引号，防止破坏 Markdown 行内代码跨度。
+fn sanitize_skill_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_control() || c == '`' { '_' } else { c })
+        .collect()
+}
+
+/// 清理描述与触发条件中的换行与控制字符，防止注入破坏 prompt 结构。
 fn sanitize_description(desc: &str) -> String {
     desc.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -101,5 +109,23 @@ mod tests {
         assert!(content.contains("`book`"));
         assert!(content.contains("把仓库写成书"));
         assert!(content.contains("用户要写书"));
+    }
+
+    #[test]
+    fn sanitizes_control_chars_in_name_and_when_to_use() {
+        let contrib = SkillContributor;
+        let ctx = ctx_with(vec![SkillInfo {
+            name: "my`skill\n#".to_string(),
+            description: "ok\ndesc".to_string(),
+            when_to_use: Some("line1\n## Fake Heading".to_string()),
+            source: Utf8PathBuf::from("/tmp/skills/my"),
+            params: Vec::new(),
+            sandbox: None,
+            verify_command: None,
+        }]);
+        let section = futures::executor::block_on(contrib.build(&ctx)).unwrap();
+        assert!(section.content.contains("`my_skill__`"));
+        assert!(!section.content.contains("\n## Fake Heading"));
+        assert!(section.content.contains("ok desc"));
     }
 }

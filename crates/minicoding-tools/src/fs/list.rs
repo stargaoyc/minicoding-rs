@@ -206,7 +206,9 @@ fn list_recursive(
     let mut entries = Vec::new();
     let mut approx_bytes = 2usize;
     let mut hit_cap = false;
-    let walker = ignore::WalkBuilder::new(path).build();
+    let walker = ignore::WalkBuilder::new(path)
+        .sort_by_file_path(std::cmp::Ord::cmp)
+        .build();
     for entry in walker {
         if canceller.is_cancelled() {
             return Err(ToolError::Cancelled);
