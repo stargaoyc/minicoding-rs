@@ -1,4 +1,4 @@
-//! `HookInput`/`HookOutput` JSON 协议 + 退出码映射（见 `hooks.md` §3）。
+//! `HookInput`/`HookOutput` JSON 协议与退出码映射（见 `docs/hooks.md` §2）。
 //!
 //! 协议：外部可执行通过 stdin 收到单行 `HookInput` JSON，处理后从 stdout 输出单行
 //! `HookOutput` JSON。退出码语义：
@@ -10,7 +10,7 @@
 
 use minicoding_core::hooks::{HookError, HookInput, HookOutput};
 
-/// 退出码常量（见 `hooks.md` §3.3）。
+/// 退出码常量（见 `docs/hooks.md` §2）。
 pub const EXIT_OK: i32 = 0;
 /// 退出码 2：阻断（deny），reason 取 stderr。
 pub const EXIT_DENY: i32 = 2;
@@ -44,11 +44,11 @@ pub fn decode_output(stdout: &str, hook_name: &str) -> Result<HookOutput, HookEr
     })
 }
 
-/// 按退出码映射子进程结果（见 `hooks.md` §3.3）。
+/// 按退出码映射子进程结果（见 `docs/hooks.md` §2）。
 ///
 /// - `0`：解析 stdout 为 `HookOutput`（`Ok`）；
-/// - `2`：阻断，返回 `Ok(HookOutput { decision: Deny, reason: stderr })`；
-/// - 其他：返回 `Err(ExitCode { code, stderr })`，由 `on_hook_error` 处理。
+/// - `2`：阻断，返回 `Ok(HookOutput { decision: Deny, reason: 脱敏 stderr })`；
+/// - 其他：返回 `Err(ExitCode { code, stderr: 脱敏 stderr })`，由 `on_hook_error` 处理。
 ///
 /// # Errors
 /// 退出码非 0/2 时返回 `HookError::ExitCode`。
@@ -61,17 +61,17 @@ pub fn map_exit_code(
     if code == EXIT_OK {
         decode_output(stdout, hook_name)
     } else if code == EXIT_DENY {
-        // 退出码 2 = deny，reason 取 stderr（trimmed）
+        // 退出码 2 = deny，reason 取 C-04 脱敏后的 stderr（trimmed）
         Ok(HookOutput {
             decision: minicoding_core::hooks::HookDecision::Deny,
-            reason: Some(stderr.trim().to_string()),
+            reason: Some(minicoding_core::policy::redact(stderr.trim())),
             ..HookOutput::default()
         })
     } else {
         Err(HookError::ExitCode {
             name: hook_name.to_string(),
             code,
-            stderr: stderr.to_string(),
+            stderr: minicoding_core::policy::redact(stderr),
         })
     }
 }
@@ -137,6 +137,29 @@ mod tests {
                 assert_eq!(stderr, "crashed");
             }
             _ => panic!("expected ExitCode error"),
+        }
+    }
+
+    #[test]
+    fn map_exit_code_redacts_secrets_in_stderr() {
+        let secret = "sk-1234567890abcdef1234567890abcdef";
+        let deny_out =
+            map_exit_code(2, "", &format!("denied token={secret}\n"), "h").expect("deny");
+        let reason = deny_out.reason.expect("reason");
+        assert!(
+            !reason.contains(secret),
+            "deny reason must redact secret: {reason}"
+        );
+
+        let err = map_exit_code(1, "", &format!("failed with {secret}"), "h").expect_err("err");
+        match err {
+            HookError::ExitCode { stderr, .. } => {
+                assert!(
+                    !stderr.contains(secret),
+                    "exit error stderr must redact secret: {stderr}"
+                );
+            }
+            other => panic!("expected ExitCode error, got {other:?}"),
         }
     }
 }

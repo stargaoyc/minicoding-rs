@@ -86,13 +86,14 @@ fn main() {
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "<non-string panic payload>".to_string());
 
-        eprintln!("panic at {location}: {payload}");
+        let safe_payload = minicoding_core::policy::redact(&payload);
+        eprintln!("panic at {location}: {safe_payload}");
 
         // 直接写文件（不依赖 log crate，确保 logger 未初始化时也能记录）
-        write_panic_to_file(&location, &payload);
+        write_panic_to_file(&location, &safe_payload);
 
-        // log crate 可能已初始化（panic 发生在 builder 之后），尝试记录
-        log::error!("应用 panic: location={location}, payload={payload}");
+        // log crate 可能已初始化（panic 发生在 builder 之后），尝试记录（已脱敏，C-04）
+        log::error!("应用 panic: location={location}, payload={safe_payload}");
     }));
 
     // 启动 Tauri 应用，失败时弹出错误对话框（Windows 下 stderr 不可）

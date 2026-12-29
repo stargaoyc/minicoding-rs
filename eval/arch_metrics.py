@@ -3647,6 +3647,31 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #163 failed: must escape </hook_context> in rt_stream.rs, use sanitize_xml_attr in hooks/registry.rs, reject external-sandbox in SKILL.md, enforce REVIEW_GIT_TIMEOUT + UTF-8 tail trim in review.rs, skip progress write under ReadOnly in task/{create,update}.rs, refuse symlink DB in sqlite/mod.rs, and fix cache hit ratio denominator in metrics.rs",
     )
 
+    # 164. Fifty-Fifth-Pass Cross-Platform Bwrap Path Join, Session Export Tool-Call Input Redaction,
+    # Hook Protocol Stderr Redaction & Desktop Panic Log/Stderr Redaction:
+    # - Join nested bwrap read-only overlay paths segment-by-segment (`split('/').fold(...)`) in `sandbox/src/bwrap.rs`
+    #   so Windows unit tests never fail on mixed `\`/`/` separators;
+    # - Recursively redact `msg.tool_calls[*].input`, `ContentBlock::ToolUse(tc).input`, and `ToolContent::Json`
+    #   in `cli/commands/session_cmd.rs::redact_messages_for_export` (C-04);
+    # - Redact hook `stderr` in `hooks/engine/protocol.rs::map_exit_code` for both `EXIT_DENY` and non-zero errors (C-04);
+    # - Redact panic payloads before `eprintln!` and `log::error!` in `minicoding-desktop/src/main.rs` (C-04).
+    bwrap_55 = strip_test_module(read_text("crates/minicoding-sandbox/src/bwrap.rs"))
+    sess_cmd_55 = strip_test_module(read_text("crates/minicoding-app/src/cli/commands/session_cmd.rs"))
+    hook_proto_55 = strip_test_module(read_text("crates/minicoding-core/src/hooks/engine/protocol.rs"))
+    desk_main_55 = strip_test_module(read_text("crates/minicoding-desktop/src/main.rs"))
+    record(
+        "fifty_fifth_pass_bwrap_path_join_export_toolcall_redact_hook_stderr_redact_and_desktop_panic_log_redact",
+        ".split('/')" in bwrap_55
+        and "fn redact_json_value(" in sess_cmd_55
+        and "for tc in &mut msg.tool_calls {" in sess_cmd_55
+        and "ContentBlock::ToolUse(tc) => redact_json_value(&mut tc.input)" in sess_cmd_55
+        and "minicoding_core::policy::redact(stderr.trim())" in hook_proto_55
+        and "minicoding_core::policy::redact(stderr)" in hook_proto_55
+        and "let safe_payload = minicoding_core::policy::redact(&payload);" in desk_main_55
+        and 'log::error!("应用 panic: location={location}, payload={safe_payload}")' in desk_main_55,
+        "Invariant #164 failed: must join bwrap overlay segments cross-platform, recursively redact tool_calls & ToolUse inputs in session_cmd.rs, redact hook stderr in hooks/engine/protocol.rs, and redact panic payloads before eprintln!/log::error! in desktop/main.rs",
+    )
+
     return checks
 
 

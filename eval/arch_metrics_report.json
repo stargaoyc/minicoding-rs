@@ -2,7 +2,7 @@
   "schema_version": 1,
   "hygiene": {
     "rust_file_count": 352,
-    "total_rust_loc": 110061,
+    "total_rust_loc": 110123,
     "god_files_gt_1000_loc": 0,
     "prod_god_files_gt_1000_loc": 0,
     "prod_god_files_list": [],
@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 163,
-    "total": 163,
+    "passed": 164,
+    "total": 164,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -673,6 +673,10 @@
       "fifty_fourth_pass_hook_context_escape_skill_sandbox_review_timeout_readonly_task_sqlite_symlink_and_cache_metric": {
         "passed": true,
         "detail": "Invariant #163 failed: must escape </hook_context> in rt_stream.rs, use sanitize_xml_attr in hooks/registry.rs, reject external-sandbox in SKILL.md, enforce REVIEW_GIT_TIMEOUT + UTF-8 tail trim in review.rs, skip progress write under ReadOnly in task/{create,update}.rs, refuse symlink DB in sqlite/mod.rs, and fix cache hit ratio denominator in metrics.rs"
+      },
+      "fifty_fifth_pass_bwrap_path_join_export_toolcall_redact_hook_stderr_redact_and_desktop_panic_log_redact": {
+        "passed": true,
+        "detail": "Invariant #164 failed: must join bwrap overlay segments cross-platform, recursively redact tool_calls & ToolUse inputs in session_cmd.rs, redact hook stderr in hooks/engine/protocol.rs, and redact panic payloads before eprintln!/log::error! in desktop/main.rs"
       }
     }
   }

@@ -4,7 +4,7 @@
 //! - **全局快捷键**：`Ctrl+Alt+M` 切换窗口显示/隐藏（原 `Win/Cmd+Shift+M` 在
 //!   Windows 上被系统保留为"最小化所有窗口"，注册必然失败，故改用无冲突组合）。
 //!
-//! 详见 `docs/design.md` §26.5、`docs/features.md`。
+//! 详见 `docs/architecture.md`。
 
 #![cfg(feature = "desktop")]
 

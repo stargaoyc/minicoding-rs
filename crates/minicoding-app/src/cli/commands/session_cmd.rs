@@ -189,21 +189,31 @@ fn delete_session(storage: &StorageBundle, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// 对消息内容块执行 C-04 凭证脱敏（保留消息结构供安全分享导出）。
+/// 对消息内容块与工具调用入参执行 C-04 凭证脱敏（保留消息与 JSON 结构供安全分享导出）。
 fn redact_messages_for_export(
     messages: Vec<minicoding_core::model::Message>,
 ) -> Vec<minicoding_core::model::Message> {
     use minicoding_core::model::{ContentBlock, ToolContent};
+    fn redact_json_value(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::String(s) => *s = minicoding_core::policy::redact(s),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    redact_json_value(item);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for val in map.values_mut() {
+                    redact_json_value(val);
+                }
+            }
+            _ => {}
+        }
+    }
     fn redact_tool_content(tc: &mut ToolContent) {
         match tc {
             ToolContent::Text(s) => *s = minicoding_core::policy::redact(s),
-            ToolContent::Json(v) => {
-                let raw = v.to_string();
-                let red = minicoding_core::policy::redact(&raw);
-                if red != raw {
-                    *tc = ToolContent::Text(red);
-                }
-            }
+            ToolContent::Json(v) => redact_json_value(v),
             ToolContent::Image { .. } => {}
             ToolContent::Mixed(parts) => {
                 for p in parts {
@@ -215,6 +225,9 @@ fn redact_messages_for_export(
     messages
         .into_iter()
         .map(|mut msg| {
+            for tc in &mut msg.tool_calls {
+                redact_json_value(&mut tc.input);
+            }
             for block in &mut msg.content {
                 match block {
                     ContentBlock::Text { text } => {
@@ -223,8 +236,9 @@ fn redact_messages_for_export(
                     ContentBlock::Thinking { thinking, .. } => {
                         *thinking = minicoding_core::policy::redact(thinking);
                     }
+                    ContentBlock::ToolUse(tc) => redact_json_value(&mut tc.input),
                     ContentBlock::ToolResult { content, .. } => redact_tool_content(content),
-                    ContentBlock::Image { .. } | ContentBlock::ToolUse(_) => {}
+                    ContentBlock::Image { .. } => {}
                 }
             }
             msg
@@ -373,12 +387,35 @@ mod tests {
 
     #[test]
     fn redact_messages_for_export_scrubs_user_and_tool_credentials() {
+        let mut assistant = Message::assistant_text("Bearer top-secret-token-xyz");
+        let tc = minicoding_core::model::ToolCall {
+            id: "call_1".to_string(),
+            name: "shell.run".to_string(),
+            input: serde_json::json!({
+                "command": "curl -H 'Authorization: Bearer sk-toolcall-secret-9999999999'"
+            }),
+        };
+        assistant.tool_calls.push(tc.clone());
+        assistant
+            .content
+            .push(minicoding_core::model::ContentBlock::ToolUse(tc));
+
         let msgs = vec![
             Message::user_text("use OPENAI_API_KEY=sk-secret-1234567890abcdef"),
-            Message::assistant_text("Bearer top-secret-token-xyz"),
+            assistant,
         ];
         let scrubbed = redact_messages_for_export(msgs);
         assert!(!scrubbed[0].text().contains("sk-secret-1234567890abcdef"));
         assert!(!scrubbed[1].text().contains("top-secret-token-xyz"));
+        let tc_json = scrubbed[1].tool_calls[0].input.to_string();
+        assert!(
+            !tc_json.contains("sk-toolcall-secret-9999999999"),
+            "tool_calls input must be redacted: {tc_json}"
+        );
+        let block_json = serde_json::to_string(&scrubbed[1].content).unwrap();
+        assert!(
+            !block_json.contains("sk-toolcall-secret-9999999999"),
+            "ContentBlock::ToolUse input must be redacted: {block_json}"
+        );
     }
 }

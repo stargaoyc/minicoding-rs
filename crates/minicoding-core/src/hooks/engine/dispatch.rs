@@ -1,4 +1,4 @@
-//! Hook 分发辅助（自 core trait 默认实现下沉，AGENTS.md §3.3 落位修正）。
+//! Hook 分发辅助：错误处置映射、单次执行超时包装与决策优先级合并。
 //!
 //! 分发主算法位于 `registry.rs` 的 `HookRegistryImpl::dispatch`；本文件存放其
 //! 辅助件：`HookErrorAction` 错误处置映射、单次执行超时包装（`run_hook_once`）、

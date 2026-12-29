@@ -1,4 +1,4 @@
-//! SQLite 记忆子模块：`memory_fts` 全文检索（含 CJK 逐字切分）与 `auto_memories` 单一真相源（RFC-0010 Wave 2）。
+//! SQLite 记忆子模块：`memory_fts` 全文检索（含 CJK 逐字切分）与 `auto_memories` 单一真相源。
 
 use super::{MemoryHit, SqliteStore, ns_to_ts, sqlite_io_err, ts_to_ns};
 use minicoding_core::storage::StorageError;

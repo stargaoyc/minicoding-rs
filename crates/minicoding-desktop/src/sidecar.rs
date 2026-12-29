@@ -1,6 +1,6 @@
 //! sidecar 进程管理：启动 `minicoding serve` 作为子进程，读取监听端口。
 //!
-//! 详见 `docs/design.md` §26.5。
+//! 详见 `docs/architecture.md`。
 //!
 //! `desktop` feature 启用时额外提供 Tauri `AppHandle` 版本（通过 `tauri-plugin-shell`
 //! 的 sidecar API）；未启用时 `spawn_sidecar_standalone` 用 `tokio::process` 直接启动。

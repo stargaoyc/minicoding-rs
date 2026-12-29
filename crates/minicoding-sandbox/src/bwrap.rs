@@ -105,7 +105,9 @@ pub fn build_bwrap_args(
                 "venv/bin",
                 "node_modules/.bin",
             ] {
-                let p = wd_path.join(protected_rel);
+                let p = protected_rel
+                    .split('/')
+                    .fold(wd_path.to_path_buf(), |acc, seg| acc.join(seg));
                 if let Ok(meta) = std::fs::symlink_metadata(&p)
                     && !meta.file_type().is_symlink()
                 {

@@ -1,8 +1,7 @@
 //! # minicoding-desktop
 //!
-//! Tauri 2.x 桌面壳（M9）。启动 `minicoding serve` 作为 sidecar 进程，
-//! Tauri `WebView` 加载 `minicoding-web` 构建产物。架构设计见 `docs/design.md` §26、
-//! 模块职责见 `docs/modules.md` §19。
+//! Tauri 2.x 桌面壳。启动 `minicoding serve` 作为 sidecar 进程，
+//! Tauri `WebView` 加载 `minicoding-web` 构建产物。架构边界见 `docs/architecture.md`。
 //!
 //! ## 设计要点
 //!
@@ -21,7 +20,7 @@
 //! `WebKit` macOS / `WebView2` Windows）。不启用时本 crate 为 stub（仅提供类型定义与
 //! sidecar 解析逻辑，不拉入 Tauri），保证 workspace 在无 webview 环境编译通过。
 //!
-//! 详见 `docs/design.md` §26.5（Tauri sidecar 集成）。
+//! 详见 `docs/build-guide.md`。
 
 use camino::Utf8PathBuf;
 

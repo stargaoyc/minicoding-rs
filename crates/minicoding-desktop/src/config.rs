@@ -7,7 +7,7 @@
 //! sidecar 启动时由 [`crate::sidecar`] 读取此模块的配置 + keyring，通过 CLI 参数
 //! 传给 `minicoding serve`（内存传递，不下传 env，C-04）。
 //!
-//! 详见 `docs/design.md` §26.5。
+//! 详见 `docs/security.md`。
 
 use anyhow::{Context, Result};
 use minicoding_core::config::{ProviderConfig, load_config};

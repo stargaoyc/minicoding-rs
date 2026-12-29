@@ -1,4 +1,4 @@
-//! `SqliteStore` 异步存储 Trait 实现：`Storage`、`EventStore`、`SnapshotStore`、`AuditSink` 与 `AtomicSessionOutbox`（RFC-0010 Wave 2）。
+//! `SqliteStore` 异步存储 Trait 实现：`Storage`、`EventStore`、`SnapshotStore`、`AuditSink` 与 `AtomicSessionOutbox`。
 
 use super::{SqliteStore, join_io_err, ns_to_ts, sqlite_io_err, ts_to_ns};
 use minicoding_core::model::{Message, Role, SessionId};
