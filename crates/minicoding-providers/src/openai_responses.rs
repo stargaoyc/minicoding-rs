@@ -1,4 +1,4 @@
-//! 原生 `OpenAI` Responses API (`/v1/responses`) Provider（RFC-0005 Track A）。
+//! 原生 `OpenAI` Responses API (`/v1/responses`) Provider。
 //!
 //! 面向 GPT-5 / o3 / o4 / Codex 等现代推理与编码模型：
 //! - 使用 `/v1/responses` 端点与 `instructions` + `input`（`message` / `function_call` / `function_call_output`）格式；
@@ -354,11 +354,12 @@ fn append_message_items(m: &Message, supports_vision: bool, out: &mut Vec<Value>
     }
 }
 
-/// 有状态 Responses API SSE 事件解析器（跟踪 `item_id -> tool_call index` 与 refusal 状态）。
+/// 有状态 Responses API SSE 事件解析器（跟踪 `item_id -> tool_call index`、参数分片状态与 refusal 状态）。
 #[derive(Default)]
 struct ResponsesSseParser {
     next_tool_index: u32,
     item_to_index: HashMap<String, u32>,
+    saw_args_for_index: std::collections::HashSet<u32>,
     saw_tool_calls: bool,
     saw_refusal: bool,
     refusal_emitted: bool,
@@ -440,12 +441,40 @@ impl ResponsesSseParser {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(String::from);
+        if args_chunk.is_some() {
+            self.saw_args_for_index.insert(idx);
+        }
         deltas.push(Delta::ToolCall(ToolCallDelta {
             index: idx,
             id: call_id,
             name,
             args_chunk,
         }));
+    }
+
+    /// 兼容仅在 `function_call_arguments.done` 或 `output_item.done` 携带完整参数的网关；
+    /// 若该索引此前已收到过分片则跳过，避免重复拼接破坏 JSON。
+    fn emit_done_arguments_if_missing(
+        &mut self,
+        item_id: Option<&str>,
+        args_opt: Option<&str>,
+        deltas: &mut Vec<Delta>,
+    ) {
+        let Some(args) = args_opt.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let idx = item_id
+            .and_then(|id| self.item_to_index.get(id).copied())
+            .unwrap_or_else(|| self.next_tool_index.saturating_sub(1));
+        if self.saw_args_for_index.insert(idx) {
+            self.saw_tool_calls = true;
+            deltas.push(Delta::ToolCall(ToolCallDelta {
+                index: idx,
+                id: None,
+                name: None,
+                args_chunk: Some(args.to_string()),
+            }));
+        }
     }
 
     fn parse_terminal_event(&mut self, ty: &str, resp: &Value, deltas: &mut Vec<Delta>) {
@@ -524,12 +553,34 @@ impl ResponsesSseParser {
                         .and_then(Value::as_str)
                         .and_then(|id| self.item_to_index.get(id).copied())
                         .unwrap_or_else(|| self.next_tool_index.saturating_sub(1));
+                    self.saw_tool_calls = true;
+                    if !chunk.is_empty() {
+                        self.saw_args_for_index.insert(idx);
+                    }
                     deltas.push(Delta::ToolCall(ToolCallDelta {
                         index: idx,
                         id: None,
                         name: None,
                         args_chunk: Some(chunk.to_string()),
                     }));
+                }
+            }
+            "response.function_call_arguments.done" => {
+                self.emit_done_arguments_if_missing(
+                    event.get("item_id").and_then(Value::as_str),
+                    event.get("arguments").and_then(Value::as_str),
+                    &mut deltas,
+                );
+            }
+            "response.output_item.done" => {
+                if let Some(item) = event.get("item")
+                    && item.get("type").and_then(Value::as_str) == Some("function_call")
+                {
+                    self.emit_done_arguments_if_missing(
+                        item.get("id").and_then(Value::as_str),
+                        item.get("arguments").and_then(Value::as_str),
+                        &mut deltas,
+                    );
                 }
             }
             "response.completed" | "response.incomplete" => {
@@ -776,5 +827,27 @@ mod tests {
             map_status_error(400, "Prompt is too long for model".to_string(), None),
             LlmError::ContextLength(_)
         ));
+
+        // Gateways that omit arguments.delta and only send function_call_arguments.done must still work
+        let mut p4 = ResponsesSseParser::default();
+        let _ = p4.parse(&json!({
+            "type": "response.output_item.added",
+            "item": { "type": "function_call", "id": "fc_done", "call_id": "call_done", "name": "fs.list", "arguments": "" }
+        }));
+        let from_done = p4.parse(&json!({
+            "type": "response.function_call_arguments.done",
+            "item_id": "fc_done",
+            "arguments": "{\"path\":\".\"}"
+        }));
+        assert!(matches!(
+            from_done.as_slice(),
+            [Delta::ToolCall(tc)] if tc.args_chunk.as_deref() == Some("{\"path\":\".\"}")
+        ));
+        // Subsequent output_item.done must NOT duplicate already-emitted arguments
+        let dup = p4.parse(&json!({
+            "type": "response.output_item.done",
+            "item": { "type": "function_call", "id": "fc_done", "arguments": "{\"path\":\".\"}" }
+        }));
+        assert!(dup.is_empty(), "must not duplicate arguments on item.done");
     }
 }

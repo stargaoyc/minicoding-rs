@@ -1,11 +1,11 @@
-//! 压缩熔断状态机（见 `docs/design.md` §3.6）。
+//! 压缩熔断状态机（见 `docs/architecture.md` 与 `docs/rules.md` C-29）。
 //!
-//! 压缩管道（§3.3）最危险的失效模式是 **Thrash Loop**：压缩后立即又填满 →
+//! 压缩管道最危险的失效模式是 **Thrash Loop**：压缩后立即又填满 →
 //! 再次压缩 → 再填满，烧光 token 预算且不产生有效输出。`CircuitBreaker` 维护
 //! 压缩失败计数与连续超阈值计数，在达到阈值时熔断中止本轮（C-29：熔断不可被
 //! LLM 绕过，状态机在 Runtime 层，非 LLM 控制）。
 //!
-//! 状态转移（见 `docs/design.md` §3.6）：
+//! 状态转移：
 //!
 //! ```text
 //! build_chat_request
@@ -30,7 +30,7 @@ use minicoding_core::util::BreakerState as CountState;
 use minicoding_core::util::CircuitBreaker as CountBreaker;
 use minicoding_core::util::CircuitBreakerConfig as CountBreakerConfig;
 
-/// 熔断器配置（阈值可配，见 `docs/design.md` §3.6）。
+/// 熔断器配置（阈值可配）。
 #[derive(Debug, Clone, Copy)]
 pub struct CircuitBreakerConfig {
     /// 压缩失败达到此阈值后熔断中止本轮（默认 3）。
@@ -134,8 +134,11 @@ impl CircuitBreaker {
         self.consecutive_oversize >= self.thrash_threshold
     }
 
-    /// 冷却窗口是否已过（半开放行条件）。未熔断过恒为 true。
+    /// 冷却窗口是否已过（半开放行条件）。未熔断过恒为 `true`；`cooldown == 0` 表示永不自动半开恢复。
     fn cooldown_elapsed(&self) -> bool {
+        if self.cooldown.is_zero() {
+            return self.last_trip.is_none();
+        }
         self.last_trip.is_none_or(|t| t.elapsed() >= self.cooldown)
     }
 
@@ -350,5 +353,34 @@ mod tests {
         assert!(cb.should_trip());
         assert!(cb.should_force_end());
         assert!(cb.is_thrashing());
+    }
+
+    #[test]
+    fn zero_cooldown_never_auto_recovers_after_trip() {
+        let mut cb = CircuitBreaker::with_config(CircuitBreakerConfig {
+            fail_threshold: 2,
+            force_end_threshold: 3,
+            thrash_threshold: 2,
+            cooldown: std::time::Duration::ZERO,
+        });
+        assert!(!cb.should_trip());
+        cb.record_failure();
+        cb.record_failure();
+        assert!(
+            cb.should_trip(),
+            "cooldown=0 must stay tripped permanently (never disable the breaker)"
+        );
+        cb.record_failure();
+        assert!(cb.should_force_end());
+
+        let mut cb_thrash = CircuitBreaker::with_config(CircuitBreakerConfig {
+            fail_threshold: 3,
+            force_end_threshold: 5,
+            thrash_threshold: 2,
+            cooldown: std::time::Duration::ZERO,
+        });
+        cb_thrash.record_oversize();
+        cb_thrash.record_oversize();
+        assert!(cb_thrash.is_thrashing());
     }
 }

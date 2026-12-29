@@ -1,4 +1,4 @@
-//! L4 硬截断兜底（见 `docs/design.md` §3.3）。
+//! L3 原子组前缀硬截断兜底（见 `docs/architecture.md`）。
 //!
 //! 按 token 数从尾部保留，确保不超预算。保留全部 system 消息 + 最近的消息直到
 //! token 数降至 `budget.compact_threshold()` 以下。记录 warn 日志（兜底降级）。

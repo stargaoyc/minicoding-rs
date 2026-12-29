@@ -1,4 +1,4 @@
-//! Level 2：连续前缀结构化交接压缩（Contiguous Prefix Structured Compaction，RFC-0003）。
+//! Level 2：连续前缀结构化交接压缩（Contiguous Prefix Structured Compaction）。
 //!
 //! 相比跨时间线按权重随机抽样：
 //! - **严格连续前缀切分**：仅摘要最旧连续前缀 `[0..split_idx]`（跳过 `System` 与 `pinned`），
@@ -115,9 +115,10 @@ pub async fn summarize_old_messages_with_focus(
         result.fallback_used = true;
     }
 
-    // 递增压缩代次（[summarized #N @ ts]），便于观测多轮增量压缩链路
+    // 递增压缩代次（[summarized #N @ ts]），仅统计真实的 `metadata.summarized` 摘要消息防伪造溢出
     let next_generation = selected
         .iter()
+        .filter(|m| m.metadata.summarized)
         .filter_map(|m| parse_summary_generation(&m.text()))
         .max()
         .unwrap_or(0)
@@ -131,7 +132,13 @@ pub async fn summarize_old_messages_with_focus(
         let total_now = messages.len();
         let from_index = to_summarize[0];
         let to_index = to_summarize[to_summarize.len() - 1];
-        let seq_of = |i: usize| anchor.saturating_sub(total_now as u64 - 1 - i as u64);
+        let seq_of = |i: usize| {
+            anchor.saturating_sub(
+                (total_now as u64)
+                    .saturating_sub(1)
+                    .saturating_sub(i as u64),
+            )
+        };
         let from_seq = seq_of(from_index);
         let to_seq = seq_of(to_index);
         let dropped_tokens: usize = selected

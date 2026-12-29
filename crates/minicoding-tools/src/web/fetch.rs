@@ -145,7 +145,9 @@ async fn fetch_and_convert_with_ssrf(
         } else {
             None
         };
-        let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(15));
         if let Some((ip, port, ref host)) = pinned_ip
             && host.parse::<IpAddr>().is_err()
         {
@@ -276,77 +278,27 @@ pub(crate) fn pin_decision(host: &str, resolved_ips: &[IpAddr]) -> Result<IpAddr
         .ok_or_else(|| ToolError::Exec(format!("无可钉住的解析地址 `{host}`（fail-closed）")))
 }
 
-/// 解析相对 Location 为绝对 URL（同 scheme/host，路径合并）。
+/// 按 RFC 3986 解析重定向 `Location`（支持大小写不敏感 `http://`/`https://`、协议相对 `//host`、
+/// 相对路径、含 `/` 的 query 参数以及 `?query`/`#fragment`）。
 ///
-/// 相对 Location 按 **RFC 3986 路径合并**解析
-/// ——此前一律拼到 origin 根，`https://a.com/b/c` 上的 `Location: d/e` 会错误
-/// 跳到 `https://a.com/d/e`（应为 `/b/d/e`）。以 `..`/`.` 开头的段同样按
-/// 规则消解；`//host/path` 形态按协议相对处理保留 authority。
-///
-/// scheme 判定大小写不敏感（RFC 7230 scheme
-/// 为大小写不敏感 token）——`Location: HTTPS://a.com/x` 此前被误判为相对
-/// 路径拼到 origin 前缀后产出畸形 URL 且直连失败。
-///
+/// 非 `http`/`https` scheme 会被原样解析为标准 URL，并由下一跳 `ssrf::validate_url_resolved` 拒绝。
 /// `pub(crate)`：`web.search` 逐跳跟随重定向复用。
 pub(crate) fn join_redirect_url(base: &str, location: &str) -> Result<String, ToolError> {
-    if location
+    let trimmed = location.trim();
+    if trimmed
         .get(..7)
         .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-        || location
+        || trimmed
             .get(..8)
             .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
     {
-        return Ok(location.to_string());
+        return Ok(trimmed.to_string());
     }
-    // 相对路径：取 base 的 scheme+authority 前缀拼接
-    let Some(scheme_end) = base.find("://") else {
-        return Err(ToolError::Exec("无效的 base URL".into()));
-    };
-    let rest = &base[scheme_end + 3..];
-    let authority_len = rest.find('/').unwrap_or(rest.len());
-    let origin = &base[..scheme_end + 3 + authority_len];
-    let base_path = rest.get(authority_len..).unwrap_or("");
-
-    if location.starts_with("//") {
-        // 协议相对：`//host/path` → scheme + location
-        let scheme_only = &base[..=scheme_end];
-        return Ok(format!("{scheme_only}{location}"));
-    }
-    if location.starts_with('/') {
-        return Ok(format!("{origin}{location}"));
-    }
-
-    // 相对路径：基于当前路径的"目录"部分合并（去掉最后一段与 query）
-    let dir = match base_path.rfind('/') {
-        Some(idx) => &base_path[..=idx],
-        None => "/",
-    };
-    let mut segments: Vec<&str> = dir
-        .trim_start_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-    let mut trailing_slash = false;
-    for seg in location.split('/') {
-        match seg {
-            "" => trailing_slash = true,
-            "." => {}
-            ".." => {
-                segments.pop();
-                trailing_slash = false;
-            }
-            s => {
-                segments.push(s);
-                trailing_slash = false;
-            }
-        }
-    }
-    if trailing_slash {
-        let mut path = segments.join("/");
-        path.push('/');
-        return Ok(format!("{origin}/{path}"));
-    }
-    Ok(format!("{origin}/{}", segments.join("/")))
+    let base_url = url::Url::parse(base).map_err(|_| ToolError::Exec("无效的 base URL".into()))?;
+    let joined = base_url
+        .join(trimmed)
+        .map_err(|e| ToolError::Exec(format!("无效的重定向 Location `{trimmed}`: {e}")))?;
+    Ok(joined.into())
 }
 
 #[cfg(test)]

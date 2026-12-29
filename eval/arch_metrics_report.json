@@ -2,7 +2,7 @@
   "schema_version": 1,
   "hygiene": {
     "rust_file_count": 352,
-    "total_rust_loc": 110123,
+    "total_rust_loc": 110232,
     "god_files_gt_1000_loc": 0,
     "prod_god_files_gt_1000_loc": 0,
     "prod_god_files_list": [],
@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 164,
-    "total": 164,
+    "passed": 165,
+    "total": 165,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -677,6 +677,10 @@
       "fifty_fifth_pass_bwrap_path_join_export_toolcall_redact_hook_stderr_redact_and_desktop_panic_log_redact": {
         "passed": true,
         "detail": "Invariant #164 failed: must join bwrap overlay segments cross-platform, recursively redact tool_calls & ToolUse inputs in session_cmd.rs, redact hook stderr in hooks/engine/protocol.rs, and redact panic payloads before eprintln!/log::error! in desktop/main.rs"
+      },
+      "fifty_sixth_pass_cb_zero_cooldown_checkpoint_spoof_responses_done_args_and_rfc3986_redirect": {
+        "passed": true,
+        "detail": "Invariant #165 failed: must fix cooldown==0 in circuit_breaker.rs, restrict previous_checkpoint/generation to metadata.summarized & escape focus in fallback.rs/summarize.rs, support .done tool arguments fallback in openai_responses.rs, and use connect_timeout + url::Url::join in web/fetch.rs"
       }
     }
   }

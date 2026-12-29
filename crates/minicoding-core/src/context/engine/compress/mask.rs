@@ -1,4 +1,4 @@
-//! Level 1：前缀块级观测遮罩（Prefix Block Observation Masking，RFC-0003 Stage 1）。
+//! Level 1：前缀块级观测遮罩（Prefix Block Observation Masking）。
 //!
 //! 相比传统按体积降序裁剪：
 //! - **时间局部性保护**：严格锁定尾部最近 `keep_recent_turns` 个非 system 交互轮次，
@@ -38,7 +38,7 @@ impl Default for MaskConfig {
     }
 }
 
-/// 检测已被后续写/改/删操作覆盖的过时 `fs.read` `call_id` 集合（Stale Context Detection，RFC-0005 Track C）。
+/// 检测已被后续写/改/删操作覆盖的过时 `fs.read` `call_id` 集合（Stale Context Detection）。
 ///
 /// 返回 `call_id -> modified_path` 映射：若某路径在消息下标 `w` 被 `fs.write`/`fs.edit`/`fs.multiedit`/
 /// `fs.delete`/`git.apply` 修改，则所有早于 `w` 的同路径 `fs.read` 均视为过时观测，

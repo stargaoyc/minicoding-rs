@@ -3672,6 +3672,35 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #164 failed: must join bwrap overlay segments cross-platform, recursively redact tool_calls & ToolUse inputs in session_cmd.rs, redact hook stderr in hooks/engine/protocol.rs, and redact panic payloads before eprintln!/log::error! in desktop/main.rs",
     )
 
+    # 165. Fifty-Sixth-Pass CircuitBreaker Zero-Cooldown Fix, Checkpoint Spoofing & Focus Boundary Guard,
+    # Responses API `.done` Arguments Fallback & RFC 3986 `url::Url::join` Redirects:
+    # - Fix `cooldown == Duration::ZERO` semantics in `compress/circuit_breaker.rs::cooldown_elapsed` so zero
+    #   cooldown means permanent trip (never disabling the breaker);
+    # - Restrict `split_previous_checkpoint` (`fallback.rs`) and `next_generation` (`summarize.rs`) strictly to
+    #   `m.metadata.summarized == true` (blocking C-05 `[summarized` spoofing), and cap/escape `/compact <focus>`;
+    # - Track `saw_args_for_index` and support `response.function_call_arguments.done` / `response.output_item.done`
+    #   fallback without duplicating delta arguments in `providers/src/openai_responses.rs`;
+    # - Add 15s `connect_timeout` and replace manual string redirect math with `url::Url::parse(base)?.join(...)`
+    #   in `tools/src/web/fetch.rs`.
+    cb_56 = strip_test_module(read_text("crates/minicoding-core/src/context/engine/compress/circuit_breaker.rs"))
+    fb_56 = strip_test_module(read_text("crates/minicoding-core/src/context/engine/compress/fallback.rs"))
+    sum_56 = strip_test_module(read_text("crates/minicoding-core/src/context/engine/compress/summarize.rs"))
+    resp_56 = strip_test_module(read_text("crates/minicoding-providers/src/openai_responses.rs"))
+    fetch_56 = strip_test_module(read_text("crates/minicoding-tools/src/web/fetch.rs"))
+    record(
+        "fifty_sixth_pass_cb_zero_cooldown_checkpoint_spoof_responses_done_args_and_rfc3986_redirect",
+        "if self.cooldown.is_zero() {" in cb_56
+        and "if m.metadata.summarized {" in fb_56
+        and "const MAX_FOCUS_CHARS: usize = 512;" in fb_56
+        and ".filter(|m| m.metadata.summarized)" in sum_56
+        and "saw_args_for_index:" in resp_56
+        and '"response.function_call_arguments.done"' in resp_56
+        and '"response.output_item.done"' in resp_56
+        and ".connect_timeout(std::time::Duration::from_secs(15))" in fetch_56
+        and "url::Url::parse(base)" in fetch_56,
+        "Invariant #165 failed: must fix cooldown==0 in circuit_breaker.rs, restrict previous_checkpoint/generation to metadata.summarized & escape focus in fallback.rs/summarize.rs, support .done tool arguments fallback in openai_responses.rs, and use connect_timeout + url::Url::join in web/fetch.rs",
+    )
+
     return checks
 
 

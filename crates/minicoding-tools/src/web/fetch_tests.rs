@@ -62,6 +62,22 @@ mod redirect_tests {
             "HtTpS://b.com/y"
         );
     }
+
+    #[test]
+    fn base_query_with_slash_and_non_http_scheme_resolved_per_rfc3986() {
+        assert_eq!(
+            join_redirect_url("https://a.com/docs/page?next=/x/y", "other").expect("query slash"),
+            "https://a.com/docs/other"
+        );
+        assert_eq!(
+            join_redirect_url("https://a.com/docs/page", "?page=2").expect("query only"),
+            "https://a.com/docs/page?page=2"
+        );
+        assert_eq!(
+            join_redirect_url("https://a.com/x", "file:///etc/passwd").expect("non-http"),
+            "file:///etc/passwd"
+        );
+    }
 }
 
 mod pin_tests {
