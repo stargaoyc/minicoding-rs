@@ -177,6 +177,11 @@ impl Tool for FsMultiEdit {
                     }
                 }
             } else {
+                if args.edits.is_empty() {
+                    return Err(ToolError::InvalidInput(
+                        "edits must not be empty".to_string(),
+                    ));
+                }
                 for (i, edit) in args.edits.iter().enumerate() {
                     let Some(ref old_string) = edit.old_string else {
                         return Err(ToolError::InvalidInput(format!(
@@ -453,5 +458,20 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn multiedit_empty_edits_returns_invalid_input_without_writing() {
+        let (tmp, workdir) = make_workdir();
+        let file_path = tmp.path().join("a.txt");
+        std::fs::write(&file_path, "keep").expect("write");
+        let ctx = ToolContext::new(workdir, "test".to_string());
+        let tool = FsMultiEdit::new();
+        let err = tool
+            .execute(json!({"path": "a.txt", "edits": []}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidInput(_)));
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "keep");
     }
 }

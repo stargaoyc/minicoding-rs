@@ -123,6 +123,63 @@ pub async fn atomic_write(path: &camino::Utf8PathBuf, content: &[u8]) -> std::io
     Ok(())
 }
 
+/// 断言 `candidate` 位于 `workdir` 之内（组件级词法比较，供创建父目录前防护，C-03）。
+///
+/// 与 [`resolve_path`] 的差异：不要求目标路径已存在，对最长存在祖先规范化后保留相对尾部原文
+/// （含 `..` 段）交由 `policy::is_under` 做组件级词法包容判定；若路径链包含悬空符号链接则 fail-closed 拒绝。
+///
+/// # Errors
+/// 路径规范化失败、穿越悬空符号链接或越界时返回 `ToolError::PathEscaped` 或 `ToolError::Exec`。
+pub fn assert_within_workdir(
+    workdir: &Utf8PathBuf,
+    candidate: &Utf8PathBuf,
+) -> Result<(), ToolError> {
+    let wd = workdir
+        .canonicalize_utf8()
+        .unwrap_or_else(|_| workdir.clone());
+    let cand = candidate.canonicalize_utf8().or_else(|_| {
+        let mut ancestor = candidate.clone();
+        let mut tail: Option<String> = None;
+        loop {
+            // 若路径链中出现指向外部的悬空符号链接，fail-closed 拒绝，防止后续 mkdir 穿出工作区（C-03）。
+            if std::fs::symlink_metadata(ancestor.as_std_path())
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return Err(ToolError::PathEscaped(format!(
+                    "path traverses dangling symlink: {candidate}"
+                )));
+            }
+            let parent = ancestor.parent().map(Utf8PathBuf::from);
+            let Some(prev) = parent else {
+                break;
+            };
+            tail = Some(
+                candidate
+                    .strip_prefix(&prev)
+                    .map_or_default(std::string::ToString::to_string),
+            );
+            ancestor = prev;
+            if ancestor.canonicalize_utf8().is_ok() {
+                break;
+            }
+        }
+        ancestor
+            .canonicalize_utf8()
+            .map(|canon| match tail {
+                Some(t) if !t.is_empty() => canon.join(t),
+                _ => canon,
+            })
+            .map_err(|e| ToolError::Exec(format!("path normalize failed: {e}")))
+    })?;
+    if minicoding_core::policy::is_under(&cand, &wd) {
+        Ok(())
+    } else {
+        Err(ToolError::PathEscaped(format!(
+            "path escapes workdir: {candidate}"
+        )))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::pedantic)]
@@ -291,62 +348,8 @@ mod tests {
     }
 }
 
-/// 断言 `candidate` 位于 `workdir` 之内（组件级比较，供 mkdir 前防护）。
-///
-/// 与 [`resolve_path`] 的差异：不要求路径存在，仅做规范化 + 前缀包容判定。
-///
-/// # Errors
-/// 规范化失败或越界时返回 `ToolError::PathEscaped` 风格的 `Exec` 错误文本。
-pub fn assert_within_workdir(
-    workdir: &Utf8PathBuf,
-    candidate: &Utf8PathBuf,
-) -> Result<(), ToolError> {
-    let wd = workdir
-        .canonicalize_utf8()
-        .unwrap_or_else(|_| workdir.clone());
-    let cand = candidate.canonicalize_utf8().or_else(|_| {
-        // 目标不存在：对最长存在祖先规范化后，把**剩余相对尾部原文**（含 `..`
-        // 段）拼回。 PATH-1 修复：此前按层级收集 `file_name` 重建会**丢失
-        // `..` 段**（`file_name` 对 `..` 返回 `None`），重建路径看似仍以 workdir
-        // 开头而放行（mkdir 逃逸）。保留尾部原文后交由 `is_under` 做词法 `..`
-        // 规范化比较（见下）。
-        let mut ancestor = candidate.clone();
-        let mut tail: Option<String> = None;
-        loop {
-            let parent = ancestor.parent().map(Utf8PathBuf::from);
-            let Some(prev) = parent else {
-                break;
-            };
-            tail = Some(
-                candidate
-                    .strip_prefix(&prev)
-                    .map_or_default(std::string::ToString::to_string),
-            );
-            ancestor = prev;
-            if ancestor.canonicalize_utf8().is_ok() {
-                break;
-            }
-        }
-        ancestor
-            .canonicalize_utf8()
-            .map(|canon| match tail {
-                Some(t) if !t.is_empty() => canon.join(t),
-                _ => canon,
-            })
-            .map_err(|e| ToolError::Exec(format!("path normalize failed: {e}")))
-    })?;
-    // 组件级词法包容判定（消解 `..` 后比较），越界返回 `PathEscaped` 供 Runtime 计入审计。
-    if minicoding_core::policy::is_under(&cand, &wd) {
-        Ok(())
-    } else {
-        Err(ToolError::PathEscaped(format!(
-            "path escapes workdir: {candidate}"
-        )))
-    }
-}
-
 #[cfg(test)]
-mod s16_tests {
+mod workdir_guard_tests {
     use super::*;
 
     #[test]
@@ -367,10 +370,7 @@ mod s16_tests {
         assert!(assert_within_workdir(&wd, &Utf8PathBuf::from("/tmp/s16-escape/a/b")).is_err());
     }
 
-    ///  PATH-1：`nodir/../../evil/f.txt` 形态的 mkdir 逃逸——
-    /// 此前 suffix 每层 push 完整相对段，`.rev().fold(acc.join(seg))` 堆叠出
-    /// 仍以 workdir 开头的垃圾路径被 `starts_with` 放行，`create_dir_all` 可
-    /// 在工作区外创建目录。修复后规范化 `..` 正确拒绝。
+    /// 验证 `nodir/../../evil/f.txt` 与 `../evil/x.txt` 形态在词法规范化后被正确拒绝。
     #[test]
     fn mkdir_escape_with_dotdot_rejected() {
         let tmp = tempfile::tempdir().expect("tmp");

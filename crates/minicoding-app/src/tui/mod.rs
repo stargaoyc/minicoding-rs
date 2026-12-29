@@ -1,6 +1,6 @@
 //! # minicoding-tui
 //!
-//! TUI frontend（M7）：基于 `ratatui` 的全屏交互界面。
+//! 基于 `ratatui` 的全屏终端交互界面。
 //!
 //! 多会话、工具调用面板、权限弹窗、流式 Markdown 渲染。独立线程跑 `Runtime`，UI 线程
 //! 通过 channel 收发事件。权限弹窗非阻塞：`Runtime` 在 `Verdict::Ask` 时通过
@@ -14,7 +14,7 @@
 //!   - event forwarder：`EventBus` → [`AppEvent::Runtime`]；
 //!   - command handler：[`UiCommand`] → `run_turn` → [`AppEvent::TurnResult`]。
 //!
-//! 详见 `docs/modules.md` §13、`docs/roadmap.md` M7、`docs/design.md` §25。
+//! 详见 `docs/getting-started.md`。
 
 pub mod app;
 pub mod event;

@@ -1,15 +1,14 @@
 //! # minicoding-core
 //!
-//! 抽象层 + `Runtime` 编排（零实现）。
+//! 核心编排引擎与零重依赖抽象层（L1）。
 //!
-//! 仅含：数据模型、核心 trait 定义、`Runtime` 聚合根与 `Agent` 循环、事件总线、配置、
-//! `OTel` 初始化与 span 辅助、路径约定。不含任何领域实现逻辑（压缩算法、黑名单正则、
-//! landlock ruleset、rmcp 调用、`JSONL` 写入等）。
+//! 承载数据模型、能力 Trait、`Runtime` 聚合根与 Per-Session Actor、增量上下文压缩引擎、
+//! 纯 Rust Shell AST 安全分析与权限策略、生命周期 Hooks、模型能力目录与 `ToolPipeline`。
 //!
-//! 依赖方向：core 不依赖任何领域 crate；领域 crate 依赖 core。
-//! 依赖约束：仅"轻量 + 无平台/网络"的依赖（见 `modules.md` §1.4、§15.6）。
+//! 依赖边界：不引入网络客户端、SQLite、平台 FFI 或 UI 框架（由 `tests/architecture.rs` 静态守卫）；
+//! 全部 L2 能力 Crate 单向依赖本 Crate。
 //!
-//! 详见 `docs/modules.md` §1、`docs/design.md` §1。
+//! 详见 `docs/architecture.md` 与 `docs/rules.md`。
 
 extern crate self as minicoding_core;
 

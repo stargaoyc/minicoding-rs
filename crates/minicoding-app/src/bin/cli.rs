@@ -23,7 +23,7 @@
 //!
 //! 成功 0；运行时错误 1；配置错误 2；中断 130。
 //!
-//! 详见 `docs/modules.md` §12。
+//! 详见 `docs/getting-started.md`。
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};

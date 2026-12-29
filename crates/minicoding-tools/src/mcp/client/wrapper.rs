@@ -1,4 +1,4 @@
-//! 把远程 MCP 工具包装为本地 `Tool`（见 `design.md` §19.3、`modules.md` §8.4）。
+//! 把远程 MCP 工具包装为本地 `Tool`（见 `docs/security.md`）。
 //!
 //! `McpToolWrapper` 持有 `Arc<dyn McpClient>` 引用与 server/tool 名字，`execute`
 //! 时调 `McpClient::call` 转发到远程 server。`side_effect` 据 server schema 的
@@ -103,6 +103,7 @@ impl Tool for McpToolWrapper {
         let audit = ctx.audit.clone();
         let session_id = ctx.session_id.clone();
         let max_output_bytes = ctx.max_output_bytes;
+        let canceller = ctx.canceller.clone();
         let span = tracing::info_span!(
             "mcp.call",
             mcp.server = %server,
@@ -111,6 +112,9 @@ impl Tool for McpToolWrapper {
         );
         Box::pin(
             async move {
+                if canceller.is_cancelled() {
+                    return Err(ToolError::Cancelled);
+                }
                 match validator.as_ref() {
                     Ok(compiled) => {
                         let errors: Vec<String> = compiled
@@ -130,21 +134,27 @@ impl Tool for McpToolWrapper {
                         )));
                     }
                 }
-                let result = match client.call(&server, &tool, input.clone()).await {
-                    Ok(r) => Ok(r),
-                    Err(e @ (McpError::NotReady(_) | McpError::StartFailed { .. })) => {
-                        match client.restart().await {
-                            Ok(()) => client.call(&server, &tool, input).await.map_err(|e2| {
-                                ToolError::Exec(format!(
-                                    "mcp {server}__{tool}: 重启后仍失败: {e2}（首次: {e}）"
-                                ))
-                            }),
-                            Err(restart_err) => Err(ToolError::Exec(format!(
-                                "mcp {server}__{tool}: {e}（重启失败: {restart_err}）"
-                            ))),
+                let call_fut = async {
+                    match client.call(&server, &tool, input.clone()).await {
+                        Ok(r) => Ok(r),
+                        Err(e @ (McpError::NotReady(_) | McpError::StartFailed { .. })) => {
+                            match client.restart().await {
+                                Ok(()) => client.call(&server, &tool, input).await.map_err(|e2| {
+                                    ToolError::Exec(format!(
+                                        "mcp {server}__{tool}: 重启后仍失败: {e2}（首次: {e}）"
+                                    ))
+                                }),
+                                Err(restart_err) => Err(ToolError::Exec(format!(
+                                    "mcp {server}__{tool}: {e}（重启失败: {restart_err}）"
+                                ))),
+                            }
                         }
+                        Err(e) => Err(ToolError::Exec(format!("mcp {server}__{tool}: {e}"))),
                     }
-                    Err(e) => Err(ToolError::Exec(format!("mcp {server}__{tool}: {e}"))),
+                };
+                let result = tokio::select! {
+                    () = canceller.cancelled() => return Err(ToolError::Cancelled),
+                    res = call_fut => res,
                 };
                 let result = result.map(|r| cap_result_output(r, max_output_bytes));
                 if let Some(audit) = audit {
@@ -205,15 +215,17 @@ fn cap_result_output(mut result: ToolResult, cap: usize) -> ToolResult {
         use minicoding_core::model::ToolContent;
         match content {
             ToolContent::Text(s) => {
+                *s = minicoding_core::policy::redact(s);
                 let did = truncate_text(s, *remaining);
                 *remaining = remaining.saturating_sub(s.len());
                 did
             }
             ToolContent::Json(v) => {
-                let mut s = v.to_string();
+                let raw = v.to_string();
+                let mut s = minicoding_core::policy::redact(&raw);
                 let did = truncate_text(&mut s, *remaining);
                 *remaining = remaining.saturating_sub(s.len());
-                if did {
+                if did || s != raw {
                     *content = ToolContent::Text(s);
                 }
                 did

@@ -1,8 +1,8 @@
-//! 角色化多模型路由与自动故障转移（`ModelRole` + `FallbackProvider` + `RoleRouter`，RFC-0003 Stage 6）。
+//! 角色化多模型路由与自动故障转移（`ModelRole` + `FallbackProvider` + `RoleRouter`）。
 //!
-//! 解决长程自治任务遇到单网关 429 持续限流或 5xx 宕机导致中断的问题：
+//! 解决长程自治任务遇到单网关 402 余额耗尽、429 持续限流或 5xx 宕机导致中断的问题：
 //! - [`ModelRole`]：将模型按职责分为 `Default` / `Planner` / `FastSearch` / `Summarizer` / `Reviewer`；
-//! - [`FallbackProvider`]：包裹有序的备选 `LlmProvider` 列表，遇可重试错误（429/5xx/网络/超时）时
+//! - [`FallbackProvider`]：包裹有序的备选 `LlmProvider` 列表，遇 402/429/5xx/网络/超时故障时
 //!   将故障后端置入冷却窗口并自动无缝切换至下一可用备选；若全部处于冷却态则按序兜底探测；
 //! - [`RoleRouter`]：维护 `ModelRole -> Arc<dyn LlmProvider>` 映射，未显式配置的角色回退到 `Default`。
 
@@ -61,8 +61,9 @@ impl FallbackProvider {
         })
     }
 
+    /// 判定错误是否应触发备选故障转移：覆盖所有可重试错误以及 HTTP 402 余额/配额耗尽。
     fn is_retryable_failover(err: &LlmError) -> bool {
-        err.is_retryable()
+        err.is_retryable() || matches!(err, LlmError::Client { status: 402, .. })
     }
 
     fn candidate_order(&self, now: Instant) -> Vec<usize> {
@@ -355,5 +356,19 @@ mod tests {
         let router = RoleRouter::new(def).with_role(ModelRole::FastSearch, fast);
         assert_eq!(router.resolve(ModelRole::FastSearch).id(), "mini");
         assert_eq!(router.resolve(ModelRole::Planner).id(), "main");
+    }
+
+    #[test]
+    fn failover_predicate_covers_402_but_not_400() {
+        assert!(FallbackProvider::is_retryable_failover(&LlmError::Client {
+            status: 402,
+            body: "insufficient credits".into(),
+        }));
+        assert!(!FallbackProvider::is_retryable_failover(
+            &LlmError::Client {
+                status: 400,
+                body: "bad request".into(),
+            }
+        ));
     }
 }

@@ -5,7 +5,7 @@
 //! 提取 `data:` 行拼接为 payload 字符串后逐个 yield。不解析 JSON（由各
 //! provider 自行解析），不处理 `[DONE]` 哨兵（由消费侧判断）。
 //!
-//! 设计依据：`design.md` §4.3 SSE 解析、`rules.md` C-12（事件流解析容错）。
+//! 详见 `docs/rules.md` C-12（事件流解析容错）。
 
 use std::pin::Pin;
 use std::task::{Context, Poll};

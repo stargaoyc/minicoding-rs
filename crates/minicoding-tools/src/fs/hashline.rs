@@ -1,4 +1,4 @@
-//! Hashline / Checksum 行寻址编辑引擎（RFC-0003 Stage 2）。
+//! Hashline / Checksum 行寻址编辑引擎。
 //!
 //! 解决精确字符串替换（`old_string`）因空格、缩进或重复代码块导致的编辑失败与高输出 token 消耗：
 //! - `fs.read(with_hashes=true)` 输出全文件 12 位 SHA-256 checksum 与每行 4 位内容锚点哈希

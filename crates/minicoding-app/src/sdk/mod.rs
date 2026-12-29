@@ -1,18 +1,17 @@
 //! # minicoding-sdk
 //!
-//! 嵌入 SDK（M8）：为第三方 Rust 程序提供高层嵌入 API，隐藏 `Runtime` 细节。
+//! 嵌入式 Rust SDK：为第三方 Rust 程序提供高层接入 API，隐藏 `Runtime` 装配细节。
 //!
 //! ## 设计要点
 //!
 //! - **默认无副作用**（C-01）：默认 `NonInteractivePrompter`（恒 `Deny`）+ 只注册只读
 //!   工具组（`fs.read`/`fs.list`/`fs.glob`/`fs.grep`/`task.*`）。调用方需显式
-//!   `.enable_side_effects()` + 注入 `CallbackPrompter`/自定义 `PermissionPrompter`
+//!   `.enable_side_effects()` 并注入权限回调或自定义 `PermissionPrompter`
 //!   才能启用写文件 / 执行 shell。
-//! - **不泄露凭证**（C-04）：SDK 不持有也不读凭证；`LlmProvider` 由调用方构造后注入。
-//! - **`Send + Sync`**：`Client` 内部 `Arc<Runtime>`，可在多 tokio 任务中共享。
+//! - **不泄露凭证**（C-04）：SDK 不持久化明文凭证；`LlmProvider` 由调用方构造后注入。
+//! - **`Send + Sync`**：`Client` 内部持有 `Arc<Runtime>` 与 `SessionHandle`，可在多 Tokio 任务中共享。
 //! - **闭包权限交互**：调用方提供 `Fn(PermissionPrompt) -> Decision` 闭包，由
-//!   `minicoding-policy::CallbackPrompter` 适配（同 TUI/CLI 的 `InteractivePrompter`
-//!   同构，见 `design.md` §9.1）。
+//!   `minicoding_core::policy::CallbackPrompter` 适配。
 //!
 //! ## 公共 API
 //!
@@ -30,7 +29,7 @@
 //! # }
 //! ```
 //!
-//! 详见 `docs/modules.md` §14、`docs/roadmap.md` M8、`docs/dev-plan.md`。
+//! 详见 `docs/api.md`。
 
 pub mod builder;
 pub mod cred;

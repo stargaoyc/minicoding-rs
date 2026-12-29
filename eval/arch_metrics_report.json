@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 165,
-    "total": 165,
+    "passed": 166,
+    "total": 166,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -681,6 +681,10 @@
       "fifty_sixth_pass_cb_zero_cooldown_checkpoint_spoof_responses_done_args_and_rfc3986_redirect": {
         "passed": true,
         "detail": "Invariant #165 failed: must fix cooldown==0 in circuit_breaker.rs, restrict previous_checkpoint/generation to metadata.summarized & escape focus in fallback.rs/summarize.rs, support .done tool arguments fallback in openai_responses.rs, and use connect_timeout + url::Url::join in web/fetch.rs"
+      },
+      "fifty_seventh_pass_stream_error_redact_402_failover_dangling_symlink_mcp_cancel_redact_and_empty_multiedit": {
+        "passed": true,
+        "detail": "Invariant #166 failed: must redact & UTF-8 trim error bodies in stream_runner.rs, cap/redact retry reason in retry.rs, fail over on HTTP 402 in router.rs, block dangling symlinks in util::assert_within_workdir, cancel & redact MCP calls in wrapper.rs, and reject empty edits in multiedit.rs"
       }
     }
   }

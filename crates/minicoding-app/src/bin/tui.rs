@@ -3,15 +3,14 @@
 //! TUI frontend 入口：非 TTY 降级检测 → 构建 `TuiPrompter` + `Runtime`
 //! → 启动 tokio 后台桥接 → ratatui 全屏事件循环。
 //!
-//! ：会话切换由 main 外层循环处理——`run_app` 返回后检查
-//! `app.take_pending_switch()`，若有挂起切换则重建 Runtime（`SessionLoadMode::Resume`）
-//! 并重新进入主循环。
+//! 会话切换由外层主循环处理：`run_app` 返回后检查 `app.take_pending_switch()`，
+//! 若有挂起切换则按 `SessionLoadMode::Resume` 重建 `Runtime` 并重新进入主循环。
 //!
 //! ## 退出码
 //!
 //! 成功 0；运行时错误 1；非 TTY 降级 2。
 //!
-//! 详见 `docs/modules.md` §13。
+//! 详见 `docs/getting-started.md`。
 
 use std::sync::Arc;
 use std::time::Duration;

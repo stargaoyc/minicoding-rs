@@ -102,7 +102,7 @@ impl LlmError {
     /// （换 key 才可恢复）、`Filtered`（内容审核，重试同样结果）、
     /// `Parse`（响应格式错误，重试大概率复现）、`NotConfigured`（配置缺失）。
     ///
-    /// 设计依据：见 `design.md` §10 错误分类与恢复策略。
+    /// 设计依据：见 `docs/architecture.md` 与 `docs/rules.md` C-13。
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         matches!(

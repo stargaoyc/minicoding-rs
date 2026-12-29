@@ -1,4 +1,4 @@
-//! 重试/限流/超时装饰器（`features.md` ）。
+//! 重试、限流退避与请求建立超时装饰器。
 //!
 //! [`RetryProvider`] 装饰任意 [`LlmProvider`]，仅对**请求建立阶段**的可重试错误重试
 //! （`chat_stream` future resolve 为 `Err`）。流建立后（`Ok(stream)`）的中途错误不重试
@@ -28,12 +28,7 @@ use minicoding_core::provider::{
 };
 use tracing::{debug, warn};
 
-/// 抖动 PRNG 状态。
-///
-/// 此前抖动源取 `SystemTime::now()` 时钟纳秒 `% 41`——同一时间片内并发实例
-/// 区分度不足（thundering herd 抖动退化）。改原子计数器 + splitmix64 搅拌：
-/// 每次 `fetch_add` 取得互不相同的种子，搅拌后分布均匀；线程安全、非阻塞、
-/// 不引入 `rand` 依赖（退避场景无需密码学随机性）。
+/// 抖动 PRNG 状态（原子计数器 + splitmix64，避免并发请求落入同一重试时间片产生惊群）。
 static JITTER_STATE: AtomicU64 = AtomicU64::new(0);
 
 /// 计算退避抖动因子（80..120%）。
@@ -45,6 +40,19 @@ fn jitter_percent() -> u64 {
     z ^= z >> 31;
     // 80..120%（整数运算避免浮点）：z % 41 ∈ [0, 40]
     80 + (z % 41)
+}
+
+/// 将重试原因脱敏并压为单行短摘要（≤ 200 字符），避免 64 KiB HTML 502 页撑爆 SSE/CLI/Web 倒计时横幅（C-04/C-07）。
+fn format_retry_reason(err: &LlmError) -> String {
+    const MAX_REASON_CHARS: usize = 200;
+    let redacted = minicoding_core::policy::redact(&err.to_string());
+    let single_line: String = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() > MAX_REASON_CHARS {
+        let clipped: String = single_line.chars().take(MAX_REASON_CHARS).collect();
+        format!("{clipped}…")
+    } else {
+        single_line
+    }
 }
 
 /// 重试配置。
@@ -219,7 +227,7 @@ impl LlmProvider for RetryProvider {
                                 attempt: attempt.saturating_add(1),
                                 max_retries: self.config.max_retries,
                                 delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-                                reason: e.to_string(),
+                                reason: format_retry_reason(&e),
                             });
                         }
                         debug!(

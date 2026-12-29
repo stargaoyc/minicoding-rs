@@ -3701,6 +3701,35 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #165 failed: must fix cooldown==0 in circuit_breaker.rs, restrict previous_checkpoint/generation to metadata.summarized & escape focus in fallback.rs/summarize.rs, support .done tool arguments fallback in openai_responses.rs, and use connect_timeout + url::Url::join in web/fetch.rs",
     )
 
+    # 166. Fifty-Seventh-Pass Stream Error Body Redaction & UTF-8 Trim, Bounded Retry Reason, HTTP 402 Failover,
+    # Dangling-Symlink `assert_within_workdir` Guard, Cancellable/Redacted `McpToolWrapper` & Non-Empty `fs.multiedit`:
+    # - Trim incomplete UTF-8 tail & redact upstream error bodies in `providers/src/common/stream_runner.rs` (C-04);
+    # - Redact & cap `Event::LlmRetrying.reason` via `format_retry_reason` in `providers/src/common/retry.rs`;
+    # - Include HTTP 402 (`LlmError::Client { status: 402, .. }`) in `FallbackProvider::is_retryable_failover`
+    #   (`providers/src/common/router.rs`);
+    # - Reject dangling symlinks inside `tools/src/util.rs::assert_within_workdir` (C-03);
+    # - Honor `ctx.canceller` via `tokio::select!` and redact text/JSON outputs in `mcp/client/wrapper.rs` (C-04);
+    # - Reject empty `edits: []` without touching disk in `tools/src/fs/multiedit.rs`.
+    stream_runner_57 = strip_test_module(read_text("crates/minicoding-providers/src/common/stream_runner.rs"))
+    retry_57 = strip_test_module(read_text("crates/minicoding-providers/src/common/retry.rs"))
+    router_57 = strip_test_module(read_text("crates/minicoding-providers/src/common/router.rs"))
+    tools_util_57 = strip_test_module(read_text("crates/minicoding-tools/src/util.rs"))
+    mcp_wrap_57 = strip_test_module(read_text("crates/minicoding-tools/src/mcp/client/wrapper.rs"))
+    multiedit_57 = strip_test_module(read_text("crates/minicoding-tools/src/fs/multiedit.rs"))
+    record(
+        "fifty_seventh_pass_stream_error_redact_402_failover_dangling_symlink_mcp_cancel_redact_and_empty_multiedit",
+        "trim_incomplete_utf8_tail_len(&buf, truncated)" in stream_runner_57
+        and "minicoding_core::policy::redact(&raw)" in stream_runner_57
+        and "fn format_retry_reason(" in retry_57
+        and "reason: format_retry_reason(&e)" in retry_57
+        and "LlmError::Client { status: 402, .. }" in router_57
+        and "path traverses dangling symlink" in tools_util_57
+        and "canceller.cancelled()" in mcp_wrap_57
+        and "minicoding_core::policy::redact(s)" in mcp_wrap_57
+        and "if args.edits.is_empty()" in multiedit_57,
+        "Invariant #166 failed: must redact & UTF-8 trim error bodies in stream_runner.rs, cap/redact retry reason in retry.rs, fail over on HTTP 402 in router.rs, block dangling symlinks in util::assert_within_workdir, cancel & redact MCP calls in wrapper.rs, and reject empty edits in multiedit.rs",
+    )
+
     return checks
 
 

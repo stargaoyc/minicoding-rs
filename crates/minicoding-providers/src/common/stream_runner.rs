@@ -13,7 +13,7 @@ use reqwest::header::HeaderMap;
 /// 非 2xx 错误响应体最大读取字节数（64 KiB，防上游反代返回巨型 HTML 错误页撑爆内存，C-07）。
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
-/// 有界读取错误响应体，超出上限立即停止消费。
+/// 有界读取错误响应体，修剪截断尾部半截 UTF-8 并做 C-04 脱敏（防上游反代回显密钥）。
 async fn read_error_body_capped(resp: reqwest::Response) -> String {
     let mut stream = resp.bytes_stream();
     let mut buf = Vec::new();
@@ -32,7 +32,9 @@ async fn read_error_body_capped(resp: reqwest::Response) -> String {
             break;
         }
     }
-    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    let valid_len = minicoding_core::util::trim_incomplete_utf8_tail_len(&buf, truncated);
+    let raw = String::from_utf8_lossy(&buf[..valid_len]);
+    let mut text = minicoding_core::policy::redact(&raw);
     if truncated {
         text.push_str("...[error body truncated]");
     }
