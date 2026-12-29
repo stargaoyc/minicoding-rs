@@ -1,5 +1,5 @@
 /**
- * Tauri 桌面集成层（M9，见 AGENTS.md §8.1、design.md §26.5）。
+ * Tauri 桌面集成层（桥接 `crates/minicoding-desktop` 的 IPC 命令）。
  *
  * 仅在 Tauri WebView 中可调用；Web 模式下 `isTauri()` 返回 `false`，
  * 各函数不会被调用（由 `useDesktopStore.init()` 守护）。

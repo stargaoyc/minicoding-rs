@@ -1,17 +1,17 @@
 /**
- * HTTP/SSE JSON-RPC 客户端（连接 `minicoding serve`）。
+ * HTTP/SSE REST 客户端（连接 `minicoding serve`）。
  *
- * 设计见 AGENTS.md §8.6、design.md §24：
+ * 端点契约见 `docs/api.md`：
  * - `POST /sessions` 创建会话
  * - `GET /sessions` 列出会话
  * - `GET /sessions/{id}` 获取消息快照
- * - `POST /sessions/{id}/messages` 发送消息（阻塞至 turn 完成）
+ * - `POST /sessions/{id}/messages` 发送消息（202 Accepted，结果经 SSE 推送）
  * - `GET /sessions/{id}/events` SSE 事件流（Last-Event-ID 恢复）
  * - `POST /sessions/{id}/permissions/{pid}` 回传权限决策
  *
  * API base 默认空串（同源，开发用 Vite proxy / 生产用 `--web` 托管）；
  * Tauri 桌面模式由 `useDesktopStore` 在 sidecar 启动后调用 `setApiBase`
- * 注入 `http://127.0.0.1:{port}`（design.md §26.5）。
+ * 注入 `http://127.0.0.1:{port}`。
  */
 
 import { isEventDto } from "./event-guard";
@@ -95,7 +95,14 @@ async function http<T>(path: string, init?: RequestInit, timeoutMs?: number): Pr
       throw new Error(`HTTP ${resp.status}: ${body}`);
     }
     console.debug(`[api] ${method} ${path} -> OK`);
-    return resp.json() as Promise<T>;
+    if (resp.status === 204 || resp.headers.get("content-length") === "0") {
+      return undefined as T;
+    }
+    const raw = await resp.text();
+    if (raw.length === 0) {
+      return undefined as T;
+    }
+    return JSON.parse(raw) as T;
   } catch (e) {
     // AbortController 中止时统一为超时错误（浏览器原生抛出 AbortError/DOMException）
     if (controller.signal.aborted) {
@@ -130,7 +137,7 @@ export interface CreateSessionBody {
   timeout_sec?: number;
   /** LLM 请求最大重试（覆盖 server 默认 3，C-13）。 */
   max_retries?: number;
-  /** 小 LLM 模型名（摘要/压缩降本，见 design.md §3.8；`undefined` 继承 server 默认）。 */
+  /** 小 LLM 模型名（用于摘要与上下文压缩降本；`undefined` 继承 server 默认）。 */
   small_model?: string;
   /** 单 turn 超时（秒，覆盖 server 默认 600）。 */
   turn_timeout_sec?: number;
@@ -176,14 +183,14 @@ export function listSessions(): Promise<{ sessions: SessionMeta[] }> {
 }
 
 export function deleteSession(sessionId: string): Promise<void> {
-  return http<void>(`/sessions/${sessionId}`, { method: "DELETE" });
+  return http<void>(`/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
 }
 
 export function getSession(sessionId: string): Promise<{
   session_id: string;
   messages: Message[];
   tasks: import("./generated").Task[];
-  /**  ：当前是否有 turn 在运行（SSE 断线/刷新后恢复 isStreaming 用）。 */
+  /** 当前是否有 turn 在运行（SSE 断线/刷新后恢复运行态）。 */
   turn_running: boolean;
   model?: string;
   permission_mode?: PermissionMode;
@@ -198,12 +205,10 @@ export function getSession(sessionId: string): Promise<{
     model?: string;
     permission_mode?: PermissionMode;
     compacted_through_message_id?: string | null;
-  }>(`/sessions/${sessionId}`);
+  }>(`/sessions/${encodeURIComponent(sessionId)}`);
 }
 
-// POST /messages 改 202 Accepted——结果走 SSE 推送。
-// F-202residue：后端响应体已瘦身为 `{accepted: true}`
-// （删除无消费方的空 stop_reason/final_text），前端类型同步。
+// POST /messages 返回 202 Accepted，实际流式输出由 SSE 推送。
 export interface SendMessageResponse {
   accepted: boolean;
 }
@@ -213,7 +218,7 @@ export function sendMessage(
   text: string,
   attachments?: import("./generated").Attachment[],
 ): Promise<SendMessageResponse> {
-  return http<SendMessageResponse>(`/sessions/${sessionId}/messages`, {
+  return http<SendMessageResponse>(`/sessions/${encodeURIComponent(sessionId)}/messages`, {
     method: "POST",
     body: JSON.stringify({
       text,
@@ -223,10 +228,10 @@ export function sendMessage(
 }
 
 export function cancelTurn(sessionId: string): Promise<void> {
-  return http<void>(`/sessions/${sessionId}/cancel`, { method: "POST" });
+  return http<void>(`/sessions/${encodeURIComponent(sessionId)}/cancel`, { method: "POST" });
 }
 
-/** ：`POST /sessions/{id}/undo` — 回滚最近 N 步文件改动。 */
+/** `POST /sessions/{id}/undo` — 回滚最近 N 步文件改动。 */
 export interface UndoResponse {
   undone_entries: number;
   restored_files: string[];
@@ -234,20 +239,19 @@ export interface UndoResponse {
 }
 
 export function undoSession(sessionId: string, steps = 1): Promise<UndoResponse> {
-  return http<UndoResponse>(`/sessions/${sessionId}/undo`, {
+  return http<UndoResponse>(`/sessions/${encodeURIComponent(sessionId)}/undo`, {
     method: "POST",
     body: JSON.stringify({ steps }),
   });
 }
 
-/** ：`POST /sessions/{id}/permission-mode` — 运行中切换权限模式。
- * `confirm_danger`：升级到 bypass_permissions 需 C-22 二次确认（UI 红色警告后回传）。 */
+/** `POST /sessions/{id}/permission-mode` — 运行中切换权限模式（升级到 bypass_permissions 需 confirm_danger，C-22）。 */
 export function setPermissionMode(
   sessionId: string,
   mode: import("./generated").PermissionMode,
   confirmDanger?: boolean,
 ): Promise<{ ok: boolean; mode: import("./generated").PermissionMode }> {
-  return http(`/sessions/${sessionId}/permission-mode`, {
+  return http(`/sessions/${encodeURIComponent(sessionId)}/permission-mode`, {
     method: "POST",
     body: JSON.stringify({ mode, ...(confirmDanger !== undefined ? { confirm_danger: confirmDanger } : {}) }),
   });
@@ -258,10 +262,13 @@ export function resolvePermission(
   pid: string,
   decision: Decision,
 ): Promise<void> {
-  return http<void>(`/sessions/${sessionId}/permissions/${pid}`, {
-    method: "POST",
-    body: JSON.stringify({ decision }),
-  });
+  return http<void>(
+    `/sessions/${encodeURIComponent(sessionId)}/permissions/${encodeURIComponent(pid)}`,
+    {
+      method: "POST",
+      body: JSON.stringify({ decision }),
+    },
+  );
 }
 
 /**
@@ -273,7 +280,9 @@ export function resolvePermission(
 export function getPendingPermissions(
   sessionId: string,
 ): Promise<{ pending: PendingPermissionDto[] }> {
-  return http<{ pending: PendingPermissionDto[] }>(`/sessions/${sessionId}/permissions/pending`);
+  return http<{ pending: PendingPermissionDto[] }>(
+    `/sessions/${encodeURIComponent(sessionId)}/permissions/pending`,
+  );
 }
 
 /** 未决权限请求（与 SSE `PermissionRequested` 事件结构一致）。 */
@@ -288,29 +297,29 @@ export interface PendingPermissionDto {
   preview?: string | null;
 }
 
-// ─── Workspace API（项目工作区，见 design.md §26.9）────────────────────
+// ─── Workspace API（项目工作区）──────────────────────────────────────────
 
 /** `GET /sessions/{id}/workspace` — 当前工作目录。 */
 export function getWorkspaceRoot(sessionId: string): Promise<WorkspaceRoot> {
-  return http<WorkspaceRoot>(`/sessions/${sessionId}/workspace`);
+  return http<WorkspaceRoot>(`/sessions/${encodeURIComponent(sessionId)}/workspace`);
 }
 
 /** `GET /sessions/{id}/workspace/list?path=` — 目录列表（单层，后端已应用 ignore 过滤）。 */
 export function listWorkspace(sessionId: string, path?: string): Promise<WorkspaceListResponse> {
   const q = path ? `?path=${encodeURIComponent(path)}` : "";
-  return http<WorkspaceListResponse>(`/sessions/${sessionId}/workspace/list${q}`);
+  return http<WorkspaceListResponse>(`/sessions/${encodeURIComponent(sessionId)}/workspace/list${q}`);
 }
 
 /** `GET /sessions/{id}/workspace/read?path=` — 文件内容（≤ 64 KiB 截断）。 */
 export function readWorkspaceFile(sessionId: string, path: string): Promise<WorkspaceReadResponse> {
   return http<WorkspaceReadResponse>(
-    `/sessions/${sessionId}/workspace/read?path=${encodeURIComponent(path)}`,
+    `/sessions/${encodeURIComponent(sessionId)}/workspace/read?path=${encodeURIComponent(path)}`,
   );
 }
 
 /** `GET /sessions/{id}/workspace/diff` — 会话内文件改动历史（Shadow Git）。 */
 export function getWorkspaceDiff(sessionId: string): Promise<WorkspaceDiffResponse> {
-  return http<WorkspaceDiffResponse>(`/sessions/${sessionId}/workspace/diff`);
+  return http<WorkspaceDiffResponse>(`/sessions/${encodeURIComponent(sessionId)}/workspace/diff`);
 }
 
 /**
@@ -322,7 +331,7 @@ export function getWorkspaceDiff(sessionId: string): Promise<WorkspaceDiffRespon
  */
 export function switchWorkspace(sessionId: string, path: string): Promise<WorkspaceSwitchResponse> {
   return http<WorkspaceSwitchResponse>(
-    `/sessions/${sessionId}/workspace`,
+    `/sessions/${encodeURIComponent(sessionId)}/workspace`,
     {
       method: "POST",
       body: JSON.stringify({ path }),
@@ -354,7 +363,7 @@ export function subscribeEvents(
 ): SSESubscription {
   // EventSource 不能自定义请求头，token 走查询参数（服务端仅接受该端点的 query 形式）
   const authQuery = authToken ? `?token=${encodeURIComponent(authToken)}` : "";
-  const url = `${apiBase}/sessions/${sessionId}/events${authQuery}`;
+  const url = `${apiBase}/sessions/${encodeURIComponent(sessionId)}/events${authQuery}`;
   const source = new EventSource(url);
 
   // 排查用：SSE 事件统计（token/reasoning_delta 高频事件按计数合并输出）
@@ -418,7 +427,7 @@ export function subscribeEvents(
   };
 }
 
-// ─── Advanced Session Control API (RFC-0004 Track 4) ────────────────────────
+// ─── 高级会话控制 API ────────────────────────────────────────────────────────
 
 export interface CompactionSummaryResponse {
   tokens_before: number;

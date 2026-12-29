@@ -75,4 +75,26 @@ describe("MessageBubble sandbox denial card", () => {
     expect(screen.getAllByRole("img")).toHaveLength(1);
     expect(screen.getByText(/已拦截非位图附件：image\/svg\+xml/)).toBeTruthy();
   });
+
+  it("Markdown 外链附带 noopener noreferrer 且拦截危险协议链接（大小写不敏感放行合法协议）", () => {
+    const msg = makeMessage({
+      id: "m4",
+      role: "assistant",
+      content: [
+        {
+          type: "text",
+          text: "参考 [官方文档](https://example.com/docs)、[大写协议](HTTPS://example.com/upper)、[恶意链接](javascript:alert(1)) 与 [数据链接](data:text/html,<script>alert(1)</script>)",
+        },
+      ],
+    });
+    render(<MessageBubble message={msg} />);
+    const links = screen.getAllByRole("link");
+    expect(links).toHaveLength(2);
+    expect(links[0].getAttribute("href")).toBe("https://example.com/docs");
+    expect(links[0].getAttribute("target")).toBe("_blank");
+    expect(links[0].getAttribute("rel")).toBe("noopener noreferrer");
+    expect(links[1].getAttribute("href")).toBe("HTTPS://example.com/upper");
+    expect(screen.getByText("恶意链接").tagName).not.toBe("A");
+    expect(screen.getByText("数据链接").tagName).not.toBe("A");
+  });
 });

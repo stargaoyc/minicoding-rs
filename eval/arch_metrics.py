@@ -3863,6 +3863,46 @@ def evaluate_invariants() -> dict[str, dict]:
         f"Invariant #171 failed: must guard spill session dir symlink & canceller in spill.rs, surface set_model/set_permission_mode errors in tui/runtime_bridge.rs, and keep zero obsolete docs/(design|modules|features|tech-stack|roadmap).md links ({obsolete_doc_hits})",
     )
 
+    # 172. Sixty-Third-Pass Web Markdown Link Sanitization, IME Composition & Image Read Guards,
+    # SetupDialog Async Cancellation & Falsy-Zero Fix, Safe `localStorage`, Encoded Client URLs & Zero Obsolete Web Doc Refs:
+    # - Restrict Markdown `<a href>` to `http://`/`https://`/`mailto:` (case-insensitive) with `rel="noopener noreferrer"`
+    #   in `minicoding-web/src/components/chat/MessageBubble.tsx`;
+    # - Guard `Enter` against IME composition (`!e.nativeEvent.isComposing && e.keyCode !== 229`) and wrap image
+    #   `arrayBuffer()` reads in `try/catch` + `.slice(0, 4)` in `ChatInput.tsx`;
+    # - Add `cancelled` effect cleanup, `!== undefined` / `??` zero-preserving checks, and remove internal `design.md`
+    #   hint text in `SetupDialog.tsx`;
+    # - Wrap `localStorage` access in `try/catch` in `stores/ui.ts`;
+    # - Encode `sessionId`/`pid` via `encodeURIComponent` and handle HTTP 204 / empty bodies in `api/client.ts`;
+    # - Keep all handwritten `crates/minicoding-web/src/**/*.{ts,tsx}` (excluding `api/generated/`) free of obsolete
+    #   `design.md` / `modules.md` / `AGENTS.md §` references.
+    bubble_63 = read_text("crates/minicoding-web/src/components/chat/MessageBubble.tsx")
+    chat_input_63 = read_text("crates/minicoding-web/src/components/chat/ChatInput.tsx")
+    setup_63 = read_text("crates/minicoding-web/src/components/setup/SetupDialog.tsx")
+    ui_store_63 = read_text("crates/minicoding-web/src/stores/ui.ts")
+    client_63 = read_text("crates/minicoding-web/src/api/client.ts")
+    web_obsolete_re = re.compile(r"(design|modules)\.md|AGENTS\.md\s*§", re.IGNORECASE)
+    web_src_dir = REPO_ROOT / "crates/minicoding-web/src"
+    web_obsolete_hits = [
+        p.relative_to(REPO_ROOT).as_posix()
+        for p in sorted(web_src_dir.rglob("*.ts*"))
+        if "api/generated/" not in p.relative_to(REPO_ROOT).as_posix()
+        and web_obsolete_re.search(p.read_text(encoding="utf-8", errors="replace"))
+    ]
+    record(
+        "sixty_third_pass_web_link_sanitize_ime_guard_setup_cancel_safe_storage_encoded_urls_and_clean_comments",
+        "function safeLinkHref(" in bubble_63
+        and 'rel="noopener noreferrer"' in bubble_63
+        and "!e.nativeEvent.isComposing && e.keyCode !== 229" in chat_input_63
+        and ".slice(0, 4)" in chat_input_63
+        and "let cancelled = false;" in setup_63
+        and "design.md" not in setup_63
+        and "function persistTheme(" in ui_store_63
+        and "resp.status === 204" in client_63
+        and "/sessions/${encodeURIComponent(sessionId)}/events" in client_63
+        and len(web_obsolete_hits) == 0,
+        f"Invariant #172 failed: must sanitize Markdown links in MessageBubble.tsx, guard IME Enter & image read in ChatInput.tsx, guard async cleanup & zero values in SetupDialog.tsx, wrap localStorage in ui.ts, encode URLs & handle 204 in api/client.ts, and keep handwritten Web sources free of obsolete doc refs ({web_obsolete_hits})",
+    )
+
     return checks
 
 

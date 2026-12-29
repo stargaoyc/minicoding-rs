@@ -25,23 +25,14 @@ import { Field } from "./Field";
 import { SectionTitle } from "./SectionTitle";
 
 /**
- * 配置弹窗（M9，见 AGENTS.md §8.1、design.md §26.5）。
+ * Provider 与上下文参数配置弹窗。
  *
  * 两种触发场景：
- * 1. **首次启动**（`phase === 'needs-config'`）：desktop store 检测到缺少配置时自动弹出
- * 2. **手动修改**（`settingsOpen === true`）：用户点击顶栏"设置"按钮手动打开
+ * 1. **首次启动**（`phase === 'needs-config'`）：检测到缺少配置时自动弹出；
+ * 2. **手动修改**（`settingsOpen === true`）：用户点击顶栏「设置」按钮打开。
  *
- * 设置项分三组（见 features.md）：
- * - **模型**：provider / api_base / model / api_key（Tauri 模式）
- * - **模型参数**：请求超时 / 最大重试 / 小 LLM（摘要压缩降本）
- * - **上下文**：turn 超时 / 压缩开关
- *
- * 保存落点：Web 模式 → localStorage（新建会话经 `CreateSessionBody` 注入）；
- * Tauri 模式 → `config.toml`（`[provider]` + `[context]` 段）+ OS keyring。
- *
- * 编辑模式下会加载当前配置作为初始值；首次启动用 PROVIDER_OPTIONS 默认值。
- *
- * 视觉风格对齐 `PermissionDialog`（framer-motion overlay + glass panel）。
+ * 保存落点：Web 模式写入 localStorage（新建会话经 `CreateSessionBody` 注入）；
+ * Tauri 模式写入 `~/.minicoding/config.toml` 与 OS keyring。
  */
 
 /** Provider 选项与默认值（与 Rust `ProviderConfig::default` 对齐）。 */
@@ -72,7 +63,7 @@ export function SetupDialog() {
   const [apiKey, setApiKey] = useState("");
   // Web 直连模式鉴权 token（`SERVER_TOKEN`，服务端启动时打印）
   const [serverToken, setServerToken] = useState(loadServerToken());
-  // 模型参数 / 上下文参数（见 features.md）
+  // 模型参数与上下文参数
   const [timeoutSec, setTimeoutSec] = useState(PARAM_DEFAULTS.timeout_sec);
   const [maxRetries, setMaxRetries] = useState(PARAM_DEFAULTS.max_retries);
   const [smallModel, setSmallModel] = useState("");
@@ -130,6 +121,7 @@ export function SetupDialog() {
   // 弹窗显示时（编辑模式或首次配置）加载当前已有配置作为初始值
   useEffect(() => {
     if (!visible) return;
+    let cancelled = false;
 
     // Web 模式：有 localStorage 覆盖时优先加载，未保存时从 server `GET /config` 回填真实启动参数
     if (!isTauri()) {
@@ -147,6 +139,7 @@ export function SetupDialog() {
       // server 兜底：未在浏览器保存过覆盖配置时，回填 server 真实运行的 provider/api_base/model
       fetchServerConfig()
         .then((cfg) => {
+          if (cancelled) return;
           if (!saved) {
             if (cfg.provider_kind) setProvider(cfg.provider_kind);
             if (cfg.api_base) setApiBase(cfg.api_base);
@@ -158,36 +151,47 @@ export function SetupDialog() {
             setCompress(cfg.compress);
             return;
           }
-          setTimeoutSec((prev) => (settings.timeout_sec ? prev : cfg.timeout_sec));
-          setMaxRetries((prev) => (settings.max_retries ? prev : cfg.max_retries));
+          setTimeoutSec((prev) => (settings.timeout_sec !== undefined ? prev : cfg.timeout_sec));
+          setMaxRetries((prev) => (settings.max_retries !== undefined ? prev : cfg.max_retries));
           setSmallModel((prev) => (prev || cfg.small_model) ?? "");
-          setTurnTimeoutSec((prev) => (settings.turn_timeout_sec ? prev : cfg.turn_timeout_sec));
+          setTurnTimeoutSec((prev) =>
+            settings.turn_timeout_sec !== undefined ? prev : cfg.turn_timeout_sec,
+          );
           setCompress((prev) => (settings.compress !== undefined ? prev : cfg.compress));
         })
         .catch(() => {
           // server 不可达时保持 localStorage/默认值（设置面板仍可编辑）
         });
-      return;
+      return () => {
+        cancelled = true;
+      };
     }
 
     // Tauri 模式：config.toml（provider + context）+ keyring 加载
     setLoading(true);
     Promise.all([getProviderConfig(), getContextConfig(), loadApiKey()])
       .then(([cfg, ctx, key]) => {
+        if (cancelled) return;
         setProvider(cfg.default || DEFAULTS.value);
         setApiBase(cfg.api_base || DEFAULTS.api_base);
         setModel(cfg.model || DEFAULTS.model);
-        setTimeoutSec(cfg.timeout_sec || PARAM_DEFAULTS.timeout_sec);
-        setMaxRetries(cfg.max_retries || PARAM_DEFAULTS.max_retries);
+        setTimeoutSec(cfg.timeout_sec ?? PARAM_DEFAULTS.timeout_sec);
+        setMaxRetries(cfg.max_retries ?? PARAM_DEFAULTS.max_retries);
         setSmallModel(cfg.small?.model ?? "");
-        setTurnTimeoutSec(ctx.turn_timeout_sec || PARAM_DEFAULTS.turn_timeout_sec);
+        setTurnTimeoutSec(ctx.turn_timeout_sec ?? PARAM_DEFAULTS.turn_timeout_sec);
         setCompress(ctx.compress);
         setApiKey(key ?? "");
       })
       .catch((e) => {
+        if (cancelled) return;
         setFormError(`加载当前配置失败: ${e instanceof Error ? e.message : String(e)}`);
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [visible, fetchServerConfig]);
 
   // 切换 provider 时同步默认 api_base / model（用户可后续手动修改）
@@ -473,7 +477,7 @@ export function SetupDialog() {
                   </div>
                   <Field
                     label="小 LLM 模型（可选）"
-                    hint="摘要/压缩降本（design.md §3.8）。留空表示不启用；Tauri 模式另需对应 API Base"
+                    hint="用于摘要与上下文压缩降本。留空表示不启用；Tauri 模式另需对应 API Base"
                   >
                     <input
                       type="text"

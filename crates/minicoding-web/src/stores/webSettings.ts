@@ -1,5 +1,5 @@
 /**
- * Web 模式设置存储（localStorage，M9）。
+ * Web 模式设置存储（localStorage）。
  *
  * Web 模式（非 Tauri）下无 `config.toml` / OS keyring，provider 配置存 localStorage。
  * 创建会话时通过 `CreateSessionBody` 传递给 `minicoding-server`（C-04：API key
@@ -13,7 +13,7 @@
 
 const STORAGE_KEY = "minicoding-web-settings";
 
-/** ：鉴权 token 的 localStorage 键（Web 直连模式，服务端 `SERVER_TOKEN`）。 */
+/** 鉴权 token 的 localStorage 键（Web 直连模式，服务端 `SERVER_TOKEN`）。 */
 const TOKEN_KEY = "minicoding.serverToken";
 
 /** 读取持久化的鉴权 token（Web 直连模式；缺失返回空串）。 */
@@ -50,7 +50,7 @@ export interface WebProviderSettings {
   timeout_sec?: number;
   /** LLM 请求最大重试（默认 3，C-13）。 */
   max_retries?: number;
-  /** 小 LLM 模型名（摘要/压缩降本，`undefined` 不启用，见 design.md §3.8）。 */
+  /** 小 LLM 模型名（用于摘要与上下文压缩降本，`undefined` 表示不启用）。 */
   small_model?: string;
   /** 单 turn 超时（秒，默认 600）。 */
   turn_timeout_sec?: number;

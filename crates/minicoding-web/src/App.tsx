@@ -74,7 +74,7 @@ export default function App() {
 }
 
 /**
- * 桌面端启动门控（M9，见 AGENTS.md §8.1、design.md §26.5）。
+ * 桌面端启动门控。
  *
  * 根据桌面初始化阶段决定渲染加载屏 / 配置弹窗 / 错误屏 / 主界面：
  * - `loading`：初始化中（检查配置 / 启动 sidecar）

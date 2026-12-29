@@ -32,6 +32,33 @@ function safeImageDataUrl(mime: string, data: string): string | null {
   return `data:${normalized};base64,${data}`;
 }
 
+/** 仅放行安全外部链接协议，阻断 `javascript:` / `data:` / `file:` 等危险 scheme。 */
+function safeLinkHref(href?: string): string | null {
+  if (!href) return null;
+  const trimmed = href.trim();
+  const lower = trimmed.toLowerCase();
+  if (
+    !lower.startsWith("http://") &&
+    !lower.startsWith("https://") &&
+    !lower.startsWith("mailto:")
+  ) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol === "https:" ||
+      parsed.protocol === "http:" ||
+      parsed.protocol === "mailto:"
+    ) {
+      return trimmed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function AttachmentImages({
   messageId,
   images,
@@ -385,6 +412,22 @@ function MessageBubbleInner({
               ) : (
                 <ReactMarkdown
                   components={{
+                    a: ({ href, children }) => {
+                      const safeHref = safeLinkHref(href);
+                      if (!safeHref) {
+                        return <span className="text-[var(--color-text-muted)]">{children}</span>;
+                      }
+                      return (
+                        <a
+                          href={safeHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-[var(--color-accent)] underline underline-offset-2 hover:opacity-80"
+                        >
+                          {children}
+                        </a>
+                      );
+                    },
                     code: ({ children, className }) => {
                       const raw = String(children).replace(/\n$/, "");
                       const langMatch = /language-([^\s]+)/.exec(className ?? "");
@@ -418,6 +461,5 @@ function MessageBubbleInner({
   );
 }
 
-/**  性能：memo 包裹——历史消息（`isStreaming` 恒为 undefined）不随
- * 流式 token 的 `streamingText` 变化重渲染（此前整棵 MessageList 都重渲染）。 */
+/** 通过 memo 避免历史消息在流式 token 增量到达时重复渲染。 */
 export const MessageBubble = memo(MessageBubbleInner);

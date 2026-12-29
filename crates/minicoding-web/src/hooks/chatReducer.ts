@@ -2,11 +2,11 @@ import type { EventDto } from "../api/client";
 import type { JsonValue } from "../api/generated/bindings/serde_json/JsonValue";
 import type { ToolResult } from "../api/generated";
 
-/** 进行中的工具调用（供 UI 渲染工具卡片，见 AGENTS.md §8.5 流式状态）。 */
+/** 进行中的工具调用（供 UI 渲染工具卡片）。 */
 export interface ActiveTool {
   callId: string;
   tool: string;
-  /** ：工具输入参数（`tool_call_started` 事件携带），用于卡片显示命令/路径等。 */
+  /** 工具输入参数（`tool_call_started` 事件携带），用于卡片显示命令或路径。 */
   input?: JsonValue;
   status: "running" | "ok" | "err";
   result?: ToolResult;

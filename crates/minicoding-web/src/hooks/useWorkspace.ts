@@ -8,7 +8,7 @@ import {
 } from "../api/client";
 
 /**
- * 工作区 hooks（见 AGENTS.md §8.5：服务端状态走 TanStack Query）。
+ * 工作区 hooks（服务端状态统一由 TanStack Query 管理）。
  *
  * - `useWorkspaceRoot`：当前会话 workdir
  * - `useWorkspaceList`：目录列表（单层，queryKey 含 path）

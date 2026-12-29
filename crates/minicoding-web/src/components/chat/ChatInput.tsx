@@ -204,7 +204,8 @@ export function ChatInput({
         setBlockedHint("单条消息最多附加 4 张图片");
         break;
       }
-      if (!ALLOWED_IMAGE_MIMES.has(file.type)) {
+      const mime = file.type.trim().toLowerCase();
+      if (!ALLOWED_IMAGE_MIMES.has(mime)) {
         setBlockedHint(`不支持的图片格式：${file.type || file.name}`);
         continue;
       }
@@ -212,17 +213,21 @@ export function ChatInput({
         setBlockedHint(`图片 ${file.name} 超过 4 MiB 上限`);
         continue;
       }
-      const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      added.push({
-        name: file.name || "pasted-image",
-        mime: file.type,
-        data: bytesToBase64(bytes),
-        sizeBytes: bytes.byteLength,
-      });
+      try {
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        added.push({
+          name: file.name || "pasted-image",
+          mime,
+          data: bytesToBase64(bytes),
+          sizeBytes: bytes.byteLength,
+        });
+      } catch {
+        setBlockedHint(`读取图片 ${file.name || "剪贴板图片"} 失败`);
+      }
     }
     if (added.length > 0) {
-      setImages((prev) => [...prev, ...added]);
+      setImages((prev) => [...prev, ...added].slice(0, 4));
     }
   };
 
@@ -323,7 +328,7 @@ export function ChatInput({
         return;
       }
     }
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       handleSend();
       return;

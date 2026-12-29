@@ -19,7 +19,7 @@ export const FULL_ACCESS_MODE_OPTION: { key: PermissionMode; label: string; hint
   hint: "沙箱外全自动免弹窗——仅限受信隔离容器内使用",
 };
 
-/** UI 全局状态（客户端状态，不进 TanStack Query，见 AGENTS.md §8.5）。 */
+/** UI 全局状态（客户端状态，由 Zustand 管理）。 */
 interface UIState {
   /** 当前选中的会话 ID。 */
   activeSessionId: string | null;
@@ -57,13 +57,25 @@ interface UIState {
   setPermissionMode: (mode: PermissionMode) => void;
 }
 
-/** 从 localStorage 读取初始主题（默认暗色）。 */
+/** 从 localStorage 读取初始主题（隐私模式或受限环境异常时安全回退暗色）。 */
 function getInitialTheme(): Theme {
   if (typeof window === "undefined") return "dark";
-  const saved = window.localStorage.getItem("minicoding-theme");
-  if (saved === "light" || saved === "dark") return saved;
-  // 跟随系统偏好
-  return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  try {
+    const saved = window.localStorage.getItem("minicoding-theme");
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {
+    // localStorage 不可用时回退系统偏好
+  }
+  return window.matchMedia?.("(prefers-color-scheme: light)")?.matches ? "light" : "dark";
+}
+
+function persistTheme(theme: Theme): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem("minicoding-theme", theme);
+  } catch {
+    // 隐私模式或配额满时忽略持久化异常
+  }
 }
 
 /** 应用主题到 `<html>` 元素（切换 `dark`/`light` class）。 */
@@ -98,18 +110,14 @@ export const useUIStore = create<UIState>((set) => ({
   setPermissionMode: (mode) => set({ permissionMode: mode }),
   setTheme: (theme) => {
     applyTheme(theme);
-    if (typeof window !== "undefined") {
-      window.localStorage.setItem("minicoding-theme", theme);
-    }
+    persistTheme(theme);
     set({ theme });
   },
   toggleTheme: () => {
     set((s) => {
       const next: Theme = s.theme === "dark" ? "light" : "dark";
       applyTheme(next);
-      if (typeof window !== "undefined") {
-        window.localStorage.setItem("minicoding-theme", next);
-      }
+      persistTheme(next);
       return { theme: next };
     });
   },

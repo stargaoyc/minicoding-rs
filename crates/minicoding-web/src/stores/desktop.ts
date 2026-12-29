@@ -17,7 +17,7 @@ import { loadWebSettings, saveWebSettings, type WebProviderSettings } from "./we
 import { isLoopbackApiBase } from "../components/setup/constants";
 
 /**
- * 桌面端启动阶段（M9，见 AGENTS.md §8.1、design.md §26.5）。
+ * 桌面端启动阶段。
  *
  * - `loading`：初始化中（检查配置 / 启动 sidecar）
  * - `needs-config`：缺少 provider 配置或 API key，需弹 SetupDialog
@@ -40,7 +40,7 @@ export interface ProviderInput {
   timeout_sec: number;
   /** LLM 请求最大重试（默认 3，C-13）。 */
   max_retries: number;
-  /** 小 LLM 模型名（摘要/压缩降本，空串 = 不启用，见 design.md §3.8）。 */
+  /** 小 LLM 模型名（用于摘要与上下文压缩降本，空串表示不启用）。 */
   small_model: string;
   /** 单 turn 超时（秒，默认 600）。 */
   turn_timeout_sec: number;
@@ -48,7 +48,7 @@ export interface ProviderInput {
   compress: boolean;
 }
 
-/** 桌面端状态（客户端状态，不进 TanStack Query，见 AGENTS.md §8.5）。 */
+/** 桌面端状态（客户端状态，由 Zustand 管理）。 */
 interface DesktopState {
   /** 当前启动阶段。 */
   phase: DesktopPhase;
@@ -84,14 +84,20 @@ const DEFAULT_PROVIDER: ProviderConfig = {
   small: null,
 };
 
+/** 追踪已注册的 `sidecar-exited` 监听器取消函数，避免多次 `init()` 重复绑定泄漏。 */
+let unlistenSidecarExited: (() => void) | null = null;
+
 /**
  * 判定是否需要首次配置。
  *
  * 本机环回 OpenAI 兼容端点（如 vLLM / LM Studio / llama.cpp）免 API Key；
- * 其他远端端点需在 OS keyring 中配置 API Key。
+ * 配置文件已使用 `env:VAR` 引用或在 OS keyring 中存有 API Key 时亦视为已配置。
  */
 function isProviderUnconfigured(provider: ProviderConfig, apiKey: string | null): boolean {
   if (isLoopbackApiBase(provider.api_base)) return false;
+  if (provider.api_key.trim().startsWith("env:") && provider.api_key.trim().length > 4) {
+    return false;
+  }
   return apiKey === null || apiKey.length === 0;
 }
 
@@ -153,18 +159,22 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       setApiBase(base);
       setApiToken(session.token);
       set({ phase: "ready", apiBase: base, error: null });
-      // sidecar 崩溃通知——Rust 侧 `sidecar-exited` 事件此前
-      // 无前端消费，崩溃静默（半修）。监听并置 error 阶段，用户看到
-      // 明确错误而非"接口静默无响应"。
+      // 监听 sidecar 意外退出事件，先卸载旧监听器防止重复初始化叠加。
+      unlistenSidecarExited?.();
+      unlistenSidecarExited = null;
       listen("sidecar-exited", () => {
         set({
           phase: "error",
           error: "后端进程意外退出（sidecar-exited）。请重启应用。",
           apiBase: "",
         });
-      }).catch(() => {
-        // 事件订阅失败不影响主流程（非 Tauri 环境 listen 会 reject）
-      });
+      })
+        .then((unlisten) => {
+          unlistenSidecarExited = unlisten;
+        })
+        .catch(() => {
+          // 事件订阅失败不影响主流程（非 Tauri 环境 listen 会 reject）
+        });
     } catch (e) {
       set({
         phase: "error",
@@ -208,14 +218,18 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       compress: input.compress,
     }));
 
-    // 构造完整 ProviderConfig（C-04：api_key 留空，凭证走 keyring / 0600 credentials）
+    // 构造完整 ProviderConfig（C-04：绝不落明文密钥；未传入新 key 时保留已有 `env:VAR` 引用）。
+    const preservedEnvKey =
+      input.apiKey.length === 0 && existingProvider.api_key.trim().startsWith("env:")
+        ? existingProvider.api_key.trim()
+        : "";
     const provider: ProviderConfig = {
       ...DEFAULT_PROVIDER,
       ...existingProvider,
       default: input.default,
       api_base: input.api_base,
       model: input.model,
-      api_key: "",
+      api_key: preservedEnvKey,
       timeout_sec: input.timeout_sec,
       max_retries: input.max_retries,
       small: input.small_model.trim()

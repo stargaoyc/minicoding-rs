@@ -1,7 +1,7 @@
 /**
  * MSW 请求处理器：拦截 `minicoding-server` REST 端点。
  *
- * 测试不连真实后端（对齐 Rust 侧 wiremock 原则，AGENTS.md §5.4/§8.8）。
+ * 测试完全离线运行，不连真实后端。
  * SSE 事件流不经 MSW（EventSource 由 mockEventSource 桩替换）。
  */
 import { http, HttpResponse } from "msw";

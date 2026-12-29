@@ -250,7 +250,7 @@ export function Sidebar() {
       {/* 权限模式切换（对话栏旁，运行中切换四个模式） */}
       <PermissionModeSwitcher sessionId={activeSessionId} />
 
-      {/* 项目工作区（文件树 + 预览 + diff + 切换，见 design.md §26.9） */}
+      {/* 项目工作区（文件树、文件预览、改动差异与目录切换） */}
       <WorkspacePanel sessionId={activeSessionId} />
 
       <NewSessionDialog

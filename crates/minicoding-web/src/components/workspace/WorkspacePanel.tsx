@@ -26,7 +26,7 @@ import { cn, displayPath } from "../../lib/utils";
 import type { WorkspaceListEntry, WorkspaceFileChange } from "../../api/generated";
 
 /**
- * 项目工作区面板（见 design.md §26.9）。
+ * 项目工作区面板。
  *
  * 布局：侧栏下方折叠区。展示当前 workdir 根路径 + 懒加载文件树；
  * 点击文件在底部预览面板显示内容（只读，≤ 64 KiB）；"改动"按钮弹出

@@ -19,12 +19,9 @@ import {
 } from "../api/client";
 
 /**
- * ：turn 控制与连接配置的 hooks 封装。
+ * turn 控制与连接配置的 hooks 封装。
  *
- * AGENTS.md §8.3 分层令：组件不直接调 `api/`，必须经 `hooks/` 封装（缓存/
- * 重试/失效统一管理）。此前 `App.tsx` 直调 `cancelTurn`/`undoSession`/
- * `setApiBase`，`SetupDialog` 直调 `getServerConfig`——本 hook 收口全部
- * turn 生命周期入口。
+ * 统一收口组件对 `api/` 的调用，集中管理 TanStack Query 缓存失效与副作用。
  */
 
 /** 同步 apiBase 到 HTTP/SSE 客户端（sidecar 启动后注入端口）。
