@@ -11,12 +11,9 @@
 //!
 //! ## 条目回收
 //!
-//! store 此前只增不减：长会话中每次 `shell.background` 都累积一条
-//! `ShellEntry`（含输出缓冲 Arc），永不回收导致内存缓慢泄漏。现设
-//! [`MAX_TRACKED_SHELLS`] 硬上限（128 条）：注册新条目前若已达上限，淘汰
-//! **最旧的已完成**条目；若无已完成条目则淘汰全局最旧——保证上限硬约束成立。
-//! 被淘汰条目的 `shell_id` 随即失效（`shell.output`/`kill` 返回 `NotFound`）；
-//! 运行中进程经 `kill_on_drop` 终止，不会残留孤儿进程。
+//! 设 [`MAX_TRACKED_SHELLS`]（128 条）作为并发跟踪上限：注册新条目前若已达上限，
+//! 优先淘汰最旧的已完成条目；若全部仍在运行则淘汰全局最旧条目并发送终止信号，
+//! 防止被淘汰进程演变为孤儿进程。
 
 use minicoding_core::metrics;
 use minicoding_core::model::{SideEffect, ToolError, ToolResult, ToolSchema};
@@ -86,9 +83,9 @@ struct ShellEntry {
 
 /// 内存后台 shell 存储（默认实现，非持久化）。
 ///
-/// 使用 `tokio::sync::Mutex`（见 AGENTS.md §2.4）；`output`/`kill` 临界区内无
-/// `await`（仅 clone/kill）。后台读取 task 持有 `Arc<Mutex<String>>` 缓冲区，
-/// 与 store 无锁竞争。条目数受 `MAX_TRACKED_SHELLS` 约束（见模块文档）。
+/// 使用 `tokio::sync::Mutex`；`output`/`kill` 临界区内无长时间阻塞，
+/// 后台读取 task 持有 `Arc<Mutex<String>>` 缓冲区，与 store 无锁竞争。
+/// 条目数受 `MAX_TRACKED_SHELLS` 约束。
 pub struct InMemoryBackgroundShellStore {
     shells: Mutex<HashMap<String, ShellEntry>>,
     /// 插入序号发生器（与 `shells` 锁解耦，仅 `fetch_add`）。
@@ -318,9 +315,12 @@ impl BackgroundShellStore for InMemoryBackgroundShellStore {
                     }
                     _ = kill_rx => {
                         #[cfg(unix)]
-                        if let Some(pid) = child.id() {
+                        if let Some(pid) = child.id()
+                            && let Ok(pgid) = i32::try_from(pid)
+                            && pgid > 0
+                        {
                             let _ = tokio::task::spawn_blocking(move || unsafe {
-                                libc::killpg(i32::try_from(pid).unwrap_or(-1), libc::SIGKILL)
+                                libc::killpg(pgid, libc::SIGKILL)
                             })
                             .await;
                         }

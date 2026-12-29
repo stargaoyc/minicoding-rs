@@ -1,6 +1,6 @@
 //! Git 工具组（`git.diff`/`git.apply`）。
 //!
-//! 通过 `git` CLI 实现（不自研 libgit2 绑定，AGENTS.md §3.6）；与 `shell.run`
+//! 通过 `git` CLI 实现（零原生 `libgit2` 依赖）；与 `shell.run`
 //! 共享 `tokio::process::Command`，但提供结构化输入/输出与路径沙箱（C-03）。
 //!
 //! - `git.diff`：只读，返回 worktree diff（`SideEffect::None`）；

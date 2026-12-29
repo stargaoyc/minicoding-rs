@@ -25,8 +25,7 @@ use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// policy.toml 持久化错误（由裸 `String` 收敛为具体类型，
-/// AGENTS §2.3 thiserror 约定）。
+/// `policy.toml` 持久化错误。
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyPersistError {
     /// 既有文件解析失败。
@@ -342,9 +341,7 @@ impl PolicyPersist {
     pub fn set_allow_path(&self, tool: &str, prefix: &str) -> Result<(), PolicyPersistError> {
         let key = self.key(tool, Some(prefix));
         self.mutate(move |f| {
-            // 与工具级 setter 的互斥清理对齐——路径级此前只 insert
-            // 不清理对方表，查询时同长度冲突 deny 恒胜（`d < a` 等长 false），
-            // 用户先 DenyAlways 后改主意 AllowAlways 被静默忽略。
+            // 写入 allow 同时清理同键 deny，确保用户由拒绝改为允许后立即生效。
             f.allow.insert(key.clone(), true);
             f.deny.remove(&key);
             f.created_at.insert(key, now_rfc3339());

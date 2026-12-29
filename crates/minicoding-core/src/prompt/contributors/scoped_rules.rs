@@ -28,6 +28,13 @@ const MAX_SINGLE_RULE_BYTES: usize = 16 * 1024;
 const MAX_TOTAL_INJECTED_BYTES: usize = 24 * 1024;
 const MAX_DIR_DEPTH: usize = 4;
 const MAX_CACHED_RULE_DIRS: usize = 8;
+const MAX_BRACE_EXPANSIONS: usize = 32;
+
+fn sanitize_inline_meta(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
 
 #[derive(Debug, Clone)]
 struct CachedRuleEntry {
@@ -169,23 +176,29 @@ fn load_matching_scoped_rules(workdir: &Utf8Path, active_files: &[String]) -> Op
     let mut out = String::new();
     for rule in matched_rules {
         let mut section = String::new();
+        let safe_name = sanitize_inline_meta(&rule.rel_name);
         let scope_label = if rule.globs.is_empty() {
             "always".to_string()
         } else {
-            rule.globs.join(", ")
+            sanitize_inline_meta(&rule.globs.join(", "))
         };
-        let _ = writeln!(
-            section,
-            "## Rule: {} (scope: {})",
-            rule.rel_name, scope_label
-        );
+        let _ = writeln!(section, "## Rule: {safe_name} (scope: {scope_label})");
         if let Some(desc) = &rule.description {
-            let _ = writeln!(section, "_{desc}_");
+            let safe_desc = sanitize_inline_meta(desc);
+            let _ = writeln!(section, "_{safe_desc}_");
         }
         section.push_str(rule.body.trim());
         section.push_str("\n\n");
         let redacted = crate::policy::redact(&section);
-        if out.len().saturating_add(redacted.len()) > MAX_TOTAL_INJECTED_BYTES && !out.is_empty() {
+        if out.len().saturating_add(redacted.len()) > MAX_TOTAL_INJECTED_BYTES {
+            if !out.is_empty() {
+                break;
+            }
+            let mut end = MAX_TOTAL_INJECTED_BYTES.min(redacted.len());
+            while end > 0 && !redacted.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push_str(&redacted[..end]);
             break;
         }
         out.push_str(&redacted);
@@ -295,11 +308,13 @@ fn collect_rule_md_files(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
+    // 先按路径字典序稳定排序再遍历，确保规则数超过 `MAX_RULE_FILES` 时截断子集跨平台确定。
+    let mut paths: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
         if out.len() >= MAX_RULE_FILES {
             break;
         }
-        let path = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
@@ -461,20 +476,37 @@ pub fn glob_matches(pattern: &str, path: &str) -> bool {
 }
 
 fn expand_braces(pattern: &str) -> Vec<String> {
-    let Some(open) = pattern.find('{') else {
-        return vec![pattern.to_string()];
-    };
-    let Some(rel_close) = pattern[open + 1..].find('}') else {
-        return vec![pattern.to_string()];
-    };
-    let close = open + 1 + rel_close;
-    let prefix = &pattern[..open];
-    let suffix = &pattern[close + 1..];
-    let mut out = Vec::new();
-    for alt in pattern[open + 1..close].split(',') {
-        out.push(format!("{prefix}{}{suffix}", alt.trim()));
+    let mut current = vec![pattern.to_string()];
+    for _ in 0..8 {
+        let mut next = Vec::new();
+        let mut changed = false;
+        for pat in current {
+            if let Some(open) = pat.find('{')
+                && let Some(rel_close) = pat[open + 1..].find('}')
+            {
+                changed = true;
+                let close = open + 1 + rel_close;
+                let prefix = &pat[..open];
+                let suffix = &pat[close + 1..];
+                for alt in pat[open + 1..close].split(',') {
+                    if next.len() >= MAX_BRACE_EXPANSIONS {
+                        break;
+                    }
+                    next.push(format!("{prefix}{}{suffix}", alt.trim()));
+                }
+            } else if next.len() < MAX_BRACE_EXPANSIONS {
+                next.push(pat);
+            }
+            if next.len() >= MAX_BRACE_EXPANSIONS {
+                break;
+            }
+        }
+        current = next;
+        if !changed {
+            break;
+        }
     }
-    out
+    current
 }
 
 fn match_segments(pat: &[&str], target: &[&str]) -> bool {
@@ -542,6 +574,20 @@ mod tests {
         ));
         assert!(glob_matches("src/api/*.js", "src/api/routes.js"));
         assert!(!glob_matches("src/api/*.js", "src/api/v2/routes.js"));
+        // 多组花括号迭代展开（受 MAX_BRACE_EXPANSIONS 上限约束防指数放大）
+        assert!(glob_matches(
+            "{crates,apps}/**/*.{ts,tsx}",
+            "apps/web/src/App.tsx"
+        ));
+        assert!(glob_matches(
+            "{crates,apps}/**/*.{ts,tsx}",
+            "crates/ui/index.ts"
+        ));
+        assert!(!glob_matches(
+            "{crates,apps}/**/*.{ts,tsx}",
+            "docs/guide/index.ts"
+        ));
+        assert!(expand_braces("{a,b,c,d}{1,2,3,4}{x,y,z,w}").len() <= MAX_BRACE_EXPANSIONS);
     }
 
     #[tokio::test]

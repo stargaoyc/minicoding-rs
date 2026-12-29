@@ -1,4 +1,4 @@
-//! ：配置热更新（见 `design.md` §16、`features.md` ）。
+//! 配置文件变更监听与热更新通知。
 //!
 //! `ConfigWatcher` 监听 `~/.minicoding/config.toml` 变更，检测到变化时通过
 //! `EventBus` 广播 `Event::ConfigChanged`。`Runtime` 在启动时调用 `ConfigWatcher::start`
@@ -98,11 +98,8 @@ impl ConfigWatcher {
             return Self { _watcher: None };
         }
 
-        // §2.4 例外说明：此处用 std::thread 而非 tokio::spawn，是因为 `Runtime` 在
-        // tokio runtime 进入前构造（CLI 先 `build_runtime` 再创建 tokio runtime），
-        // 此时 `tokio::spawn` 会 panic（"no reactor running"）。debounce 循环仅调用
-        // 同步的 `EventBus::emit`（`broadcast::Sender::send` 不需 runtime），与异步
-        // 运行时解耦，故 std 线程是恰当选择。
+        // 此处使用独立 `std::thread`：`Runtime` 可能在 Tokio runtime 进入前构造，
+        // 而 debounce 循环仅调用同步的 `EventBus::emit`（`broadcast::Sender::send` 无需 reactor）。
         // 生命周期：watcher drop → 闭包 drop → `tx` drop → `recv` 返回 `Disconnected` → 线程退出。
         thread::spawn(move || {
             loop {

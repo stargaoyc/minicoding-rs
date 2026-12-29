@@ -112,11 +112,26 @@ impl PromptParams {
     }
 }
 
+/// ACP v1 允许的图片附件 MIME 白名单（解码 Base64 前前置校验，阻断 SVG/非法类型解码分配，C-07）。
+const ALLOWED_ACP_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
+
 fn parse_acp_image_block(
     block: &serde_json::Value,
 ) -> Result<minicoding_core::model::Attachment, AcpError> {
     use minicoding_core::model::Attachment;
     use minicoding_core::runtime::MAX_IMAGE_ATTACHMENT_BYTES;
+
+    let mime = block
+        .get("mimeType")
+        .or_else(|| block.get("mime"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("image/png");
+    let norm_mime = mime.trim().to_ascii_lowercase();
+    if !ALLOWED_ACP_IMAGE_MIMES.contains(&norm_mime.as_str()) {
+        return Err(AcpError::Protocol(format!(
+            "unsupported ACP image mime `{mime}` (allowed: image/png, image/jpeg, image/webp, image/gif)"
+        )));
+    }
 
     let max_b64_len = (MAX_IMAGE_ATTACHMENT_BYTES / 3 + 2) * 4;
     let Some(data_b64) = block.get("data").and_then(serde_json::Value::as_str) else {
@@ -129,14 +144,9 @@ fn parse_acp_image_block(
             "ACP image attachment exceeds 4 MiB limit (C-07)".to_string(),
         ));
     }
-    let mime = block
-        .get("mimeType")
-        .or_else(|| block.get("mime"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("image/png");
     let att: Attachment = serde_json::from_value(serde_json::json!({
         "type": "image",
-        "mime": mime,
+        "mime": norm_mime,
         "data": data_b64,
     }))
     .map_err(|e| AcpError::Protocol(format!("invalid ACP image block: {e}")))?;
@@ -688,5 +698,33 @@ pub(super) fn parse_acp_permission_outcome(response_msg: &serde_json::Value) -> 
             Decision::DenyAlways("rejected by ACP client".to_string())
         }
         _ => Decision::Deny("rejected by ACP client".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod image_mime_tests {
+    use super::*;
+
+    #[test]
+    fn parse_acp_image_block_rejects_svg_before_decoding() {
+        let err = parse_acp_image_block(&serde_json::json!({
+            "type": "image",
+            "mimeType": "image/svg+xml",
+            "data": "not-even-valid-base64!!!"
+        }))
+        .expect_err("svg mime must be rejected upfront");
+        assert!(err.to_string().contains("unsupported ACP image mime"));
+
+        let ok = parse_acp_image_block(&serde_json::json!({
+            "type": "image",
+            "mimeType": "IMAGE/PNG",
+            "data": "AQID"
+        }))
+        .expect("png ok");
+        assert!(matches!(
+            ok,
+            minicoding_core::model::Attachment::Image { mime, data }
+                if mime == "image/png" && data == vec![1, 2, 3]
+        ));
     }
 }

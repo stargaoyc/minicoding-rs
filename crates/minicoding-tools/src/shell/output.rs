@@ -71,9 +71,10 @@ impl Tool for ShellOutput {
     fn execute(
         &self,
         params: serde_json::Value,
-        _ctx: &minicoding_core::tool::ToolContext,
+        ctx: &minicoding_core::tool::ToolContext,
     ) -> BoxFuture<'_, Result<ToolResult, ToolError>> {
         let store = Arc::clone(&self.store);
+        let max_bytes = ctx.max_output_bytes;
         Box::pin(async move {
             let shell_id: String = params
                 .get("shell_id")
@@ -81,15 +82,26 @@ impl Tool for ShellOutput {
                 .ok_or_else(|| ToolError::InvalidInput("shell_id 缺失".into()))?
                 .to_string();
             let status = store.output(shell_id).await?;
-            // 后台命令输出同样执行统一脱敏（C-04）。
-            let stdout = minicoding_core::policy::redact(&status.stdout);
-            let stderr = minicoding_core::policy::redact(&status.stderr);
-            Ok(ToolResult::ok_json(serde_json::json!({
+            // 后台命令输出统一脱敏（C-04）并受 `ctx.max_output_bytes` 约束（C-07），同时为非空 stderr 预留配额。
+            let stdout_redacted = minicoding_core::policy::redact(&status.stdout);
+            let stderr_redacted = minicoding_core::policy::redact(&status.stderr);
+            let stderr_reserve = if stderr_redacted.is_empty() {
+                0
+            } else {
+                stderr_redacted.len().min(max_bytes / 4)
+            };
+            let stdout_budget = max_bytes.saturating_sub(stderr_reserve);
+            let (stdout, out_trunc) = crate::util::truncate_output(stdout_redacted, stdout_budget);
+            let stderr_budget = max_bytes.saturating_sub(stdout.len());
+            let (stderr, err_trunc) = crate::util::truncate_output(stderr_redacted, stderr_budget);
+            let mut result = ToolResult::ok_json(serde_json::json!({
                 "stdout": stdout,
                 "stderr": stderr,
                 "exited": status.exited,
                 "exit_code": status.exit_code,
-            })))
+            }));
+            result.metadata.truncated = out_trunc || err_trunc;
+            Ok(result)
         })
     }
 
@@ -225,5 +237,59 @@ mod tests {
             RenderIntent::Json { .. } => {}
             other => panic!("expected Json, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn output_caps_stdout_and_stderr_to_max_output_bytes() {
+        struct StubStore;
+        impl BackgroundShellStore for StubStore {
+            fn spawn(
+                &self,
+                _command: String,
+                _workdir: String,
+                _env: std::collections::HashMap<String, String>,
+                _sandbox: Option<super::super::background::SpawnSandbox>,
+                _max_output_bytes: usize,
+            ) -> BoxFuture<'_, Result<String, ToolError>> {
+                Box::pin(async { Ok("s1".to_string()) })
+            }
+            fn output(
+                &self,
+                _shell_id: String,
+            ) -> BoxFuture<'_, Result<crate::shell::BackgroundShellStatus, ToolError>> {
+                Box::pin(async {
+                    Ok(crate::shell::BackgroundShellStatus {
+                        stdout: "o".repeat(500),
+                        stderr: "e".repeat(200),
+                        exited: true,
+                        exit_code: Some(1),
+                    })
+                })
+            }
+            fn kill(&self, _shell_id: String) -> BoxFuture<'_, Result<(), ToolError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let tool = ShellOutput::new(Arc::new(StubStore));
+        let mut ctx = make_ctx();
+        ctx.max_output_bytes = 120;
+        let res = tool
+            .execute(serde_json::json!({"shell_id": "s1"}), &ctx)
+            .await
+            .expect("output ok");
+        assert!(res.metadata.truncated);
+        let ToolContent::Json(v) = res.content else {
+            panic!("expected json");
+        };
+        let out_s = v["stdout"].as_str().unwrap();
+        let err_s = v["stderr"].as_str().unwrap();
+        assert!(out_s.len() <= 120);
+        assert!(err_s.len() <= 120);
+        assert!(out_s.len() + err_s.len() <= 120);
+        assert!(
+            !err_s.is_empty(),
+            "stderr must retain reserved quota when stdout is huge"
+        );
     }
 }

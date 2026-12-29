@@ -3783,6 +3783,32 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #168 failed: must redact/sanitize/cap skill.read output, sanitize skill name & when_to_use in SkillContributor, sort & strictly read SKILL.md in DiskSkillStore, and sort WalkBuilder in fs/list.rs::list_recursive",
     )
 
+    # 169. Sixtieth-Pass Safe `killpg` Positive-PGID Guard, Bounded `shell.output`, Multi-Brace/Sorted/Sanitized
+    # `ScopedRulesContributor` & Pre-Decode ACP Image MIME Allowlist:
+    # - Guard `libc::killpg(pgid, SIGKILL)` with `pgid > 0` in `tools/src/shell/background.rs` (no `-1` fallback);
+    # - Cap `stdout` & `stderr` against `ctx.max_output_bytes` with stderr quota reserve & `metadata.truncated`
+    #   in `tools/src/shell/output.rs` (C-07);
+    # - Support bounded multi-brace glob expansion (`MAX_BRACE_EXPANSIONS = 32`), sorted `collect_rule_md_files`,
+    #   header metadata sanitization (`sanitize_inline_meta`), and single-rule total-byte capping in `scoped_rules.rs`;
+    # - Enforce `ALLOWED_ACP_IMAGE_MIMES` before Base64 decoding in `server/acp_wire.rs::parse_acp_image_block` (C-07).
+    bg_60 = strip_test_module(read_text("crates/minicoding-tools/src/shell/background.rs"))
+    out_60 = strip_test_module(read_text("crates/minicoding-tools/src/shell/output.rs"))
+    scoped_60 = strip_test_module(read_text("crates/minicoding-core/src/prompt/contributors/scoped_rules.rs"))
+    acp_wire_60 = strip_test_module(read_text("crates/minicoding-app/src/server/acp_wire.rs"))
+    record(
+        "sixtieth_pass_safe_killpg_bounded_shell_output_multibrace_scoped_rules_and_acp_mime_precheck",
+        "unwrap_or(-1), libc::SIGKILL" not in bg_60
+        and "&& pgid > 0" in bg_60
+        and "let max_bytes = ctx.max_output_bytes;" in out_60
+        and "result.metadata.truncated = out_trunc || err_trunc;" in out_60
+        and "const MAX_BRACE_EXPANSIONS: usize = 32;" in scoped_60
+        and "fn sanitize_inline_meta(" in scoped_60
+        and "paths.sort();" in scoped_60
+        and "const ALLOWED_ACP_IMAGE_MIMES:" in acp_wire_60
+        and "!ALLOWED_ACP_IMAGE_MIMES.contains(&norm_mime.as_str())" in acp_wire_60,
+        "Invariant #169 failed: must require pgid > 0 before killpg in shell/background.rs, cap stdout/stderr in shell/output.rs, support bounded multi-brace expansion + sorted walk + header sanitization in scoped_rules.rs, and validate ALLOWED_ACP_IMAGE_MIMES before decoding in acp_wire.rs",
+    )
+
     return checks
 
 
