@@ -120,6 +120,47 @@ fn env_or_home(env_key: &str, default_rel: &str, home: Option<&Path>) -> Option<
     home.map(|h| h.join(default_rel))
 }
 
+/// 校验拟加入 `$HOME` 只读白名单的工具链路径安全且未退化为宽根目录：
+/// - 必须为绝对路径、不含 `..` 且非文件系统根（`/`）；
+/// - 绝不允许等于或包含 `$HOME`（防止误配 `CARGO_HOME=$HOME` / `GOPATH=/` 在 Seatbelt/Landlock 中把整个主目录重新放行）；
+/// - 拒绝顶层敏感凭证目录名（`.ssh`/`.aws`/`.gnupg`/`.docker`/`.kube`）。
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+fn is_safe_home_allow_path(candidate: &Path, home: Option<&Path>) -> bool {
+    if !candidate.is_absolute()
+        || candidate.parent().is_none()
+        || candidate
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    if let Some(name) = candidate.file_name().and_then(|n| n.to_str())
+        && matches!(
+            name.to_ascii_lowercase().as_str(),
+            ".ssh" | ".aws" | ".gnupg" | ".docker" | ".kube"
+        )
+    {
+        return false;
+    }
+    let canon_candidate = std::fs::canonicalize(candidate).ok();
+    if let Some(ref cc) = canon_candidate
+        && cc.parent().is_none()
+    {
+        return false;
+    }
+    if let Some(h) = home {
+        if h.starts_with(candidate) {
+            return false;
+        }
+        if let (Ok(ch), Some(cc)) = (std::fs::canonicalize(h), canon_candidate.as_ref())
+            && ch.starts_with(cc)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// HOME 下的细粒度只读白名单（A3；Linux landlock RO 规则与 macOS Seatbelt 共用，
 ///   修复后跨平台）。
 ///
@@ -158,7 +199,7 @@ pub fn home_read_allow_paths() -> Vec<PathBuf> {
 
     let mut allow: Vec<PathBuf> = Vec::with_capacity(candidates.len());
     for c in candidates.into_iter().flatten() {
-        if c.exists() && !allow.contains(&c) {
+        if c.exists() && is_safe_home_allow_path(&c, home.as_deref()) && !allow.contains(&c) {
             allow.push(c);
         }
     }
@@ -485,5 +526,27 @@ mod tests {
             paths.contains(&custom_cargo),
             "$CARGO_HOME 优先于 ~/.cargo 默认值"
         );
+    }
+
+    #[test]
+    fn is_safe_home_allow_path_rejects_root_home_ancestors_and_cred_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let fake_home = tmp.path().join("user");
+        let safe_cargo = fake_home.join(".cargo");
+        let bad_ssh = fake_home.join(".ssh");
+        std::fs::create_dir_all(&safe_cargo).unwrap();
+        std::fs::create_dir_all(&bad_ssh).unwrap();
+
+        assert!(is_safe_home_allow_path(&safe_cargo, Some(&fake_home)));
+        assert!(!is_safe_home_allow_path(&fake_home, Some(&fake_home)));
+        assert!(!is_safe_home_allow_path(tmp.path(), Some(&fake_home)));
+        assert!(!is_safe_home_allow_path(&bad_ssh, Some(&fake_home)));
+        assert!(!is_safe_home_allow_path(
+            Path::new("relative/.cargo"),
+            Some(&fake_home)
+        ));
+        if let Some(root) = fake_home.ancestors().last() {
+            assert!(!is_safe_home_allow_path(root, Some(&fake_home)));
+        }
     }
 }

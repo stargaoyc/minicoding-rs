@@ -3528,6 +3528,32 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #159 failed: must canonicalize & reject symlinks/.. in linux.rs TMPDIR, use fail-closed read_file_strict_bounded_utf8 across all 7 policy/config/migration parsers, and emit bounded prefix for oversized first lines in spill.rs",
     )
 
+    # 160. Fifty-First-Pass Bare-Wrapper Panic Fix, Wrapper-Aware Process-Sub Remote Exec & Trust-Handoff Shell Guard,
+    # Read-Only Git Sensitive Path/Config Guard & Safe `HOME` Allowlist Bounds:
+    # - Return `false` safely when `verb_idx >= lowered.len()` (e.g. bare `env` / `env FOO=1` / `timeout 5`) before
+    #   slicing `verb_idx + 1`, move `process_sub_fetches_remote` after `strip_wrapper_prefix`, and block shell
+    #   writes to `.mcp.json`/`.claude`/`.cursor`/`.idea` in `shell_ast/analyzer.rs`;
+    # - Guard `is_harmless_git_command` (`shell_ast/analyzer_allow.rs`) against sensitive/outside paths (`HEAD:.env`,
+    #   `.env`, `../outside`) and sensitive/wide `git config` reads (`--global --list`, `credential.*`, `insteadof`);
+    # - Filter `home_read_allow_paths()` through `is_safe_home_allow_path` in `sandbox/src/hardening.rs` so
+    #   misconfigured `CARGO_HOME=$HOME` / `GOPATH=/` can never re-expose `$HOME` or `/`.
+    analyzer_51 = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/analyzer.rs"))
+    allow_51 = strip_test_module(read_text("crates/minicoding-core/src/policy/engine/shell_ast/analyzer_allow.rs"))
+    hardening_51 = strip_test_module(read_text("crates/minicoding-sandbox/src/hardening.rs"))
+    record(
+        "fifty_first_pass_shell_ast_bare_wrapper_panic_process_sub_git_sensitive_and_home_allow_bounds",
+        "if verb_idx >= lowered.len() {" in analyzer_51
+        and "process_sub_fetches_remote(verb_base, &cmd.words[verb_idx + 1..])" in analyzer_51
+        and '".mcp.json"' in analyzer_51
+        and '".claude"' in analyzer_51
+        and "fn git_arg_targets_outside_or_sensitive(" in allow_51
+        and "fn git_config_key_is_sensitive(" in allow_51
+        and "saw_wide_scope" in allow_51
+        and "fn is_safe_home_allow_path(" in hardening_51
+        and "is_safe_home_allow_path(&c, home.as_deref())" in hardening_51,
+        "Invariant #160 failed: must guard verb_idx >= lowered.len() panic, check wrapped process_sub_fetches_remote + .mcp.json/.claude/.cursor/.idea in analyzer.rs, guard sensitive git paths/config in analyzer_allow.rs, and bound home_read_allow_paths via is_safe_home_allow_path in hardening.rs",
+    )
+
     return checks
 
 

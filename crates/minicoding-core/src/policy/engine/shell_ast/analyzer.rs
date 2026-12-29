@@ -193,6 +193,13 @@ fn targets_shell_escape_carrier(path: &str) -> bool {
         .map(|s| s.trim_end_matches(['.', ' ']))
         .filter(|s| !s.is_empty() && *s != ".")
         .collect();
+    if comps.last().is_some_and(|&last| last == ".mcp.json")
+        || comps
+            .iter()
+            .any(|c| matches!(*c, ".claude" | ".cursor" | ".idea"))
+    {
+        return true;
+    }
     comps.windows(2).any(|w| {
         (matches!(w[0], ".venv" | "venv") && matches!(w[1], "bin" | "scripts"))
             || (w[0] == "node_modules" && w[1] == ".bin")
@@ -240,9 +247,6 @@ fn simple_hits_blacklist(cmd: &SimpleCommand, eval_depth: usize) -> bool {
     if cmd.words.is_empty() {
         return false;
     }
-    if process_sub_fetches_remote(cmd) {
-        return true;
-    }
 
     let lowered: Vec<String> = cmd.words.iter().map(word_lower_for_analysis).collect();
     let raw_words: Vec<String> = cmd.words.iter().map(|w| w.unquoted.clone()).collect();
@@ -254,8 +258,16 @@ fn simple_hits_blacklist(cmd: &SimpleCommand, eval_depth: usize) -> bool {
         .skip(start)
         .find(|(_, t)| !t.starts_with('-'))
         .map_or(start, |(i, _)| i);
-    let verb = lowered.get(verb_idx).map_or_default(String::as_str);
+    // 仅有包装器/环境变量赋值而无后续命令（如 `env` / `env FOO=1` / `timeout 5`）时直接安全返回，
+    // 防止后续 `&lowered[verb_idx + 1..]` 发生越界 panic。
+    if verb_idx >= lowered.len() {
+        return false;
+    }
+    let verb = lowered[verb_idx].as_str();
     let verb_base = normalize_verb_base(verb);
+    if process_sub_fetches_remote(verb_base, &cmd.words[verb_idx + 1..]) {
+        return true;
+    }
 
     if SHELL_BINARIES.contains(&verb_base)
         && let Some(c_pos) = lowered
@@ -305,16 +317,12 @@ fn simple_hits_blacklist(cmd: &SimpleCommand, eval_depth: usize) -> bool {
     )
 }
 
-fn process_sub_fetches_remote(cmd: &SimpleCommand) -> bool {
-    let head_lower = word_lower_for_analysis(&cmd.words[0]);
-    let head_base = normalize_verb_base(&head_lower);
-    (SHELL_BINARIES.contains(&head_base)
-        || INTERPRETER_BINARIES.contains(&head_base)
-        || matches!(head_base, "source" | "."))
-        && cmd
-            .words
+fn process_sub_fetches_remote(verb_base: &str, arg_words: &[Word]) -> bool {
+    (SHELL_BINARIES.contains(&verb_base)
+        || INTERPRETER_BINARIES.contains(&verb_base)
+        || matches!(verb_base, "source" | "."))
+        && arg_words
             .iter()
-            .skip(1)
             .flat_map(|w| w.process_subs.iter())
             .any(|(_, sub_prog)| program_invokes_fetcher(sub_prog))
 }

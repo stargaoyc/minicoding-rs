@@ -213,7 +213,45 @@ pub(crate) fn is_safe_auto_dev_command(tool: &str, input: &Value) -> bool {
     }
 }
 
-/// 严格校验只读 `git` 子命令参数：拒绝所有外部执行/写配置/跨目录 flag 及写子操作。
+/// 检查只读 `git` 子命令参数是否指向工作区外路径或敏感文件（含 `rev:path` 形态，如 `HEAD:.env`、`:credentials`）。
+fn git_arg_targets_outside_or_sensitive(arg: &str) -> bool {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return false;
+    }
+    if arg_targets_outside_or_sensitive("git", trimmed) {
+        return true;
+    }
+    if let Some((_, path_part)) = trimmed.split_once(':')
+        && arg_targets_outside_or_sensitive("git", path_part)
+    {
+        return true;
+    }
+    false
+}
+
+/// 判定 `git config` 查询键是否可能泄露凭证、token 或外部执行钩子配置。
+fn git_config_key_is_sensitive(key: &str) -> bool {
+    let low = key.trim().to_ascii_lowercase();
+    [
+        "credential",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "apikey",
+        "api_key",
+        "insteadof",
+        "extraheader",
+        "sshcommand",
+        "fsmonitor",
+        "hookspath",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
+/// 严格校验只读 `git` 子命令参数：拒绝所有外部执行/写配置/跨目录 flag、敏感路径与写子操作。
 fn is_harmless_git_command(args: &[&str]) -> bool {
     let Some(&sub) = args.first() else {
         return false;
@@ -239,7 +277,9 @@ fn is_harmless_git_command(args: &[&str]) -> bool {
     }
     let rest = &args[1..];
     match sub {
-        "status" | "diff" | "log" | "show" => true,
+        "status" | "diff" | "log" | "show" => {
+            !rest.iter().any(|a| git_arg_targets_outside_or_sensitive(a))
+        }
         "branch" => rest.iter().all(|a| {
             matches!(
                 *a,
@@ -263,7 +303,8 @@ fn is_harmless_git_command(args: &[&str]) -> bool {
         "config" => {
             let mut saw_read_flag = false;
             let mut saw_list = false;
-            let mut positional = 0usize;
+            let mut saw_wide_scope = false;
+            let mut positional: Vec<&str> = Vec::new();
             for a in rest {
                 match *a {
                     "--list" | "-l" => {
@@ -273,19 +314,21 @@ fn is_harmless_git_command(args: &[&str]) -> bool {
                     "--get" | "--get-all" | "--get-regexp" => {
                         saw_read_flag = true;
                     }
-                    "--show-origin" | "--show-scope" | "--local" | "--global" | "--system"
-                    | "--null" | "-z" => {}
+                    "--global" | "--system" => {
+                        saw_wide_scope = true;
+                    }
+                    "--show-origin" | "--show-scope" | "--local" | "--null" | "-z" => {}
                     flag if flag.starts_with('-') => return false,
-                    _ => positional += 1,
+                    key => positional.push(key),
                 }
             }
             if !saw_read_flag {
                 return false;
             }
             if saw_list {
-                positional == 0
+                positional.is_empty() && !saw_wide_scope
             } else {
-                positional == 1
+                positional.len() == 1 && !git_config_key_is_sensitive(positional[0])
             }
         }
         _ => false,
