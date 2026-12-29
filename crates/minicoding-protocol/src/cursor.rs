@@ -187,11 +187,22 @@ impl EventCursor {
         }
     }
 
+    /// 返回内存 ring buffer 中所有 `seq > after_seq` 的克隆事件（供 durable recovery 无缝衔接重启后非持久化实时事件）。
+    #[must_use]
+    pub fn buffered_after(&self, after_seq: u64) -> Vec<(u64, serde_json::Value)> {
+        self.buffer
+            .iter()
+            .filter(|(seq, _)| *seq > after_seq)
+            .map(|(seq, ev)| (*seq, ev.clone()))
+            .collect()
+    }
+
     /// 三态重放分类（供 server 区分 buffer / durable / unrecoverable）。
     #[must_use]
     pub fn classify_replay(&self, after_seq: u64) -> ReplayOutcome<'_> {
-        // 服务重启后内存 buffer 为空但存在更早持久化区间时，直接路由至 durable recovery。
-        if after_seq > 0 && self.buffer.is_empty() && after_seq < self.seeded_durable {
+        // 服务重启后只要客户端断点落在重启前已持久化区间内（`after_seq < seeded_durable`），
+        // 无论内存 buffer 是否已写入新事件，都必须先走 durable recovery，防止静默丢失 `after_seq+1..=seeded_durable`。
+        if after_seq > 0 && after_seq < self.seeded_durable {
             return ReplayOutcome::NeedsDurable;
         }
         // 仅当 after_seq 落在真正被 ring buffer 淘汰的区间内，才转交 durable recovery 或判不可恢复；
@@ -370,5 +381,22 @@ mod tests {
             cursor.classify_replay(10),
             ReplayOutcome::Buffer(ref v) if v.is_empty()
         ));
+    }
+
+    #[test]
+    fn post_restart_non_empty_buffer_still_routes_older_cursor_to_durable() {
+        let mut cursor = EventCursor::new(64);
+        cursor.seed(10);
+        // 重启后已推入 1 条新的内存事件（buffer 不再为空，但 6..=10 仅存在于 EventStore）
+        let s11 = cursor.push(serde_json::json!({"type": "tool_call_started"}));
+        assert_eq!(s11, 11);
+        assert!(matches!(
+            cursor.classify_replay(5),
+            ReplayOutcome::NeedsDurable
+        ));
+        assert_eq!(cursor.translate_cursor_to_durable(5), Some(5));
+        let tail = cursor.buffered_after(10);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].0, 11);
     }
 }

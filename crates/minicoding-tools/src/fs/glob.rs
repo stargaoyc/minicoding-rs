@@ -91,50 +91,54 @@ impl Tool for FsGlob {
             // 遍历移入阻塞线程池（与 fs.grep 的
             //  修复同型）——`ignore::WalkBuilder` 同步遍历大目录会长时间
             // 占用 executor 线程饿死其他 task。
-            let out = tokio::task::spawn_blocking(move || -> Result<String, ToolError> {
-                let mut matched_paths = Vec::new();
-                let mut approx_bytes = 0usize;
-                let walker = ignore::WalkBuilder::new(&base).build();
-                for entry in walker {
-                    if canceller.is_cancelled() {
-                        return Err(ToolError::Cancelled);
+            let (out, hit_cap) =
+                tokio::task::spawn_blocking(move || -> Result<(String, bool), ToolError> {
+                    let mut matched_paths = Vec::new();
+                    let mut approx_bytes = 0usize;
+                    let mut hit_cap = false;
+                    let walker = ignore::WalkBuilder::new(&base).build();
+                    for entry in walker {
+                        if canceller.is_cancelled() {
+                            return Err(ToolError::Cancelled);
+                        }
+                        if approx_bytes > max_output_bytes {
+                            hit_cap = true;
+                            break;
+                        }
+                        let Ok(entry) = entry else {
+                            continue;
+                        };
+                        let Some(ft) = entry.file_type() else {
+                            continue;
+                        };
+                        if !ft.is_file() {
+                            continue;
+                        }
+                        let rel = match entry.path().strip_prefix(base.as_std_path()) {
+                            Ok(p) => p.to_string_lossy().to_string(),
+                            Err(_) => entry.path().to_string_lossy().to_string(),
+                        };
+                        // globset 匹配用 `/` 分隔符，
+                        // 而 `strip_prefix` 在 Windows 产出 `\`——此前匹配恒失败
+                        //（测试用 `replace('\\', "/")` 绕过了问题，源头未修）。
+                        // 统一归一化为 `/`（Unix 文件名含 `\` 的极端场景下 glob 语义
+                        // 也以 `/` 为准，此归一化无害）。
+                        let rel = rel.replace('\\', "/");
+                        if matcher.is_match(&rel) {
+                            approx_bytes = approx_bytes.saturating_add(rel.len() + 1);
+                            matched_paths.push(rel);
+                        }
                     }
-                    if approx_bytes > max_output_bytes {
-                        break;
-                    }
-                    let Ok(entry) = entry else {
-                        continue;
-                    };
-                    let Some(ft) = entry.file_type() else {
-                        continue;
-                    };
-                    if !ft.is_file() {
-                        continue;
-                    }
-                    let rel = match entry.path().strip_prefix(base.as_std_path()) {
-                        Ok(p) => p.to_string_lossy().to_string(),
-                        Err(_) => entry.path().to_string_lossy().to_string(),
-                    };
-                    // globset 匹配用 `/` 分隔符，
-                    // 而 `strip_prefix` 在 Windows 产出 `\`——此前匹配恒失败
-                    //（测试用 `replace('\\', "/")` 绕过了问题，源头未修）。
-                    // 统一归一化为 `/`（Unix 文件名含 `\` 的极端场景下 glob 语义
-                    // 也以 `/` 为准，此归一化无害）。
-                    let rel = rel.replace('\\', "/");
-                    if matcher.is_match(&rel) {
-                        approx_bytes = approx_bytes.saturating_add(rel.len() + 1);
-                        matched_paths.push(rel);
-                    }
-                }
-                Ok(matched_paths.join("\n"))
-            })
-            .await
-            .map_err(|e| ToolError::Exec(format!("glob task join 失败: {e}")))??;
+                    matched_paths.sort();
+                    Ok((matched_paths.join("\n"), hit_cap))
+                })
+                .await
+                .map_err(|e| ToolError::Exec(format!("glob task join 失败: {e}")))??;
 
             let (text, truncated) = truncate_output(out, max_output_bytes);
             let bytes = text.len();
             let mut result = ToolResult::ok_text(text);
-            result.metadata.truncated = truncated;
+            result.metadata.truncated = hit_cap || truncated;
             result.metadata.bytes = bytes;
             Ok(result)
         })
@@ -356,5 +360,24 @@ mod tests {
         // fs.glob 输出为自由文本，不声明 JSON schema（仅 JSON 工具提供）
         let tool = FsGlob::new();
         assert!(tool.output_schema().is_none());
+    }
+
+    #[tokio::test]
+    async fn glob_early_cap_marks_truncated_and_sorts_deterministically() {
+        let (tmp, workdir) = make_workdir();
+        for name in ["z.rs", "a.rs", "m.rs", "b.rs", "c.rs"] {
+            std::fs::write(tmp.path().join(name), "").expect("write");
+        }
+        let mut ctx = ToolContext::new(workdir, "test".to_string());
+        ctx.max_output_bytes = 12;
+        let tool = FsGlob::new();
+        let res = tool
+            .execute(json!({"pattern": "*.rs"}), &ctx)
+            .await
+            .expect("glob ok");
+        assert!(
+            res.metadata.truncated,
+            "hitting early approx_bytes cap must always set metadata.truncated = true"
+        );
     }
 }

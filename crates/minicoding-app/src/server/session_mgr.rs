@@ -217,7 +217,8 @@ impl ServerSession {
             return None;
         }
 
-        // Map persisted durable_seq back into the live cursor sequence space so SSE `id:` stays monotonic.
+        // Map persisted durable_seq back into the live cursor sequence space so SSE `id:` stays monotonic,
+        // then append any newer non-persisted live ring-buffer events (`seq > max_mapped`) to avoid gaps.
         let cursor = self.cursor.lock().await;
         let mut result = Vec::with_capacity(records.len());
         for record in records {
@@ -226,6 +227,8 @@ impl ServerSession {
             let json = serde_json::to_value(&kind).unwrap_or(serde_json::Value::Null);
             result.push((mapped_seq, json));
         }
+        let max_mapped = result.last().map_or(after_seq, |(s, _)| *s);
+        result.extend(cursor.buffered_after(max_mapped));
         Some(result)
     }
 }

@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 157,
-    "total": 157,
+    "passed": 158,
+    "total": 158,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -649,6 +649,10 @@
       "forty_eighth_pass_http_cross_origin_key_guard_restore_race_multi_anchor_redo_and_web_mime_safety": {
         "passed": true,
         "detail": "Invariant #157 failed: must block cross-origin remote api_base & non-dir workdir in http.rs/http_guard.rs (<900 LOC), eliminate restore race/duplicate mode events/stale # Panics in session_mgr.rs, preserve multi-step popped anchors in rt_checkpoint.rs, wrap saveWebSettings in try/catch, and enforce raster MIME allowlist in MessageBubble.tsx"
+      },
+      "forty_ninth_pass_cursor_post_restart_durable_worktree_strict_hook_glob_cap_and_tui_deny_always": {
+        "passed": true,
+        "detail": "Invariant #158 failed: must route post-restart cursor < seeded_durable to NeedsDurable + append buffered_after, harden worktree.rs setup hook with strict read/2s stderr timeout/git stderr redaction, sort & report early cap in fs/glob.rs, and wire d/D DenyAlways in tui/app.rs"
       }
     }
   }

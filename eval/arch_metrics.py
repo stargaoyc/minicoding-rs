@@ -3463,6 +3463,34 @@ def evaluate_invariants() -> dict[str, dict]:
         "Invariant #157 failed: must block cross-origin remote api_base & non-dir workdir in http.rs/http_guard.rs (<900 LOC), eliminate restore race/duplicate mode events/stale # Panics in session_mgr.rs, preserve multi-step popped anchors in rt_checkpoint.rs, wrap saveWebSettings in try/catch, and enforce raster MIME allowlist in MessageBubble.tsx",
     )
 
+    # 158. Forty-Ninth-Pass Post-Restart SSE Durable Replay Continuity, Worktree Setup Hook Strict Read & Pipe Drain,
+    # Deterministic `fs.glob` Early-Cap Truncation Flag & TUI `D` (`DenyAlways`) Permission Shortcut:
+    # - Always route `after_seq > 0 && after_seq < seeded_durable` to `NeedsDurable` in `protocol/src/cursor.rs`
+    #   even after new live events enter the ring buffer, and append `buffered_after(max_mapped)` in `session_mgr.rs::replay_after`;
+    # - Switch `tools/src/worktree.rs` setup hook read to `read_file_strict_bounded_utf8`, bound stderr drain with
+    #   2s timeout + `abort()`, redact git worktree/cherry-pick/merge stderr (C-04), and clean stale `NoopSubagentRunner` docs;
+    # - Track `hit_cap` & deterministically sort results in `tools/src/fs/glob.rs`;
+    # - Wire `d`/`D` -> `Decision::DenyAlways` in `app/src/tui/app.rs::handle_permission_key` and clean stale doc comment.
+    cursor_49 = strip_test_module(read_text("crates/minicoding-protocol/src/cursor.rs"))
+    sess_mgr_49 = strip_test_module(read_text("crates/minicoding-app/src/server/session_mgr.rs"))
+    worktree_49 = strip_test_module(read_text("crates/minicoding-tools/src/worktree.rs"))
+    fs_glob_49 = strip_test_module(read_text("crates/minicoding-tools/src/fs/glob.rs"))
+    tui_app_49 = strip_test_module(read_text("crates/minicoding-app/src/tui/app.rs"))
+    record(
+        "forty_ninth_pass_cursor_post_restart_durable_worktree_strict_hook_glob_cap_and_tui_deny_always",
+        "pub fn buffered_after(" in cursor_49
+        and "if after_seq > 0 && after_seq < self.seeded_durable {" in cursor_49
+        and "cursor.buffered_after(max_mapped)" in sess_mgr_49
+        and "read_file_strict_bounded_utf8(" in worktree_49
+        and "Duration::from_secs(2), &mut stderr_task" in worktree_49
+        and worktree_49.count("minicoding_core::policy::redact(") >= 4
+        and "matched_paths.sort();" in fs_glob_49
+        and "result.metadata.truncated = hit_cap || truncated;" in fs_glob_49
+        and "PromptOption::DenyAlways" in tui_app_49
+        and "Decision::DenyAlways(" in tui_app_49,
+        "Invariant #158 failed: must route post-restart cursor < seeded_durable to NeedsDurable + append buffered_after, harden worktree.rs setup hook with strict read/2s stderr timeout/git stderr redaction, sort & report early cap in fs/glob.rs, and wire d/D DenyAlways in tui/app.rs",
+    )
+
     return checks
 
 

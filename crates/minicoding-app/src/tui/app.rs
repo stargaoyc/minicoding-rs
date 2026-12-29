@@ -642,20 +642,26 @@ impl App {
         }
     }
 
-    /// 处理权限弹窗按键：y/a 允许，n/d 拒绝，Esc 拒绝。
+    /// 处理权限弹窗按键：y/a 允许，n/d 拒绝（`d` 在支持 `DenyAlways` 时永久拒绝），Esc 拒绝。
     fn handle_permission_key(&mut self, key: &KeyEvent) {
         if key.kind != KeyEventKind::Press {
             return;
         }
         let pending = self.pending_permission.take();
         let Some(p) = pending else { return };
-        // `a` 仅在 prompt 提供 AllowAlways 选项时映射 Always
-        // （C-23：受保护文件的 restricted ask 不含该选项，`a` 退化为一次性 Allow）
+        // `a` / `d` 仅在 prompt 提供对应 Always 选项时映射 Always
+        // （C-23：受保护文件的 restricted ask 不含 AllowAlways，`a` 退化为一次性 Allow）
         let always_offered = p.prompt.options.contains(&PromptOption::AllowAlways);
-        let decision = match (key.code, always_offered) {
-            (KeyCode::Char('a' | 'A'), true) => Decision::AllowAlways,
-            (KeyCode::Char('y' | 'Y'), _) | (KeyCode::Char('a' | 'A'), false) => Decision::Allow,
-            (KeyCode::Char('n' | 'N') | KeyCode::Esc, _) => Decision::Deny("用户拒绝".to_string()),
+        let deny_always_offered = p.prompt.options.contains(&PromptOption::DenyAlways);
+        let decision = match key.code {
+            KeyCode::Char('a' | 'A') if always_offered => Decision::AllowAlways,
+            KeyCode::Char('y' | 'Y' | 'a' | 'A') => Decision::Allow,
+            KeyCode::Char('d' | 'D') if deny_always_offered => {
+                Decision::DenyAlways("用户永久拒绝".to_string())
+            }
+            KeyCode::Char('n' | 'N' | 'd' | 'D') | KeyCode::Esc => {
+                Decision::Deny("用户拒绝".to_string())
+            }
             _ => {
                 // 未识别按键，放回 pending 等待下次按键
                 self.pending_permission = Some(p);
@@ -668,9 +674,7 @@ impl App {
     /// 提交输入：发送给 Runtime 桥接，加入历史。
     ///
     /// 斜杠命令（F3）在 UI 侧拦截：解析命中 [`SlashCommand`] 后不启动 turn，
-    /// 纯 UI 命令（`/help`、`/clear`）就地执行；需要 Runtime 数据的命令因
-    /// `App` 仅持有 `ui_tx`（现有 `UiCommand` 无查询变体，桥接层不在本次
-    /// 改动范围）诚实降级为 System 提示行。
+    /// 纯 UI 命令（`/help`、`/clear`）就地执行，其余命令经 `UiCommand` 投递给 `SessionHandle`。
     fn submit_input(&mut self) {
         if self.is_turning {
             // 运行中放行轮中纠偏（/steer）与只读查询命令（/status /cost /tokens /context /help），
