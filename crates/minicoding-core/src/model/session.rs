@@ -23,7 +23,7 @@ pub struct SessionMeta {
     /// 会话摘要（首条用户消息或 LLM 生成摘要，供侧边栏展示；可能为空）。
     #[serde(default)]
     pub summary: Option<String>,
-    /// 任务列表（跨压缩保留，见 `design.md` §18.5、C-31）。
+    /// 任务列表（跨上下文压缩保留，见 `docs/rules.md` C-31）。
     ///
     /// 任务列表存 `SessionMeta` 而非 `messages`，不受上下文压缩管道影响；
     /// Runtime 负责在 `TaskStore` 与该字段间同步状态。

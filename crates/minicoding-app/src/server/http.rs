@@ -20,8 +20,8 @@
 //! POST   /sessions/{id}/workspace           → WorkspaceSwitch（Ask 审批）
 //! ```
 //!
-//! Workspace 端点见 `design.md` §26.9：只读浏览经 `resolve_path` 校验路径边界
-//! 并对敏感文件应用脱敏；切换工作区经 `Runtime::switch_workdir` 审批并同步所有锚点。
+//! Workspace 端点：只读浏览经 `resolve_path` 校验路径边界并对敏感文件应用脱敏；
+//! 切换工作区经 `Runtime::switch_workdir` 审批并同步所有锚点。
 
 use crate::server::runtime_builder::ServerRuntimeParams;
 use crate::server::session_mgr::{SessionManager, SessionManagerError};
@@ -51,6 +51,7 @@ mod http_types;
 use http_guard::constant_time_eq;
 use http_guard::{
     apply_auth_guard, apply_host_guard, resolve_session_workdir, validate_session_api_base,
+    validate_session_create_params,
 };
 #[cfg(test)]
 use http_types::is_local_origin;
@@ -92,7 +93,7 @@ fn default_params(cfg: &ServerConfig) -> ServerRuntimeParams {
     params
 }
 
-/// `SendUserMessage` 请求 body（支持多模态附件与 `context_hint`，RFC-0005 Track D）。
+/// `SendUserMessage` 请求 body（支持多模态附件与 `context_hint`）。
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 struct SendMessageBody {
@@ -105,13 +106,10 @@ struct SendMessageBody {
 
 /// 构造 axum Router。
 ///
-/// `web_dir` 设为 `Some(dir)` 时在 API/SSE 路由之外挂载 `ServeDir`（M9 `--web`，
-/// 见 `design.md` §26.7），未匹配静态文件的路径 fallback 到 `index.html`（SPA
-/// history 路由）。
-///
-/// `cors_origins` 空列表 = 默认仅允许**本机来源**（`localhost`/`127.0.0.1`/`[::1]`，任意
-/// 端口——开发默认，S2 防浏览器 drive-by）；非空 = 仅允许列出的精确来源
-/// （生产部署，M9 `--cors-origin`，见 `design.md` §26.6）。`*` 通配不再支持。
+/// `web_dir` 设为 `Some(dir)` 时在 API/SSE 路由之外挂载 `ServeDir`（`--web`），
+/// 未匹配静态文件的路径 fallback 到 `index.html`（SPA history 路由）。
+/// `cors_origins` 空列表默认仅允许本机来源（`localhost`/`127.0.0.1`/`[::1]`）；
+/// 非空时仅允许精确列出的来源（`--cors-origin`），不支持 `*` 通配。
 fn build_router(
     state: AppState,
     web_dir: Option<&Utf8PathBuf>,
@@ -313,6 +311,12 @@ async fn create_session(
     State(state): State<AppState>,
     Json(body): Json<CreateSessionBody>,
 ) -> Result<Json<CreateSessionResponse>, HttpError> {
+    validate_session_create_params(
+        body.model.as_deref(),
+        body.small_model.as_deref(),
+        body.timeout_sec,
+        body.turn_timeout_sec,
+    )?;
     // Canonicalize & verify workdir is a directory off-thread via http_guard so OS sandbox anchors match C-03.
     let canonical_workdir = resolve_session_workdir(body.workdir.as_deref()).await?;
     let default = state.mgr.default_params();
@@ -552,13 +556,21 @@ fn validate_send_message_body(body: &SendMessageBody, empty_msg: &str) -> Result
         });
     }
     for att in &body.attachments {
-        if let minicoding_core::model::Attachment::Image { data, .. } = att
-            && data.len() > minicoding_core::runtime::MAX_IMAGE_ATTACHMENT_BYTES
-        {
-            return Err(HttpError {
-                status: axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-                message: "单张图片附件不能超过 4 MiB".to_string(),
-            });
+        if let minicoding_core::model::Attachment::Image { mime, data } = att {
+            if !minicoding_core::runtime::is_allowed_image_mime(mime) {
+                return Err(HttpError {
+                    status: axum::http::StatusCode::BAD_REQUEST,
+                    message: format!(
+                        "不支持的图片 MIME 类型 `{mime}`（仅允许 image/png, image/jpeg, image/webp, image/gif）"
+                    ),
+                });
+            }
+            if data.len() > minicoding_core::runtime::MAX_IMAGE_ATTACHMENT_BYTES {
+                return Err(HttpError {
+                    status: axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                    message: "单张图片附件不能超过 4 MiB".to_string(),
+                });
+            }
         }
     }
     Ok(())

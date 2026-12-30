@@ -184,6 +184,33 @@ pub(super) async fn resolve_session_workdir(
         })
 }
 
+/// 校验 `POST /sessions` 的模型名与超时参数边界（拦截控制字符、超长模型名与 0 秒超时）。
+pub(super) fn validate_session_create_params(
+    model: Option<&str>,
+    small_model: Option<&str>,
+    timeout_sec: Option<u64>,
+    turn_timeout_sec: Option<u64>,
+) -> Result<(), super::HttpError> {
+    for (field, raw) in [("model", model), ("small_model", small_model)] {
+        if let Some(m) = raw {
+            let trimmed = m.trim();
+            if trimmed.len() > 160 || m.chars().any(char::is_control) {
+                return Err(super::HttpError {
+                    status: axum::http::StatusCode::BAD_REQUEST,
+                    message: format!("{field} 名称长度不得超过 160 字符且不可包含控制字符"),
+                });
+            }
+        }
+    }
+    if timeout_sec == Some(0) || turn_timeout_sec == Some(0) {
+        return Err(super::HttpError {
+            status: axum::http::StatusCode::BAD_REQUEST,
+            message: "timeout_sec 与 turn_timeout_sec 必须大于 0".to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// 校验 `POST /sessions` 传入的自定义 `api_base`（防 SSRF 与云元数据/非 HTTP 协议注入）。
 ///
 /// 放行 `http://` 与 `https://`（含本机环回兼容网关与私网代理），拦截非 HTTP scheme、

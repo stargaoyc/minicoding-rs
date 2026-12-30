@@ -59,7 +59,7 @@ pub struct WorkspaceReadResponse {
     pub truncated: bool,
 }
 
-/// 单个文件的改动（diff 视图用，源自 `FileChangeJournal`，见 `design.md` §17.2）。
+/// 单个文件的改动（diff 视图用，由 Shadow Git 检查点派生）。
 ///
 /// 与 `minicoding_core::journal::FileChange` 的四种变体一一对应，用
 /// `kind` 标签序列化（前端据此渲染增删对比）。

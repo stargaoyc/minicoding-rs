@@ -1,11 +1,7 @@
-//! `PermissionPolicy` / `PermissionPrompter` trait（见 `api.md` §3.6）。
+//! `PermissionPolicy` / `PermissionPrompter` / `PlanModeController` trait（见 `docs/security.md`）。
 //!
-//! 决策（`PermissionPolicy`）与交互（`PermissionPrompter`）分离，解决 broadcast
-//! 事件总线无法承载点对点回复的架构缺陷（见 `design.md` §9.1）。
-//!
-//! M1 简化：不强制使用权限（单轮只读工具）。M2 完整接入。
-//! M5 接入：`PermissionMode`（Plan/AcceptEdits/Default/Auto/BypassPermissions，
-//! 见 `design.md` §16.2）+ `PlanModeController`（`plan.exit` 工具改写 Runtime 状态）。
+//! 决策（`PermissionPolicy`）与交互（`PermissionPrompter`）解耦，权限确认走点对点通道而非广播总线；
+//! `PlanModeController` 供 `plan.exit` 与运行时模式切换共享会话级 Plan 状态。
 //!
 //! 手动 `Pin<Box<dyn Future + Send>>` 返回类型保证 `dyn` 兼容。
 
@@ -59,7 +55,7 @@ pub enum PermissionMode {
     BypassPermissions,
 }
 
-/// `plan.exit` 预批准的命令（执行期跳过 prompter，见 `design.md` §16.4）。
+/// `plan.exit` 预批准的命令（执行期命中可跳过重复审批，见 `docs/rules.md` C-25）。
 ///
 /// `tool` 与 `prompt` 同时匹配时直接 `Allow`。`prompt` 为子串匹配（如
 /// `"cargo build"` 匹配 `"cargo build --release"`）。
@@ -131,12 +127,11 @@ pub enum PromptOption {
 
 /// TUI 权限询问的点对点消息。
 ///
-/// 由 `TuiPrompter`（`minicoding-policy`）通过 mpsc channel 发往 TUI 主循环，
+/// 由 `TuiPrompter` 通过 mpsc channel 发往 TUI 主循环，
 /// UI 渲染弹窗后通过 `reply` 回传 [`Decision`]，`TuiPrompter::prompt` 的 future
 /// 在 await `reply` 时挂起，工具调用阻塞但 Runtime 调度器仍可推进其他 task。
 ///
-/// 定义在 `minicoding-core` 而非 `minicoding-tui`，避免 `minicoding-policy` 反向
-/// 依赖 `minicoding-tui`（依赖方向：tui → policy → core，见 AGENTS.md §3.2）。
+/// 定义在 `minicoding-core` 中，保持单向依赖（`minicoding-app` → `minicoding-core`）。
 #[derive(Debug)]
 pub struct TuiPermissionRequest {
     /// 权限询问详情（工具名/摘要/风险/选项）。
@@ -167,7 +162,7 @@ pub trait PermissionPrompter: Send + Sync {
 /// `allowed_prompts`。引入该 trait 让工具持有 `Arc<dyn PlanModeController>`
 /// 反向调用 Runtime，避免 core 依赖 tools。
 ///
-/// Runtime 实现此 trait，工具通过它读写会话级 Plan 状态（见 `design.md` §16.4）。
+/// Runtime 实现此 trait，工具通过它读写会话级 Plan 状态（见 `docs/rules.md` C-25）。
 pub trait PlanModeController: Send + Sync {
     /// 快照当前 Plan 模式状态（mode + `allowed_prompts`）。
     fn snapshot(&self) -> BoxFuture<'_, PlanModeSnapshot>;

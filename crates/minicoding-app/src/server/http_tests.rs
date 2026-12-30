@@ -432,3 +432,41 @@ async fn create_session_rejects_non_dir_workdir_and_cross_origin_remote_api_base
         "cross-origin remote api_base must be rejected to protect server API key"
     );
 }
+
+#[tokio::test]
+async fn create_session_rejects_control_char_model_and_zero_timeout() {
+    let _lock = ENV_LOCK.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let _guard = EnvGuard::set(dir.path().to_str().expect("utf8"));
+    let app = offline_app();
+
+    let resp_ctrl = post_json(app.clone(), "/sessions", r#"{"model":"gpt-4\nspoof"}"#).await;
+    assert_eq!(resp_ctrl.status(), StatusCode::BAD_REQUEST);
+
+    let resp_zero_t = post_json(app.clone(), "/sessions", r#"{"timeout_sec":0}"#).await;
+    assert_eq!(resp_zero_t.status(), StatusCode::BAD_REQUEST);
+
+    let resp_zero_turn = post_json(app, "/sessions", r#"{"turn_timeout_sec":0}"#).await;
+    assert_eq!(resp_zero_turn.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn send_message_and_steer_reject_unsupported_image_mime() {
+    let _lock = ENV_LOCK.lock().await;
+    let (app, sid, _keep) = setup_session().await;
+    let payload = serde_json::json!({
+        "text": "check svg",
+        "attachments": [{
+            "type": "image",
+            "mime": "image/svg+xml",
+            "data": "PHN2Zy8+"
+        }]
+    })
+    .to_string();
+
+    let resp_msg = post_json(app.clone(), &format!("/sessions/{sid}/messages"), &payload).await;
+    assert_eq!(resp_msg.status(), StatusCode::BAD_REQUEST);
+
+    let resp_steer = post_json(app, &format!("/sessions/{sid}/steer"), &payload).await;
+    assert_eq!(resp_steer.status(), StatusCode::BAD_REQUEST);
+}

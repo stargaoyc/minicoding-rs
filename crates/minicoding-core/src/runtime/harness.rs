@@ -1,4 +1,4 @@
-//! 多模态用户输入解析与 Harness 辅助模块（RFC-0004 Track 2 & Track 5）。
+//! 多模态用户输入解析与 Harness 辅助模块。
 //!
 //! 职责：
 //! - 将 [`UserInput`] 中的 `attachments`（图片 / 工作区文件）与 `context_hint` 转换为标准 [`Message`]；
@@ -18,8 +18,15 @@ use time::OffsetDateTime;
 pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 4 * 1024 * 1024;
 /// 单个文件附件最大字节数（128 KiB）。
 pub const MAX_FILE_ATTACHMENT_BYTES: usize = 128 * 1024;
-/// 允许的图片 MIME 类型白名单。
-const ALLOWED_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
+/// 允许的图片 MIME 类型白名单（单一事实源，供核心解析与 HTTP/ACP 入口共用）。
+pub const ALLOWED_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+/// 校验图片 MIME 是否在允许的光栅图白名单内（忽略前后空白与大小写，拒绝 SVG 等脚本载体）。
+#[must_use]
+pub fn is_allowed_image_mime(mime: &str) -> bool {
+    let norm = mime.trim().to_ascii_lowercase();
+    ALLOWED_IMAGE_MIMES.contains(&norm.as_str())
+}
 
 /// 零依赖纯 Rust RFC 4648 标准 Base64 编码器。
 #[must_use]
@@ -123,13 +130,13 @@ pub fn build_user_message_from_input(input: UserInput, workdir: &Utf8Path) -> Me
     for att in input.attachments {
         match att {
             Attachment::Image { data, mime } => {
-                let norm_mime = mime.trim().to_ascii_lowercase();
-                if !ALLOWED_IMAGE_MIMES.contains(&norm_mime.as_str()) {
+                if !is_allowed_image_mime(&mime) {
                     blocks.push(ContentBlock::Text {
                         text: format!("[attachment skipped: unsupported image mime `{mime}`]"),
                     });
                     continue;
                 }
+                let norm_mime = mime.trim().to_ascii_lowercase();
                 if data.len() > MAX_IMAGE_ATTACHMENT_BYTES {
                     blocks.push(ContentBlock::Text {
                         text: format!(

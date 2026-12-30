@@ -109,7 +109,7 @@ pub struct Message {
     pub tool_calls: Vec<super::ToolCall>,
     /// `role=Tool` 时指向触发它的 call id。
     pub tool_call_id: Option<super::ToolCallId>,
-    /// RFC3339 时间戳（`time::OffsetDateTime` 序列化为 string，见 `design.md` §25.4）。
+    /// RFC3339 时间戳（`time::OffsetDateTime` 序列化为字符串）。
     #[cfg_attr(feature = "ts", ts(type = "string"))]
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,

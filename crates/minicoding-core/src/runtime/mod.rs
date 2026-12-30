@@ -5,7 +5,7 @@
 //! `sourcing`（事件溯源）/`permission`（权限+Hook 管道）/`denial`（沙箱拒绝与
 //! 回退）/`hot_config`（白名单热更新）/`workdir`（工作区切换）。
 //!
-//! 详见 `design.md` §1-§2。
+//! 详见 `docs/architecture.md`。
 
 mod accumulator;
 mod actor;
@@ -32,7 +32,8 @@ pub use actor::{SessionActor, SessionCommand, SessionHandle, SessionStatus, Work
 pub use builder::RuntimeBuilder;
 pub use event::{Event, EventBus};
 pub use harness::{
-    MAX_FILE_ATTACHMENT_BYTES, MAX_IMAGE_ATTACHMENT_BYTES, build_permission_diff_preview,
-    build_user_message_from_input, encode_base64,
+    ALLOWED_IMAGE_MIMES, MAX_FILE_ATTACHMENT_BYTES, MAX_IMAGE_ATTACHMENT_BYTES,
+    build_permission_diff_preview, build_user_message_from_input, encode_base64,
+    is_allowed_image_mime,
 };
 pub use rt::{Runtime, TurnPhase};
