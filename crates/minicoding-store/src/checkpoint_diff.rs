@@ -55,6 +55,10 @@ fn read_shadow_blob_capped(
             return Vec::new();
         }
     }
+    // C-04：对所有合法 UTF-8 文本 blob 与敏感路径文件统一脱敏（二进制文件保持原字节不破坏）。
+    if let Ok(text) = std::str::from_utf8(&buf) {
+        return minicoding_core::policy::redact(text).into_bytes();
+    }
     if minicoding_core::policy::is_sensitive_path(rel_path) {
         let text = String::from_utf8_lossy(&buf);
         return minicoding_core::policy::redact(&text).into_bytes();
@@ -92,7 +96,7 @@ pub(super) fn compute_shadow_diff(
     if !out.status.success() {
         return Err(JournalError::Io(std::io::Error::other(format!(
             "shadow git diff-tree failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            minicoding_core::policy::redact(&String::from_utf8_lossy(&out.stderr))
         ))));
     }
 
@@ -182,5 +186,31 @@ mod tests {
             "large blob must be capped at stream limit"
         );
         assert!(data.iter().all(|&b| b == b'X'));
+    }
+
+    #[test]
+    fn read_shadow_blob_redacts_secrets_in_non_sensitive_source_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = Utf8PathBuf::from_path_buf(tmp.path().join("shadow")).expect("utf8");
+        let wd = Utf8PathBuf::from_path_buf(tmp.path().join("work")).expect("utf8");
+        std::fs::create_dir_all(wd.as_std_path()).expect("mkdir work");
+        let secret = "sk-1234567890abcdef1234567890abcdef";
+        std::fs::write(
+            wd.join("config.rs").as_std_path(),
+            format!("const KEY: &str = \"{secret}\";\n"),
+        )
+        .expect("write config.rs");
+
+        let sha = capture_tree_sha(&root, &wd).expect("capture");
+        let data = read_shadow_blob(
+            &root,
+            &format!("{sha}:config.rs"),
+            Utf8Path::new("config.rs"),
+        );
+        let text = String::from_utf8_lossy(&data);
+        assert!(
+            !text.contains(secret),
+            "hardcoded secret in diff blob must be redacted: {text}"
+        );
     }
 }

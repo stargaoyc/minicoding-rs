@@ -15,7 +15,7 @@ $MINICODING_HOME/                    # 默认 ~/.minicoding/（Unix 0700）
 ├── audit.log                        # 权限与安全决策 JSONL 审计日志（0600，追加写）
 ├── state.db                         # SQLite WAL 主存储（sessions / messages / events / snapshots / session_tasks / auto_memories / FTS5）
 ├── sessions/                        # 历史只读 JSONL 目录（仅显式执行 session migrate 时读取，不主动创建）
-├── checkpoints/<session_hash>/      # 独立 Shadow Git 裸仓库（不触碰用户 .git）
+├── checkpoints/                     # 独立 Shadow Git 裸仓库（<workdir_hash>/）与会话索引（sessions/<id>.json）
 ├── memory/                          # 历史遗留目录（旧 long_term.md / auto.index.json 首次空表自动迁入 state.db，不再写 auto.md）
 ├── skills/                          # 用户级 SKILL.md 技能包
 ├── mcp.json / mcp_choices.toml      # MCP 配置与项目级 server 审批指纹记录（0600）
@@ -30,7 +30,6 @@ $MINICODING_HOME/                    # 默认 ~/.minicoding/（Unix 0700）
 - `.minicoding/team/<key>.json`：子 Agent 轻量协作共享状态（64 KiB 上限、0600 原子写盘、C-04 脱敏、拒符号链接）；
 - `.minicoding/mcp.json`：项目级 MCP server 声明（支持可选 `sha256` 二进制锁定与首次审批）；
 - `.minicoding/skills/*/SKILL.md`：项目级声明式技能；
-- `.minicoding/hooks.json`：项目级生命周期 Hook 配置；
 - `.minicoding/worktree-setup.{sh,ps1,cmd}`：受控 Worktree 初始化脚本（需显式开启 `tools.allow_worktree_setup_hook = true`）。
 
 ---
@@ -45,8 +44,7 @@ $MINICODING_HOME/                    # 默认 ~/.minicoding/（Unix 0700）
   - `messages`：有序消息体，携带 `parent_id`（Session Tree 分支）与 `checkpoint_tree_sha`；
   - `events` / `snapshots`：单调递增 `seq` 的持久化事件流与快照（含 `permission_mode` 与 `compacted_through_message_id`），用于 SSE 断线持久化恢复与跨重启还原；
   - `session_tasks`：按会话持久化的结构化任务列表（跨重启恢复 Web/ACP 任务面板）；
-  - `auto_memories` / `memory_fts`（FTS5）：自动记忆单一真相源与带语料 SHA-256 指纹缓存的 BM25 全文检索索引；
-  - `messages_fts`（FTS5）：跨会话历史消息全文检索。
+  - `auto_memories` / `memory_docs` / `memory_fts`（FTS5）：自动记忆单一真相源与带语料 SHA-256 指纹缓存的 BM25 全文检索索引。
 - **原子 Outbox（`AtomicSessionOutbox`）**：单 SQLite 事务内原子写入 `messages`、`sessions` 计数与 `events`，仅在 `commit()` 成功后更新内存上下文并发射 `EventBus::emit`。
 - **无痕模式（`exec --ephemeral`）**：使用 `StorageBundle::in_memory()` 内存 SQLite 且跳过 Shadow Git 写入，对磁盘零落盘。
 
@@ -61,7 +59,7 @@ $MINICODING_HOME/                    # 默认 ~/.minicoding/（Unix 0700）
 
 ## 4. Shadow Git 检查点存储
 
-- 每次 turn 首次执行写变更工具前（纯问答、只读回合与 `ReadOnly` 沙箱自动跳过），`ShadowGitCheckpointStore` 通过 `GIT_DIR=~/.minicoding/checkpoints/<session_hash>` 与 `GIT_WORK_TREE=<workdir>` 创建独立树快照（递归排除 `**/node_modules`、`target` 等构建目录），不修改用户 `.git`。
+- 每次 turn 首次执行写变更工具前（纯问答、只读回合与 `ReadOnly` 沙箱自动跳过），`ShadowGitCheckpointStore` 通过 `GIT_DIR=~/.minicoding/checkpoints/<workdir_hash>` 与 `GIT_WORK_TREE=<workdir>` 创建独立树快照（递归排除 `**/node_modules`、`target` 等构建目录），会话历史索引保存于 `~/.minicoding/checkpoints/sessions/<session_id>.json`，不修改用户 `.git`。
 - `/undo`、`/rewind`、`/redo-rewind` 与 Web `/workspace/diff` 统一由 Shadow Git 单一引擎承载，支持跨重启恢复并覆盖 `fs.*` 与 `shell.run` 改动。
 
 ---

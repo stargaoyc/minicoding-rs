@@ -12,10 +12,10 @@
 | 路径穿越与符号链接逃逸 | `../../etc/passwd`、指向工作区外 symlink、`git.apply` 写入 `120000` symlink | `path_sandbox::resolve_under`（读写全覆盖）；`patch_rules::patch_hits_blacklist` 拦截 `120000` 与 C-quoted 补丁；`write_private` 拒绝覆盖符号链接 |
 | Shell 混淆与编码绕过 | `\r\m -rf /`、`sh -c '...'`、`eval`、`find -exec`、`${x:-$(...)}`、`case` 模式替换、`base64 -d \| sh`、`powershell -enc`、包装器进程替换 | 零依赖纯 Rust `shell_ast` 递归解析器与 fail-closed 分析器（`policy/engine/shell_ast/`） |
 | Host-Side Handoff 与容器逃逸 | 在 `Auto`/`BypassPermissions` 下修改 `.minicoding/*`、`.agents/*`、`.claude/*`、`.cursor/*`、`.idea/*`、`.mcp.json`、`.venv/bin/*`、`node_modules/.bin/*`、`.cargo/config*`、`.github/workflows/*`；`docker run --privileged` / 挂载 `docker.sock` | `patch_rules::{in_harness_config_dir, targets_host_exec_config}` 与 `shell_ast` 覆盖重定向及 `cp`/`mv`/`ln`/`install`/`chmod`/`rm`/`tee` 等写命令；Linux Bubblewrap 与 macOS Seatbelt 同步只读/拒写保护 |
-| 供应链与恶意仓库配置 | 仓库携带 `.minicoding/mcp.json` 或 `.minicoding/worktree-setup.sh` | 项目级 MCP 按命令指纹首次显式批准（C-24）并支持 `sha256` 二进制锁定；Worktree 钩子默认关闭且启用时强制严格有界读 + L0 黑名单校验 |
+| 供应链与恶意仓库配置 | 仓库携带 `.minicoding/mcp.json`、`.minicoding/worktree-setup.sh` 或声明式 `SKILL.md` `verify_command` | 项目级 MCP 按命令指纹首次显式批准（C-24）并支持 `sha256` 二进制锁定；Worktree 钩子默认关闭且启用时强制严格有界读 + L0 黑名单校验 + 进程组回收；`SKILL.md` 的 `verify_command` 仅在显式 `--auto-approve` 且通过 L0 黑名单后执行 |
 | SSRF 与内网探测 | `web.fetch` 访问 `127.0.0.1`、`169.254.169.254`、RFC1918 私网或 302 跳转至内网 | `minicoding-tools/src/web/ssrf.rs` 异步 DNS 解析 + 逐跳 IP 钉住校验（覆盖 IPv4/IPv6/NAT64/6to4/Teredo/多播） |
 | 凭证外泄 | 子进程继承 `OPENAI_API_KEY`、只读 `git show HEAD:.env`、按请求重定向 `api_base`、日志或 LKG 写明文 | `SAFE_ENV_WHITELIST`；`redact()` 统一脱敏；只读 `git` 屏蔽敏感路径与敏感配置键；`POST /sessions` 拒绝异源外部 `api_base`；OS keyring + `0600` 文件权限 |
-| 本机 Server DNS Rebinding | 恶意网页将域名重绑定至 `127.0.0.1` 访问本机 API | `server/http_guard.rs::apply_host_guard` 校验 `Host` 头 + 默认强制 Bearer Token |
+| 本机 Server DNS Rebinding | 恶意网页将域名重绑定至 `127.0.0.1` 或携带重复 `Host` 头访问本机 API | `server/http_guard.rs::apply_host_guard` 校验唯一 `Host` 头 + 默认强制 Bearer Token |
 | 资源耗尽 | Fork bomb、巨型文件/日志、无限 LSP 头部行、超大图片附件、失控子 Agent | 命令超时、全仓严格有界读取、32 KiB 溢出落盘、LSP 帧 4 MiB / 64 头部行上限、图片 ≤ 4 MiB、Windows Job 64 进程 + 4 GiB 内存上限、子 Agent 成本冒泡计入 `max_budget_usd` |
 
 ---
@@ -40,7 +40,7 @@
 
 5. plan.exit 预批准缓存 + 只读命令白名单（Shell AST 纯只读，拦截越界/敏感路径）
 
-6. PreToolUse / PermissionRequest Hook                      ← 可 Deny、Defer（暂挂人工）或在非 L0 场景 Allow
+6. PreToolUse / PermissionRequest Hook                      ← 可 Deny、Defer（暂挂人工），仅可在非 L0 且非受限 Prompt 下 Allow；modify_input 复查取严合并
 
 7. Auto 模式安全分类器（PermissionMode::Auto）
    └─ 工作区内文件写改与本地构建/测试命令自动放行；高危删除、网络外联与未知副作用回退 Ask

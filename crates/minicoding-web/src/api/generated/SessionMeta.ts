@@ -10,7 +10,7 @@ export type SessionMeta = { id: string, created_at: string, message_count: numbe
  */
 summary: string | null, 
 /**
- * 任务列表（跨压缩保留，见 `design.md` §18.5、C-31）。
+ * 任务列表（跨上下文压缩保留，见 `docs/rules.md` C-31）。
  *
  * 任务列表存 `SessionMeta` 而非 `messages`，不受上下文压缩管道影响；
  * Runtime 负责在 `TaskStore` 与该字段间同步状态。

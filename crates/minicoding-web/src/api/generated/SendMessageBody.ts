@@ -3,6 +3,6 @@ import type { Attachment } from "./Attachment";
 import type { ContextHint } from "./ContextHint";
 
 /**
- * `SendUserMessage` 请求 body（支持多模态附件与 `context_hint`，RFC-0005 Track D）。
+ * `SendUserMessage` 请求 body（支持多模态附件与 `context_hint`）。
  */
 export type SendMessageBody = { text: string, attachments: Array<Attachment>, context_hint: ContextHint, };

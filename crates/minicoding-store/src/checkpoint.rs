@@ -1,4 +1,4 @@
-//! 独立 Shadow Git 检查点实现（`ShadowGitCheckpointStore`，RFC-0003 Stage 4）。
+//! 独立 Shadow Git 检查点存储实现（`ShadowGitCheckpointStore`）。
 //!
 //! 安全与隔离不变量：
 //! - 绝不触碰用户工作区内的 `.git`（所有对象与索引全部隔离在 `~/.minicoding/checkpoints/<workdir_hash>/`）；
@@ -167,25 +167,43 @@ fn load_persisted_state(path: &Utf8Path) -> SessionCheckpointState {
 }
 
 fn save_persisted_state(path: &Utf8Path, state: &SessionCheckpointState) {
-    if std::fs::symlink_metadata(path.as_std_path()).is_ok_and(|m| m.file_type().is_symlink()) {
-        tracing::warn!(
-            path = %path,
-            "refusing to overwrite symlink shadow checkpoint index (C-03)"
-        );
-        return;
-    }
     if let Some(parent) = path.parent() {
         if let Some(grand) = parent.parent()
             && !grand.as_str().is_empty()
-            && let Err(e) = std::fs::create_dir_all(grand.as_std_path())
         {
-            tracing::warn!(path = %grand, error = %e, "shadow checkpoint root dir create failed");
+            if std::fs::symlink_metadata(grand.as_std_path())
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                tracing::warn!(
+                    path = %grand,
+                    "refusing to persist shadow checkpoint under symlink root (C-03)"
+                );
+                return;
+            }
+            if let Err(e) = std::fs::create_dir_all(grand.as_std_path()) {
+                tracing::warn!(path = %grand, error = %e, "shadow checkpoint root dir create failed");
+                return;
+            }
+        }
+        if std::fs::symlink_metadata(parent.as_std_path()).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            tracing::warn!(
+                path = %parent,
+                "refusing to persist shadow checkpoint under symlink sessions dir (C-03)"
+            );
             return;
         }
         if let Err(e) = paths::ensure_private_dir(parent) {
             tracing::warn!(path = %parent, error = %e, "shadow checkpoint sessions dir create failed");
             return;
         }
+    }
+    if std::fs::symlink_metadata(path.as_std_path()).is_ok_and(|m| m.file_type().is_symlink()) {
+        tracing::warn!(
+            path = %path,
+            "refusing to overwrite symlink shadow checkpoint index (C-03)"
+        );
+        return;
     }
     if let Ok(json) = serde_json::to_string_pretty(state)
         && let Err(e) = write_private(path.as_std_path(), json.as_bytes())
@@ -238,7 +256,7 @@ fn ensure_shadow_repo(repo_dir: &Utf8Path) -> Result<(), JournalError> {
     if !out.status.success() {
         return Err(JournalError::Io(std::io::Error::other(format!(
             "shadow git init failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            minicoding_core::policy::redact(&String::from_utf8_lossy(&out.stderr))
         ))));
     }
     Ok(())
@@ -281,7 +299,7 @@ fn capture_tree_sha(repo_dir: &Utf8Path, workdir: &Utf8Path) -> Result<String, J
     if !add_out.status.success() {
         return Err(JournalError::Io(std::io::Error::other(format!(
             "shadow git add failed: {}",
-            String::from_utf8_lossy(&add_out.stderr)
+            minicoding_core::policy::redact(&String::from_utf8_lossy(&add_out.stderr))
         ))));
     }
 
@@ -296,7 +314,7 @@ fn capture_tree_sha(repo_dir: &Utf8Path, workdir: &Utf8Path) -> Result<String, J
     if !tree_out.status.success() {
         return Err(JournalError::Io(std::io::Error::other(format!(
             "shadow git write-tree failed: {}",
-            String::from_utf8_lossy(&tree_out.stderr)
+            minicoding_core::policy::redact(&String::from_utf8_lossy(&tree_out.stderr))
         ))));
     }
     let sha = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
@@ -318,7 +336,7 @@ fn list_tree_files(repo_dir: &Utf8Path, tree_sha: &str) -> Result<HashSet<String
     if !out.status.success() {
         return Err(JournalError::Io(std::io::Error::other(format!(
             "shadow git ls-tree failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            minicoding_core::policy::redact(&String::from_utf8_lossy(&out.stderr))
         ))));
     }
     let files = out
@@ -410,7 +428,7 @@ fn restore_tree_sha(
     if !read_out.status.success() {
         return Err(JournalError::Io(std::io::Error::other(format!(
             "shadow git read-tree failed: {}",
-            String::from_utf8_lossy(&read_out.stderr)
+            minicoding_core::policy::redact(&String::from_utf8_lossy(&read_out.stderr))
         ))));
     }
 
@@ -425,7 +443,7 @@ fn restore_tree_sha(
     if !checkout_out.status.success() {
         return Err(JournalError::Io(std::io::Error::other(format!(
             "shadow git checkout-index failed: {}",
-            String::from_utf8_lossy(&checkout_out.stderr)
+            minicoding_core::policy::redact(&String::from_utf8_lossy(&checkout_out.stderr))
         ))));
     }
 

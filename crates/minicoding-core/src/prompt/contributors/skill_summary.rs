@@ -124,7 +124,7 @@ mod tests {
             verify_command: None,
         }]);
         let section = futures::executor::block_on(contrib.build(&ctx)).unwrap();
-        assert!(section.content.contains("`my_skill__`"));
+        assert!(section.content.contains("`my_skill_#`"));
         assert!(!section.content.contains("\n## Fake Heading"));
         assert!(section.content.contains("ok desc"));
     }

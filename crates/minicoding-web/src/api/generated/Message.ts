@@ -13,6 +13,6 @@ export type Message = { id: string, role: Role, content: Array<ContentBlock>, to
  */
 tool_call_id: string | null, 
 /**
- * RFC3339 时间戳（`time::OffsetDateTime` 序列化为 string，见 `design.md` §25.4）。
+ * RFC3339 时间戳（`time::OffsetDateTime` 序列化为字符串）。
  */
 created_at: string, metadata: MessageMeta, };

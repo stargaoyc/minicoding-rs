@@ -1,7 +1,7 @@
 //! Hooks 实现：实现 `core::hooks::Hook`/`HookRegistry` trait。
 //!
 //! 职责：`Hook` 注册与串行聚合、`ScriptHook` 适配器（外部可执行 + JSON over stdio）、
-//! 内置供应链安全 Hook `ScanMcpInjection`（其余示例 Hook 以声明式 `hooks.json` 模板形式见文档）。
+//! 内置供应链安全 Hook `ScanMcpInjection`（自定义脚本 Hook 在 `~/.minicoding/config.toml` 的 `[hooks]` 段声明，见 `docs/hooks.md`）。
 
 mod builtin;
 mod dispatch;

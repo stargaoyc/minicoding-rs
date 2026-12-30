@@ -52,10 +52,10 @@ pub struct UserInput {
 | `ToolMiddleware` | `core::tool` | `handle(ToolCallRequest, ToolNext)`（溢出落盘、通过测试折叠、LSP 写后诊断） |
 | `ContextManager` | `core::context` | `append`, `build_chat_request`, `snapshot`, `restore`, `calibrate`, `force_compress`, `compact_with_focus`, `compact_phase`, `context_breakdown_for_request`, `set_context_window` |
 | `PermissionPolicy` | `core::policy` | `check(tool, input, &PermissionContext) -> Verdict`（`Allow` / `Deny` / `Ask`） |
-| `PermissionPrompter` | `core::policy` | `prompt(&PermissionPrompt) -> Decision` |
+| `PermissionPrompter` | `core::policy` | `prompt(PermissionPrompt) -> Decision` |
 | `SandboxDriver` | `core::sandbox` | `id()`, `is_hardened()`, `apply(&SandboxPolicy, &mut Command)`, `post_spawn`, `spawn_sandboxed` |
 | `Storage` / `AtomicSessionOutbox` | `core::storage` | 会话 CRUD、消息追加、`append_message_and_event`（SQLite 单事务原子写入） |
-| `CheckpointStore` | `core::journal` | `capture_turn`, `rewind`, `redo_rewind`, `diff_session`, `list`（独立 Shadow Git 检查点） |
+| `CheckpointStore` | `core::journal` | `capture`, `rewind`, `redo_rewind`, `diff_session`, `list`（独立 Shadow Git 检查点） |
 | `Hook` / `HookRegistry` | `core::hooks` | `dispatch(HookInput, DispatchConfig) -> DispatchResult`（含 `Continue` / `Allow` / `Deny` / `Defer`） |
 
 ---
@@ -105,18 +105,18 @@ async fn main() -> anyhow::Result<()> {
 ### 4.1 会话与消息
 | 方法与路径 | 说明 |
 | :--- | :--- |
-| `POST /sessions` | 创建会话（支持 `workdir`、`model`、`permission_mode`、`preset`、`confirm_danger` 等；拒绝非目录 `workdir` 与跨源外部 `api_base`） |
+| `POST /sessions` | 创建会话（支持 `workdir`、`model`、`permission_mode`、`preset`、`confirm_danger` 等；拒绝非目录 `workdir`、跨源外部 `api_base`、含控制字符或超长模型名与 0 秒超时） |
 | `GET /sessions` | 列出全部会话元数据（内存活跃会话 + SQLite 主库） |
 | `GET /sessions/{id}` | 获取会话详情、消息快照、任务列表、`turn_running` 状态与压缩分割线锚点 |
 | `DELETE /sessions/{id}` | 取消在跑 turn、关闭 Actor 并从 SQLite 主库原子删除会话 |
-| `POST /sessions/{id}/messages` | 异步提交用户消息（返回 `202 Accepted`）：`{ text, attachments?, context_hint? }`（最多 4 附件，单图 ≤ 4 MiB） |
-| `GET /sessions/{id}/events` | SSE 事件流（支持 `Last-Event-ID` / `?after_seq=` 游标恢复；含持久化恢复与实时重试倒计时事件） |
+| `POST /sessions/{id}/messages` | 异步提交用户消息（返回 `202 Accepted`）：`{ text, attachments?, context_hint? }`（最多 4 附件，仅允许 png/jpeg/webp/gif 且单图 ≤ 4 MiB） |
+| `GET /sessions/{id}/events` | SSE 事件流（支持 `Last-Event-ID` 游标恢复；含持久化恢复与实时重试倒计时事件） |
 | `POST /sessions/{id}/cancel` | 即时取消当前运行中的 turn |
 
 ### 4.2 控制面接口（Control API）
 | 方法与路径 | 说明 |
 | :--- | :--- |
-| `POST /sessions/{id}/steer` | 轮中实时纠偏：`{ text, attachments?, context_hint? }` |
+| `POST /sessions/{id}/steer` | 轮中实时纠偏：`{ text, attachments?, context_hint? }`（同 `/messages` 附件数量、MIME 与 4 MiB 校验） |
 | `POST /sessions/{id}/compact` | 主动触发增量结构化压缩：`{ focus? }` |
 | `GET /sessions/{id}/context` | 返回 `context_window`、`high_watermark`、`low_watermark`、`system_tokens`、`tools_tokens`、`history_tokens` |
 | `POST /sessions/{id}/rewind` | 检查点回溯：`{ steps?, mode?: "code_only" \| "conversation_only" \| "both" }` |
