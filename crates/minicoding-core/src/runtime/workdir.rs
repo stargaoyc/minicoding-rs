@@ -1,4 +1,4 @@
-//! 工作区切换（自 rt.rs 抽出；见 `design.md` §20）。
+//! 工作区切换（自 `rt.rs` 抽出；见 `docs/security.md`）。
 //!
 //! `switch_workdir` 是唯一在工具执行链之外改变副作用作用域的入口，
 //! 独立成文以隔离其"校验 → 弹窗 → 审计 → 生效"的完整因果链。
@@ -9,10 +9,37 @@ use crate::model::RuntimeError;
 use crate::policy::{Decision, PermissionPrompt};
 use camino::Utf8PathBuf;
 
+/// 校验并规范化工作区切换目标（必须为绝对路径且真实存在为 UTF-8 目录）。
+async fn validate_switch_target(target: &Utf8PathBuf) -> Result<Utf8PathBuf, RuntimeError> {
+    if !target.is_absolute() {
+        return Err(RuntimeError::Permission(
+            "workspace.switch: 目标路径必须是绝对路径".to_string(),
+        ));
+    }
+    let canonical = tokio::fs::canonicalize(target).await.map_err(|e| {
+        RuntimeError::Permission(format!(
+            "workspace.switch: 目标目录不存在或不可访问 `{target}`: {e}"
+        ))
+    })?;
+    let meta = tokio::fs::metadata(&canonical).await.map_err(|e| {
+        RuntimeError::Permission(format!(
+            "workspace.switch: 无法读取目标目录 `{target}`: {e}"
+        ))
+    })?;
+    if !meta.is_dir() {
+        return Err(RuntimeError::Permission(format!(
+            "workspace.switch: 目标不是目录 `{target}`"
+        )));
+    }
+    Utf8PathBuf::from_path_buf(canonical).map_err(|_| {
+        RuntimeError::Permission(format!("workspace.switch: 目标路径非 UTF-8 `{target}`"))
+    })
+}
+
 impl Runtime {
     /// 切换工作目录（工作区切换，需用户显式批准，Ask 级权限）。
     ///
-    /// 流程（与副作用工具权限路径一致，见 `design.md` §9）：
+    /// 流程（与副作用工具权限路径一致，见 `docs/security.md`）：
     /// 1. 校验 `target` 为绝对路径 + 目标**真实存在且是目录**（`canonicalize`）——
     ///    校验在弹权限窗前完成，目录不存在/不可访问时立即报错（避免用户等待
     ///    审批后才在后续浏览中到处 404）；
@@ -35,34 +62,13 @@ impl Runtime {
     /// # Returns
     /// `true` = 切换成功；`false` = 用户拒绝。
     pub async fn switch_workdir(&self, target: &Utf8PathBuf) -> Result<bool, RuntimeError> {
-        if !target.is_absolute() {
-            return Err(RuntimeError::Permission(
-                "workspace.switch: 目标路径必须是绝对路径".to_string(),
-            ));
-        }
-        // 目标必须真实存在且是目录：canonicalize 失败（不存在/权限不足）直接报错，
-        // 不进入权限弹窗（避免"切换成功"后所有浏览 404 的假成功态）。
-        let canonical = tokio::fs::canonicalize(target).await.map_err(|e| {
-            RuntimeError::Permission(format!(
-                "workspace.switch: 目标目录不存在或不可访问 `{target}`: {e}"
-            ))
-        })?;
-        let meta = tokio::fs::metadata(&canonical).await.map_err(|e| {
-            RuntimeError::Permission(format!(
-                "workspace.switch: 无法读取目标目录 `{target}`: {e}"
-            ))
-        })?;
-        if !meta.is_dir() {
-            return Err(RuntimeError::Permission(format!(
-                "workspace.switch: 目标不是目录 `{target}`"
-            )));
-        }
-        // canonicalize 保证统一规范化（Windows 盘符/UNC/尾斜杠）；camino 类型保证 UTF-8
-        let canonical = Utf8PathBuf::from_path_buf(canonical).map_err(|_| {
-            RuntimeError::Permission(format!("workspace.switch: 目标路径非 UTF-8 `{target}`"))
-        })?;
-        // 权限弹窗展示 canonical 后的路径（用户看到的是真实目标，而非带 `..` 的原始输入）
-        let target_display = canonical.as_str();
+        let canonical = validate_switch_target(target).await?;
+        // 权限弹窗展示 canonical 后的路径（剥离控制字符防摘要伪造）
+        let target_display: String = canonical
+            .as_str()
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
 
         let prompt = PermissionPrompt {
             id: format!("ws-{}", ulid::Ulid::new()),
@@ -83,9 +89,23 @@ impl Runtime {
             risk: prompt.risk,
             options: prompt.options.clone(),
         });
-        let decision = tokio::select! {
+        let raw_decision = tokio::select! {
             () = self.root_cancel_token.cancelled() => Decision::Deny("session shutting down".to_string()),
             d = self.prompter.prompt(prompt.clone()) => d,
+        };
+        // `workspace.switch` 仅提供一次性选项；若外部前端回传 Always 变体，强制折叠为一次性决策再落事件与审计。
+        let decision = match raw_decision {
+            Decision::AllowAlways => {
+                tracing::warn!(
+                    "workspace.switch received unoffered AllowAlways; collapsed to Allow"
+                );
+                Decision::Allow
+            }
+            Decision::DenyAlways(reason) => {
+                tracing::warn!("workspace.switch received unoffered DenyAlways; collapsed to Deny");
+                Decision::Deny(reason)
+            }
+            other => other,
         };
         let prompt_id = prompt.id.clone();
         let event = Event::PermissionResolved {

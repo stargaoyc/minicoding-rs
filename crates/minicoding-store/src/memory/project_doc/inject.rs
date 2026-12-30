@@ -4,14 +4,13 @@
 //! 声明这是项目约定（受信任的用户输入）而非工具输出数据（C-05）。内容为空时不注入，
 //! 保持原 prompt 不变。
 //!
-//! 与 `inject::inject_memory`（长期记忆）平行：两者都注入 system 段、包裹边界，
-//! 但来源与可写性不同——AGENTS.md 是仓库内静态指令层（Agent 不可写，C-23），
-//! `long_term.md` 是跨项目动态记忆（Agent 可写，走 `Ask`）。
+//! 与 `inject_auto_memory` 平行：两者均注入 system 段并包裹边界，但来源与可写性不同——
+//! `AGENTS.md` 是仓库内受保护静态规范（C-23），`auto_memories` 是 SQLite 跨会话记忆（C-27）。
 
 use crate::ProjectDocLoader;
 use minicoding_core::model::MemoryError;
 
-/// 项目文档边界标签（与 `design.md` §8.6 一致）。
+/// 项目文档边界标签（见 `docs/data-model.md` 与 `docs/rules.md` C-05）。
 pub const PROJECT_DOC_BOUNDARY: &str = "project_doc";
 
 /// 将项目文档注入 system prompt 末尾。

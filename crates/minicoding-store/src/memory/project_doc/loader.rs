@@ -1,21 +1,17 @@
-//! `ProjectDocLoader` 实现：从 `repo_root` 到 `cwd` 逐级加载项目文档。
+//! `ProjectDocLoader` 实现：从 `repo_root` 到 `cwd` 逐级加载项目文档（见 `docs/data-model.md`）。
 //!
-//! 设计要点（见 `design.md` §8.6）：
+//! 设计要点：
 //! - **分层加载**：从 `repo_root` 逐级向下走到 `cwd`，每级按优先级
 //!   （`AGENTS.md` > `CLAUDE.md` > `.cursorrules`）取首个命中文件；
-//! - **全局层**（B4）：可选在分层链头部插入 `$MINICODING_HOME/AGENTS.md`
+//! - **全局层**：可选在分层链头部插入 `$MINICODING_HOME/AGENTS.md`
 //!   （见 [`crate::global_agents_path`]），来源标注 `# source: <global>`，
 //!   经 `with_global_layer_from_env` 显式启用（测试路径默认关闭，保证封闭性）；
-//! - **@import 展开**（B4）：行首 `@import <path>` 替换为所引文件内容，递归
-//!   深度 ≤ [`MAX_IMPORT_DEPTH`]，环检测经 canonicalize 后集合判定；
-//! - **拼接**：root → leaf 顺序，以 `---` 分隔并标注来源路径；
-//! - **截断**：累计超过 `max_bytes`（默认 32 KiB）时静默截断末尾并标注
-//!   `[... truncated]`；
+//! - **安全边界（C-03 / C-04 / C-07）**：
+//!   - 顶层项目文档及 `@import` 展开目标均须经 `canonicalize_within` 落在边界目录内并拒绝敏感文件，
+//!     防恶意仓库借符号链接 `AGENTS.md -> ~/.ssh/id_rsa` 窃取工作区外宿主机文件；
+//!   - 递归深度 ≤ [`MAX_IMPORT_DEPTH`]，环检测经 canonicalize 后集合判定，输出经 `policy::redact` 脱敏；
+//! - **截断**：累计超过 `max_bytes`（默认 32 KiB）时静默截断末尾并标注 `[... truncated]`；
 //! - **skip**：Explore/Plan 子 Agent 通过 `skip` 跳过加载，保持廉价。
-//!
-//! C-05：加载内容由 `inject::inject_project_doc` 包裹 `<project_doc>` 边界，
-//! 声明项目约定是受信任的用户输入而非工具输出数据。C-23：AGENTS.md 不可被 Agent
-//! 自主编辑（由工具层 `Verdict::Ask` 强制），本模块只负责读取。
 
 use super::fallback::find_project_doc;
 use camino::{Utf8Path, Utf8PathBuf};
@@ -27,7 +23,7 @@ use std::collections::HashSet;
 use time::OffsetDateTime;
 use tokio::fs;
 
-/// 默认项目文档最大字节数（32 KiB，见 `design.md` §8.6）。
+/// 默认项目文档最大字节数（32 KiB）。
 pub const DEFAULT_PROJECT_DOC_MAX_BYTES: usize = 32_768;
 
 /// 截断标注（追加到截断内容末尾）。
@@ -146,8 +142,7 @@ fn resolve_lexical(path: &Utf8Path) -> Utf8PathBuf {
 /// 拼接时以 `---` 分隔并标注来源路径；累计超过 `max_bytes` 时静默截断末尾并标注
 /// `[... truncated]`。
 ///
-/// `skip` 为 `true` 时（Explore/Plan 子 Agent，见 `design.md` §8.6「加载时机」）
-/// 返回空串，不读取任何文件，保持子 Agent 廉价。
+/// `skip` 为 `true` 时（Explore/Plan 子 Agent）返回空串，不读取任何文件，保持子 Agent 廉价。
 pub struct ProjectDocLoaderImpl {
     /// 仓库根目录（分层加载的起点）。
     repo_root: Utf8PathBuf,
@@ -157,7 +152,7 @@ pub struct ProjectDocLoaderImpl {
     max_bytes: usize,
     /// 子 Agent 跳过标志。
     skip: bool,
-    /// 全局层文件（B4，默认 `None`；`with_global_layer_from_env` 启用）。
+    /// 全局层文件（默认 `None`；`with_global_layer_from_env` 启用）。
     ///
     /// 显式 opt-in 而非构造即读 env：保证既有测试封闭性（不受开发机
     /// `~/.minicoding/AGENTS.md` 存在与否影响），生产路径由 builder 打开。
@@ -258,9 +253,14 @@ impl ProjectDocLoaderImpl {
 
         // B4 全局层：链头注入（root 之前），来源标注固定为 `<global>`。
         if let Some(global_path) = &self.global_layer {
+            let global_dir = global_path.parent().unwrap_or_else(|| Utf8Path::new("."));
+            let sym_ok = std::fs::symlink_metadata(global_path.as_std_path())
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
             let over_limit =
                 std::fs::metadata(global_path).is_ok_and(|m| m.len() > MAX_DOC_FILE_BYTES);
-            if over_limit {
+            if !sym_ok {
+                tracing::warn!("skip symlink or non-file global AGENTS.md {}", global_path);
+            } else if over_limit {
                 tracing::warn!("skip oversized global AGENTS.md {}", global_path);
             } else {
                 match minicoding_core::util::read_file_strict_bounded_utf8(
@@ -270,7 +270,6 @@ impl ProjectDocLoaderImpl {
                     Ok(content) => {
                         let mut visited = HashSet::new();
                         visited.insert(canonical_key(global_path));
-                        let global_dir = global_path.parent().unwrap_or_else(|| Utf8Path::new("."));
                         let mut remaining = MAX_IMPORTS;
                         let expanded = expand_imports_sync(
                             &content,
@@ -294,12 +293,22 @@ impl ProjectDocLoaderImpl {
             let Some(path) = find_project_doc(&dir) else {
                 continue;
             };
-            if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_DOC_FILE_BYTES) {
+            // C-03 / C-04：顶层项目文档同样须经 canonicalize_within 校验落在 repo_root 内且非敏感文件，
+            // 允许仓内合理软链（如 CLAUDE.md -> AGENTS.md），阻断恶意仓库借符号链接窃取宿主机外部文件。
+            let Some(resolved) = canonicalize_within(&path, &self.repo_root) else {
+                tracing::warn!("skip project doc escaping repo_root via symlink: {}", path);
+                continue;
+            };
+            if minicoding_core::policy::is_sensitive_path(&resolved) {
+                tracing::warn!("skip sensitive project doc target: {}", path);
+                continue;
+            }
+            if std::fs::metadata(&resolved).is_ok_and(|m| m.len() > MAX_DOC_FILE_BYTES) {
                 tracing::warn!("skip oversized project doc {}", path);
                 continue;
             }
             let content = match minicoding_core::util::read_file_strict_bounded_utf8(
-                path.as_std_path(),
+                resolved.as_std_path(),
                 usize::try_from(MAX_DOC_FILE_BYTES).unwrap_or(256 * 1024),
             ) {
                 Ok(c) => c,
@@ -309,11 +318,11 @@ impl ProjectDocLoaderImpl {
                 }
             };
             let mut visited = HashSet::new();
-            visited.insert(canonical_key(&path));
+            visited.insert(canonical_key(&resolved));
             let mut remaining = MAX_IMPORTS;
             let expanded = expand_imports_sync(
                 &content,
-                path.parent().unwrap_or_else(|| Utf8Path::new(".")),
+                resolved.parent().unwrap_or_else(|| Utf8Path::new(".")),
                 0,
                 &mut visited,
                 &self.repo_root,
@@ -358,12 +367,12 @@ fn push_part(parts: &mut Vec<String>, content: &str, source: &str, repo_root: &s
     }
 }
 
-/// 合并 parts 并按 `max_bytes` 截断（char 边界安全）。
+/// 合并 parts、执行 C-04 凭证脱敏并按 `max_bytes` 截断（char 边界安全）。
 fn merge_parts(parts: &[String], max_bytes: usize) -> String {
     if parts.is_empty() {
         return String::new();
     }
-    let merged = parts.join("\n\n---\n\n");
+    let merged = minicoding_core::policy::redact(&parts.join("\n\n---\n\n"));
     if merged.len() <= max_bytes {
         return merged;
     }
@@ -376,22 +385,12 @@ fn merge_parts(parts: &[String], max_bytes: usize) -> String {
     truncated
 }
 
-/// 同步 `@import` 展开（B4）。
+/// 同步 `@import` 展开：将行首 `@import <path>` 替换为受边界约束的目标文件内容并递归展开。
 ///
-/// 行首（允许缩进）`@import <path>` 替换为所引文件内容并递归展开：
-/// - 相对路径基于当前文件所在目录；
-/// - 环检测：canonicalize 后的 key 已在 `visited` → 插入 cycle 标注；
-/// - 深度防护：当前深度 ≥ [`MAX_IMPORT_DEPTH`] 时插入 depth 标注；
-/// - 目标缺失/不可读插入 not found 标注（不 panic、不中断其余行）。
-///
-/// `base_dir` 包含约束——import 目标必须落在 `base_dir` 内
-/// （组件级包含，拒绝 `..` 逃逸与任意绝对路径）。此前 `@import /home/u/.aws/
-/// credentials` 这类恶意仓库指令可把任意本机文件展开进 `<project_doc>` 随
-/// system prompt 外发（数据外泄通道；`post_compact` 已有同款检查，`@import` 缺位）。
-///
-/// 词法包含判定之外，读取前 canonicalize 消解 symlink 二次
-/// 包含判定——仓库内符号链接指向仓库外文件时词法判定通过但读取落在外部。
-/// `remaining` 为剩余 import 展开预算，归零即停止展开。
+/// 安全与边界约束：
+/// - 相对路径基于当前文件所在目录，经 `canonicalize_within` 强制落在 `base_dir` 内并过滤敏感路径（C-03/C-04）；
+/// - 深度受 [`MAX_IMPORT_DEPTH`]、总数受 [`MAX_IMPORTS`]、单文件受 [`MAX_DOC_FILE_BYTES`] 约束（C-07）；
+/// - 环引用或缺失文件仅插入 HTML 注释占位，不中断其余内容。
 pub fn expand_imports_sync<S: std::hash::BuildHasher>(
     content: &str,
     cur_dir: &Utf8Path,
@@ -474,11 +473,7 @@ pub fn expand_imports_sync<S: std::hash::BuildHasher>(
     out
 }
 
-/// 异步 `@import` 展开（B4）：与同步版同语义，读文件用 `tokio::fs`。
-///
-/// 环/深度判定与标注格式与 [`expand_imports_sync`] 完全一致——两版必须同步演化，
-/// 否则启动期（sync）与会话内（async）加载结果漂移。`base_dir` 包含约束同
-/// 同步版；symlink 二次判定与条数上限同同步版。
+/// 异步 `@import` 展开：与 [`expand_imports_sync`] 保持一致的边界、深度、环检测与标注语义。
 async fn expand_imports_async<S: std::hash::BuildHasher>(
     content: &str,
     cur_dir: &Utf8Path,
@@ -579,12 +574,18 @@ impl ProjectDocLoader for ProjectDocLoaderImpl {
 
             let mut parts: Vec<String> = Vec::new();
 
-            // B4 全局层：链头注入（与 load_sync 同语义）。
+            // 全局层：链头注入（与 load_sync 同语义，拒绝符号链接）。
             if let Some(global_path) = &self.global_layer {
+                let global_dir = global_path.parent().unwrap_or_else(|| Utf8Path::new("."));
+                let sym_ok = fs::symlink_metadata(global_path.as_std_path())
+                    .await
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
                 let over_limit = fs::metadata(global_path)
                     .await
                     .is_ok_and(|m| m.len() > MAX_DOC_FILE_BYTES);
-                if over_limit {
+                if !sym_ok {
+                    tracing::warn!("skip symlink or non-file global AGENTS.md {}", global_path);
+                } else if over_limit {
                     tracing::warn!("skip oversized global AGENTS.md {}", global_path);
                 } else {
                     match minicoding_core::util::read_file_strict_bounded_utf8_async(
@@ -596,8 +597,6 @@ impl ProjectDocLoader for ProjectDocLoaderImpl {
                         Ok(content) => {
                             let mut visited = HashSet::new();
                             visited.insert(canonical_key(global_path));
-                            let global_dir =
-                                global_path.parent().unwrap_or_else(|| Utf8Path::new("."));
                             let mut remaining = MAX_IMPORTS;
                             let expanded = expand_imports_async(
                                 &content,
@@ -621,18 +620,23 @@ impl ProjectDocLoader for ProjectDocLoaderImpl {
                 let Some(path) = find_project_doc(&dir) else {
                     continue;
                 };
-                if fs::metadata(&path)
+                let Some(resolved) = canonicalize_within(&path, &self.repo_root) else {
+                    tracing::warn!("skip project doc escaping repo_root via symlink: {}", path);
+                    continue;
+                };
+                if minicoding_core::policy::is_sensitive_path(&resolved) {
+                    tracing::warn!("skip sensitive project doc target: {}", path);
+                    continue;
+                }
+                if fs::metadata(&resolved)
                     .await
                     .is_ok_and(|m| m.len() > MAX_DOC_FILE_BYTES)
                 {
                     tracing::warn!("skip oversized project doc {}", path);
                     continue;
                 }
-                // 单个不可读文件 warn+跳过，
-                // 与 `load_sync` 同语义——此前 async 版 `?` 向上传播使整条
-                // 分层链失败，doc comment 却声称两版一致。
                 let content = match minicoding_core::util::read_file_strict_bounded_utf8_async(
-                    path.as_std_path(),
+                    resolved.as_std_path(),
                     usize::try_from(MAX_DOC_FILE_BYTES).unwrap_or(256 * 1024),
                 )
                 .await
@@ -644,11 +648,11 @@ impl ProjectDocLoader for ProjectDocLoaderImpl {
                     }
                 };
                 let mut visited = HashSet::new();
-                visited.insert(canonical_key(&path));
+                visited.insert(canonical_key(&resolved));
                 let mut remaining = MAX_IMPORTS;
                 let expanded = expand_imports_async(
                     &content,
-                    path.parent().unwrap_or_else(|| Utf8Path::new(".")),
+                    resolved.parent().unwrap_or_else(|| Utf8Path::new(".")),
                     0,
                     &mut visited,
                     &self.repo_root,

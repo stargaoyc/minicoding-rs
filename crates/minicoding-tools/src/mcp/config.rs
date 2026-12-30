@@ -1,7 +1,4 @@
-//! MCP server 配置加载（user/local + project 三作用域）。
-//!
-//! 从 CLI 迁入：sdk builder 启动序列需要同一
-//! 份 `load_all_configs`，单一来源放本 crate；`minicoding mcp list` 复用。
+//! MCP server 配置加载（user/local + project 三作用域），供 SDK、Server 与 CLI 共用。
 //!
 //! 文件布局：
 //! - `~/.minicoding/mcp.json`：`{"local": {...}, "user": {...}}`；

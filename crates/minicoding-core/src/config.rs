@@ -233,8 +233,7 @@ pub struct ToolsConfig {
     /// 只读工具并行度：`0` = 串行顺序执行，`>0` = 至多 N 个并发。
     ///
     /// 只读工具（`SideEffect::None`）无副作用，并行安全；副作用工具始终串行
-    /// （C-01 权限检查不可并发竞态）。turn 边界热更新白名单字段之一
-    /// （见 `tech-stack.md` §13 决策记录）。
+    /// （C-01 权限检查不可并发竞态）。支持 turn 边界热更新。
     #[serde(default = "default_parallel_reads")]
     pub parallel_reads: u32,
     /// 是否允许隔离子 Agent Worktree 执行 `.minicoding/worktree-setup.{sh,ps1}` 钩子（默认 `false`，fail-closed）。
@@ -243,7 +242,7 @@ pub struct ToolsConfig {
     /// 下发给 LLM 的工具暴露档位（`minimal` / `standard` / `full`，默认 `full`）。
     #[serde(default)]
     pub profile: ToolProfile,
-    /// 按需展开低频/外部工具 Schema（Deferred Tool Loading，RFC-0008 Track 1，默认 `true`）。
+    /// 按需展开低频/外部工具 Schema（Deferred Tool Loading，默认 `true`）。
     ///
     /// 在 `ToolProfile::Full` 下首轮仅下发核心高频工具与 `tool.search`，将 `web.*`/`lsp.*`/
     /// `shell.background/output/kill`/`memory.write`/`ui.ask`/`mcp__*` 压缩为单行名称目录，
@@ -323,7 +322,7 @@ impl Default for StorageConfig {
     }
 }
 
-/// Hooks 配置（`[hooks]`，见 `hooks.md` §6）。
+/// Hooks 配置（`[hooks]`，见 `docs/hooks.md`）。
 ///
 /// 顶层 `[hooks]` 配置全局 `on_hook_error` 与 `default_timeout_sec`；
 /// 各事件以 `[[hooks.<EventName>]]` 数组声明，每项为一个外部脚本 Hook。
@@ -341,7 +340,7 @@ impl Default for StorageConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HooksConfig {
-    /// Hook 错误策略（默认 `continue`，见 `hooks.md` §6）。
+    /// Hook 错误策略（默认 `continue`，见 `docs/hooks.md`）。
     pub on_hook_error: OnHookError,
     /// 默认单 Hook 超时秒数（可被单个 Hook `timeout_sec` 覆盖）。
     pub default_timeout_sec: u64,
@@ -413,7 +412,7 @@ impl HooksConfig {
     }
 }
 
-/// 单个外部脚本 Hook 的配置（`[[hooks.<EventName>]]`，见 `hooks.md` §6）。
+/// 单个外部脚本 Hook 的配置（`[[hooks.<EventName>]]`，见 `docs/hooks.md`）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HookEntry {
@@ -423,8 +422,7 @@ pub struct HookEntry {
     /// `PermissionRequest`）有效；其他事件忽略此字段。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matcher: Option<String>,
-    /// 命令模板，支持 `${TOOL_INPUT_<KEY>}` 占位符（按工具 input 字段展开，
-    /// 经 shell 转义防注入，见 `hooks.md` §6）。
+    /// 命令模板，支持 `${TOOL_INPUT_<KEY>}` 占位符（按工具 input 字段展开，经 shell 转义防注入）。
     pub command: String,
     /// 单 Hook 超时秒数（`None` → 用 `[hooks] default_timeout_sec`）。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -487,6 +485,15 @@ pub fn resolve_env_vars(config: &mut RuntimeConfig) {
 const MAX_CONFIG_FILE_BYTES: u64 = 256 * 1024;
 
 fn read_config_file_safe(path: &std::path::Path) -> Result<Option<String>, RuntimeError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && std::fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(RuntimeError::Config(format!(
+            "refusing to read config file under symlink directory: {}",
+            path.display()
+        )));
+    }
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -523,16 +530,12 @@ fn read_config_file_safe(path: &std::path::Path) -> Result<Option<String>, Runti
 /// # Errors
 /// 仅当配置文件为符号链接/超限、或存在但解析失败 **且** last-known-good 也不可用时返回错误。
 pub fn load_config() -> Result<RuntimeConfig, RuntimeError> {
-    // 错误类型收敛为 `RuntimeError::Config`——
-    // 库 crate 边界不再返回裸 `String`（AGENTS §2.3 thiserror 约定）。
     let config_path = paths::config_path().map_err(|e| RuntimeError::Config(e.to_string()))?;
 
     if let Some(raw) = read_config_file_safe(config_path.as_std_path())? {
         match toml::from_str::<RuntimeConfig>(&raw) {
             Ok(mut cfg) => {
-                //  明文 key 兼容但告警——C-04 要求凭证不落盘可被读取的
-                // 位置；config.toml 用户自持可接受，但提示改用 `env:VAR` 引用
-                // （与 `cli/cred.rs` keyring 优先级一致）。不拒绝以保持兼容。
+                // 兼容明文 api_key 但打印告警，提示改用 `env:VAR` 或系统钥匙串（C-04）。
                 if !cfg.provider.api_key.is_empty()
                     && !cfg.provider.api_key.starts_with("env:")
                     && !cfg.provider.api_key.starts_with("${")
@@ -541,17 +544,26 @@ pub fn load_config() -> Result<RuntimeConfig, RuntimeError> {
                         "config.toml 中 api_key 为明文，建议改用 env:VAR 引用（凭证更安全，C-04）"
                     );
                 }
-                // 解析前快照写 LKG（保留 env: 引用、剥离明文 key、0600，拒绝覆写符号链接）
+                // 解析前快照写 LKG（保留 env: 引用、剥离明文 key、0600，拒绝覆写符号链接目录或文件）
                 let lkg_snapshot = scrubbed_for_lkg(&cfg);
                 resolve_env_vars(&mut cfg);
                 if let (Ok(lkg_path), Ok(serialized)) = (
                     paths::last_known_good_path(),
                     toml::to_string(&lkg_snapshot),
-                ) && !std::fs::symlink_metadata(lkg_path.as_std_path())
-                    .is_ok_and(|m| m.file_type().is_symlink())
-                {
-                    let _ =
-                        crate::util::write_private(lkg_path.as_std_path(), serialized.as_bytes());
+                ) {
+                    let parent_is_symlink = lkg_path.parent().is_some_and(|p| {
+                        !p.as_str().is_empty()
+                            && std::fs::symlink_metadata(p.as_std_path())
+                                .is_ok_and(|m| m.file_type().is_symlink())
+                    });
+                    let target_is_symlink = std::fs::symlink_metadata(lkg_path.as_std_path())
+                        .is_ok_and(|m| m.file_type().is_symlink());
+                    if !parent_is_symlink && !target_is_symlink {
+                        let _ = crate::util::write_private(
+                            lkg_path.as_std_path(),
+                            serialized.as_bytes(),
+                        );
+                    }
                 }
                 return Ok(cfg);
             }

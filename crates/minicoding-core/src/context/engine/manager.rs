@@ -688,9 +688,7 @@ impl ContextManager for ContextManagerImpl {
             };
 
             let guard = self.messages.read().await;
-            // ProviderConfig 暂无 temperature/max_output_tokens 字段，M1 置 None。
-            // 会话 id 作为 prompt_cache_key（OpenAI 缓存路由），提升
-            // 长会话 prompt cache 命中率；其他 provider 忽略该字段。
+            // 采样与输出上限使用网关默认；会话 ID 作为 `prompt_cache_key` 提升前缀缓存命中率。
             let params = GenerationParams {
                 model,
                 temperature: None,

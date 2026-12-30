@@ -456,3 +456,37 @@ fn nested_imports_work_when_base_dir_is_symlink() {
     );
     assert!(cyc.contains(IMPORT_SKIP_CYCLE), "环引用仍应检测: {cyc}");
 }
+
+#[tokio::test]
+async fn project_doc_redacts_secrets_and_blocks_outside_symlink() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    let secret = "sk-1234567890abcdef1234567890abcdef";
+    std::fs::write(
+        repo.join("AGENTS.md"),
+        format!("# Rules\nOPENAI_API_KEY={secret}\n"),
+    )
+    .expect("write AGENTS.md");
+    let repo_utf8 = Utf8PathBuf::from_path_buf(repo.clone()).expect("utf8");
+    let loader = ProjectDocLoaderImpl::new(repo_utf8.clone(), repo_utf8.clone());
+    let sync_doc = loader.load_sync().expect("load_sync");
+    let async_doc = loader.load().await.expect("load");
+    assert!(sync_doc.contains("# Rules") && !sync_doc.contains(secret));
+    assert!(async_doc.contains("# Rules") && !async_doc.contains(secret));
+
+    #[cfg(unix)]
+    {
+        let outside = tmp.path().join("outside_secret.txt");
+        std::fs::write(&outside, "TOP_SECRET_HOST_FILE").expect("write outside");
+        let sub = repo.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        std::os::unix::fs::symlink(&outside, sub.join("AGENTS.md")).expect("symlink");
+        let sub_utf8 = Utf8PathBuf::from_path_buf(sub).expect("utf8");
+        let l2 = ProjectDocLoaderImpl::new(repo_utf8, sub_utf8);
+        let d_sync = l2.load_sync().expect("sync");
+        let d_async = l2.load().await.expect("async");
+        assert!(!d_sync.contains("TOP_SECRET_HOST_FILE"));
+        assert!(!d_async.contains("TOP_SECRET_HOST_FILE"));
+    }
+}

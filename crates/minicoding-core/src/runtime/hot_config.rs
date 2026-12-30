@@ -1,4 +1,4 @@
-//! turn 边界白名单配置热更新（见 `tech-stack.md` §13）。
+//! turn 边界白名单配置热更新。
 //!
 //! [`ConfigWatcher`] 仅探测变更并广播 `Event::ConfigChanged`，具体应用由
 //! [`Runtime::reload_safe_config`] 在每次 `run_turn` 开头执行：
@@ -12,11 +12,23 @@ impl Runtime {
     /// 热更新最大允许配置文件体积（256 KiB，防符号链接或超大异常文件）。
     const MAX_HOT_CONFIG_BYTES: u64 = 256 * 1024;
 
-    /// O(1) `(mtime, len)` 快路径读取并解析配置；符号链接、超大文件或未变更时返回 `None`。
+    /// O(1) `(mtime, len)` 快路径读取并解析配置；父目录或目标为符号链接、超大文件或未变更时返回 `None`。
     async fn read_config_if_changed(
         &self,
         path: &camino::Utf8PathBuf,
     ) -> Option<(toml::Value, RuntimeConfig)> {
+        if let Some(parent) = path.parent()
+            && !parent.as_str().is_empty()
+            && tokio::fs::symlink_metadata(parent)
+                .await
+                .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            tracing::warn!(
+                path = %path,
+                "config reload: skipped config under symlink parent directory"
+            );
+            return None;
+        }
         let meta = tokio::fs::symlink_metadata(path).await.ok()?;
         if meta.file_type().is_symlink()
             || !meta.is_file()
@@ -58,8 +70,7 @@ impl Runtime {
     /// turn 边界白名单配置热更新。
     ///
     /// [`crate::config::ConfigWatcher`]（`paths::config_path()` 监听）仅广播
-    /// `Event::ConfigChanged`，具体应用由本方法在 `run_turn` 开头执行
-    /// （`tech-stack.md` §13 决策记录）：
+    /// `Event::ConfigChanged`，具体应用由本方法在 `run_turn` 开头执行：
     /// - **不做全量热重载**：C-29 压缩熔断状态机与 provider 重建依赖构造时配置，
     ///   热换不安全；白名单外的字段变更仅 warn 提示重启。
     /// - 白名单字段（`provider.model`/`context.turn_timeout_sec`/
@@ -104,21 +115,39 @@ impl Runtime {
         if Self::toml_has(&file_val, &["provider", "model"])
             && !overridden.contains("provider.model")
             && cfg.provider.model != fresh.provider.model
-            && !fresh.provider.model.trim().is_empty()
         {
-            cfg.provider.model.clone_from(&fresh.provider.model);
-            reloaded_model = Some(fresh.provider.model.clone());
-            applied.push("provider.model");
+            let trimmed = fresh.provider.model.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 160
+                && !fresh.provider.model.chars().any(char::is_control)
+            {
+                cfg.provider.model = trimmed.to_string();
+                reloaded_model = Some(trimmed.to_string());
+                applied.push("provider.model");
+            } else {
+                tracing::warn!(
+                    path = %path,
+                    "config reload: ignored invalid provider.model (empty, >160 chars, or contains control chars)"
+                );
+            }
         }
         if Self::toml_has(&file_val, &["context", "turn_timeout_sec"])
             && !overridden.contains("context.turn_timeout_sec")
         {
-            cfg.context.turn_timeout_sec = fresh.context.turn_timeout_sec;
-            applied.push("context.turn_timeout_sec");
+            if fresh.context.turn_timeout_sec > 0 {
+                cfg.context.turn_timeout_sec = fresh.context.turn_timeout_sec;
+                applied.push("context.turn_timeout_sec");
+            } else {
+                tracing::warn!(
+                    path = %path,
+                    "config reload: ignored zero context.turn_timeout_sec"
+                );
+            }
         }
         if Self::toml_has(&file_val, &["tools", "parallel_reads"])
             && !overridden.contains("tools.parallel_reads")
         {
+            // `0` 为合法配置（表示只读工具串行执行），此处直接应用。
             cfg.tools.parallel_reads = fresh.tools.parallel_reads;
             applied.push("tools.parallel_reads");
         }

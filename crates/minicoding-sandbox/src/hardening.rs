@@ -15,14 +15,14 @@
 //! `vcs_protected_dirs()` 返回 workdir 下的 `.git`/`.hg`/`.svn` 目录列表，供
 //! landlock 只读规则与 policy builtin 黑名单使用（防破坏版本库元数据，C-22）。
 //!
-//! 详见 `security.md` §8、`design.md` C-22。
+//! 详见 `docs/security.md` 与 `docs/rules.md` C-22。
 
 use std::path::{Path, PathBuf};
 
 /// 进程硬化：在 minicoding 启动时调用，降低自身被攻击风险。
 ///
-/// Linux：`PR_SET_DUMPABLE=0` + `RLIMIT_CORE=0` + 清 `LD_*`。
-/// 其他平台：no-op + warn（M4 仅 Linux，平台优先级 M5+/M6+ 补齐）。
+/// Linux：`PR_SET_DUMPABLE=0` + `RLIMIT_CORE=0` + 清除 `LD_*`。
+/// 非 Linux 平台：no-op 并记录 debug 日志。
 ///
 /// # Errors
 /// 仅在 `setrlimit`/`prctl` 系统调用失败时返回 `Err`（极少见，通常意味着内核
@@ -34,9 +34,9 @@ pub fn harden_process() -> Result<(), std::io::Error> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        tracing::warn!(
+        tracing::debug!(
             platform = std::env::consts::OS,
-            "进程硬化在当前平台为 no-op（M4 仅 Linux）"
+            "process hardening is a no-op on this platform"
         );
     }
     Ok(())
@@ -91,12 +91,8 @@ fn harden_linux() -> Result<(), std::io::Error> {
 /// 返回 workdir 下应受写保护的 VCS 目录（`.git`/`.hg`/`.svn`）。
 ///
 /// 仅返回实际存在的条目（避免 `landlock` `PathFd` 打开不存在路径报错）。
-/// `.git` 允许是**文件**（worktree/submodule 的
-/// gitdir 指针形式），`is_dir()` 过滤会漏掉这类形态导致 `ReadOnly` 场景失去
-/// 内核级 VCS 保护——改为 `exists()`，landlock 的 path-beneath 规则与 Seatbelt
-/// 的 `subpath` deny 对文件同样生效。
-/// 供 landlock 只读规则（workdir 只读场景）与 policy builtin 黑名单（workdir
-/// 可写场景）使用（C-22 VCS 保护）。
+/// `.git` 允许是文件（worktree / submodule 的 gitdir 指针），因此按 `exists()` 判定，
+/// Landlock 与 Seatbelt 规则对普通文件同样生效（C-22 VCS 保护）。
 #[must_use]
 pub fn vcs_protected_dirs(workdir: &Path) -> Vec<PathBuf> {
     const VCS_NAMES: &[&str] = &[".git", ".hg", ".svn"];
@@ -161,8 +157,7 @@ fn is_safe_home_allow_path(candidate: &Path, home: Option<&Path>) -> bool {
     true
 }
 
-/// HOME 下的细粒度只读白名单（A3；Linux landlock RO 规则与 macOS Seatbelt 共用，
-///   修复后跨平台）。
+/// `$HOME` 下的细粒度只读白名单（Linux Landlock 与 macOS Seatbelt 共用）。
 ///
 /// 覆盖工具链与缓存的常见落点，环境变量优先于 `$HOME/<默认名>`：
 /// `$CARGO_HOME`||`~/.cargo`、`$RUSTUP_HOME`||`~/.rustup`、`~/.config`、

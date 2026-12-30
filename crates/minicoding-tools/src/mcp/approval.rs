@@ -1,4 +1,4 @@
-//! MCP project 作用域首次批准流（C-24，见 `design.md` §19.4、`api.md` §11）。
+//! MCP project 作用域首次批准流（C-24，见 `docs/security.md`）。
 //!
 //! 防"clone 即执行"攻击：含 `.minicoding/mcp.json` 的仓库首次进入时，minicoding
 //! 逐个 server 弹窗询问是否启用，结果落 `~/.minicoding/mcp_choices.toml`。
@@ -116,6 +116,15 @@ static CHOICES_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 
 impl ChoicesStore for FileChoicesStore {
     fn load(&self) -> Result<ChoicesFile, McpError> {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_str().is_empty()
+            && std::fs::symlink_metadata(parent.as_std_path())
+                .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(McpError::Config(
+                "refusing to read mcp_choices.toml under symlink directory".into(),
+            ));
+        }
         let meta = match std::fs::symlink_metadata(self.path.as_std_path()) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -165,6 +174,14 @@ impl ChoicesStore for FileChoicesStore {
             .path
             .parent()
             .ok_or_else(|| McpError::Config("mcp_choices.toml has no parent dir".into()))?;
+        if !parent.as_str().is_empty()
+            && std::fs::symlink_metadata(parent.as_std_path())
+                .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(McpError::Config(
+                "refusing to write mcp_choices.toml under symlink directory".into(),
+            ));
+        }
         std::fs::create_dir_all(parent)
             .map_err(|e| McpError::Config(format!("create mcp_choices dir failed: {e}")))?;
         // 唯一临时文件 + 原子 0600 写入（`write_private`）+ rename + 失败清理，

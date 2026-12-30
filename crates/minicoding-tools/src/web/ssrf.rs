@@ -1,10 +1,8 @@
-//! SSRF 防护（`security.md` §3.2）。
+//! SSRF 防护（见 `docs/security.md`）。
 //!
-//! URL 校验 + DNS 解析后 IP 黑名单检查，防止 LLM 通过域名绕过私有 IP 限制。
-//!
-//! ：提供 [`validate_ip`]/[`resolve_and_validate_host`] 两层原语供
-//! web.fetch 的 DNS 解析-连接 IP pinning 复用（校验与连接钉住用同一套判定，
-//! 关闭"校验时解析 A、连接时解析 B"的 rebinding 窗口）。
+//! URL 校验与 DNS 解析后 IP 黑名单检查，防止通过域名或重定向绕过私有 IP 限制。
+//! 提供 [`validate_ip`] 与 [`resolve_and_validate_host`] 两层原语供 `web.fetch` 的
+//! DNS 解析-连接 IP pinning 复用，消除解析与连接之间的 DNS Rebinding 窗口。
 
 use minicoding_core::model::ToolError;
 use std::net::IpAddr;

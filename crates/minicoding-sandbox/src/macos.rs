@@ -91,16 +91,17 @@ pub fn seatbelt_available() -> bool {
     true
 }
 
-/// 在子进程 `pre_exec` 内应用 Seatbelt 限制。
-/// Seatbelt profile 字符串转义：workdir/writable 来自
-/// CLI/config，含 `"` 或 `)` 的路径可闭合 `(subpath "...")` 表达式注入新指令
-/// （如把任意目录加入可写白名单）。Seatbelt 无标准转义机制——含 `(`/`)` 的
-/// 路径直接拒绝（fail-closed），反斜杠/双引号转义。
+/// Seatbelt profile 字符串转义：
+/// `workdir`/`writable` 来自外部配置，含 `(`、`)` 或控制字符的路径可能破坏 `(subpath "...")` 表达式
+/// 或注入新指令，直接 fail-closed 拒绝；其余仅对反斜杠与双引号转义。
 fn seatbelt_escape(path: &str) -> std::io::Result<String> {
+    if path.chars().any(char::is_control) {
+        return Err(std::io::Error::other(
+            "sandbox: 路径含非法控制字符，拒绝生成 Seatbelt profile",
+        ));
+    }
     for bad in ['(', ')'] {
         if path.contains(bad) {
-            //  含括号的路径在 macOS Seatbelt 下无法安全生成 profile
-            // （fail-closed）。错误信息含可操作建议（移动到无括号路径 / 用符号链接）
             return Err(std::io::Error::other(format!(
                 "sandbox: 路径含 Seatbelt 元字符 `{bad}`，拒绝生成 profile: {path}\n\
                  建议：将项目移动到不含括号的路径，或用 `ln -s` 创建无括号符号链接"
@@ -158,14 +159,10 @@ fn apply_seatbelt(
 ///
 /// ## 读权限模型
 ///
-/// 此前的 `(allow file-read*)` 让沙箱化 `shell.run` 子进程可读取
-/// `~/.ssh/id_rsa`、`~/.aws/credentials` 等全部凭证并复制到可写 workdir
-/// （Linux A3 已封此通道，macOS 未移植）。现改为 deny-first + 白名单：
-/// 系统路径与 workdir 显式放行，`$HOME` 默认拒绝读，仅放行工具链/缓存白名单
-/// （[`crate::hardening::home_read_allow_paths`]），白名单内凭证高危落点
-/// （gh/gcloud/cargo credentials）尾部显式 deny 覆盖。Seatbelt 规则
-/// **最后匹配者优先**——`deny $HOME` 必须置于系统路径 allow 之后，
-/// workdir 允许必须置于 `deny $HOME` 之后（workdir 常见于 HOME 内）。
+/// 采用 deny-first + 白名单：显式放行系统路径与 `workdir`，`$HOME` 默认拒绝读，
+/// 仅放行工具链与缓存白名单（[`crate::hardening::home_read_allow_paths`]），
+/// 并在尾部对高危凭证落点显式 deny 覆盖。Seatbelt 遵循最后匹配优先：
+/// `deny $HOME` 置于系统路径 allow 之后，`workdir` allow 置于 `deny $HOME` 之后。
 fn build_profile(policy: &SandboxPolicy) -> std::io::Result<String> {
     let mut p = String::from("(version 1)\n");
 
@@ -337,5 +334,13 @@ mod tests {
         assert!(p.contains("(deny file-write* (subpath \"/tmp/test-workdir/.agents\"))"));
         assert!(p.contains("(deny file-write* (subpath \"/tmp/test-workdir/.claude\"))"));
         assert!(p.contains("(deny file-read* (literal \"/var/run/docker.sock\")"));
+    }
+
+    #[test]
+    fn seatbelt_escape_rejects_parens_and_control_chars() {
+        assert!(seatbelt_escape("/tmp/good_path").is_ok());
+        assert!(seatbelt_escape("/tmp/bad(dir)").is_err());
+        assert!(seatbelt_escape("/tmp/bad\ndir").is_err());
+        assert!(seatbelt_escape("/tmp/bad\0dir").is_err());
     }
 }

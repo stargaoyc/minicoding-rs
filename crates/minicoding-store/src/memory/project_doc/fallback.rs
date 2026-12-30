@@ -1,7 +1,4 @@
-//! 项目文档查找辅助：在目录中查找首个 fallback 文件，向上探测仓库根。
-//!
-//! 详见 `design.md` §8.6：fallback 文件名让 minicoding 无需改名即可复用其他工具
-//! （Claude Code / Cursor）已写好的项目约定文件。
+//! 项目文档查找辅助：在目录中按优先级查找首个规范文件，并向上探测仓库根（见 `docs/data-model.md`）。
 
 use camino::{Utf8Path, Utf8PathBuf};
 
@@ -41,9 +38,7 @@ pub fn find_project_doc(dir: &Utf8Path) -> Option<Utf8PathBuf> {
 /// 逐级向上检查 `.git`/`.hg`/`.svn` 标记，命中即返回该级目录；探到文件系统根仍未
 /// 命中则返回 `None`，调用方可退化为以 `start` 作为仓库根。
 ///
-/// `.git` 允许是**文件**（worktree/submodule 的
-/// gitdir 指针），`is_dir()` 过滤会漏掉这类形态导致 `repo_root` 探测失败——
-/// 改为 `exists()`（`.hg`/`.svn` 实际总是目录，放宽无害）。
+/// `.git` 允许是文件（worktree / submodule 的 gitdir 指针），因此按 `exists()` 探测。
 ///
 /// # Examples
 /// ```no_run
@@ -64,7 +59,7 @@ pub fn find_repo_root(start: &Utf8Path) -> Option<Utf8PathBuf> {
     }
 }
 
-/// 全局层 AGENTS.md 路径（B4）：`$MINICODING_HOME/AGENTS.md`（缺省 `~/.minicoding/`）。
+/// 全局层 AGENTS.md 路径：`$MINICODING_HOME/AGENTS.md`（缺省 `~/.minicoding/`）。
 ///
 /// 文件存在时返回 `Some`，供 [`crate::ProjectDocLoaderImpl`] 作为分层链头部
 /// （root 之前）注入；不存在返回 `None`。路径解析复用 `core::paths::minicoding_home`
