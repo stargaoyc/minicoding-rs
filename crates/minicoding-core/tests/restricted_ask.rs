@@ -47,10 +47,14 @@ impl minicoding_core::policy::PermissionPolicy for RestrictedAskPolicy {
                 PromptOption::DenyAlways,
             ]
         };
+        let summary = match input.get("path").and_then(|v| v.as_str()) {
+            Some(p) => format!("test write {p}"),
+            None => "test write (no path)".to_string(),
+        };
         let verdict = Verdict::Ask(PermissionPrompt {
             id: format!("p-{tool}-{}", ulid_like()),
             tool: tool.to_string(),
-            summary: "test write".to_string(),
+            summary,
             risk: minicoding_core::policy::Risk::Medium,
             options,
             preview: None,
@@ -69,6 +73,7 @@ fn ulid_like() -> u64 {
 struct ScriptPrompter {
     decisions: std::sync::Mutex<std::collections::VecDeque<Decision>>,
     prompted: AtomicUsize,
+    seen: std::sync::Mutex<Vec<PermissionPrompt>>,
 }
 
 impl ScriptPrompter {
@@ -76,17 +81,23 @@ impl ScriptPrompter {
         Self {
             decisions: std::sync::Mutex::new(decisions.into()),
             prompted: AtomicUsize::new(0),
+            seen: std::sync::Mutex::new(Vec::new()),
         }
     }
 
     fn prompt_count(&self) -> usize {
         self.prompted.load(Ordering::SeqCst)
     }
+
+    fn seen_prompts(&self) -> Vec<PermissionPrompt> {
+        self.seen.lock().expect("seen poisoned").clone()
+    }
 }
 
 impl PermissionPrompter for ScriptPrompter {
-    fn prompt(&self, _p: PermissionPrompt) -> BoxFuture<'_, Decision> {
+    fn prompt(&self, p: PermissionPrompt) -> BoxFuture<'_, Decision> {
         self.prompted.fetch_add(1, Ordering::SeqCst);
+        self.seen.lock().expect("seen poisoned").push(p);
         let next = self
             .decisions
             .lock()
@@ -339,6 +350,21 @@ async fn hooks_cannot_auto_allow_restricted_ask_even_with_modify_input() {
         2,
         "PreToolUse 与 PermissionRequest Hook 均不可绕过受限单次审批"
     );
+    let prompts = prompter.seen_prompts();
+    assert_eq!(prompts.len(), 2);
+    for p in &prompts {
+        assert!(
+            p.summary.contains("AGENTS.md"),
+            "弹窗摘要必须反映改写后的受保护目标，防止摘要欺骗: {}",
+            p.summary
+        );
+        assert!(
+            !p.options
+                .contains(&minicoding_core::policy::PromptOption::AllowAlways),
+            "合并后的受限弹窗绝不可携带 AllowAlways: {:?}",
+            p.options
+        );
+    }
     assert!(
         tool.take_calls().is_empty(),
         "两次受限写入均被用户拒绝，工具绝不可执行"

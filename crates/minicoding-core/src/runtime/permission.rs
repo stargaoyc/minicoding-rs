@@ -8,7 +8,7 @@
 use super::Event;
 use super::permission_exec::{merge_verdicts_stricter, normalize_rule_rel_path};
 use super::rt::Runtime;
-use crate::hooks::{DispatchConfig, HookDecision, HookEvent, HookInput, VerdictSerde};
+use crate::hooks::{DispatchConfig, HookDecision, HookEvent};
 use crate::metrics;
 use crate::model::{RuntimeError, SideEffect, ToolCall, ToolCallId, ToolResult};
 use crate::otel::span_name;
@@ -559,8 +559,9 @@ impl Runtime {
                                     )),
                                 ));
                             }
-                            if let Some(decision) =
-                                self.lookup_persisted_decision(call, rule_path.as_deref())
+                            if let Some(decision) = self
+                                .lookup_persisted_decision(call, rule_path.as_deref())
+                                .await
                             {
                                 let note = match &decision {
                                     Decision::Allow => Some(format!(
@@ -671,11 +672,9 @@ impl Runtime {
                         let mut audit_note: Option<String> = None;
                         match &d {
                             Decision::AllowAlways | Decision::DenyAlways(_) => {
-                                audit_note = self.persist_and_collapse_always(
-                                    call,
-                                    &mut d,
-                                    rule_dir.as_deref(),
-                                );
+                                audit_note = self
+                                    .persist_and_collapse_always(call, &mut d, rule_dir.as_deref())
+                                    .await;
                             }
                             _ => {}
                         }
@@ -703,157 +702,6 @@ impl Runtime {
                     }
                 }
             }
-        }
-    }
-
-    /// 构造 `HookInput`（工具相关事件通用）。
-    fn build_hook_input(
-        &self,
-        event: HookEvent,
-        call: &ToolCall,
-        side_effect: SideEffect,
-        verdict: Option<&Verdict>,
-    ) -> std::future::Ready<HookInput> {
-        let verdict_serde = verdict.map(|v| match v {
-            Verdict::Allow => VerdictSerde::Allow,
-            Verdict::Deny(msg) => VerdictSerde::Deny {
-                reason: msg.clone(),
-            },
-            Verdict::Ask(prompt) => VerdictSerde::Ask {
-                tool: prompt.tool.clone(),
-                summary: prompt.summary.clone(),
-            },
-        });
-        std::future::ready(HookInput {
-            event,
-            session_id: self.session.id.clone(),
-            turn: self.current_turn.load(std::sync::atomic::Ordering::Relaxed),
-            tool: Some(call.clone()),
-            side_effect: Some(side_effect),
-            verdict: verdict_serde,
-            cwd: self.workspace_snapshot().workdir,
-            extras: serde_json::Value::Null,
-        })
-    }
-
-    /// 构造经 C-04 脱敏的工具输出预览（最多 4096 字符，供 `PostToolUse` Hook 如 `ScanMcpInjection` 复用）。
-    pub(super) fn redacted_output_preview(result: &ToolResult) -> String {
-        match &result.content {
-            crate::model::ToolContent::Text(t) => {
-                crate::policy::redact(&t.chars().take(4096).collect::<String>())
-            }
-            crate::model::ToolContent::Json(v) => {
-                crate::policy::redact(&v.to_string().chars().take(4096).collect::<String>())
-            }
-            crate::model::ToolContent::Image { .. } => String::new(),
-            crate::model::ToolContent::Mixed(parts) => {
-                let joined = parts
-                    .iter()
-                    .filter_map(|p| match p {
-                        crate::model::ToolContent::Text(t) => Some(t.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                crate::policy::redact(&joined.chars().take(4096).collect::<String>())
-            }
-        }
-    }
-
-    /// 运行 `PostToolUse` Hook（工具执行成功后）。
-    pub(super) async fn run_post_success_hook(
-        &self,
-        call: &ToolCall,
-        side_effect: SideEffect,
-        result: &ToolResult,
-    ) {
-        if self
-            .hook_registry
-            .for_event_with_tool(HookEvent::PostToolUse, Some(&call.name))
-            .is_empty()
-        {
-            return;
-        }
-        let (on_error, default_timeout_sec) = {
-            let cfg = self
-                .config
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (cfg.hooks.on_hook_error, cfg.hooks.default_timeout_sec)
-        };
-        let dispatch_cfg = DispatchConfig {
-            on_error,
-            timeout: Duration::from_secs(default_timeout_sec),
-            builtin_deny: None,
-        };
-        let mut hook_input = self
-            .build_hook_input(HookEvent::PostToolUse, call, side_effect, None)
-            .await;
-        let output_preview = Self::redacted_output_preview(result);
-        hook_input.extras = serde_json::json!({
-            "is_error": result.is_error,
-            "output_bytes": result.metadata.bytes,
-            "truncated": result.metadata.truncated,
-            "output_preview": output_preview,
-        });
-        let out = self.hook_registry.dispatch(hook_input, dispatch_cfg).await;
-        self.consume_post_hook_result(HookEvent::PostToolUse, call, out);
-    }
-
-    /// 运行 `PostToolUseFailure` Hook（工具执行失败后）。
-    pub(super) async fn run_post_failure_hook(
-        &self,
-        call: &ToolCall,
-        side_effect: SideEffect,
-        error: &crate::model::ToolError,
-    ) {
-        if self
-            .hook_registry
-            .for_event_with_tool(HookEvent::PostToolUseFailure, Some(&call.name))
-            .is_empty()
-        {
-            return;
-        }
-        let (on_error, default_timeout_sec) = {
-            let cfg = self
-                .config
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (cfg.hooks.on_hook_error, cfg.hooks.default_timeout_sec)
-        };
-        let dispatch_cfg = DispatchConfig {
-            on_error,
-            timeout: Duration::from_secs(default_timeout_sec),
-            builtin_deny: None,
-        };
-        let mut hook_input = self
-            .build_hook_input(HookEvent::PostToolUseFailure, call, side_effect, None)
-            .await;
-        hook_input.extras = serde_json::json!({
-            "error": error.to_string(),
-        });
-        let out = self.hook_registry.dispatch(hook_input, dispatch_cfg).await;
-        self.consume_post_hook_result(HookEvent::PostToolUseFailure, call, out);
-    }
-
-    /// 消费 `PostToolUse` / `PostToolUseFailure` Hook 输出：记录错误/消息并缓冲注入上下文。
-    fn consume_post_hook_result(
-        &self,
-        event: HookEvent,
-        call: &ToolCall,
-        result: crate::hooks::DispatchResult,
-    ) {
-        if let Some(fatal) = result.fatal_error {
-            tracing::error!(?event, hook_error = %fatal, "post tool hook fatal error");
-        }
-        for msg in &result.exit_messages {
-            tracing::info!(?event, tool = %call.name, hook_msg = %msg, "post tool hook exit message");
-        }
-        for ctx_text in &result.inject_contexts {
-            self.pending_hook_contexts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(ctx_text.clone());
         }
     }
 }

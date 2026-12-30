@@ -354,11 +354,12 @@ fn append_message_items(m: &Message, supports_vision: bool, out: &mut Vec<Value>
     }
 }
 
-/// 有状态 Responses API SSE 事件解析器（跟踪 `item_id -> tool_call index`、参数分片状态与 refusal 状态）。
+/// 有状态 Responses API SSE 事件解析器（跟踪 `item_id -> tool_call index`、元数据与参数分片状态及 refusal 状态）。
 #[derive(Default)]
 struct ResponsesSseParser {
     next_tool_index: u32,
     item_to_index: HashMap<String, u32>,
+    saw_meta_for_index: std::collections::HashSet<u32>,
     saw_args_for_index: std::collections::HashSet<u32>,
     saw_tool_calls: bool,
     saw_refusal: bool,
@@ -459,6 +460,9 @@ impl ResponsesSseParser {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(String::from);
+        if call_id.is_some() || name.is_some() {
+            self.saw_meta_for_index.insert(idx);
+        }
         if args_chunk.is_some() {
             self.saw_args_for_index.insert(idx);
         }
@@ -470,8 +474,9 @@ impl ResponsesSseParser {
         }));
     }
 
-    /// 兼容仅在 `function_call_arguments.done` 或 `output_item.done` 携带完整参数的网关；
-    /// 若该索引此前已收到过分片则跳过，避免重复拼接破坏 JSON。
+    /// 兼容跳过 `output_item.added` 或仅在 `.done` 携带完整元数据/参数的网关：
+    /// 分别按索引去重 `id`/`name` 元数据与 `arguments` 参数分片，避免先收 `.delta` 后丢 `name`/`call_id`，
+    /// 也避免重复拼接已收到的参数分片。
     fn emit_done_arguments_if_missing(
         &mut self,
         item_id: Option<&str>,
@@ -480,17 +485,33 @@ impl ResponsesSseParser {
         args_opt: Option<&str>,
         deltas: &mut Vec<Delta>,
     ) {
-        let Some(args) = args_opt.filter(|s| !s.is_empty()) else {
+        let non_empty_args = args_opt.filter(|s| !s.is_empty());
+        let has_meta = call_id.is_some() || name.is_some();
+        if non_empty_args.is_none() && !has_meta {
             return;
-        };
+        }
         let idx = self.resolve_or_alloc_tool_index(item_id);
-        if self.saw_args_for_index.insert(idx) {
+        let emit_args = non_empty_args.is_some() && self.saw_args_for_index.insert(idx);
+        let emit_meta = has_meta && self.saw_meta_for_index.insert(idx);
+        if emit_args || emit_meta {
             self.saw_tool_calls = true;
             deltas.push(Delta::ToolCall(ToolCallDelta {
                 index: idx,
-                id: call_id.map(String::from),
-                name: name.map(String::from),
-                args_chunk: Some(args.to_string()),
+                id: if emit_meta {
+                    call_id.map(String::from)
+                } else {
+                    None
+                },
+                name: if emit_meta {
+                    name.map(String::from)
+                } else {
+                    None
+                },
+                args_chunk: if emit_args {
+                    non_empty_args.map(String::from)
+                } else {
+                    None
+                },
             }));
         }
     }

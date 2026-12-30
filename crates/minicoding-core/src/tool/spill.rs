@@ -95,14 +95,14 @@ impl ToolOutputSpillMiddleware {
             None => paths::tmp_dir()?,
         };
         ensure_non_symlink_dir(base.as_std_path(), "spill base directory")?;
+        paths::ensure_private_dir(&base)?;
+        ensure_non_symlink_dir(base.as_std_path(), "spill base directory")?;
         let safe_session = sanitize_component(session_id);
         let safe_call = sanitize_component(call_id);
         let session_dir = base.join(safe_session);
-        if let Some(parent) = session_dir.parent() {
-            std::fs::create_dir_all(parent.as_std_path())?;
-        }
         ensure_non_symlink_dir(session_dir.as_std_path(), "spill session directory")?;
         paths::ensure_private_dir(&session_dir)?;
+        ensure_non_symlink_dir(session_dir.as_std_path(), "spill session directory")?;
         Ok(session_dir.join(format!("{safe_call}.log")))
     }
     async fn write_spilled_log(

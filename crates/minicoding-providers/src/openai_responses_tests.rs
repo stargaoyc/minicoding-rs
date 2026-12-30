@@ -224,4 +224,40 @@ fn responses_sse_parser_allocates_distinct_indices_when_item_added_missing() {
     assert!(
         matches!(done2.as_slice(), [Delta::ToolCall(tc)] if tc.index == 1 && tc.name.as_deref() == Some("fs.list"))
     );
+
+    // 网关省略 output_item.added，先推 arguments.delta 再推 output_item.done：
+    // 必须补齐 call_id/name，同时不重复拼接 arguments；无参工具的 output_item.done 也不能丢失 name/call_id。
+    let mut p_mixed = ResponsesSseParser::default();
+    let delta_first = p_mixed.parse(&json!({
+        "type": "response.function_call_arguments.delta",
+        "item_id": "fc_m1",
+        "delta": "{\"path\":\"lib.rs\"}"
+    }));
+    assert!(matches!(
+        delta_first.as_slice(),
+        [Delta::ToolCall(tc)] if tc.index == 0 && tc.name.is_none() && tc.args_chunk.as_deref() == Some("{\"path\":\"lib.rs\"}")
+    ));
+    let done_meta = p_mixed.parse(&json!({
+        "type": "response.output_item.done",
+        "item": { "type": "function_call", "id": "fc_m1", "call_id": "call_m1", "name": "fs.read", "arguments": "{\"path\":\"lib.rs\"}" }
+    }));
+    assert!(matches!(
+        done_meta.as_slice(),
+        [Delta::ToolCall(tc)] if tc.index == 0
+            && tc.id.as_deref() == Some("call_m1")
+            && tc.name.as_deref() == Some("fs.read")
+            && tc.args_chunk.is_none()
+    ));
+
+    let empty_args_done = p_mixed.parse(&json!({
+        "type": "response.output_item.done",
+        "item": { "type": "function_call", "id": "fc_m2", "call_id": "call_m2", "name": "task.list", "arguments": "" }
+    }));
+    assert!(matches!(
+        empty_args_done.as_slice(),
+        [Delta::ToolCall(tc)] if tc.index == 1
+            && tc.id.as_deref() == Some("call_m2")
+            && tc.name.as_deref() == Some("task.list")
+            && tc.args_chunk.is_none()
+    ));
 }
