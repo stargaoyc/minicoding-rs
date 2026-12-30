@@ -38,35 +38,37 @@ pub fn kill_standalone_sidecar() {
     }
 }
 
+/// 将非敏感 provider 配置格式化为 `--flag=value` 形式 CLI 参数，避免含前导 `-` 或控制字符的值引发参数歧义。
+fn format_provider_args(provider: &minicoding_core::config::ProviderConfig) -> Vec<String> {
+    let mut args = Vec::new();
+    let push_opt = |args: &mut Vec<String>, flag: &str, raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+            args.push(format!("{flag}={trimmed}"));
+        }
+    };
+    push_opt(&mut args, "--provider", &provider.default);
+    if let Some(ref name) = provider.name {
+        push_opt(&mut args, "--provider-name", name);
+    }
+    push_opt(&mut args, "--api-base", &provider.api_base);
+    push_opt(&mut args, "--model", &provider.model);
+    args
+}
+
 /// 从 `config.toml` 构造 provider 非敏感配置的 CLI 参数。
 ///
 /// 读 `~/.minicoding/config.toml` 的 `[provider]` 段，返回 `--provider`/`--provider-name`/
 /// `--api-base`/`--model` 参数。**不传 `--api-key`**（C-04：API key 由 sidecar 自己读
 /// keyring，不通过参数/env 传递，避免 `/proc/<pid>/cmdline` 泄露凭证）。
 fn build_provider_args_from_config() -> Vec<String> {
-    let mut args = Vec::new();
     match crate::config::get_provider_config() {
-        Ok(provider) => {
-            args.push("--provider".into());
-            args.push(provider.default);
-            if let Some(name) = provider.name {
-                args.push("--provider-name".into());
-                args.push(name);
-            }
-            if !provider.api_base.is_empty() {
-                args.push("--api-base".into());
-                args.push(provider.api_base);
-            }
-            if !provider.model.is_empty() {
-                args.push("--model".into());
-                args.push(provider.model);
-            }
-        }
+        Ok(provider) => format_provider_args(&provider),
         Err(e) => {
             log::warn!("读取 provider 配置失败，sidecar 用默认值: {e}");
+            Vec::new()
         }
     }
-    args
 }
 
 /// 启动 `minicoding serve` sidecar 并返回监听端口（独立版本，无 Tauri 依赖）。
@@ -224,10 +226,8 @@ fn redact_token_line(line: &str) -> String {
 
 /// 全局 sidecar 进程句柄（Tauri 版 sidecar 的 `CommandChild`）。
 ///
-/// `tauri-plugin-shell` 的 `CommandChild` **没有 Drop 清理**（无 `kill_on_drop`），
-/// 若退出时不显式 kill，sidecar 变孤儿进程继续存活（用户反馈
-/// "minicoding-server-sidecar.exe 不随 desktop 退出停止"）。句柄存入 managed
-/// state，应用 `RunEvent::Exit` 时由 [`kill_sidecar`] 取出并终止。
+/// `tauri-plugin-shell` 的 `CommandChild` 不提供 Drop 自动终止，
+/// 因此将句柄存入 managed state，在 `RunEvent::Exit` 时由 [`kill_sidecar`] 显式清理。
 #[cfg(feature = "desktop")]
 pub struct SidecarProcess(pub std::sync::Mutex<Option<tauri_plugin_shell::process::CommandChild>>);
 
@@ -390,10 +390,7 @@ pub async fn spawn_sidecar(app: &tauri::AppHandle) -> Result<SessionInfo> {
         }
     };
 
-    // 端口解析后继续捕获 sidecar 日志（后台 task，避免服务器错误不可）。
-    // 通道关闭 = sidecar 进程退出/崩溃——此前
-    // 静默结束，前端无感知。Tauri 形态向前端发 `sidecar-exited` 事件（前端
-    // 可提示重启），standalone 形态记 error 日志。
+    // 端口解析后继续在后台消费 sidecar 日志；通道关闭说明 sidecar 已退出，向前端发 `sidecar-exited`。
     let app_handle = app.clone();
     tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
@@ -444,5 +441,40 @@ mod tests {
         assert!(!out.contains("01ABCDEF9999999999"), "{out}");
         assert!(!out.contains("sk-proj-1234567890abcdef"), "{out}");
         assert!(out.contains("SERVER_TOKEN=01AB***"), "{out}");
+    }
+
+    #[test]
+    fn format_provider_args_uses_equals_syntax_and_skips_blank_or_control_values() {
+        let cfg = minicoding_core::config::ProviderConfig {
+            default: "openai".into(),
+            name: Some("   ".into()),
+            api_base: "https://example.com/v1".into(),
+            api_key: "sk-must-not-appear".into(),
+            model: "-weird-model".into(),
+            ..Default::default()
+        };
+        let args = format_provider_args(&cfg);
+        assert_eq!(
+            args,
+            vec![
+                "--provider=openai",
+                "--api-base=https://example.com/v1",
+                "--model=-weird-model",
+            ]
+        );
+        assert!(args.iter().all(|a| !a.contains("sk-must-not-appear")));
+
+        let bad = minicoding_core::config::ProviderConfig {
+            default: "openai".into(),
+            name: Some("bad\nname".into()),
+            api_base: "https://example.com/v1".into(),
+            model: "gpt-4o\r\n--evil".into(),
+            ..Default::default()
+        };
+        let bad_args = format_provider_args(&bad);
+        assert_eq!(
+            bad_args,
+            vec!["--provider=openai", "--api-base=https://example.com/v1"]
+        );
     }
 }

@@ -1,7 +1,6 @@
-//! ：worktree 隔离子 Agent runner（`design.md` §7.5）。
+//! Worktree 隔离子 Agent runner 装饰器。
 //!
-//! `WorktreeSubagentRunner` 是装饰器：包裹一个内部 runner（如未来的
-//! `InProcessSubagentRunner`），在派发前后处理 git worktree 生命周期。
+//! 包裹内部 `SubagentRunner`（如 `InProcessSubagentRunner`），在派发前后管理 git worktree 生命周期：
 //!
 //! ## 流程
 //!
@@ -29,12 +28,7 @@ use minicoding_core::model::{
 use minicoding_core::provider::BoxFuture;
 use std::sync::Arc;
 
-/// 构造环境白名单化的 git 子进程命令。
-///
-/// 此前本模块的 git 子进程继承完整进程环境——git 在 cherry-pick/merge/worktree
-/// add 时会执行仓库侧 hook（core.hooksPath），完整环境含 `OPENAI_API_KEY` 等
-/// 凭证，恶意仓库钩子可窃取（C-04 旁路）。统一 `env_clear` + `SAFE_ENV_WHITELIST`
-/// 白名单，与 `git/diff.rs`、`shell/run.rs` 同款防线。
+/// 构造环境白名单化的 git 子进程命令（清空宿主环境变量并禁用外部 hooks/fsmonitor，防止凭证泄漏与仓库钩子注入，C-04）。
 /// Worktree git 子命令默认超时（60s，防锁死仓库永久挂起）。
 const GIT_WORKTREE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -143,16 +137,35 @@ async fn read_stderr_capped(pipe: Option<tokio::process::ChildStderr>, cap: usiz
     minicoding_core::util::read_pipe_capped(&mut r, cap).await.0
 }
 
-/// 限时（2s）排空 worktree setup hook 的 stderr 管道；超时强行 `abort` 防孤儿孙进程握管挂起（C-07）。
-async fn drain_setup_hook_stderr(mut stderr_task: tokio::task::JoinHandle<Vec<u8>>) -> Vec<u8> {
+/// 限时（2s）排空 worktree setup hook 的 stderr 管道；超时强杀进程组并 `abort` 防孤儿孙进程握管挂起（C-07）。
+async fn drain_setup_hook_stderr(
+    mut stderr_task: tokio::task::JoinHandle<Vec<u8>>,
+    child_pid: Option<u32>,
+) -> Vec<u8> {
     match tokio::time::timeout(std::time::Duration::from_secs(2), &mut stderr_task).await {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(_)) => Vec::new(),
         Err(_) => {
+            kill_setup_hook_group(child_pid);
             stderr_task.abort();
             Vec::new()
         }
     }
+}
+
+/// Unix 平台按进程组发送 `SIGKILL` 回收超时或握管孙进程；非 Unix 为空操作。
+fn kill_setup_hook_group(child_pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = child_pid
+        && let Ok(pgid) = i32::try_from(pid)
+        && pgid > 0
+    {
+        unsafe {
+            let _ = libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = child_pid;
 }
 
 /// Worktree 隔离子 Agent runner（装饰器）。
@@ -239,23 +252,18 @@ impl WorktreeSubagentRunner {
         }
     }
 
-    /// 显式开启或关闭 `.minicoding/worktree-setup` 初始化钩子（RFC-0004 Track 3）。
+    /// 显式开启或关闭 `.minicoding/worktree-setup` 初始化钩子。
     #[must_use]
     pub const fn with_setup_hook(mut self, allow: bool) -> Self {
         self.allow_setup_hook = allow;
         self
     }
 
-    /// 若已启用 `allow_setup_hook` 且存在受控初始化脚本，经 Shell AST 黑名单校验后以
-    /// `SAFE_ENV_WHITELIST` 与 30s 超时执行（如软链依赖缓存、复制 `.env.example`）。
-    async fn run_setup_hook(&self, worktree_path: &camino::Utf8Path) -> Result<(), String> {
-        if !self.allow_setup_hook {
-            return Ok(());
-        }
-        // C-03：先校验 `.minicoding` 父目录不为符号链接，防止借目录符号链接穿透执行工作区外脚本。
+    /// 定位并校验受控的 `.minicoding/worktree-setup` 脚本（拒绝目录或脚本符号链接及超限文件，C-03/C-07）。
+    async fn resolve_setup_hook_script(&self) -> Result<Option<camino::Utf8PathBuf>, String> {
         let minicoding_dir = self.workdir.join(".minicoding");
         let Ok(dir_meta) = tokio::fs::symlink_metadata(minicoding_dir.as_std_path()).await else {
-            return Ok(());
+            return Ok(None);
         };
         if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
             return Err(format!(
@@ -264,7 +272,10 @@ impl WorktreeSubagentRunner {
         }
         let script_path = if cfg!(windows) {
             let cmd_script = minicoding_dir.join("worktree-setup.cmd");
-            if cmd_script.exists() {
+            if tokio::fs::symlink_metadata(cmd_script.as_std_path())
+                .await
+                .is_ok()
+            {
                 cmd_script
             } else {
                 minicoding_dir.join("worktree-setup.ps1")
@@ -273,7 +284,7 @@ impl WorktreeSubagentRunner {
             minicoding_dir.join("worktree-setup.sh")
         };
         let Ok(meta) = tokio::fs::symlink_metadata(script_path.as_std_path()).await else {
-            return Ok(());
+            return Ok(None);
         };
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(format!(
@@ -285,6 +296,18 @@ impl WorktreeSubagentRunner {
                 "worktree setup hook exceeds {MAX_SETUP_HOOK_BYTES} bytes limit"
             ));
         }
+        Ok(Some(script_path))
+    }
+
+    /// 若已启用 `allow_setup_hook` 且存在受控初始化脚本，经 Shell AST 黑名单校验后以
+    /// `SAFE_ENV_WHITELIST` 与 30s 超时执行（如软链依赖缓存、复制 `.env.example`）。
+    async fn run_setup_hook(&self, worktree_path: &camino::Utf8Path) -> Result<(), String> {
+        if !self.allow_setup_hook {
+            return Ok(());
+        }
+        let Some(script_path) = self.resolve_setup_hook_script().await? else {
+            return Ok(());
+        };
         let script_for_read = script_path.clone();
         // 严格有界读取（超 32 KiB 或非 UTF-8 直接报错），防止截断导致 L0 黑名单漏检脚本尾部命令（C-07）。
         let content = tokio::task::spawn_blocking(move || {
@@ -312,10 +335,16 @@ impl WorktreeSubagentRunner {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.as_std_mut().process_group(0);
+        }
 
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("worktree setup hook spawn error: {e}"))?;
+        let child_pid = child.id();
         let stderr_pipe = child.stderr.take();
         // 有界读取 stderr（上限 32 KiB），并加 2s 排空宽限超时防孤儿孙进程握管挂起（C-07）。
         let stderr_task = tokio::spawn(read_stderr_capped(stderr_pipe, SETUP_HOOK_STDERR_CAP));
@@ -327,12 +356,12 @@ impl WorktreeSubagentRunner {
         .await
         {
             Ok(Ok(status)) if status.success() => {
-                let _ = drain_setup_hook_stderr(stderr_task).await;
+                let _ = drain_setup_hook_stderr(stderr_task, child_pid).await;
                 tracing::info!(script = %script_path, worktree = %worktree_path, "worktree setup hook succeeded");
                 Ok(())
             }
             Ok(Ok(status)) => {
-                let stderr = drain_setup_hook_stderr(stderr_task).await;
+                let stderr = drain_setup_hook_stderr(stderr_task, child_pid).await;
                 let safe_stderr =
                     minicoding_core::policy::redact(String::from_utf8_lossy(&stderr).trim());
                 Err(format!(
@@ -341,10 +370,12 @@ impl WorktreeSubagentRunner {
                 ))
             }
             Ok(Err(e)) => {
+                kill_setup_hook_group(child_pid);
                 stderr_task.abort();
                 Err(format!("worktree setup hook wait error: {e}"))
             }
             Err(_) => {
+                kill_setup_hook_group(child_pid);
                 let _ = child.start_kill();
                 stderr_task.abort();
                 Err(format!(

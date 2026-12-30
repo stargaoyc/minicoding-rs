@@ -98,6 +98,11 @@ pub fn save_provider_config(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Fail closed if an existing config.toml cannot be parsed, avoiding silent wipe of other sections.
     let config_path = paths::config_path().context("无法确定配置文件路径")?;
+    if let Some(parent) = config_path.parent()
+        && !parent.as_str().is_empty()
+    {
+        ensure_not_symlink(parent.as_std_path())?;
+    }
     ensure_not_symlink(config_path.as_std_path())?;
     let mut config = if config_path.exists() {
         load_config().map_err(|e| anyhow::anyhow!("加载配置失败（拒绝覆盖损坏文件）: {e}"))?
@@ -229,9 +234,11 @@ pub fn store_api_key(key: &str) -> Result<()> {
         Err(e) => {
             log::warn!("OS keyring 写入不可用（{e}），降级写入 0600 credentials 文件（C-04）");
             let home = paths::minicoding_home().context("定位 MINICODING_HOME 失败")?;
+            ensure_not_symlink(home.as_std_path())?;
             paths::ensure_private_dir(&home)
                 .with_context(|| format!("创建配置目录失败: {home}"))?;
             let path = home.join("credentials");
+            ensure_not_symlink(path.as_std_path())?;
             let tmp = unique_tmp_path(&path);
             let write_res = write_private(tmp.as_std_path(), key.as_bytes())
                 .with_context(|| format!("写入 credentials 临时文件失败: {tmp}"))
@@ -263,9 +270,10 @@ pub fn delete_api_key() -> Result<()> {
             }
         }
     }
-    let path = paths::minicoding_home()
-        .context("定位 MINICODING_HOME 失败")?
-        .join("credentials");
+    let home = paths::minicoding_home().context("定位 MINICODING_HOME 失败")?;
+    ensure_not_symlink(home.as_std_path())?;
+    let path = home.join("credentials");
+    ensure_not_symlink(path.as_std_path())?;
     if path.exists() {
         std::fs::remove_file(path.as_std_path())
             .with_context(|| format!("删除 credentials 文件失败: {path}"))?;
@@ -298,11 +306,8 @@ pub fn get_context_config() -> Result<minicoding_core::config::ContextConfig> {
 /// 读取现有完整配置（保留 `provider`/`tools`/`hooks` 等其他段），替换 `[context]` 段，
 /// 原子写入（tmp + rename）。sidecar 启动时 `minicoding serve` 会读取本段生效。
 ///
-/// 与 `save_provider_config` 对齐的 revision
-/// 防陈旧写——桌面"设置-上下文"与 Web/CLI 并发保存可互相覆盖（此前只
-/// 覆盖 provider 段）。`expected_revision` 为 `Some(x)` 时 mismatch 返回
-/// `StaleWrite` 错误文本不覆盖；保存成功后 `revision` 原子自增。`None` 无条件写
-/// （兼容旧调用方）。
+/// 与 `save_provider_config` 对齐的 `expected_revision` 乐观并发防陈旧写：
+/// 不匹配时返回 `StaleWrite` 错误不覆盖，成功后 `revision` 原子自增；`None` 表示无条件写入。
 ///
 /// # Errors
 /// 配置文件序列化失败、IO 错误、revision 不匹配时返回错误。
@@ -314,6 +319,11 @@ pub fn save_context_config(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let config_path = paths::config_path().context("无法确定配置文件路径")?;
+    if let Some(parent) = config_path.parent()
+        && !parent.as_str().is_empty()
+    {
+        ensure_not_symlink(parent.as_std_path())?;
+    }
     ensure_not_symlink(config_path.as_std_path())?;
     let mut config = if config_path.exists() {
         load_config().map_err(|e| anyhow::anyhow!("加载配置失败（拒绝覆盖损坏文件）: {e}"))?

@@ -198,11 +198,18 @@ fn show_error_dialog(title: &str, message: &str) {
 
     #[cfg(target_os = "macos")]
     {
-        // macOS: 用 osascript 弹出对话框（阻塞等待用户确认），先转义反斜杠再转义双引号。
+        // macOS: 用 osascript 弹出对话框（阻塞等待用户确认），先剥离控制字符再转义反斜杠与双引号。
+        let sanitize = |s: &str| -> String {
+            s.chars()
+                .filter(|c| !c.is_control() || *c == ' ')
+                .collect::<String>()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+        };
         let script = format!(
             "display dialog \"{message}\" with title \"{title}\" buttons {{\"OK\"}} default button \"OK\" with icon stop",
-            message = message.replace('\\', "\\\\").replace('"', "\\\""),
-            title = title.replace('\\', "\\\\").replace('"', "\\\"")
+            message = sanitize(message),
+            title = sanitize(title)
         );
         let _ = std::process::Command::new("osascript")
             .args(["-e", &script])
@@ -331,17 +338,75 @@ fn open_config_file(app: tauri::AppHandle) -> Result<String, String> {
 fn open_workspace_file(app: tauri::AppHandle, path: String) -> Result<(), String> {
     use tauri_plugin_shell::ShellExt;
     const BLOCKED_EXEC_EXTS: &[&str] = &[
-        "exe", "bat", "cmd", "com", "msi", "ps1", "vbs", "vbe", "jse", "wsf", "wsh", "scr", "pif",
-        "lnk", "sh", "command", "app", "dmg", "pkg", "dll", "hta", "reg", "msc", "jar", "cpl",
-        "desktop", "url", "pyw",
+        "exe",
+        "bat",
+        "cmd",
+        "com",
+        "msi",
+        "msp",
+        "mst",
+        "ps1",
+        "psm1",
+        "psd1",
+        "vbs",
+        "vbe",
+        "vb",
+        "jse",
+        "wsf",
+        "wsh",
+        "scr",
+        "pif",
+        "lnk",
+        "sh",
+        "bash",
+        "zsh",
+        "command",
+        "app",
+        "dmg",
+        "pkg",
+        "dll",
+        "hta",
+        "reg",
+        "msc",
+        "jar",
+        "cpl",
+        "chm",
+        "iso",
+        "img",
+        "vhd",
+        "vhdx",
+        "scf",
+        "inf",
+        "appref-ms",
+        "website",
+        "settingcontent-ms",
+        "library-ms",
+        "diagcab",
+        "msix",
+        "appx",
+        "applescript",
+        "scpt",
+        "desktop",
+        "url",
+        "pyw",
     ];
     let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed.contains("://") || trimmed.starts_with("\\\\") {
-        return Err("拒绝打开非本地文件路径或 URL scheme".to_string());
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains("://")
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+    {
+        return Err("拒绝打开非本地文件路径、UNC 共享路径或 URL scheme".to_string());
     }
     let pb = std::path::Path::new(trimmed);
     if !pb.is_absolute() {
         return Err("路径必须是绝对路径".to_string());
+    }
+    let sym_meta =
+        std::fs::symlink_metadata(pb).map_err(|e| format!("文件不存在或不可访问: {e}"))?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return Err("仅允许打开普通文件（拒绝符号链接或目录）".to_string());
     }
     let canonical = std::fs::canonicalize(pb).map_err(|e| format!("文件不存在或不可访问: {e}"))?;
     let meta = std::fs::metadata(&canonical).map_err(|e| format!("无法读取文件元数据: {e}"))?;

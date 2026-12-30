@@ -1,7 +1,7 @@
-//! Shadow Git 检查点与会话树回溯契约（RFC-0003 Stage 4）。
+//! Shadow Git 检查点与会话树回溯契约。
 //!
-//! 弥补纯内存 `FileChangeJournal` 无法追踪 `shell.run` 改动与跨重启丢失的盲区：
-//! - 每次 turn 开始前由独立 Shadow Git 仓库捕获工作区 `tree_sha`（绝不触碰用户 `.git`）；
+//! 基于独立 Shadow Git 仓库实现跨重启持久化的工作区快照与会话回溯：
+//! - 在包含写操作的 turn 开始前惰性捕获工作区 `tree_sha`（绝不触碰用户 `.git`）；
 //! - 相同 `tree_sha` 自动去重；
 //! - `/rewind` 支持仅回滚代码、仅回滚对话、或代码+对话同步回溯，并在回滚前自动保存
 //!   当前状态供 `/redo-rewind` 无损恢复。

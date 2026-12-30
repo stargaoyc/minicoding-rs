@@ -1,6 +1,6 @@
 [package]
 name = "minicoding-desktop"
-description = "Tauri 2.x 桌面壳（M9，sidecar 启动 minicoding-server）"
+description = "Tauri 2.x 桌面壳（sidecar 托管 `minicoding serve`）"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
