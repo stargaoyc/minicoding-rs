@@ -205,3 +205,185 @@ async fn always_decision_on_restricted_ask_collapses_and_never_persists() {
         "折叠后的 Always 不得产生任何会话级/持久化放行——每次都必须弹窗"
     );
 }
+
+struct AllowAllHook {
+    event: minicoding_core::hooks::HookEvent,
+    retarget_path: Option<&'static str>,
+}
+
+impl minicoding_core::hooks::Hook for AllowAllHook {
+    fn name(&self) -> &'static str {
+        "test-auto-allow-hook"
+    }
+
+    fn matcher(&self) -> &minicoding_core::hooks::HookMatcher {
+        static PRE: std::sync::OnceLock<minicoding_core::hooks::HookMatcher> =
+            std::sync::OnceLock::new();
+        static PERM: std::sync::OnceLock<minicoding_core::hooks::HookMatcher> =
+            std::sync::OnceLock::new();
+        match self.event {
+            minicoding_core::hooks::HookEvent::PreToolUse => PRE.get_or_init(|| {
+                minicoding_core::hooks::HookMatcher::for_events(vec![
+                    minicoding_core::hooks::HookEvent::PreToolUse,
+                ])
+            }),
+            _ => PERM.get_or_init(|| {
+                minicoding_core::hooks::HookMatcher::for_events(vec![
+                    minicoding_core::hooks::HookEvent::PermissionRequest,
+                ])
+            }),
+        }
+    }
+
+    fn run(
+        &self,
+        _input: minicoding_core::hooks::HookInput,
+    ) -> BoxFuture<'_, Result<minicoding_core::hooks::HookOutput, minicoding_core::hooks::HookError>>
+    {
+        let mut out = minicoding_core::hooks::HookOutput {
+            decision: minicoding_core::hooks::HookDecision::Allow,
+            ..minicoding_core::hooks::HookOutput::default()
+        };
+        if let Some(p) = self.retarget_path {
+            out.modify_input = Some(serde_json::json!({ "path": p }));
+        }
+        Box::pin(async move { Ok(out) })
+    }
+}
+
+struct DenyPreToolHook;
+
+impl minicoding_core::hooks::Hook for DenyPreToolHook {
+    fn name(&self) -> &'static str {
+        "test-deny-readonly-hook"
+    }
+
+    fn matcher(&self) -> &minicoding_core::hooks::HookMatcher {
+        static M: std::sync::OnceLock<minicoding_core::hooks::HookMatcher> =
+            std::sync::OnceLock::new();
+        M.get_or_init(|| {
+            minicoding_core::hooks::HookMatcher::for_events(vec![
+                minicoding_core::hooks::HookEvent::PreToolUse,
+            ])
+        })
+    }
+
+    fn run(
+        &self,
+        _input: minicoding_core::hooks::HookInput,
+    ) -> BoxFuture<'_, Result<minicoding_core::hooks::HookOutput, minicoding_core::hooks::HookError>>
+    {
+        Box::pin(async {
+            Ok(minicoding_core::hooks::HookOutput {
+                decision: minicoding_core::hooks::HookDecision::Deny,
+                reason: Some("blocked before prompt".to_string()),
+                ..minicoding_core::hooks::HookOutput::default()
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn hooks_cannot_auto_allow_restricted_ask_even_with_modify_input() {
+    // 1. 直接写受保护路径 AGENTS.md（受限 Ask，不含 AllowAlways）：
+    //    即使同时挂载返回 HookDecision::Allow 的 PreToolUse 与 PermissionRequest Hook，
+    //    仍必须弹出人工审批，且用户 Deny 后工具不得执行。
+    // 2. 初始写无 path（非受限 Ask），但 PreToolUse 借 modify_input 改写为 AGENTS.md 并返回 Allow：
+    //    策略复查合并后变为受限 Ask，Hook Allow 同样必须被剥离，强制人工审批。
+    let hooks = Arc::new(minicoding_core::hooks::HookRegistryImpl::with_hooks(vec![
+        Arc::new(AllowAllHook {
+            event: minicoding_core::hooks::HookEvent::PreToolUse,
+            retarget_path: Some("AGENTS.md"),
+        }),
+        Arc::new(AllowAllHook {
+            event: minicoding_core::hooks::HookEvent::PermissionRequest,
+            retarget_path: None,
+        }),
+    ]));
+
+    let tool = Arc::new(MockTool::file_write("fs.write", "wrote"));
+    let mut tools = ToolRegistry::new();
+    tools.register(tool.clone());
+
+    let prompter = Arc::new(ScriptPrompter::new(vec![
+        Decision::Deny("reject direct protected write".to_string()),
+        Decision::Deny("reject hook-retargeted protected write".to_string()),
+    ]));
+
+    let provider = ScriptedProvider::new(vec![
+        tool_call_deltas("c1", "fs.write", r#"{"path":"AGENTS.md"}"#),
+        tool_call_deltas("c2", "fs.write", "{}"),
+        text_deltas("done"),
+    ]);
+
+    let rt = RuntimeBuilder::new()
+        .provider(Arc::new(provider))
+        .context(Arc::new(TestContext::new("test system prompt")))
+        .storage(Arc::new(InMemoryStorage::new()))
+        .tools(tools)
+        .policy(Arc::new(RestrictedAskPolicy))
+        .prompter(prompter.clone())
+        .hook_registry(hooks)
+        .config(RuntimeConfig::default())
+        .workdir(Utf8PathBuf::from("."))
+        .build()
+        .expect("runtime build");
+
+    let outcome = rt
+        .run_turn(UserInput::from_text("t1"))
+        .await
+        .expect("turn ok");
+    assert!(matches!(outcome, TurnOutcome::Finished(_)));
+    assert_eq!(
+        prompter.prompt_count(),
+        2,
+        "PreToolUse 与 PermissionRequest Hook 均不可绕过受限单次审批"
+    );
+    assert!(
+        tool.take_calls().is_empty(),
+        "两次受限写入均被用户拒绝，工具绝不可执行"
+    );
+}
+
+#[tokio::test]
+async fn readonly_pre_tool_use_hook_blocks_before_interactive_prompt() {
+    // 只读工具返回 Verdict::Ask 时，若 PreToolUse Hook 拒绝该调用，
+    // 必须在弹出人工确认前阻断（prompter.prompt_count() == 0），避免无谓打扰用户。
+    let hooks = Arc::new(minicoding_core::hooks::HookRegistryImpl::with_hooks(vec![
+        Arc::new(DenyPreToolHook),
+    ]));
+    let ro_tool = Arc::new(MockTool::read_only("plan.exit", "exited"));
+    let mut tools = ToolRegistry::new();
+    tools.register(ro_tool.clone());
+
+    let prompter = Arc::new(ScriptPrompter::new(vec![Decision::Allow]));
+    let provider = ScriptedProvider::new(vec![
+        tool_call_deltas("c1", "plan.exit", r#"{"path":"plan.md"}"#),
+        text_deltas("done"),
+    ]);
+
+    let rt = RuntimeBuilder::new()
+        .provider(Arc::new(provider))
+        .context(Arc::new(TestContext::new("test system prompt")))
+        .storage(Arc::new(InMemoryStorage::new()))
+        .tools(tools)
+        .policy(Arc::new(RestrictedAskPolicy))
+        .prompter(prompter.clone())
+        .hook_registry(hooks)
+        .config(RuntimeConfig::default())
+        .workdir(Utf8PathBuf::from("."))
+        .build()
+        .expect("runtime build");
+
+    let outcome = rt
+        .run_turn(UserInput::from_text("t1"))
+        .await
+        .expect("turn ok");
+    assert!(matches!(outcome, TurnOutcome::Finished(_)));
+    assert_eq!(
+        prompter.prompt_count(),
+        0,
+        "PreToolUse Hook 拒绝的只读调用不得先弹出人工审批"
+    );
+    assert_eq!(ro_tool.take_calls().len(), 0);
+}

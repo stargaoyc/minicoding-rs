@@ -47,7 +47,19 @@ pub(super) fn apply_host_guard(
         move |req: axum::extract::Request, next: axum::middleware::Next| {
             let allowed_hosts = allowed_hosts.clone();
             async move {
-                if let Some(host_val) = req.headers().get(axum::http::header::HOST) {
+                let mut host_iter = req.headers().get_all(axum::http::header::HOST).iter();
+                if let Some(host_val) = host_iter.next() {
+                    if host_iter.next().is_some() {
+                        tracing::warn!("blocked request with duplicate Host headers");
+                        return (
+                            axum::http::StatusCode::FORBIDDEN,
+                            axum::Json(serde_json::json!({
+                                "error": "invalid_host",
+                                "hint": "拒绝重复的 Host 头（防请求走私与 DNS Rebinding）",
+                            })),
+                        )
+                            .into_response();
+                    }
                     let Ok(host_str) = host_val.to_str() else {
                         return (
                             axum::http::StatusCode::FORBIDDEN,

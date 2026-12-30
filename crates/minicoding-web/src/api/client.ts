@@ -71,9 +71,22 @@ export function setApiToken(token: string): void {
 
 async function http<T>(path: string, init?: RequestInit, timeoutMs?: number): Promise<T> {
   const controller = new AbortController();
+  const externalSignal = init?.signal;
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort(externalSignal?.reason);
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
   const timer =
     timeoutMs != null && Number.isFinite(timeoutMs)
-      ? setTimeout(() => controller.abort(new Error(`请求超时（${timeoutMs}ms）`)), timeoutMs)
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort(new Error(`请求超时（${timeoutMs}ms）`));
+        }, timeoutMs)
       : undefined;
   const method = init?.method ?? "GET";
   // 排查用日志（浏览器 devtools console；桌面 WebView 不可见时看后端 server.log）
@@ -104,13 +117,16 @@ async function http<T>(path: string, init?: RequestInit, timeoutMs?: number): Pr
     }
     return JSON.parse(raw) as T;
   } catch (e) {
-    // AbortController 中止时统一为超时错误（浏览器原生抛出 AbortError/DOMException）
-    if (controller.signal.aborted) {
+    // 仅在内部超时触发中止时转换为可读超时错误；外部取消透传原错误
+    if (timedOut) {
       throw new Error(`请求超时（${timeoutMs}ms），请重试`);
     }
     throw e;
   } finally {
     if (timer) clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
 }
 
@@ -369,10 +385,8 @@ export function subscribeEvents(
   // 排查用：SSE 事件统计（token/reasoning_delta 高频事件按计数合并输出）
   let highFreqCount = 0;
 
-  // RehydrateRequired 检测——服务端在 broadcast
-  // 溢出/重放不可恢复时发送 `{session_id, last_known_seq, reason}`（无 `type`
-  // 字段，非 EventDto）。此前被 isEventDto guard 静默丢弃 → UI 与服务端
-  // 永久失同步。识别后回调 onRehydrate 由 hooks 层重拉 snapshot。
+  // RehydrateRequired 检测：broadcast 溢出或断线游标不可恢复时，服务端发送
+  // `{session_id, last_known_seq, reason}`（无 `type` 字段），交由 onRehydrate 重拉快照。
   const isRehydratePayload = (v: unknown): boolean => {
     if (typeof v !== "object" || v === null) return false;
     const o = v as Record<string, unknown>;

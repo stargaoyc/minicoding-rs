@@ -1,6 +1,6 @@
-//! HTTP 会话高级控制面端点（RFC-0004 Track 4 & Track 5：从 `http.rs` 拆分以控制单文件体积）。
+//! HTTP 会话控制面端点（见 `docs/api.md` §4.2）。
 //!
-//! - `POST /sessions/{id}/compact`：主动执行正交 V2 结构化压缩（支持可选 `focus`）；
+//! - `POST /sessions/{id}/compact`：主动执行增量结构化压缩（支持可选 `focus`）；
 //! - `GET  /sessions/{id}/context`：返回 System / Tools / History / 高低水位占用透视；
 //! - `POST /sessions/{id}/rewind`：经 Shadow Git 检查点回溯代码与/或对话；
 //! - `POST /sessions/{id}/redo-rewind`：撤销最近一次 `/rewind`；
@@ -47,10 +47,10 @@ pub async fn set_session_model(
     Json(body): Json<SetModelBody>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
     let model = body.model.trim();
-    if model.is_empty() || model.len() > 160 {
+    if model.is_empty() || model.len() > 160 || model.chars().any(char::is_control) {
         return Err(HttpError {
             status: StatusCode::BAD_REQUEST,
-            message: "model 名称不能为空且长度不得超过 160 字符".to_string(),
+            message: "model 名称不能为空、不得包含控制字符且长度不得超过 160 字符".to_string(),
         });
     }
     let session = state.mgr.get_or_load(&session_id).await?;
@@ -66,7 +66,7 @@ pub async fn set_session_model(
 /// `POST /sessions/{id}/compact` `focus` 指令最大字符上限（C-07 防异常超长聚焦文本灌爆摘要提示词）。
 const MAX_COMPACT_FOCUS_CHARS: usize = 2048;
 
-/// `POST /sessions/{id}/compact` — 主动触发正交 V2 结构化上下文压缩。
+/// `POST /sessions/{id}/compact` — 主动触发增量结构化上下文压缩。
 ///
 /// # Errors
 /// 会话不存在返回 404；`focus` 超长返回 400；正在运行 turn 返回 409；压缩失败返回 500。

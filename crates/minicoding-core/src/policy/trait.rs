@@ -88,14 +88,7 @@ pub struct PermissionContext {
     pub workdir: Utf8PathBuf,
     pub side_effect: SideEffect,
     pub turn: u32,
-    /// 近期决策历史（**reserved，当前恒为空**）。
-    ///
-    /// 设计意图：供策略参考最近 N 条真实决策（如 allowlist 启发式）。运行期
-    /// 消息不回写 `session.messages`（storage 为事实源），真实决策需从
-    /// `AuditSink` 回读——接入前 Runtime 填充空 `Vec`，**不得**伪造值
-    ///。
-    pub history: Vec<Decision>,
-    /// 当前权限模式（`Plan` 模式触发硬门，见 `design.md` §16.1）。
+    /// 当前权限模式（`Plan` 模式触发只读硬门）。
     pub permission_mode: PermissionMode,
     /// 预批准清单（命中即 `Allow`，跳过 `Ask`）。
     pub allowed_prompts: Vec<PreApprovedPrompt>,
@@ -257,7 +250,6 @@ mod tests {
             workdir: camino::Utf8PathBuf::from("/tmp"),
             side_effect: SideEffect::None,
             turn: 0,
-            history: Vec::new(),
             permission_mode: PermissionMode::Default,
             allowed_prompts: Vec::new(),
         };

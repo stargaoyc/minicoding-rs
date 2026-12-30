@@ -34,6 +34,29 @@ const MAX_SPILL_READ_LIMIT: usize = 1000;
 /// `spill.read` 允许读取的单文件最大字节上限（16 MiB 防 OOM）。
 const MAX_SPILL_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// 超过该体积（2 MiB）的溢出日志在读完请求窗口后立即停止扫描，不再为统计总行数遍历至 EOF。
+const EXACT_LINE_COUNT_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// 校验目录路径（若已存在）不是符号链接且确为普通目录（防符号链接目录写穿或读逃逸，C-03）。
+fn ensure_non_symlink_dir(path: &std::path::Path, label: &str) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing symlink or non-directory {label}: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// 大输出落盘中间件。
 #[derive(Debug, Clone)]
 pub struct ToolOutputSpillMiddleware {
@@ -71,12 +94,14 @@ impl ToolOutputSpillMiddleware {
             Some(dir) => dir.clone(),
             None => paths::tmp_dir()?,
         };
+        ensure_non_symlink_dir(base.as_std_path(), "spill base directory")?;
         let safe_session = sanitize_component(session_id);
         let safe_call = sanitize_component(call_id);
         let session_dir = base.join(safe_session);
         if let Some(parent) = session_dir.parent() {
             std::fs::create_dir_all(parent.as_std_path())?;
         }
+        ensure_non_symlink_dir(session_dir.as_std_path(), "spill session directory")?;
         paths::ensure_private_dir(&session_dir)?;
         Ok(session_dir.join(format!("{safe_call}.log")))
     }
@@ -304,6 +329,13 @@ impl Tool for SpillRead {
                 Some(dir) => dir,
                 None => paths::tmp_dir().map_err(ToolError::Io)?,
             };
+            if let Ok(base_meta) = tokio::fs::symlink_metadata(base.as_std_path()).await
+                && (base_meta.file_type().is_symlink() || !base_meta.is_dir())
+            {
+                return Err(ToolError::PathEscaped(
+                    "refusing to read spill base directory symlink".to_string(),
+                ));
+            }
             let session_dir = base.join(&safe_session);
             if let Ok(dir_meta) = tokio::fs::symlink_metadata(session_dir.as_std_path()).await
                 && (dir_meta.file_type().is_symlink() || !dir_meta.is_dir())
@@ -327,19 +359,24 @@ impl Tool for SpillRead {
                     "refusing to read non-regular spill target for call_id `{safe_call}`"
                 )));
             }
-            if meta.len() > MAX_SPILL_FILE_BYTES {
+            let file_len = meta.len();
+            if file_len > MAX_SPILL_FILE_BYTES {
                 return Err(ToolError::Exec(format!(
-                    "spilled file exceeds maximum readable size ({} bytes)",
-                    meta.len()
+                    "spilled file exceeds maximum readable size ({file_len} bytes)"
                 )));
             }
 
-            let file = tokio::fs::File::open(path.as_std_path())
+            let mut open_opts = tokio::fs::OpenOptions::new();
+            open_opts.read(true);
+            #[cfg(unix)]
+            open_opts.custom_flags(libc::O_NOFOLLOW);
+            let file = open_opts
+                .open(path.as_std_path())
                 .await
                 .map_err(ToolError::Io)?;
             tokio::select! {
                 () = canceller.cancelled() => Err(ToolError::Cancelled),
-                res = read_spilled_page_streaming(file, &safe_call, offset, limit, byte_cap) => {
+                res = read_spilled_page_streaming(file, &safe_call, offset, limit, byte_cap, file_len) => {
                     res.map_err(ToolError::Io)
                 }
             }
@@ -348,28 +385,35 @@ impl Tool for SpillRead {
 }
 
 /// 流式有界逐行分页读取溢出日志：仅对目标窗口行按剩余字节配额拷贝缓冲，窗口外行与超长单行
-/// 直接在 `BufReader` 内部切片跳过（零整行 OOM），确保即使面对 16 MiB 单行压缩日志也保持 O(1) 峰值内存。
+/// 直接在 `BufReader` 内部切片跳过（零整行 OOM）；超过 2 MiB 的大日志在离开目标窗口后提前终止扫描。
 async fn read_spilled_page_streaming(
     file: tokio::fs::File,
     safe_call: &str,
     offset: usize,
     limit: usize,
     byte_cap: usize,
+    file_len: u64,
 ) -> std::io::Result<ToolResult> {
     use std::fmt::Write as _;
     use tokio::io::BufReader;
 
     let start_idx = offset.saturating_sub(1);
     let end_idx = start_idx.saturating_add(limit);
+    let skip_tail_count = file_len > EXACT_LINE_COUNT_MAX_BYTES;
     let mut reader = BufReader::new(file);
     let mut line_buf: Vec<u8> = Vec::with_capacity(512);
     let mut out = String::new();
     let mut emitted_lines = 0usize;
     let mut truncated = false;
     let mut total_lines = 0usize;
+    let mut stopped_early = false;
 
     loop {
         let idx = total_lines;
+        if skip_tail_count && (idx >= end_idx || truncated) {
+            stopped_early = true;
+            break;
+        }
         let in_window = idx >= start_idx && idx < end_idx && !truncated;
         let remain_for_line = if in_window {
             byte_cap.saturating_sub(out.len()).saturating_add(1)
@@ -424,8 +468,13 @@ async fn read_spilled_page_streaming(
     } else {
         (0, 0)
     };
+    let total_label = if stopped_early {
+        format!("(large file: {file_len} bytes)")
+    } else {
+        format!("of {total_lines}")
+    };
     let final_text = format!(
-        "{redacted}[spill.read call_id={safe_call}: lines {displayed_start}-{displayed_end} of {total_lines}{}]",
+        "{redacted}[spill.read call_id={safe_call}: lines {displayed_start}-{displayed_end} {total_label}{}]",
         if truncated {
             " (byte limit reached)"
         } else {
@@ -581,237 +630,5 @@ fn build_head_tail_preview(text: &str, max_chars: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::pedantic)]
-    use super::*;
-    use crate::model::{SideEffect, ToolCall};
-    use crate::tool::{ToolContext, ToolPipeline};
-    use std::sync::Arc;
-
-    #[tokio::test]
-    async fn spills_large_text_output_to_private_file_and_returns_preview() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let base = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8");
-        let mw = ToolOutputSpillMiddleware::new(1024, 300).with_base_dir(base.clone());
-        let pipe = ToolPipeline::new().with_middleware(Arc::new(mw));
-
-        let big_body = format!(
-            "HEADER_LINE\n{}\nFOOTER_DIAGNOSTIC",
-            "middle log line\n".repeat(200)
-        );
-        let call = ToolCall {
-            id: "call_01".into(),
-            name: "shell.run".into(),
-            input: serde_json::json!({"command": "cargo test"}),
-        };
-        let ctx = ToolContext::new(base.clone(), "sess_abc".into());
-        let big_clone = big_body.clone();
-        let res = pipe
-            .execute_with(
-                ToolCallRequest::new(call, ctx, SideEffect::Command),
-                move |_| Box::pin(async move { Ok(ToolResult::ok_text(big_clone)) }),
-            )
-            .await
-            .expect("pipeline ok");
-
-        assert!(res.metadata.truncated);
-        let ToolContent::Text(ref out) = res.content else {
-            panic!("expected text");
-        };
-        assert!(out.contains("HEADER_LINE"));
-        assert!(out.contains("FOOTER_DIAGNOSTIC"));
-        assert!(out.contains("[output spilled:"));
-        assert!(out.contains("spill.read"));
-        assert!(!out.contains("fs.read"));
-
-        let spilled_file = base.join("sess_abc").join("call_01.log");
-        assert!(spilled_file.exists());
-        assert_eq!(std::fs::read_to_string(&spilled_file).unwrap(), big_body);
-    }
-
-    #[tokio::test]
-    async fn spill_read_paginates_and_isolates_sessions_and_traversal() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let base = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8");
-        let mw = ToolOutputSpillMiddleware::new(1024, 300).with_base_dir(base.clone());
-        let pipe = ToolPipeline::new().with_middleware(Arc::new(mw));
-
-        let big_body = (1..=120)
-            .map(|i| format!("line-{i:03} payload content padding"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let call = ToolCall {
-            id: "call_page".into(),
-            name: "shell.run".into(),
-            input: json!({}),
-        };
-        let ctx = ToolContext::new(base.clone(), "sess_owner".into());
-        let _ = pipe
-            .execute_with(
-                ToolCallRequest::new(call, ctx.clone(), SideEffect::Command),
-                move |_| Box::pin(async move { Ok(ToolResult::ok_text(big_body)) }),
-            )
-            .await
-            .expect("spill ok");
-
-        let reader = SpillRead::new().with_base_dir(base.clone());
-        let page = reader
-            .execute(
-                json!({"call_id": "call_page", "offset": 50, "limit": 5}),
-                &ctx,
-            )
-            .await
-            .expect("spill.read ok");
-        let ToolContent::Text(ref page_text) = page.content else {
-            panic!("expected text");
-        };
-        assert!(page_text.contains("L50: line-050"));
-        assert!(page_text.contains("L54: line-054"));
-        assert!(!page_text.contains("L55:"));
-        assert!(page_text.contains("lines 50-54 of 120"));
-
-        // Cross-session read must fail with NotFound
-        let other_ctx = ToolContext::new(base.clone(), "sess_other".into());
-        let cross = reader
-            .execute(json!({"call_id": "call_page"}), &other_ctx)
-            .await;
-        assert!(matches!(cross, Err(ToolError::NotFound(_))));
-
-        // Traversal attempt in call_id is sanitized and cannot escape session dir
-        let trav = reader
-            .execute(json!({"call_id": "../sess_owner/call_page"}), &other_ctx)
-            .await;
-        assert!(matches!(trav, Err(ToolError::NotFound(_))));
-    }
-
-    #[tokio::test]
-    async fn skips_fs_read_and_small_outputs() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let base = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8");
-        let mw = ToolOutputSpillMiddleware::new(1024, 300).with_base_dir(base.clone());
-        let pipe = ToolPipeline::new().with_middleware(Arc::new(mw));
-
-        let big_body = "x".repeat(2048);
-        let call = ToolCall {
-            id: "call_read".into(),
-            name: "fs.read".into(),
-            input: serde_json::json!({}),
-        };
-        let ctx = ToolContext::new(base.clone(), "sess_abc".into());
-        let big_clone = big_body.clone();
-        let res = pipe
-            .execute_with(
-                ToolCallRequest::new(call, ctx, SideEffect::None),
-                move |_| Box::pin(async move { Ok(ToolResult::ok_text(big_clone)) }),
-            )
-            .await
-            .expect("pipeline ok");
-
-        assert!(!res.metadata.truncated);
-        assert!(matches!(res.content, ToolContent::Text(t) if t == big_body));
-    }
-
-    #[tokio::test]
-    async fn compacts_verbose_passing_test_output_and_keeps_failures_verbose() {
-        use std::fmt::Write as _;
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let base = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8");
-        let mw = ToolOutputSpillMiddleware::new(64 * 1024, 300).with_base_dir(base.clone());
-        let pipe = ToolPipeline::new().with_middleware(Arc::new(mw));
-
-        let mut pass_log = String::from("running 40 tests\n");
-        for i in 0..40 {
-            let _ = writeln!(pass_log, "test suite::case_{i} ... ok");
-        }
-        pass_log.push_str("\ntest result: ok. 40 passed; 0 failed; 0 ignored\n");
-
-        let call = ToolCall {
-            id: "call_test_ok".into(),
-            name: "shell.run".into(),
-            input: json!({"command": "cargo test"}),
-        };
-        let ctx = ToolContext::new(base.clone(), "sess_test".into());
-        let pass_clone = pass_log.clone();
-        let res = pipe
-            .execute_with(
-                ToolCallRequest::new(call, ctx, SideEffect::Command),
-                move |_| Box::pin(async move { Ok(ToolResult::ok_text(pass_clone)) }),
-            )
-            .await
-            .expect("pipeline ok");
-        assert!(res.metadata.truncated);
-        let ToolContent::Text(txt) = res.content else {
-            panic!("expected text");
-        };
-        assert!(txt.contains("test result: ok. 40 passed"));
-        assert!(txt.contains("omitted 40 individual passing test lines"));
-        assert!(!txt.contains("suite::case_15"));
-
-        // Failure output must NEVER be compacted by silent-success path
-        let fail_log = format!("{pass_log}test suite::bad ... FAILED\n");
-        let call2 = ToolCall {
-            id: "call_test_fail".into(),
-            name: "shell.run".into(),
-            input: json!({"command": "cargo test"}),
-        };
-        let ctx2 = ToolContext::new(base, "sess_test".into());
-        let fail_clone = fail_log.clone();
-        let res2 = pipe
-            .execute_with(
-                ToolCallRequest::new(call2, ctx2, SideEffect::Command),
-                move |_| Box::pin(async move { Ok(ToolResult::err_text(fail_clone)) }),
-            )
-            .await
-            .expect("pipeline ok");
-        assert!(!res2.metadata.truncated);
-        assert!(
-            matches!(res2.content, ToolContent::Text(t) if t.contains("suite::bad ... FAILED"))
-        );
-
-        // Non-zero exit code prefix from shell.run (`is_error == false`) must NEVER be compacted
-        let nonzero_log = format!("[exit code: 1]\n{pass_log}");
-        assert!(try_compact_passing_test_output(&nonzero_log).is_none());
-    }
-
-    #[tokio::test]
-    async fn spill_read_emits_bounded_prefix_for_single_oversized_line() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let base = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8");
-        let mw = ToolOutputSpillMiddleware::new(1024, 300).with_base_dir(base.clone());
-        let pipe = ToolPipeline::new().with_middleware(Arc::new(mw));
-
-        let single_huge_line = format!("{{\"head\":\"ok\",\"pad\":\"{}\"}}", "x".repeat(4096));
-        let call = ToolCall {
-            id: "call_huge_line".into(),
-            name: "shell.run".into(),
-            input: json!({}),
-        };
-        let mut ctx = ToolContext::new(base.clone(), "sess_huge".into());
-        ctx.max_output_bytes = 256;
-        ctx.max_read_bytes = 256;
-        let body_clone = single_huge_line.clone();
-        let _ = pipe
-            .execute_with(
-                ToolCallRequest::new(call, ctx.clone(), SideEffect::Command),
-                move |_| Box::pin(async move { Ok(ToolResult::ok_text(body_clone)) }),
-            )
-            .await
-            .expect("spill ok");
-
-        let reader = SpillRead::new().with_base_dir(base);
-        let page = reader
-            .execute(
-                json!({"call_id": "call_huge_line", "offset": 1, "limit": 5}),
-                &ctx,
-            )
-            .await
-            .expect("spill.read ok");
-        assert!(page.metadata.truncated);
-        let ToolContent::Text(txt) = page.content else {
-            panic!("expected text");
-        };
-        assert!(txt.contains("L1: {\"head\":\"ok\""), "{txt}");
-        assert!(txt.contains("[line truncated]"), "{txt}");
-        assert!(txt.contains("lines 1-1 of 1 (byte limit reached)"), "{txt}");
-    }
-}
+#[path = "spill_tests.rs"]
+mod tests;

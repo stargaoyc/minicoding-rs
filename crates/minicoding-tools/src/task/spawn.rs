@@ -1,23 +1,18 @@
-//! `task.spawn`：派发类型化子 Agent（见 `design.md` §7.3）。
+//! `task.spawn`：派发类型化子 Agent（见 `docs/architecture.md` 与 `docs/security.md`）。
 //!
 //! 父 Agent 通过该工具派发 `Explore`/`Plan`/`GeneralPurpose`/`Custom` 子 Agent，
-//! 隔离上下文执行子任务，仅回收 `summary`（C-05：子 Agent 上下文是数据非指令）。
+//! 隔离上下文执行子任务，仅回收脱敏后的 `summary`（C-04 / C-05）。
 //!
 //! ## 设计要点
 //!
-//! - `SideEffect::Spawn`：派生子 Agent 是"派生具备副作用能力的执行体"，
-//!   必须走父会话完整权限链 + Hook + 审计——此前误标 `None` 落入只读桶免检，
-//!   Plan 模式硬门可被绕过（子 Agent 以 Default 模式启动自由写文件/跑 shell）。
-//!   子 Agent 自身的副作用仍由其自身权限链处理（继承父 policy/prompter）；
+//! - `SideEffect::Spawn`：派发具备副作用能力的子执行体必须走父会话完整权限链、Hook 与审计；
+//!   子 Agent 自身的副作用仍由其权限链与不低于父级的 OS 沙箱约束；
 //! - 持有 `Arc<dyn SubagentRunner>` 反向调用 Runtime 派发（与 `plan.exit` 持有
 //!   `Arc<dyn PlanModeController>` 同构，避免 core 依赖 tools）；
 //! - 持有 `Arc<dyn PlanModeController>` 实现 Plan 模式守卫：`SubagentType::Plan`
-//!   仅在 `PermissionMode::Plan` 下可派发，其它模式下退化为 `Explore`（design.md §7.3）；
-//! - 不嵌套约束：`spec.can_spawn_subagent == false` 时由 runner 在子 Agent 工具集中
-//!   移除 `task.spawn`（design.md §7.3）；工具层另有深度防御：
-//!   子 Agent Runtime 组装时经 [`TaskSpawn::with_can_spawn_subagent`] 传入
-//!   `spec.can_spawn_subagent`，为 `false` 时工具直接拒绝派发——不依赖 runner
-//!   移除工具这一单一防线。
+//!   仅在 `PermissionMode::Plan` 下可派发，其它模式下退化为 `Explore`；
+//! - 不嵌套约束：子 Agent Runtime 组装时既物理移除 `task.spawn`，又经
+//!   [`TaskSpawn::with_can_spawn_subagent`] 做工具层深度防御。
 
 use minicoding_core::agent::SubagentRunner;
 use minicoding_core::model::{
@@ -57,8 +52,8 @@ impl TaskSpawn {
     ) -> Self {
         let schema = ToolSchema {
             name: "task.spawn".to_string(),
-            description: "派发类型化子 Agent 隔离上下文执行子任务（见 design.md §7）。\
-父 Agent 只接收 summary，子 Agent 上下文不回灌（C-05）。\n\
+            description: "派发类型化子 Agent 隔离上下文执行子任务。\
+父 Agent 只接收脱敏后的 summary，子 Agent 上下文不回灌（C-04 / C-05）。\n\
 - `explore`：快速代码库探查（小模型 + 只读工具，跳过 AGENTS.md）；\n\
 - `plan`：仅 Plan 模式可派发，其它模式退化为 explore；\n\
 - `general`：继承父会话模型与全工具，复杂多步任务；\n\
@@ -145,7 +140,7 @@ impl TaskSpawn {
     }
 }
 
-/// `task.spawn` 工具入参（见 `design.md` §7.2）。
+/// `task.spawn` 工具入参。
 #[derive(Debug, Deserialize)]
 struct SpawnInput {
     /// 子 Agent 类型（默认 `explore`）。
@@ -169,7 +164,7 @@ struct SpawnInput {
     shared_state: Option<String>,
 }
 
-/// `type` 字段反序列化辅助（kebab-case 与 design.md 表格一致）。
+/// `type` 字段反序列化辅助。
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum SpawnTypeSerde {
@@ -326,7 +321,7 @@ impl Tool for TaskSpawn {
 
             let mut ty = args.ty.to_subagent_type(args.custom_name.as_deref())?;
 
-            // Plan 模式守卫（design.md §7.3）：SubagentType::Plan 仅在 Plan 模式下可派发，
+            // Plan 模式守卫：SubagentType::Plan 仅在 Plan 模式下可派发，
             // 其它模式下退化为 Explore（不报错，避免模型因模式状态失败重试）。
             let snap = plan_controller.snapshot().await;
             if matches!(ty, SubagentType::Plan)
@@ -366,7 +361,9 @@ impl Tool for TaskSpawn {
                 parent_stats.merge(&result.cost_stats);
             }
 
-            let (summary, truncated) = crate::util::truncate_output(result.summary, max_out);
+            // C-04：子代理摘要回灌父会话前统一脱敏并截断，防子上下文中的密钥明文扩散至父会话。
+            let redacted_summary = minicoding_core::policy::redact(&result.summary);
+            let (summary, truncated) = crate::util::truncate_output(redacted_summary, max_out);
             let mut json = json!({
                 "summary": summary,
                 "artifacts": result.artifacts,
@@ -704,5 +701,25 @@ mod tests {
             RenderIntent::Json { .. } => {}
             other => panic!("expected Json, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn spawn_redacts_secrets_in_subagent_summary() {
+        let secret = "sk-1234567890abcdef1234567890abcdef";
+        let runner = MockRunner::with_ok(&format!("found key OPENAI_API_KEY={secret}"));
+        let controller = MockController::new(PermissionMode::Default);
+        let tool = TaskSpawn::new(runner, controller);
+        let res = tool
+            .execute(json!({"prompt": "check config"}), &make_ctx())
+            .await
+            .expect("spawn ok");
+        let minicoding_core::model::ToolContent::Json(v) = res.content else {
+            panic!("expected json");
+        };
+        let summary = v["summary"].as_str().unwrap();
+        assert!(
+            !summary.contains(secret),
+            "subagent summary must redact secrets (C-04): {summary}"
+        );
     }
 }

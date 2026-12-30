@@ -1,11 +1,13 @@
-//! 工具调用分桶与并发调度（自 `rt.rs` 拆分，RFC-001 Phase 3）。
+//! 工具调用分桶与并发调度（自 `rt.rs` 拆分）。
 //!
 //! 职责：
 //! - 构造带沙箱/取消/审计/限制的 `ToolContext`；
 //! - 波次调度：将相邻只读调用聚合并行执行（受 `tools.parallel_reads` 限制），
 //!   副作用调用严格串行（走完整权限 + Hook + 审计链）；
-//! - 只读桶同样强制 `PermissionPolicy::check`（C-03 路径边界）与匹配的 `PreToolUse` Hook。
+//! - 只读桶同样强制 `PermissionPolicy::check`（C-03 路径边界）、先验 `PreToolUse` Hook 与串行化人工审批。
 
+use super::permission::verdict_forbids_auto_allow;
+use super::permission_exec::merge_verdicts_stricter;
 use super::rt::Runtime;
 use crate::metrics;
 use crate::model::{
@@ -145,6 +147,8 @@ impl Runtime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             (cfg.hooks.on_hook_error, cfg.hooks.default_timeout_sec)
         };
+        // 同批只读调用并发执行，但交互式审批弹窗必须串行，防止多条需确认的只读调用并发重叠弹窗。
+        let ro_prompt_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
         let ro_futs: Vec<ToolFuture> = readonly
             .iter()
             .map(|call| {
@@ -164,6 +168,7 @@ impl Runtime {
                 let session_id = session_id.clone();
                 let denial_nonce = denial_nonce.clone();
                 let plan_snap = plan_snap.clone();
+                let ro_prompt_lock = std::sync::Arc::clone(&ro_prompt_lock);
                 let call: ToolCall = (**call).clone();
                 let span = tracing::debug_span!(
                     "tool_call",
@@ -193,17 +198,136 @@ impl Runtime {
                         workdir: ctx.workdir.clone(),
                         side_effect: SideEffect::None,
                         turn: turn_idx,
-                        history: Vec::new(),
                         permission_mode: plan_snap.mode,
                         allowed_prompts: plan_snap.allowed_prompts,
                     };
                     let mut effective_call = call.clone();
-                    let policy_deny = match policy.check(&tool_name, &call.input, &perm_ctx).await {
-                        Ok(crate::policy::Verdict::Allow) => None,
-                        Ok(crate::policy::Verdict::Deny(reason)) => {
-                            Some(format!("[policy:L0] {reason}"))
+                    // 与副作用通道对齐顺序：策略初查 → PreToolUse Hook（含 modify_input 策略复查取严）→ 串行交互审批。
+                    let mut deny_reason: Option<String> = None;
+                    let mut verdict = match policy.check(&tool_name, &call.input, &perm_ctx).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            deny_reason = Some(format!("[policy:error] permission error: {e}"));
+                            crate::policy::Verdict::Allow
                         }
-                        Ok(crate::policy::Verdict::Ask(prompt)) => {
+                    };
+                    if deny_reason.is_none()
+                        && let crate::policy::Verdict::Deny(ref reason) = verdict
+                    {
+                        deny_reason = Some(format!("[policy:L0] {reason}"));
+                    }
+
+                    let mut hook_auto_allowed = false;
+                    if deny_reason.is_none()
+                        && !hook_registry
+                            .for_event_with_tool(
+                                crate::hooks::HookEvent::PreToolUse,
+                                Some(&tool_name),
+                            )
+                            .is_empty()
+                    {
+                        let verdict_serde = match &verdict {
+                            crate::policy::Verdict::Allow => crate::hooks::VerdictSerde::Allow,
+                            crate::policy::Verdict::Ask(p) => crate::hooks::VerdictSerde::Ask {
+                                tool: p.tool.clone(),
+                                summary: p.summary.clone(),
+                            },
+                            crate::policy::Verdict::Deny(reason) => {
+                                crate::hooks::VerdictSerde::Deny {
+                                    reason: reason.clone(),
+                                }
+                            }
+                        };
+                        let hook_input = crate::hooks::HookInput {
+                            event: crate::hooks::HookEvent::PreToolUse,
+                            session_id: session_id.clone(),
+                            turn: turn_idx,
+                            tool: Some(effective_call.clone()),
+                            side_effect: Some(SideEffect::None),
+                            verdict: Some(verdict_serde),
+                            cwd: ctx.workdir.clone(),
+                            extras: serde_json::Value::Null,
+                        };
+                        let dispatch_cfg = crate::hooks::DispatchConfig {
+                            on_error: hook_on_error,
+                            timeout: Duration::from_secs(hook_timeout_sec),
+                            builtin_deny: None,
+                        };
+                        let out = hook_registry.dispatch(hook_input, dispatch_cfg).await;
+                        for ctx_text in &out.inject_contexts {
+                            pending_hook_contexts
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(ctx_text.clone());
+                        }
+                        if let Some(fatal) = out.fatal_error {
+                            return Err(RuntimeError::Hook(fatal.to_string()));
+                        }
+                        if let Some(new_input) = out.modify_input {
+                            effective_call.input = new_input;
+                            match policy
+                                .check(&tool_name, &effective_call.input, &perm_ctx)
+                                .await
+                            {
+                                Ok(rechecked) => {
+                                    verdict = merge_verdicts_stricter(&verdict, rechecked);
+                                }
+                                Err(e) => {
+                                    deny_reason =
+                                        Some(format!("[policy:error] permission error: {e}"));
+                                }
+                            }
+                        }
+                        if deny_reason.is_none() {
+                            if let crate::policy::Verdict::Deny(ref reason) = verdict {
+                                deny_reason = Some(format!(
+                                    "[policy:L0] modified readonly input denied: {reason}"
+                                ));
+                            } else if matches!(out.decision, crate::hooks::HookDecision::Deny) {
+                                let tag = out.source_hook.as_deref().map_or_else(
+                                    || "[hook]".to_string(),
+                                    |n| format!("[hook:{n}]"),
+                                );
+                                let reason = out
+                                    .reason
+                                    .unwrap_or_else(|| "blocked by hook".to_string());
+                                deny_reason = Some(format!("{tag} {reason}"));
+                            } else if matches!(out.decision, crate::hooks::HookDecision::Defer)
+                                && matches!(verdict, crate::policy::Verdict::Allow)
+                            {
+                                let reason = out
+                                    .reason
+                                    .unwrap_or_else(|| "Hook 要求人工复核".to_string());
+                                verdict = crate::policy::Verdict::Ask(
+                                    crate::policy::PermissionPrompt {
+                                        id: format!("defer-{call_id}"),
+                                        tool: tool_name.clone(),
+                                        summary: format!("Hook 暂挂审批：{tool_name}（{reason}）"),
+                                        risk: crate::policy::Risk::Medium,
+                                        options: vec![
+                                            crate::policy::PromptOption::AllowOnce,
+                                            crate::policy::PromptOption::DenyOnce,
+                                            crate::policy::PromptOption::DenyAlways,
+                                        ],
+                                        preview: None,
+                                    },
+                                );
+                            } else if matches!(out.decision, crate::hooks::HookDecision::Allow)
+                                && !verdict_forbids_auto_allow(&verdict)
+                            {
+                                hook_auto_allowed = true;
+                            }
+                        }
+                    }
+
+                    if deny_reason.is_none()
+                        && let crate::policy::Verdict::Ask(prompt) = verdict
+                    {
+                        let restricted = !prompt
+                            .options
+                            .contains(&crate::policy::PromptOption::AllowAlways);
+                        if !hook_auto_allowed || restricted {
+                            let _prompt_guard = ro_prompt_lock.lock().await;
                             let pid = prompt.id.clone();
                             events.emit(Event::PermissionRequested {
                                 id: pid.clone(),
@@ -241,141 +365,16 @@ impl Runtime {
                                     {
                                         tracing::warn!(error = %e, tool = %tool_name, "readonly allow audit failed");
                                     }
-                                    None
                                 }
                                 crate::policy::Decision::Deny(reason)
                                 | crate::policy::Decision::DenyAlways(reason) => {
-                                    Some(format!("[user_denied] {reason}"))
+                                    deny_reason = Some(format!("[user_denied] {reason}"));
                                 }
                             }
                         }
-                        Err(e) => Some(format!("[policy:error] permission error: {e}")),
-                    };
+                    }
 
-                    let hook_deny = if policy_deny.is_none()
-                        && !hook_registry
-                            .for_event_with_tool(
-                                crate::hooks::HookEvent::PreToolUse,
-                                Some(&tool_name),
-                            )
-                            .is_empty()
-                    {
-                        let hook_input = crate::hooks::HookInput {
-                            event: crate::hooks::HookEvent::PreToolUse,
-                            session_id: session_id.clone(),
-                            turn: turn_idx,
-                            tool: Some(effective_call.clone()),
-                            side_effect: Some(SideEffect::None),
-                            verdict: Some(crate::hooks::VerdictSerde::Allow),
-                            cwd: ctx.workdir.clone(),
-                            extras: serde_json::Value::Null,
-                        };
-                        let dispatch_cfg = crate::hooks::DispatchConfig {
-                            on_error: hook_on_error,
-                            timeout: Duration::from_secs(hook_timeout_sec),
-                            builtin_deny: None,
-                        };
-                        let out = hook_registry.dispatch(hook_input, dispatch_cfg).await;
-                        for ctx_text in &out.inject_contexts {
-                            pending_hook_contexts
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push(ctx_text.clone());
-                        }
-                        if let Some(fatal) = out.fatal_error {
-                            return Err(RuntimeError::Hook(fatal.to_string()));
-                        }
-                        if let Some(new_input) = out.modify_input {
-                            effective_call.input = new_input;
-                            match policy
-                                .check(&tool_name, &effective_call.input, &perm_ctx)
-                                .await
-                            {
-                                Ok(crate::policy::Verdict::Deny(reason)) => Some(format!(
-                                    "[policy:L0] modified readonly input denied: {reason}"
-                                )),
-                                Err(e) => Some(format!("[policy:error] permission error: {e}")),
-                                _ if matches!(out.decision, crate::hooks::HookDecision::Deny) => {
-                                    let tag = out.source_hook.as_deref().map_or_else(
-                                        || "[hook]".to_string(),
-                                        |n| format!("[hook:{n}]"),
-                                    );
-                                    let reason = out
-                                        .reason
-                                        .unwrap_or_else(|| "blocked by hook".to_string());
-                                    Some(format!("{tag} {reason}"))
-                                }
-                                Ok(crate::policy::Verdict::Ask(prompt))
-                                    if !matches!(
-                                        out.decision,
-                                        crate::hooks::HookDecision::Allow
-                                    ) || !prompt
-                                        .options
-                                        .contains(&crate::policy::PromptOption::AllowAlways) =>
-                                {
-                                    let pid = prompt.id.clone();
-                                    events.emit(Event::PermissionRequested {
-                                        id: pid.clone(),
-                                        tool: prompt.tool.clone(),
-                                        summary: prompt.summary.clone(),
-                                        risk: prompt.risk,
-                                        options: prompt.options.clone(),
-                                    });
-                                    let decision = tokio::select! {
-                                        () = ctx.canceller.cancelled() => {
-                                            crate::policy::Decision::Deny("turn cancelled".to_string())
-                                        }
-                                        d = prompter.prompt(prompt) => d,
-                                    };
-                                    events.emit(Event::PermissionResolved {
-                                        id: pid,
-                                        decision: decision.clone(),
-                                    });
-                                    match decision {
-                                        crate::policy::Decision::Allow
-                                        | crate::policy::Decision::AllowAlways => {
-                                            if let Err(e) = audit
-                                                .record(crate::storage::AuditRecord {
-                                                    ts: time::OffsetDateTime::now_utc(),
-                                                    session: session_id.clone(),
-                                                    kind: crate::storage::AuditKind::PermissionResolved,
-                                                    tool: Some(tool_name.clone()),
-                                                    decision: Some("allow".to_string()),
-                                                    detail: format!(
-                                                        "readonly interactive allow after hook modify for {tool_name}"
-                                                    ),
-                                                })
-                                                .await
-                                            {
-                                                tracing::warn!(error = %e, tool = %tool_name, "readonly allow audit failed");
-                                            }
-                                            None
-                                        }
-                                        crate::policy::Decision::Deny(reason)
-                                        | crate::policy::Decision::DenyAlways(reason) => {
-                                            Some(format!("[user_denied] {reason}"))
-                                        }
-                                    }
-                                }
-                                _ => None,
-                            }
-                        } else if matches!(out.decision, crate::hooks::HookDecision::Deny) {
-                            let tag = out.source_hook.as_deref().map_or_else(
-                                || "[hook]".to_string(),
-                                |n| format!("[hook:{n}]"),
-                            );
-                            let reason = out
-                                .reason
-                                .unwrap_or_else(|| "blocked by hook".to_string());
-                            Some(format!("{tag} {reason}"))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    if let Some(reason) = policy_deny.or(hook_deny) {
+                    if let Some(reason) = deny_reason {
                         let result = ToolResult::err_text(format!("permission denied: {reason}"));
                         if let Err(e) = audit
                             .record(crate::storage::AuditRecord {

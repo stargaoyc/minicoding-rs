@@ -1,4 +1,4 @@
-//! Workspace 端点（项目工作区，见 `design.md` §26.9）。
+//! Workspace 端点（项目工作区，见 `docs/api.md` §4.3）。
 //!
 //! 只读浏览（root/list/read）等价 `fs.read`（C-01 仅约束副作用），不经
 //! `PermissionPolicy`，但记录审计日志（只读浏览轨迹，供会话审计）；路径一律
@@ -188,9 +188,7 @@ pub async fn workspace_read(
             message: format!("not a regular file: {}", path.as_str()),
         });
     }
-    // 精确读取 `MAX_READ_BYTES + 1` 字节而非整
-    // 文件读入后截断——数 GB 日志/数据文件此前会全量进内存（OOM 面，C-07
-    // 上限承诺失效）。多读 1 字节用于 truncated 判定。
+    // 精确读取至多 `MAX_READ_BYTES + 1` 字节（多读 1 字节用于 truncated 判定，避免整文件入内存，C-07）。
     let size = metadata.len();
     let mut file = tokio::io::BufReader::new(
         tokio::fs::File::open(&path)

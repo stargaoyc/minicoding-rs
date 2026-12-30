@@ -52,7 +52,7 @@ interface CompletionItem {
 }
 
 const SLASH_SUGGESTIONS: CompletionItem[] = [
-  { insert: "/compact", label: "/compact", desc: "压缩当前上下文（V2 Compaction）", executeImmediately: true },
+  { insert: "/compact", label: "/compact", desc: "压缩当前对话上下文", executeImmediately: true },
   { insert: "/undo", label: "/undo", desc: "检查点：仅还原最近一步代码改动（保留对话）", executeImmediately: true },
   { insert: "/rewind", label: "/rewind", desc: "检查点：还原代码并回退对话到上一检查点", executeImmediately: true },
   { insert: "/redo-rewind", label: "/redo-rewind", desc: "撤销最近一次检查点回溯", executeImmediately: true },
@@ -122,7 +122,7 @@ export function ChatInput({
   const [draft, setDraft] = useState("");
   // 跨刷新持久化的输入历史（模块级内存 + localStorage 双层，见 handleSend）
   const historyRef = useRef<string[]>(loadInputHistory());
-  // 运行中按 Enter 的提示文本（替代静默丢弃——用户反馈"卡死后再输入无反馈"）
+  // 运行中或附件超限时的轻量提示文本（2s 后自动消退）
   const [blockedHint, setBlockedHint] = useState<string | null>(null);
 
   // 会话切换/挂载时重新加载持久化历史（跨刷新恢复）
@@ -317,7 +317,10 @@ export function ChatInput({
         setMenuIndex((clamped - 1 + activeMenu.items.length) % activeMenu.items.length);
         return;
       }
-      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing)) {
+      if (
+        e.key === "Tab" ||
+        (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229)
+      ) {
         e.preventDefault();
         applyCompletion(activeMenu.items[clamped]);
         return;

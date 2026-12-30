@@ -16,6 +16,20 @@ use crate::policy::{Decision, PermissionContext, Verdict};
 use std::time::Duration;
 use tracing::Instrument;
 
+/// 判定策略裁决是否禁止被 Hook 自动放行（C-21 / C-23 / C-25 / C-27）：
+/// - `Verdict::Deny(_)`（L0 硬黑名单、Plan 硬门、路径越界）；
+/// - 不含 `PromptOption::AllowAlways` 的受限 `Verdict::Ask`（写 `AGENTS.md`、`.minicoding/*`、
+///   `.agents/*`、Host-Side Handoff 执行配置、`plan.exit`、指令性 `memory.write` 或 `Defer`）。
+pub(super) fn verdict_forbids_auto_allow(verdict: &Verdict) -> bool {
+    match verdict {
+        Verdict::Deny(_) => true,
+        Verdict::Ask(prompt) => !prompt
+            .options
+            .contains(&crate::policy::PromptOption::AllowAlways),
+        Verdict::Allow => false,
+    }
+}
+
 /// 为拒绝原因附加轻量层级归因前缀（如 `[policy:L0]` / `[hook:<name>]` / `[project_rules]` / `[user_denied]`），
 /// 已携带 `[...]` 归因标签时幂等透传，避免重复嵌套。
 fn tag_denial_source(source: &str, reason: String) -> String {
@@ -112,10 +126,6 @@ impl Runtime {
             workdir: self.workspace_snapshot().workdir,
             side_effect,
             turn: self.current_turn.load(std::sync::atomic::Ordering::Relaxed),
-            // （reserved）：近期决策历史。运行期消息不回写 `session.messages`
-            // （storage 为事实源），真实决策需从 AuditSink 回读——接入前恒为空，
-            // 不再填充伪造的 Allow 序列。
-            history: Vec::new(),
             permission_mode: plan_snap.mode,
             allowed_prompts: plan_snap.allowed_prompts,
         };
@@ -206,11 +216,13 @@ impl Runtime {
         };
         let is_hard_deny = matches!(verdict, Verdict::Deny(_));
 
-        // PreToolUse 直出决策与合并 verdict 冲突时取严（Hook Allow 不能越过重查 Deny）
+        // PreToolUse 直出决策与合并 verdict 冲突时取严：
+        // Hook Allow 既不可覆盖复查 Deny，也不可绕过不含 AllowAlways 的受限单次审批 Prompt（C-21 / C-23）。
         let pre_decision = match (&pre_decision, &verdict) {
             (Some(Decision::Allow), Verdict::Deny(reason)) => Some(Decision::Deny(format!(
                 "输入被 Hook 修改后未通过策略复查: {reason}"
             ))),
+            (Some(Decision::Allow), v) if verdict_forbids_auto_allow(v) => None,
             _ => pre_decision,
         };
 
@@ -397,8 +409,8 @@ impl Runtime {
                 };
                 Some(Decision::Deny(tagged))
             }
-            HookDecision::Allow if !is_hard_deny => {
-                // Hook 升级 Ask→Allow（不降级已有 Allow）
+            HookDecision::Allow if !verdict_forbids_auto_allow(verdict) => {
+                // Hook 仅可升级非受限 Ask→Allow，绝不可绕过 L0 Deny 或 C-23 受限单次审批 Prompt
                 Some(Decision::Allow)
             }
             HookDecision::Defer if !is_hard_deny => {
@@ -454,7 +466,11 @@ impl Runtime {
                 None,
             )),
             Verdict::Ask(prompt) => {
-                // PermissionRequest Hook runs before persisted/session caches and interactive prompt.
+                let always_allowed = prompt
+                    .options
+                    .contains(&crate::policy::PromptOption::AllowAlways);
+                // PermissionRequest Hook runs before persisted/session caches and interactive prompt,
+                // but may only auto-approve when the prompt is non-restricted (`always_allowed`, C-23).
                 let hook_input = self
                     .build_hook_input(
                         HookEvent::PermissionRequest,
@@ -471,7 +487,7 @@ impl Runtime {
                     return Err(RuntimeError::Hook(fatal.to_string()));
                 }
                 match result.decision {
-                    HookDecision::Allow if !is_hard_deny => Ok((
+                    HookDecision::Allow if !is_hard_deny && always_allowed => Ok((
                         Decision::Allow,
                         None,
                         Some(format!("hook auto-approved {tool}", tool = call.name)),
@@ -497,15 +513,17 @@ impl Runtime {
                             .get("path")
                             .and_then(|v| v.as_str())
                             .map(|raw| normalize_rule_rel_path(&ws_dir_for_rules, raw));
-                        // Session and persisted Always rules only apply when the prompt offers AllowAlways.
-                        let always_allowed = prompt
-                            .options
-                            .contains(&crate::policy::PromptOption::AllowAlways);
                         // 项目级声明式权限规则（<workdir>/.minicoding/permissions.toml）：
-                        // deny 优先且始终生效；allow 仅在非受限 prompt（always_allowed）时生效，
-                        // shell allow 经 Shell AST 防拼接校验，绝不绕过 L0 黑名单或 C-23 写保护。
-                        if let Some(proj_rules) =
-                            crate::policy::ProjectPermissions::load_from_workdir(&ws_dir_for_rules)
+                        // 通过 `spawn_blocking` 读取/校验 mtime 缓存，避免在 Tokio worker 线程上执行同步磁盘 IO；
+                        // deny 优先且始终生效；allow 仅在非受限 prompt（always_allowed）时生效。
+                        let wd_for_proj = ws_dir_for_rules.clone();
+                        let proj_rules = tokio::task::spawn_blocking(move || {
+                            crate::policy::ProjectPermissions::load_from_workdir(&wd_for_proj)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some(proj_rules) = proj_rules
                             && let Some(decision) =
                                 proj_rules.evaluate(call, rule_path.as_deref(), always_allowed)
                         {

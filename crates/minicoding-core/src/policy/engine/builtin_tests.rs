@@ -11,7 +11,6 @@ fn ctx_file_write() -> PermissionContext {
         workdir: Utf8PathBuf::from("/tmp/proj"),
         side_effect: SideEffect::FileWrite,
         turn: 0,
-        history: Vec::new(),
         permission_mode: PermissionMode::Default,
         allowed_prompts: Vec::new(),
     }
@@ -23,7 +22,6 @@ fn ctx_with_mode(side_effect: SideEffect, mode: PermissionMode) -> PermissionCon
         workdir: Utf8PathBuf::from("/tmp/proj"),
         side_effect,
         turn: 0,
-        history: Vec::new(),
         permission_mode: mode,
         allowed_prompts: Vec::new(),
     }
@@ -35,7 +33,6 @@ fn ctx_with_allowed(side_effect: SideEffect, allowed: Vec<PreApprovedPrompt>) ->
         workdir: Utf8PathBuf::from("/tmp/proj"),
         side_effect,
         turn: 0,
-        history: Vec::new(),
         permission_mode: PermissionMode::Default,
         allowed_prompts: allowed,
     }
@@ -451,7 +448,6 @@ async fn file_write_in_workdir_returns_ask() {
         workdir,
         side_effect: SideEffect::FileWrite,
         turn: 0,
-        history: Vec::new(),
         permission_mode: PermissionMode::Default,
         allowed_prompts: Vec::new(),
     };
@@ -477,7 +473,6 @@ async fn file_write_auto_mode_returns_allow() {
         workdir,
         side_effect: SideEffect::FileWrite,
         turn: 0,
-        history: Vec::new(),
         permission_mode: PermissionMode::Auto,
         allowed_prompts: Vec::new(),
     };
@@ -500,7 +495,6 @@ async fn file_write_auto_agents_md_still_asks() {
         workdir,
         side_effect: SideEffect::FileWrite,
         turn: 0,
-        history: Vec::new(),
         permission_mode: PermissionMode::Auto,
         allowed_prompts: Vec::new(),
     };
@@ -524,7 +518,6 @@ async fn file_read_in_workdir_allows() {
         workdir,
         side_effect: SideEffect::None,
         turn: 0,
-        history: Vec::new(),
         permission_mode: PermissionMode::Default,
         allowed_prompts: Vec::new(),
     };
@@ -547,7 +540,6 @@ async fn file_read_escapes_workdir_denies() {
         workdir,
         side_effect: SideEffect::None,
         turn: 0,
-        history: Vec::new(),
         permission_mode: PermissionMode::Default,
         allowed_prompts: Vec::new(),
     };
@@ -571,7 +563,6 @@ async fn file_read_dotdot_escape_denies() {
         workdir,
         side_effect: SideEffect::None,
         turn: 0,
-        history: Vec::new(),
         permission_mode: PermissionMode::Default,
         allowed_prompts: Vec::new(),
     };
@@ -594,7 +585,6 @@ async fn file_read_no_path_field_allows() {
         workdir,
         side_effect: SideEffect::None,
         turn: 0,
-        history: Vec::new(),
         permission_mode: PermissionMode::Default,
         allowed_prompts: Vec::new(),
     };
@@ -622,7 +612,6 @@ async fn file_write_auto_path_escape_still_denies() {
         workdir,
         side_effect: SideEffect::FileWrite,
         turn: 0,
-        history: Vec::new(),
         permission_mode: PermissionMode::Auto,
         allowed_prompts: Vec::new(),
     };
@@ -650,7 +639,6 @@ async fn file_write_path_escape_returns_deny() {
         workdir,
         side_effect: SideEffect::FileWrite,
         turn: 0,
-        history: Vec::new(),
         permission_mode: PermissionMode::Default,
         allowed_prompts: Vec::new(),
     };
@@ -698,7 +686,6 @@ async fn blacklist_delete_other_file_in_workdir_returns_ask() {
         workdir,
         side_effect: SideEffect::FileWrite,
         turn: 0,
-        history: Vec::new(),
         permission_mode: PermissionMode::Default,
         allowed_prompts: Vec::new(),
     };

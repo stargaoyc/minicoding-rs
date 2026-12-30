@@ -72,7 +72,6 @@ mod tests {
             workdir: Utf8PathBuf::from("/tmp/proj"),
             side_effect,
             turn: 0,
-            history: Vec::new(),
             permission_mode: PermissionMode::Default,
             allowed_prompts: Vec::new(),
         }

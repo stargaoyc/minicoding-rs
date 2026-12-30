@@ -2,7 +2,7 @@
   "schema_version": 1,
   "hygiene": {
     "rust_file_count": 352,
-    "total_rust_loc": 110232,
+    "total_rust_loc": 110641,
     "god_files_gt_1000_loc": 0,
     "prod_god_files_gt_1000_loc": 0,
     "prod_god_files_list": [],
@@ -18,8 +18,8 @@
     "emoji_occurrences": 10
   },
   "invariants": {
-    "passed": 172,
-    "total": 172,
+    "passed": 173,
+    "total": 173,
     "pass_rate_pct": 100.0,
     "checks": {
       "policy_blacklist_multiedit_and_git_apply": {
@@ -372,7 +372,7 @@
       },
       "windows_job_memory_limit_smart_init_ablation_and_hygiene": {
         "passed": true,
-        "detail": "Windows sandbox must enforce Job memory cap, doctor must probe WSL/Docker, init must detect stack, ablation.py must exist, and builtin.rs must be <500 LOC (found 389)"
+        "detail": "Windows sandbox must enforce Job memory cap, doctor must probe WSL/Docker, init must detect stack, ablation.py must exist, and builtin.rs must be <500 LOC (found 394)"
       },
       "v2_3_deep_security_and_telemetry_closure": {
         "passed": true,
@@ -708,7 +708,11 @@
       },
       "sixty_third_pass_web_link_sanitize_ime_guard_setup_cancel_safe_storage_encoded_urls_and_clean_comments": {
         "passed": true,
-        "detail": "Invariant #172 failed: must sanitize Markdown links in MessageBubble.tsx, guard IME Enter & image read in ChatInput.tsx, guard async cleanup & zero values in SetupDialog.tsx, wrap localStorage in ui.ts, encode URLs & handle 204 in api/client.ts, and keep handwritten Web sources free of obsolete doc refs ([])"
+        "detail": "Invariant #172 failed: must sanitize Markdown links in MessageBubble.tsx, guard IME Enter & image read in ChatInput.tsx, guard async cleanup & zero values in SetupDialog.tsx, wrap localStorage in ui.ts, preserve env:VAR & unlisten sidecar-exited in desktop.ts, encode URLs & handle 204 in api/client.ts, and keep handwritten Web sources free of obsolete doc refs ([])"
+      },
+      "sixty_fourth_pass_subagent_redact_model_ctrl_dup_host_abort_signal_and_ime_completion": {
+        "passed": true,
+        "detail": "Invariant #173 failed: must redact subagent summary & strip design.md from task/spawn.rs, reject control chars in control_api.rs::set_session_model, block duplicate Host headers in http_guard.rs, chain external AbortSignal + timedOut in api/client.ts, and remove internal V2 Compaction copy in ChatInput.tsx"
       }
     }
   }

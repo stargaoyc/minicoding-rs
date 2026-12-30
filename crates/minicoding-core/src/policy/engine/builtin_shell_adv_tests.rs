@@ -12,7 +12,6 @@ fn ctx_file_write() -> PermissionContext {
         workdir: Utf8PathBuf::from("/tmp/proj"),
         side_effect: SideEffect::FileWrite,
         turn: 0,
-        history: Vec::new(),
         permission_mode: PermissionMode::Default,
         allowed_prompts: Vec::new(),
     }
@@ -24,7 +23,6 @@ fn ctx_with_mode(side_effect: SideEffect, mode: PermissionMode) -> PermissionCon
         workdir: Utf8PathBuf::from("/tmp/proj"),
         side_effect,
         turn: 0,
-        history: Vec::new(),
         permission_mode: mode,
         allowed_prompts: Vec::new(),
     }
@@ -36,7 +34,6 @@ fn ctx_with_allowed(side_effect: SideEffect, allowed: Vec<PreApprovedPrompt>) ->
         workdir: Utf8PathBuf::from("/tmp/proj"),
         side_effect,
         turn: 0,
-        history: Vec::new(),
         permission_mode: PermissionMode::Default,
         allowed_prompts: allowed,
     }

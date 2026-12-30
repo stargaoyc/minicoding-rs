@@ -4,6 +4,7 @@
 
 - **早期 v1.x 设计与过程稿**：`v1-*.md`、`m9-design.md`
 - **已落地架构 RFC（0001–0010）**：[`rfcs/README.md`](rfcs/README.md)
+- **历史评估草稿与原始日志**：`eval/`（`dry-run` 占位矩阵与副本报告，现行基准见 [`eval/ablation_report.md`](../../eval/ablation_report.md)）
 
 当前权威文档位于 [`docs/`](../)：
 

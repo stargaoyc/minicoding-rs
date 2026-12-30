@@ -3879,6 +3879,7 @@ def evaluate_invariants() -> dict[str, dict]:
     chat_input_63 = read_text("crates/minicoding-web/src/components/chat/ChatInput.tsx")
     setup_63 = read_text("crates/minicoding-web/src/components/setup/SetupDialog.tsx")
     ui_store_63 = read_text("crates/minicoding-web/src/stores/ui.ts")
+    desktop_store_63 = read_text("crates/minicoding-web/src/stores/desktop.ts")
     client_63 = read_text("crates/minicoding-web/src/api/client.ts")
     web_obsolete_re = re.compile(r"(design|modules)\.md|AGENTS\.md\s*§", re.IGNORECASE)
     web_src_dir = REPO_ROOT / "crates/minicoding-web/src"
@@ -3897,10 +3898,35 @@ def evaluate_invariants() -> dict[str, dict]:
         and "let cancelled = false;" in setup_63
         and "design.md" not in setup_63
         and "function persistTheme(" in ui_store_63
+        and "preservedEnvKey" in desktop_store_63
+        and "unlistenSidecarExited" in desktop_store_63
         and "resp.status === 204" in client_63
         and "/sessions/${encodeURIComponent(sessionId)}/events" in client_63
         and len(web_obsolete_hits) == 0,
-        f"Invariant #172 failed: must sanitize Markdown links in MessageBubble.tsx, guard IME Enter & image read in ChatInput.tsx, guard async cleanup & zero values in SetupDialog.tsx, wrap localStorage in ui.ts, encode URLs & handle 204 in api/client.ts, and keep handwritten Web sources free of obsolete doc refs ({web_obsolete_hits})",
+        f"Invariant #172 failed: must sanitize Markdown links in MessageBubble.tsx, guard IME Enter & image read in ChatInput.tsx, guard async cleanup & zero values in SetupDialog.tsx, wrap localStorage in ui.ts, preserve env:VAR & unlisten sidecar-exited in desktop.ts, encode URLs & handle 204 in api/client.ts, and keep handwritten Web sources free of obsolete doc refs ({web_obsolete_hits})",
+    )
+
+    # 173. Sixty-Fourth-Pass Subagent Summary Redaction, Control-Char Model Guard, Duplicate Host Header Guard,
+    # External AbortSignal Chaining & IME Completion Guard:
+    # - Redact subagent `result.summary` before truncation and strip `design.md` from `task.spawn` ToolSchema
+    #   in `tools/src/task/spawn.rs` (C-04);
+    # - Reject control characters in `POST /sessions/{id}/model` in `server/control_api.rs`;
+    # - Reject duplicate `Host` headers (`get_all(HOST)`) in `server/http_guard.rs::apply_host_guard`;
+    # - Preserve caller `init?.signal` & separate `timedOut` handling in `minicoding-web/src/api/client.ts`;
+    # - Guard completion menu `Enter` with `e.keyCode !== 229` and remove internal `V2 Compaction` copy in `ChatInput.tsx`.
+    spawn_64 = strip_test_module(read_text("crates/minicoding-tools/src/task/spawn.rs"))
+    ctrl_64 = strip_test_module(read_text("crates/minicoding-app/src/server/control_api.rs"))
+    guard_64 = strip_test_module(read_text("crates/minicoding-app/src/server/http_guard.rs"))
+    record(
+        "sixty_fourth_pass_subagent_redact_model_ctrl_dup_host_abort_signal_and_ime_completion",
+        "minicoding_core::policy::redact(&result.summary)" in spawn_64
+        and "design.md" not in spawn_64
+        and "model.chars().any(char::is_control)" in ctrl_64
+        and "get_all(axum::http::header::HOST)" in guard_64
+        and "const externalSignal = init?.signal;" in client_63
+        and "if (timedOut) {" in client_63
+        and "V2 Compaction" not in chat_input_63,
+        "Invariant #173 failed: must redact subagent summary & strip design.md from task/spawn.rs, reject control chars in control_api.rs::set_session_model, block duplicate Host headers in http_guard.rs, chain external AbortSignal + timedOut in api/client.ts, and remove internal V2 Compaction copy in ChatInput.tsx",
     )
 
     return checks
