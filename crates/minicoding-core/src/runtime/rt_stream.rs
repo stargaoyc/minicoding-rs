@@ -139,9 +139,10 @@ impl Runtime {
                 ))
             }
             Err(e) => {
-                tracing::warn!(attempt, error = %e, command = %verify_cmd, "verification gate execution error");
+                let redacted_err = crate::policy::redact(&e.to_string());
+                tracing::warn!(attempt, error = %redacted_err, command = %verify_cmd, "verification gate execution error");
                 let safe_err =
-                    crate::util::escape_closing_tag_ci(&e.to_string(), "</verification_failed>");
+                    crate::util::escape_closing_tag_ci(&redacted_err, "</verification_failed>");
                 let safe_cmd = crate::util::sanitize_xml_attr(verify_cmd);
                 Some(format!(
                     "<verification_failed attempt=\"{attempt}/{max_retries}\" command=\"{safe_cmd}\">\n\

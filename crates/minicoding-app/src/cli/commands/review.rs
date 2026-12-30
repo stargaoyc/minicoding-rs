@@ -242,18 +242,18 @@ pub fn execute_review_sensor(
     let tokio_rt = tokio::runtime::Runtime::new()?;
     let (exit_code, review_text) = tokio_rt.block_on(async {
         if let Err(e) = rt.init_event_stream().await {
-            eprintln!("Review Sensor 初始化事件流失败: {e}");
+            eprintln!("Review Sensor 初始化事件流失败: {}", redact(&e.to_string()));
             return (1, String::new());
         }
         match rt.run_turn(UserInput::from_text(prompt)).await {
             Ok(TurnOutcome::Finished(msg)) => (0, msg.text()),
             Ok(TurnOutcome::Interrupted(_)) => (130, String::new()),
             Ok(TurnOutcome::Failed(e)) => {
-                eprintln!("Review Sensor 执行失败: {e}");
+                eprintln!("Review Sensor 执行失败: {}", redact(&e.to_string()));
                 (1, String::new())
             }
             Err(e) => {
-                eprintln!("Review Sensor 运行时错误: {e}");
+                eprintln!("Review Sensor 运行时错误: {}", redact(&e.to_string()));
                 (1, String::new())
             }
         }

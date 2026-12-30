@@ -636,6 +636,6 @@ fn format_turn_failure_notice(err: &RuntimeError) -> String {
         RuntimeError::BudgetExceeded { used, budget } => format!(
             "[执行中断：上下文 token（{used}/{budget}）超出窗口上限且压缩触发熔断，建议新建会话或手动执行 /compact]"
         ),
-        other => format!("[执行失败：{other}]"),
+        other => format!("[执行失败：{}]", crate::policy::redact(&other.to_string())),
     }
 }

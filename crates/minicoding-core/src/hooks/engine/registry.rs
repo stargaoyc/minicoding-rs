@@ -219,13 +219,14 @@ async fn record_hook_audit(
     } else {
         session_id.to_string()
     };
+    let safe_err = minicoding_core::policy::redact(&e.to_string());
     let rec = minicoding_core::storage::AuditRecord {
         ts: time::OffsetDateTime::now_utc(),
         session,
         kind: minicoding_core::storage::AuditKind::HookRun,
         tool: Some(format!("hook__{hook_name}")),
         decision: Some("error".to_string()),
-        detail: format!("hook `{hook_name}` event={event} protocol error: {e}"),
+        detail: format!("hook `{hook_name}` event={event} protocol error: {safe_err}"),
     };
     if let Err(err) = audit.record(rec).await {
         tracing::warn!(hook = %hook_name, error = %err, "hook audit record failed (best-effort)");

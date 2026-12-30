@@ -1,4 +1,4 @@
-//! `ScriptHook`：把外部可执行命令包装为 `Hook`（见 `hooks.md` §3、§5）。
+//! `ScriptHook`：把外部可执行命令包装为 `Hook`（见 `docs/hooks.md`）。
 //!
 //! 协议：`HookInput` JSON → 子进程 stdin；子进程 stdout JSON → `HookOutput`；
 //! 退出码 `0`=正常、`2`=deny、其他=错误（见 `protocol.rs`）。
@@ -20,13 +20,13 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-/// Hook stdout 字节上限（1 MiB，见 `hooks.md` §7 "输出上限"）。
+/// Hook stdout 字节上限（1 MiB，见 `docs/hooks.md`）。
 const MAX_STDOUT_BYTES: usize = 1024 * 1024;
 
 /// 子进程环境变量白名单（复用 core 单一事实来源，跨平台包含 Windows 必备系统变量）。
 pub(crate) use minicoding_core::tool::SAFE_ENV_WHITELIST as ENV_WHITELIST;
 
-/// 把外部可执行命令包装为 `Hook`（见 `hooks.md` §3、§5）。
+/// 把外部可执行命令包装为 `Hook`（见 `docs/hooks.md`）。
 ///
 /// 命令模板支持 `${TOOL_INPUT_<KEY>}` 占位符（按工具 input 字段展开，经 shell 转义）。
 /// 子进程通过 stdin 收到完整 `HookInput` JSON，stdout 输出 `HookOutput` JSON。
@@ -142,10 +142,16 @@ fn setup_process_group(_command: &mut tokio::process::Command) {}
 /// `killpg` 杀整个进程组（含孙进程），避免超时后孤儿进程残留。
 #[cfg(unix)]
 fn kill_process_group(pid: u32, hook_name: &str) {
-    // SAFETY: killpg 是标准 POSIX 信号原语；负 pid 指向进程组。
-    // 进程组由 `setup_process_group` 创建（pgid = 子进程 pid）。
+    // 严格要求正数 pgid，防止 pid 转换溢出或为 0/-1 误向调用方进程组广播信号。
+    let Ok(pgid) = libc::pid_t::try_from(pid) else {
+        return;
+    };
+    if pgid <= 0 {
+        return;
+    }
+    // SAFETY: 进程组由 `setup_process_group` 创建（pgid = 子进程 pid > 0）。
     unsafe {
-        libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+        libc::killpg(pgid, libc::SIGKILL);
     }
     tracing::debug!(
         hook = %hook_name,
@@ -314,6 +320,11 @@ async fn run_script_hook(
     let wait_status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
+            #[cfg(unix)]
+            if let Some(pid) = child_pid {
+                kill_process_group(pid, name);
+            }
+            let _ = child.start_kill();
             stdin_task.abort();
             stdout_task.abort();
             stderr_task.abort();
@@ -347,7 +358,7 @@ async fn run_script_hook(
     }
 
     let mut stdout_task = stdout_task;
-    let (stdout_bytes, stdout_truncated) =
+    let (mut stdout_bytes, stdout_truncated) =
         match tokio::time::timeout(Duration::from_secs(2), &mut stdout_task).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => (Vec::new(), false),
@@ -362,7 +373,7 @@ async fn run_script_hook(
             }
         };
     let mut stderr_task = stderr_task;
-    let (stderr_bytes, stderr_truncated) =
+    let (mut stderr_bytes, stderr_truncated) =
         match tokio::time::timeout(Duration::from_secs(2), &mut stderr_task).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => (Vec::new(), false),
@@ -382,6 +393,8 @@ async fn run_script_hook(
             max = MAX_STDOUT_BYTES,
             "hook stdout exceeded cap and was truncated"
         );
+        let valid = minicoding_core::util::trim_incomplete_utf8_tail_len(&stdout_bytes, true);
+        stdout_bytes.truncate(valid);
     }
     if stderr_truncated {
         tracing::warn!(
@@ -389,6 +402,8 @@ async fn run_script_hook(
             max = MAX_STDOUT_BYTES,
             "hook stderr exceeded cap and was truncated"
         );
+        let valid = minicoding_core::util::trim_incomplete_utf8_tail_len(&stderr_bytes, true);
+        stderr_bytes.truncate(valid);
     }
 
     let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
@@ -407,15 +422,16 @@ async fn drain_sandboxed_hook_pipe(
     hook_name: &str,
     stream_label: &str,
 ) -> Vec<u8> {
-    let (bytes, truncated) = match tokio::time::timeout(Duration::from_secs(2), &mut *task).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(_)) => (Vec::new(), false),
-        Err(_) => {
-            let _ = handle.kill();
-            task.abort();
-            (Vec::new(), false)
-        }
-    };
+    let (mut bytes, truncated) =
+        match tokio::time::timeout(Duration::from_secs(2), &mut *task).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => (Vec::new(), false),
+            Err(_) => {
+                let _ = handle.kill();
+                task.abort();
+                (Vec::new(), false)
+            }
+        };
     if truncated {
         tracing::warn!(
             hook = hook_name,
@@ -423,6 +439,8 @@ async fn drain_sandboxed_hook_pipe(
             max = MAX_STDOUT_BYTES,
             "sandboxed hook output exceeded cap and was truncated"
         );
+        let valid = minicoding_core::util::trim_incomplete_utf8_tail_len(&bytes, true);
+        bytes.truncate(valid);
     }
     bytes
 }

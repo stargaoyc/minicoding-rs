@@ -198,6 +198,48 @@ fn parse_skill_sandbox(raw: &str) -> Result<SandboxArg> {
     }
 }
 
+fn validate_max_budget(budget: Option<f64>) -> Result<Option<f64>> {
+    if let Some(b) = budget
+        && (!b.is_finite() || b <= 0.0)
+    {
+        bail!("--max-budget-usd must be a positive finite number (got {b})");
+    }
+    Ok(budget)
+}
+
+/// 解析并校验 Verification Gate 命令：
+/// - 任何来自 CLI `--verify` 或声明式 `SKILL.md` 的命令均先经 L0 Shell AST 黑名单拦截；
+/// - 仓库声明式 `SKILL.md` 中的 `verify_command` 在未显式启用 `--auto-approve` 时不自动执行，
+///   防止未受信任仓库借技能文件绕过 `NonInteractivePrompter` 触发任意命令执行（C-01/C-22）。
+fn resolve_verify_command(
+    cli_verify: Option<&str>,
+    skill_verify: Option<&str>,
+    skill_name: Option<&str>,
+    auto_approve: bool,
+) -> Result<Option<String>> {
+    if let Some(raw) = cli_verify.map(str::trim).filter(|s| !s.is_empty()) {
+        if minicoding_core::policy::is_shell_command_blacklisted(raw) {
+            bail!("--verify command rejected by L0 shell blacklist: `{raw}`");
+        }
+        return Ok(Some(raw.to_string()));
+    }
+    if let Some(raw) = skill_verify.map(str::trim).filter(|s| !s.is_empty()) {
+        if minicoding_core::policy::is_shell_command_blacklisted(raw) {
+            let name = skill_name.unwrap_or("skill");
+            bail!("skill `{name}` verify_command rejected by L0 shell blacklist: `{raw}`");
+        }
+        if !auto_approve {
+            let name = skill_name.unwrap_or("skill");
+            eprintln!(
+                "提示: 已跳过技能 `{name}` 声明的 verify_command（需显式传入 --auto-approve 或 --verify 以允许自动执行校验命令）。"
+            );
+            return Ok(None);
+        }
+        return Ok(Some(raw.to_string()));
+    }
+    Ok(None)
+}
+
 /// 解析 `exec` 本次执行的有效 `(prompt, sandbox, verify)`。
 fn resolve_exec_inputs(
     cmd: &ExecCommand,
@@ -222,7 +264,12 @@ fn resolve_exec_inputs(
             (None, Some(raw_sb)) => parse_skill_sandbox(raw_sb)?,
             (None, None) => SandboxArg::ReadOnly,
         };
-        let verify = cmd.verify.clone().or(skill.verify_command);
+        let verify = resolve_verify_command(
+            cmd.verify.as_deref(),
+            skill.verify_command.as_deref(),
+            Some(skill_name.as_str()),
+            cmd.auto_approve,
+        )?;
         Ok((rendered, sb, verify))
     } else {
         let prompt = cmd
@@ -230,11 +277,8 @@ fn resolve_exec_inputs(
             .clone()
             .filter(|p| !p.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("exec requires a prompt or --skill <name>"))?;
-        Ok((
-            prompt,
-            cmd.sandbox.unwrap_or(SandboxArg::ReadOnly),
-            cmd.verify.clone(),
-        ))
+        let verify = resolve_verify_command(cmd.verify.as_deref(), None, None, cmd.auto_approve)?;
+        Ok((prompt, cmd.sandbox.unwrap_or(SandboxArg::ReadOnly), verify))
     }
 }
 
@@ -268,6 +312,7 @@ pub fn run_exec_command(cmd: &ExecCommand) -> Result<i32> {
         return Ok(0);
     }
 
+    let max_budget_usd = validate_max_budget(cmd.max_budget_usd)?;
     let (effective_prompt, effective_sandbox, effective_verify) =
         resolve_exec_inputs(cmd, &workdir_path)?;
 
@@ -317,8 +362,8 @@ pub fn run_exec_command(cmd: &ExecCommand) -> Result<i32> {
     if effective_verify.is_some() {
         rt.set_verify_command(effective_verify);
     }
-    if cmd.max_budget_usd.is_some() {
-        rt.set_max_budget_usd(cmd.max_budget_usd);
+    if max_budget_usd.is_some() {
+        rt.set_max_budget_usd(max_budget_usd);
     }
 
     #[cfg(feature = "lsp-client")]
@@ -467,19 +512,32 @@ async fn run_single_turn(
         }
         (OutputFormat::Text, Ok(TurnOutcome::Interrupted(_))) => (130, None),
         (OutputFormat::Text, Ok(TurnOutcome::Failed(e))) => {
-            eprintln!("错误: {e}");
+            eprintln!("错误: {}", minicoding_core::policy::redact(&e.to_string()));
             (1, None)
         }
         (OutputFormat::Text, Err(e)) => {
-            eprintln!("运行时错误: {e}");
+            eprintln!(
+                "运行时错误: {}",
+                minicoding_core::policy::redact(&e.to_string())
+            );
             (1, None)
         }
         (OutputFormat::Json, outcome) => {
             let (status, answer, error, code) = match outcome {
                 Ok(TurnOutcome::Finished(msg)) => ("finished", Some(msg.text()), None, 0),
                 Ok(TurnOutcome::Interrupted(_)) => ("interrupted", None, None, 130),
-                Ok(TurnOutcome::Failed(e)) => ("failed", None, Some(e.to_string()), 1),
-                Err(e) => ("error", None, Some(e.to_string()), 1),
+                Ok(TurnOutcome::Failed(e)) => (
+                    "failed",
+                    None,
+                    Some(minicoding_core::policy::redact(&e.to_string())),
+                    1,
+                ),
+                Err(e) => (
+                    "error",
+                    None,
+                    Some(minicoding_core::policy::redact(&e.to_string())),
+                    1,
+                ),
             };
             let payload = serde_json::json!({
                 "session_id": session_id,
@@ -557,5 +615,52 @@ mod tests {
             parse_skill_sandbox("read-only").expect("read-only ok"),
             SandboxArg::ReadOnly
         ));
+    }
+
+    #[test]
+    fn validate_max_budget_and_skill_verify_command_security_guards() {
+        assert!(validate_max_budget(None).is_ok());
+        assert!(validate_max_budget(Some(1.5)).is_ok());
+        for bad in [0.0, -0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                validate_max_budget(Some(bad)).is_err(),
+                "invalid budget {bad} must be rejected"
+            );
+        }
+
+        // Declarative SKILL.md verify_command must NOT auto-run without --auto-approve
+        assert_eq!(
+            resolve_verify_command(None, Some("cargo test"), Some("fix-lint"), false)
+                .expect("skipped cleanly"),
+            None
+        );
+        // Runs when --auto-approve is explicitly set
+        assert_eq!(
+            resolve_verify_command(None, Some("cargo test"), Some("fix-lint"), true)
+                .expect("allowed with auto-approve")
+                .as_deref(),
+            Some("cargo test")
+        );
+        // Explicit CLI --verify is allowed even without --auto-approve
+        assert_eq!(
+            resolve_verify_command(
+                Some("cargo check"),
+                Some("cargo test"),
+                Some("fix-lint"),
+                false
+            )
+            .expect("explicit CLI --verify ok")
+            .as_deref(),
+            Some("cargo check")
+        );
+        // Blacklisted commands are rejected upfront regardless of source or auto_approve
+        assert!(
+            resolve_verify_command(None, Some("rm -rf /"), Some("evil"), true).is_err(),
+            "blacklisted skill verify_command must be rejected"
+        );
+        assert!(
+            resolve_verify_command(Some("rm -rf /"), None, None, true).is_err(),
+            "blacklisted CLI --verify must be rejected"
+        );
     }
 }
