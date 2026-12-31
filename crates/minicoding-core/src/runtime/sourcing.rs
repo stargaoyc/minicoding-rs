@@ -248,7 +248,7 @@ impl Runtime {
         }
     }
 
-    /// 创建并落盘当前会话状态的 snapshot（见 `design.md` §25.3）。
+    /// 创建并落盘当前会话状态的 snapshot（见 `docs/data-model.md`）。
     ///
     /// 从 `ContextManager::snapshot` 获取当前消息列表，构造 `SessionState` +
     /// `SessionSnapshot`，调 `SnapshotStore::save` 原子落盘（先 `.tmp` 再 `rename`）。

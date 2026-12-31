@@ -5,7 +5,7 @@
 //! - [`loader`]：`ProjectDocLoaderImpl` 分层加载 + 截断 + skip；
 //! - [`inject`]：包裹 `<project_doc>` 边界注入 system 段。
 //!
-//! 详见 `design.md` §8.6。
+//! 详见 `docs/data-model.md`。
 
 pub mod fallback;
 pub mod inject;

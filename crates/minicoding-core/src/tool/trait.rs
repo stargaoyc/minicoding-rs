@@ -73,7 +73,7 @@ pub struct ToolContext {
     pub sandbox_driver: Option<Arc<dyn SandboxDriver>>,
     /// OS 沙箱策略（可选，与 `sandbox_driver` 配套）。
     pub sandbox_policy: Option<SandboxPolicy>,
-    /// 点对点交互器（可选，`ui.ask` 类主动提问工具用，见 `design.md` §9.1）。
+    /// 点对点交互器（可选，`ui.ask` 类主动提问工具用）。
     ///
     /// Runtime 注入真实实现（Interactive/Tui/Web Prompter）；未注入时
     /// `ui.ask` 返回"用户不可达"。与权限链的 prompter 同一实例（复用
@@ -82,8 +82,7 @@ pub struct ToolContext {
     /// 事件总线（可选，`ui.ask` 广播 PermissionRequested/Resolved 用——与
     /// 权限链同一 UX 通路）。未注入时 `ui.ask` 仍可走无 UI 的 prompter。
     pub events: Option<crate::runtime::EventBus>,
-    /// 审计 sink（可选，：`ui.ask` 的 Allow/Deny 决策落 `audit.log`
-    /// 用——AGENTS.md §5.5 要求任何权限决策必落审计；未注入时跳过）。
+    /// 审计 sink（可选：`ui.ask` 的 Allow/Deny 决策落 `audit.log`，未注入时跳过）。
     pub audit: Option<Arc<dyn crate::storage::AuditSink>>,
     /// 沙箱初始化失败时 fail-closed（`true` → 拒绝执行，不询问
     /// 沙箱外运行）。由 Runtime 从 `sandbox_fail_closed` 配置注入，供
@@ -199,14 +198,14 @@ impl ToolContext {
 
 /// 工具 trait（可替换能力契约，`dyn` 兼容）。
 ///
-/// 内置工具在 `minicoding-tools` 实现，MCP 工具在 `minicoding-mcp` 包装。
+/// 内置工具与 MCP 包装均在 `minicoding-tools` 实现。
 /// `is_read_only()` 默认基于 `side_effect()`，MCP 工具可据 `readOnlyHint` 覆盖。
 pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
     fn schema(&self) -> &ToolSchema;
     fn side_effect(&self) -> SideEffect;
 
-    /// 是否只读（用于 Plan 模式硬门，见 `design.md` §16.1）。
+    /// 是否只读（用于 Plan 模式硬门，C-25）。
     /// 默认实现：`self.side_effect() == SideEffect::None`。
     /// MCP 工具根据 server schema 的 `readOnlyHint` 覆盖。
     fn is_read_only(&self) -> bool {

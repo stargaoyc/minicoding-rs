@@ -285,7 +285,7 @@ impl ClientBuilder {
 
     /// 设置初始权限模式（默认 `Default`）。
     ///
-    /// `PermissionMode::Plan` 启动只读规划模式（`design.md` §16）。
+    /// `PermissionMode::Plan` 启动只读规划模式（C-25）。
     #[must_use]
     pub fn permission_mode(mut self, m: PermissionMode) -> Self {
         self.permission_mode = m;
@@ -305,8 +305,7 @@ impl ClientBuilder {
     /// 注入闭包权限交互器（便捷方法，等价于 `.prompter(Arc::new(CallbackPrompter::new(f)))`）。
     ///
     /// 闭包签名 `Fn(PermissionPrompt) -> Decision + Send + Sync`，由
-    /// `minicoding_policy::CallbackPrompter` 适配（与 TUI/CLI 的
-    /// `InteractivePrompter` 同构，见 `design.md` §9.1）。
+    /// `minicoding_core::policy::CallbackPrompter` 适配（与 TUI/CLI 的 `InteractivePrompter` 同构）。
     #[must_use]
     pub fn callback_prompter<F>(self, f: F) -> Self
     where

@@ -7,7 +7,7 @@
 //! - [`AppEvent::PermissionRequest`]：`TuiPrompter` 点对点发来的权限询问，
 //!   UI 渲染弹窗后通过 `reply` 回传 `Decision`，Runtime 侧挂起的工具调用继续/中止。
 //!
-//! 权限交互走点对点 oneshot，不通过 broadcast 总线（见 `design.md` §9.1/§9.2）。
+//! 权限交互走点对点 oneshot，不通过 broadcast 总线。
 
 use minicoding_core::model::TurnOutcome;
 use minicoding_core::policy::TuiPermissionRequest;

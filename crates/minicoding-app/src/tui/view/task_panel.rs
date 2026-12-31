@@ -4,8 +4,7 @@
 //! ratatui 面板：按状态排序（`InProgress` 优先 → `Pending` → `Completed`/`Cancelled`），
 //! 每行显示状态标记 + 任务内容（截断到面板宽度）。
 //!
-//! 设计参考 `design.md` §18.4：`InProgress` 项高亮，阻塞项标注依赖链。
-//! 当前 M7 骨架实现状态标记 + 内容截断；依赖链标注留待后续迭代。
+//! `InProgress` 项高亮，按状态标记与截断宽度渲染。
 
 use minicoding_core::model::{Task, TaskStatus};
 use ratatui::Frame;

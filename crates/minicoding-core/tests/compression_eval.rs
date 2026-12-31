@@ -374,7 +374,7 @@ async fn eval_token_reduction_within_band() {
     let tokenizer = CharTokenizer;
     let (before, _) = run_main_pipeline(&mut msgs).await;
     let after = tokenizer.count_messages(&msgs);
-    // design.md §3.3 注明的 cast 场景：token 计数远小于 f64 尾数精度
+    // token 计数远小于 f64 尾数精度，比例计算可安全转换
     #[allow(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,

@@ -1,4 +1,4 @@
-//! 事件总线（仅通知无回复，见 `design.md` §11）。
+//! 事件总线（仅通知无回复）。
 //!
 //! `EventBus` 基于 `tokio::sync::broadcast`：发布者克隆事件，订阅者各自消费。
 //! 权限交互不走总线（点对点 `PermissionPrompter`，见 `policy::trait`）。
@@ -37,7 +37,7 @@ pub enum Event {
     },
     /// 会话已创建。
     SessionCreated { id: SessionId },
-    /// 权限已询问（通知类，仅展示/审计，无回复通道，见 `design.md` §9.2）。
+    /// 权限已询问（通知类，仅展示/审计，无回复通道）。
     PermissionRequested {
         id: String,
         tool: String,
@@ -46,14 +46,14 @@ pub enum Event {
         /// 允许展示的决策选项（随事件实时推送，消除前端弹窗初始按钮闪烁）。
         options: Vec<PromptOption>,
     },
-    /// 权限已 resolved（带最终决策，供 UI 关闭弹窗与审计，见 `design.md` §9.2）。
+    /// 权限已解析（带最终决策，供 UI 关闭弹窗与审计）。
     PermissionResolved { id: String, decision: Decision },
-    /// 权限模式切换（`plan.exit` / `/plan` / `--plan` 触发，见 `design.md` §16.2）。
+    /// 权限模式切换（`plan.exit` / `/plan` / `--plan` 触发）。
     PermissionModeChanged {
         from: PermissionMode,
         to: PermissionMode,
     },
-    /// 任务更新（`task.create`/`task.update` 后广播，供 UI 渲染任务面板，见 `design.md` §18.4）。
+    /// 任务更新（`task.create`/`task.update` 后广播，供 UI 渲染任务面板）。
     ///
     /// 携带更新后的 `Task` 快照；UI 据此刷新任务列表。
     TaskUpdated { task: Task },
@@ -66,8 +66,7 @@ pub enum Event {
     /// step 开始：一次 LLM 请求 + 其触发的工具调用（第 N 次迭代）。
     ///
     /// 在工具调用执行前广播（携带将执行的 `tool_call_ids`），用于前端展示 step
-    /// 进度；与 `PersistedEvent::StepStarted` 一一映射（落盘定位压缩点/中断点，
-    /// 见 `design.md` §25）。log-only，不进 transcript（C-05）。
+    /// 进度；与 `PersistedEvent::StepStarted` 一一映射（log-only，不进 transcript，C-05）。
     StepStarted {
         iter: u32,
         tool_call_ids: Vec<String>,

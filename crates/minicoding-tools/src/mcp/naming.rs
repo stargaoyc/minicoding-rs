@@ -1,18 +1,17 @@
-//! MCP 工具命名与解析（见 `design.md` §19.3、`api.md` §2.7）。
+//! MCP 工具命名与解析（`mcp__<server>__<tool>`）。
 //!
-//! 命名规约：`mcp__<server>__<tool>`，使 MCP 工具与内置工具在权限规则中可区分，
-//! 且支持 `mcp__github__*` 通配（通配匹配由 `minicoding-policy` 的 `globset` 完成，
-//! 此处仅负责命名与解析）。
+//! 统一命名空间使 MCP 工具与内置工具在权限规则中可区分，支持 `mcp__github__*` 通配匹配
+//! （通配规则由 `minicoding-core::policy` 与 `globset` 解析）。
 //!
-//! 安全约束（`rules.md` C-09）：工具名必须已注册才能被 `ToolRegistry` dispatch；
-//! MCP 工具注册时统一用 `mcp_tool_name` 生成名字，避免 LLM 伪造未注册工具名。
+//! 安全约束（C-09）：工具名必须已注册才能被 `ToolRegistry` dispatch；
+//! MCP 工具注册时统一经 `mcp_tool_name` 生成，避免伪造未注册工具名。
 
 use minicoding_core::model::ToolError;
 
 /// MCP 工具名前缀（`mcp__`，与内置工具命名空间隔离）。
 pub const MCP_PREFIX: &str = "mcp__";
 
-/// 生成 MCP 工具名：`mcp__<server>__<tool>`（见 `design.md` §19.3）。
+/// 生成 MCP 工具名：`mcp__<server>__<tool>`。
 ///
 /// `server` 与 `tool` 不允许含 `__`（避免解析歧义），调用方应保证传入合法标识符。
 /// 若含 `__` 则返回 `Err`，由 `RmcpClient::start` 早期拒绝注册。

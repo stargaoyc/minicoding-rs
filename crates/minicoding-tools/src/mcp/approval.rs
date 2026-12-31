@@ -229,17 +229,14 @@ fn project_fingerprint(project_root: &Path) -> String {
 
 /// 检查 project 作用域 server 的批准状态，未批准的弹窗询问（C-24）。
 ///
-/// 流程（见 `design.md` §19.4）：
+/// 流程：
 /// 1. 加载 `mcp_choices.toml`，按项目指纹查找已决策的 server；
 /// 2. 已 `Approved` → 保留在结果中；已 `Rejected` → 从结果中剔除；
 /// 3. 未决策 → 调 `prompter` 弹窗询问，落库后按状态保留或剔除。
 ///
 /// `local`/`user` 作用域 server 直接保留（无需批准）。
 ///
-/// 弹窗决策落 `audit.log`——C-24 批准/拒绝是
-/// 权限决策，AGENTS.md §5.5 要求"任何权限决策必须落 audit.log"，此前仅写
-/// `mcp_choices.toml` 无审计（批准恶意 server 不可取证）。`audit` 为 `Some`
-/// 时记录 `PermissionResolved`（best-effort，审计失败不阻塞批准流程）。
+/// 弹窗决策在 `audit` 为 `Some` 时同步落 `audit.log`（`PermissionResolved`，best-effort）。
 ///
 /// # Errors
 /// - `McpError::Config`：choices 文件读写/解析失败。

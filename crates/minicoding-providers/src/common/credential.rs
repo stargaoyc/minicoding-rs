@@ -1,6 +1,6 @@
 //! 凭证重解析器：每次请求重解析凭证，缓存 ≤TTL，换 key 零重启。
 //!
-//! 设计目标（`design.md` §7、`security.md` §2.5）：
+//! 设计目标（详见 `docs/security.md` 与 `docs/rules.md` C-04）：
 //! - provider 不再持有 `api_key: String`（构造期一次性快照），改经 `resolve` 每次
 //!   请求读取——keyring/env 中凭证变更后 ≤TTL 内新请求自动生效；
 //! - TTL 缓存避免每次请求都打 keyring（keyring 是进程外服务，高频读有性能/稳定性

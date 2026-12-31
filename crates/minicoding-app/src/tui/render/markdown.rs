@@ -7,8 +7,7 @@
 //! ## 为何不用 `pulldown-cmark` 等完整解析器
 //!
 //! ratatui 的 `Line` 是行级渲染单元，inline span 需手动构建。完整 Markdown AST
-//! 转换到 `Line` 的胶水代码量与手写行级解析相当，且引入重依赖（`pulldown-cmark`
-//! ~50KB）。聊天场景的 Markdown 子集有限，行级解析足够（见 `design.md` §25 权衡）。
+//! 转换到 `Line` 的胶水代码量与手写行级解析相当，且引入额外依赖；聊天场景的 Markdown 子集有限，行级解析已足够。
 //!
 //! ## 增量策略
 //!

@@ -112,9 +112,8 @@ fn build_runtime(parallel_reads: u32, base: RuntimeConfig) -> (Runtime, Arc<Atom
     (rt, peak)
 }
 
-/// 验收 1（design.md ）：`parallel_reads = 0` → 只读工具串行执行。
-// F1：start_paused 虚拟时钟——ProbeTool 的 30ms 时间窗即时推进，
-// 并发重叠语义不变（并行桶内 3 个调用 park 于同一线，唤醒时 peak 观测不变）
+/// 验收 1：`parallel_reads = 0` → 只读工具串行执行。
+// start_paused 虚拟时钟：ProbeTool 的 30ms 时间窗即时推进，并发重叠语义不变
 #[tokio::test(start_paused = true)]
 async fn parallel_reads_0_serial() {
     let (rt, peak) = build_runtime(0, RuntimeConfig::default());

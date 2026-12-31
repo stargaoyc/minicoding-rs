@@ -71,7 +71,7 @@ pub struct ServeCommand {
     #[arg(long)]
     web: Option<String>,
 
-    /// CORS 允许的来源（M9 `--cors-origin`，可多次指定，见 `design.md` §26.6）。
+    /// CORS 允许的来源（`--cors-origin`，可多次指定）。
     ///
     /// 默认（不指定）仅允许本机来源（`localhost`/`127.0.0.1`/`[::1]`）；指定后仅允许
     /// 列出的来源精确匹配。桌面模式同源无需配置。仅 HTTP 模式生效。

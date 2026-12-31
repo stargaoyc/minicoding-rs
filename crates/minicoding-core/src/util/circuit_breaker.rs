@@ -51,7 +51,7 @@ impl Default for CircuitBreaker {
 }
 
 impl CircuitBreaker {
-    /// 默认阈值（soft=3, hard=5，与 `security.md` §8.8 / `design.md` §3.6 一致）。
+    /// 默认阈值（soft=3, hard=5，见 `docs/rules.md` C-29 / C-30）。
     #[must_use]
     pub fn new() -> Self {
         Self::with_config(CircuitBreakerConfig::default())

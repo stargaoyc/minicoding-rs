@@ -279,8 +279,7 @@ fn inner_build_runtime(
 
     // 3b. 构造 small provider（[provider.small] 独立小 LLM 配置）
     //     未配置时退化为 `None`，由后续逻辑回退到主 provider。
-    //     配置 `api_base`/`api_key` 为 `None` 时继承主 provider（典型：同一 OpenAI
-    //     账号但换便宜模型做摘要/压缩，降本见 `design.md` §3.8）。
+    //     配置 `api_base`/`api_key` 为 `None` 时继承主 provider（用于低成本摘要与压缩）。
     //     small provider 始终用 OpenAI 兼容协议（摘要/压缩通常用便宜 OpenAI 模型）；
     //     如需用其他 provider 做摘要，后续可在 `[provider.small]` 加 `kind` 字段。
     let small_provider: Option<Arc<dyn LlmProvider>> = match &config.provider.small {
@@ -486,8 +485,7 @@ fn inner_build_runtime(
     let tools = assemble_sdk_tool_registry(&event_bus, auto_memory.clone(), skill_store.clone());
 
     // 7. 构造权限策略 + 交互器（C-01：副作用必须经权限）
-    //    TTY → InteractivePrompter（stdin 读 y/n）；非 TTY → NonInteractivePrompter
-    //    （恒 Deny，CI 安全默认，见 design.md §9.2）
+    //    TTY → InteractivePrompter（stdin 读 y/n）；非 TTY → NonInteractivePrompter（恒 Deny，fail-closed）
     //    `--replay` 无 `--allow-side-effects` → ReplayPolicy 包装 BuiltinPolicy，
     //    强制 Deny 所有副作用工具（C-06）。
     let builtin: Arc<dyn PermissionPolicy> = Arc::new(BuiltinPolicy::new());

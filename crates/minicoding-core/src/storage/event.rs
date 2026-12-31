@@ -1,29 +1,17 @@
-//! Event Sourcing：事件持久化与重放（见 `design.md` §25）。
+//! Event Sourcing：事件持久化与重放（详见 `docs/data-model.md`）。
 //!
 //! 将会话状态建模为不可变事件流：每个状态变更（消息追加、权限决策、模式切换等）
-//! 记录为 `EventRecord`，按 seq 单调递增持久化。`replay_session_state` 从 snapshot +
-//! 事件流重建 `Session` 状态。
+//! 记录为 `EventRecord`，按 `seq` 单调递增持久化至 SQLite `state.db::events`，
+//! 供会话恢复与 SSE 断点持久化重放使用。
 //!
 //! ## 设计要点
 //!
-//! - **schema 版本化**：`EventRecord.schema_version` 标记事件结构版本，旧版会话
-//!   通过 migration 适配（当前 v1，见 `SCHEMA_VERSION`）；
+//! - **schema 版本化**：`EventRecord.schema_version` 标记事件结构版本（见 `SCHEMA_VERSION`）；
 //! - **持久化事件子集**：仅持久化状态变更事件（`SessionCreated`/`MessageAppended`/
-//!   `PermissionResolved`/`PermissionModeChanged`/`TaskUpdated`/`TurnEnd`），
-//!   跳过瞬态事件（`Token`/`TurnStreamingStarted`/`ToolCallStarted`/
-//!   `ToolCallFinished`/`PermissionRequested`/`ConfigChanged`）——后者或为流式增量
-//!   （已被 `MessageAppended` 捕获）、或为通知类（无状态变更）；
-//! - **JSONL 后端**：`minicoding-storage::JsonlEventStore` 每会话一文件
-//!   `{id}.events.jsonl`，追加写 + fsync；
-//! - **崩溃安全**：事件先落盘再广播（与现有 `storage.append` 一致），崩溃时磁盘
-//!   状态为已持久化事件的子集；
-//! - **SSE 协同**：`EventCursor.durable_seq` 升级为真实持久化进度，ring buffer
-//!   evict 时回退 `EventStore::load_after` 重放（替代 `RehydrateRequired`，
-//!   见 `protocol::cursor`）；
-//! - **旧会话兼容**：旧 `{id}.jsonl`（消息日志）仍可用；新会话双写（messages +
-//!   events）平滑过渡。`replay_session_state` 在无事件流时回退到消息列表。
-//!
-//! 详见 `design.md` §25、`data-model.md` §5。
+//!   `PermissionResolved`/`PermissionModeChanged`/`TaskUpdated`/`TurnEnd`/`StepStarted`/`StepEnded`），
+//!   跳过流式增量与瞬态通知事件；
+//! - **原子提交**：由 `AtomicSessionOutbox` 在单 SQLite 事务内原子写入消息与事件，崩溃时保持一致；
+//! - **SSE 协同**：内存 ring buffer 淘汰后按 `EventCursor.durable_seq` 回退 `EventStore::load_after` 重放。
 
 use crate::model::{Message, SessionId, StopReason, Task};
 use crate::policy::{Decision, PermissionMode};

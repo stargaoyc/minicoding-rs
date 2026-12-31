@@ -47,13 +47,13 @@ pub struct ServerRuntimeParams {
     pub system: Option<String>,
     /// 初始权限模式。
     pub permission_mode: PermissionMode,
-    /// 沙箱策略（`--preset` 解析结果，见 `minicoding_policy::Preset`）。
+    /// 沙箱策略（`--preset` 解析结果，见 `minicoding_core::policy::Preset`）。
     pub sandbox_policy: SandboxPolicy,
     /// LLM 请求超时（秒，默认 120）。
     pub timeout_sec: u64,
     /// LLM 请求最大重试（默认 3，C-13 bounded retries）。
     pub max_retries: u32,
-    /// 小 LLM 模型名（`None` 不启用：摘要/压缩用主 provider，见 `design.md` §3.8）。
+    /// 小 LLM 模型名（`None` 不启用：摘要/压缩回退主 provider）。
     pub small_model: Option<String>,
     /// 单 turn 超时（秒，默认 600）。
     pub turn_timeout_sec: u64,
@@ -187,8 +187,7 @@ pub fn build_runtime_with_storage(
 
     // 3b. 构造 small provider（[provider.small] 独立小 LLM 配置，与 CLI 一致）
     //     未配置时退化为 `None`，由后续逻辑回退到主 provider。
-    //     配置 `api_base`/`api_key` 为 `None` 时继承主 provider（典型：同一 OpenAI
-    //     账号但换便宜模型做摘要/压缩，降本见 `design.md` §3.8）。
+    //     配置 `api_base`/`api_key` 为 `None` 时继承主 provider（用于低成本摘要与压缩）。
     //     small provider 始终用 OpenAI 兼容协议（与 CLI builder 对齐）。
     let small_provider: Option<Arc<dyn LlmProvider>> = match &config.provider.small {
         Some(small_cfg) => {

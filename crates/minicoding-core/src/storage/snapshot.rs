@@ -1,18 +1,12 @@
-//! 会话快照（snapshot）：周期性捕获 `Session` 全状态，加速事件重放。
+//! 会话快照（snapshot）：周期性捕获 `Session` 全状态至 SQLite `state.db::snapshots`，加速事件重放。
 //!
 //! ## 设计要点
 //!
-//! - **触发条件**：每 N 条 `MessageAppended` 事件后落盘一次（默认 N=50），
-//!   避免每次事件都全量 snapshot；
-//! - **文件布局**：`{base_dir}/{session_id}.snapshot.json`，单文件覆盖写
-//!   （snapshot 之间无版本关系，新 snapshot 覆盖旧）；
-//! - **崩溃安全**：先写 `.tmp` 再 `rename`（同文件系统原子）；
-//! - **重放路径**：`replay_session_state` 优先加载 snapshot，再应用 `seq >
-//!   snapshot.seq` 的事件；
-//! - **schema 版本化**：`SessionSnapshot.schema_version` 与 `EventRecord`
-//!   共用 `SCHEMA_VERSION`，旧版 snapshot 通过 migration 适配。
+//! - **触发条件**：每 `SNAPSHOT_INTERVAL` 条 `MessageAppended` 事件或执行 L2/L3 压缩后落盘一次；
+//! - **重放路径**：`replay_session_state` 优先加载最新 snapshot，再应用 `seq > snapshot.seq` 的事件；
+//! - **schema 版本化**：`SessionSnapshot.schema_version` 与 `EventRecord` 共用 `SCHEMA_VERSION`。
 //!
-//! 详见 `design.md` §25.3、`data-model.md` §5.2。
+//! 详见 `docs/data-model.md`。
 
 use crate::model::{Message, SessionId};
 use crate::provider::BoxFuture;

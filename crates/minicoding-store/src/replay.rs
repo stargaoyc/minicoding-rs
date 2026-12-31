@@ -16,7 +16,7 @@
 //! 若 `EventStore::load` 返回空（旧会话无事件流），调用方应回退到
 //! `Storage::load` 加载消息列表，构造空 `Session` 后填入 `messages`。
 //!
-//! 详见 `design.md` §25.4。
+//! 详见 `docs/data-model.md`。
 
 use minicoding_core::model::{Message, RuntimeError, Session, SessionId};
 use minicoding_core::policy::PermissionMode;

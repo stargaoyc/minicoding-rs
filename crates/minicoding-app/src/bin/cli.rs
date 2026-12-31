@@ -153,7 +153,7 @@ struct Cli {
     /// 启动时进入 Plan 模式（只读强制 + plan.exit）。
     ///
     /// 等价于 REPL 内执行 `/plan`：副作用工具被硬门拒绝，模型只能探查与规划，
-    /// 调 `plan.exit` 后切换到 Default/AcceptEdits 进入执行阶段（见 `design.md` §16）。
+    /// 调 `plan.exit` 后切换到 Default/Auto 进入执行阶段（C-25）。
     #[arg(long)]
     plan: bool,
 
@@ -256,8 +256,7 @@ async fn init_event_stream_and_history(
     rt: &minicoding_core::runtime::Runtime,
     has_preloaded_session: bool,
 ) -> bool {
-    // Event Sourcing：初始化事件流（新会话持久化 SessionCreated，
-    // 恢复会话加载 seq 计数器 + snapshot，见 `design.md` §25.1）。
+    // Event Sourcing：初始化事件流（新会话持久化 SessionCreated，恢复会话加载 seq 计数器与 snapshot）。
     // 必须在 `restore_history` 之前调用（`init_event_stream` 设置
     // `durable_seq`/`event_seq`，`restore_history` 不依赖这些字段，
     // 但语义上事件流应先于 turn 初始化）。

@@ -185,8 +185,7 @@ impl EventDto {
 }
 
 impl EventKind {
-    /// 从 `PersistedEvent` 构造 `EventKind`（SSE durable recovery 用，见
-    /// `design.md` §25.5）。
+    /// 从 `PersistedEvent` 构造 `EventKind`（供 SSE durable recovery 重放持久化事件）。
     ///
     /// 与 `From<&Event>` 的区别：`PersistedEvent` 是 `Event` 的持久化子集
     /// （仅状态变更事件），不含瞬态事件（`Token`/`TurnStreamingStarted` 等）。

@@ -1,10 +1,9 @@
-//! workspace 依赖方向守卫（AGENTS.md §3.2）。
+//! workspace 依赖方向守卫（见 `AGENTS.md` §1）。
 //!
 //! 各领域 crate 在自己的 `tests/architecture.rs` 中调用 [`assert_workspace_deps`]，
 //! 断言其全部依赖表中不含白名单外的 `minicoding-*` crate——把"领域互不依赖"从
 //! 文档约束升级为 CI 强制。dev-deps 与 deps 同权重：测试通道的依赖边同样是真实
-//! 编译期耦合，同样会阻碍未来拆分。只检查 workspace 内部边；平台/外部重依赖由
-//! 各 crate 的 feature gate 治理（见 modules.md §0.4），不在本守卫范围。
+//! 编译期耦合；只检查 workspace 内部边，外部重依赖由各 crate 的 feature gate 治理。
 //!
 //! 扫描全部 `*dependencies*` 表（含 `[target.'cfg(..)'.dependencies]` 与 `[build-dependencies]`）。
 

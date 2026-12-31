@@ -62,7 +62,7 @@ fn core_dependencies_stay_within_whitelist() {
     for name in deps.keys() {
         assert!(
             ALLOWED_DEPS.contains(&name.as_str()),
-            "core 引入了未在白名单的依赖 `{name}`（架构守卫，见 modules.md §1.4/§0.2）"
+            "core 引入了未在白名单的依赖 `{name}`（架构守卫，见 docs/architecture.md）"
         );
         assert!(
             !FORBIDDEN_PREFIXES.iter().any(|p| name.starts_with(p)),

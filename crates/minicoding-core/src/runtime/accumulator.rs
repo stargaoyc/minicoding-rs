@@ -1,7 +1,6 @@
 //! 流式增量聚合器：把 `Delta` 流聚合为最终 `Message`。
 //!
 //! 处理 `OpenAI` 风格的工具调用分片（`index` 递增、`args_chunk` 增量拼接）。
-//! 详见 `design.md` §2.2。
 
 use crate::model::{ContentBlock, Message, StopReason, ToolCall};
 use crate::provider::{Delta, ToolCallDelta, Usage};

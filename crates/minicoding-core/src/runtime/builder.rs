@@ -78,24 +78,24 @@ pub struct RuntimeBuilder {
     /// 与 `config_watcher` 配合：watcher 探测变更并广播 `Event::ConfigChanged`，
     /// Runtime 在每次 `run_turn` 开头经 `reload_safe_config` 应用白名单字段
     /// （`provider.model`/`context.turn_timeout_sec`/`tools.parallel_reads`），
-    /// 非白名单变更仅告警提示重启（不做全量热重载，见 `tech-stack.md` §13）。
+    /// 非白名单变更仅告警提示重启。
     config_path: Option<Utf8PathBuf>,
     /// 显式覆盖的白名单字段（见 `with_explicit_overrides`）。
     explicit_overrides: std::collections::HashSet<&'static str>,
     /// 事件存储（Event Sourcing，默认 `NoopEventStore`）。
     ///
     /// 注入后 Runtime 在 `emit(Event)` 同时持久化 `PersistedEvent` 到事件流，
-    /// 支持 `--replay` 事件重放与 SSE cursor durable 恢复（见 `design.md` §25）。
+    /// 支持 `--replay` 事件重放与 SSE cursor durable 恢复。
     event_store: Option<Arc<dyn EventStore>>,
     /// 技能存储（声明式 SKILL.md，默认 `NoopSkillStore`）。
     ///
     /// 注入后 Runtime 在构建 prompt 时把技能清单注入 `PromptContext.skills`
-    /// （渐进披露），`skill.list`/`skill.read` 工具从同一实例读取（见 `design.md` §22）。
+    /// （渐进披露），`skill.list`/`skill.read` 工具从同一实例读取。
     skill_store: Option<Arc<dyn crate::skill::SkillStore>>,
     /// Snapshot 存储（Event Sourcing，默认 `NoopSnapshotStore`）。
     ///
     /// 注入后 Runtime 在每 `SNAPSHOT_INTERVAL` 条 `MessageAppended` 事件后
-    /// 落盘 snapshot，加速 `replay_session_state`（见 `design.md` §25.3）。
+    /// 落盘 snapshot，加速 `replay_session_state`。
     snapshot_store: Option<Arc<dyn SnapshotStore>>,
     policy_persist: Option<Arc<crate::policy::PolicyPersist>>,
     tool_pipeline: crate::tool::ToolPipeline,
@@ -348,11 +348,10 @@ impl RuntimeBuilder {
         self
     }
 
-    /// 设置子 Agent runner（默认 `NoopSubagentRunner`，M5 由 CLI 注入实现）。
+    /// 设置子 Agent runner（默认 `NoopSubagentRunner`）。
     ///
-    /// 注入后 `task.spawn` 工具可通过 `Runtime::subagent_runner()` 获取引用并派发
-    /// 子 Agent（见 `design.md` §7.3）。未注入时 `task.spawn` 调用直接返回
-    /// `RuntimeError::Config`（不静默 no-op，避免模型误以为已派发）。
+    /// 注入后 `task.spawn` 工具可通过 `Runtime::subagent_runner()` 获取引用并派发子 Agent；
+    /// 未注入时 `task.spawn` 调用直接返回 `RuntimeError::Config`（避免静默 no-op）。
     #[must_use]
     pub fn subagent_runner(mut self, r: Arc<dyn SubagentRunner>) -> Self {
         self.subagent_runner = Some(r);
@@ -375,7 +374,7 @@ impl RuntimeBuilder {
     /// 与 `with_config_watcher` 配合：watcher 探测变更并广播 `Event::ConfigChanged`，
     /// Runtime 每次 `run_turn` 开头经 `reload_safe_config` 应用白名单字段
     /// （`provider.model`/`context.turn_timeout_sec`/`tools.parallel_reads`），
-    /// 非白名单变更仅告警提示重启（不做全量热重载，见 `tech-stack.md` §13）。
+    /// 非白名单变更仅告警提示重启。
     /// 不设置时（`None`）不启用文件重载（如 server：配置全部来自参数）。
     #[must_use]
     pub fn with_config_path(mut self, p: Utf8PathBuf) -> Self {
@@ -383,9 +382,8 @@ impl RuntimeBuilder {
         self
     }
 
-    ///  登记**显式覆盖**的白名单字段（CLI flag/env 覆盖时由 frontend
-    /// builder 调用）。登记字段在 turn 边界热更新中永不被 config.toml 回退，
-    /// 维持"CLI 参数 > 环境变量 > config.toml > 默认"优先级（AGENTS.md §3.8）。
+    /// 登记显式覆盖的白名单字段（CLI flag/env 覆盖时由宿主 builder 调用）。
+    /// 登记字段在 turn 边界热更新中永不被 `config.toml` 回退，维持 CLI > env > file > 默认优先级。
     #[must_use]
     pub fn with_explicit_overrides(mut self, fields: &[&'static str]) -> Self {
         self.explicit_overrides.extend(fields.iter().copied());
@@ -406,8 +404,8 @@ impl RuntimeBuilder {
     /// 设置事件存储（Event Sourcing，默认 `NoopEventStore`）。
     ///
     /// 注入后 Runtime 在 `emit(Event)` 同时持久化 `PersistedEvent` 到事件流，
-    /// 支持 `--replay` 事件重放与 SSE cursor durable 恢复（见 `design.md` §25）。
-    /// 未注入时退化为 `NoopEventStore`（不持久化），兼容旧会话。
+    /// 支持 `--replay` 事件重放与 SSE cursor durable 恢复。
+    /// 未注入时退化为 `NoopEventStore`（不持久化）。
     #[must_use]
     pub fn event_store(mut self, s: Arc<dyn EventStore>) -> Self {
         self.event_store = Some(s);
@@ -417,7 +415,7 @@ impl RuntimeBuilder {
     /// 设置 Snapshot 存储（Event Sourcing，默认 `NoopSnapshotStore`）。
     ///
     /// 注入后 Runtime 在每 `SNAPSHOT_INTERVAL` 条 `MessageAppended` 事件后
-    /// 落盘 snapshot，加速 `replay_session_state`（见 `design.md` §25.3）。
+    /// 落盘 snapshot，加速 `replay_session_state`。
     /// 未注入时退化为 `NoopSnapshotStore`（不落盘 snapshot）。
     #[must_use]
     pub fn snapshot_store(mut self, s: Arc<dyn SnapshotStore>) -> Self {

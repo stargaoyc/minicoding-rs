@@ -1,6 +1,6 @@
 //! 跨会话持久化记忆工具组（`memory.read` 只读按需展开 + `memory.write` 写入单一 SQLite 记忆池）。
 //!
-//! 设计要点（见 `design.md` §8.7、`docs/rules.md` C-27）：
+//! 设计要点（见 `docs/data-model.md` 与 `docs/rules.md` C-27）：
 //! - **`memory.read`（`SideEffect::None`）**：配合 `AutoMemoryContributor` 注入的主题索引指针表，
 //!   由模型按 `topic` 或 BM25 `query` 按需拉取完整记忆正文，避免每轮全量灌入系统提示；
 //! - **`memory.write`（`SideEffect::FileWrite`）**：统一写入 SQLite `auto_memories` 持久化记忆池，

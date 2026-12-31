@@ -1,16 +1,7 @@
-//! `Runtime` 聚合根 + 单轮 Agent 循环。
+//! `Runtime` 聚合根与单轮 Agent 循环（详见 `docs/architecture.md` 与 `docs/security.md`）。
 //!
-//! M2 接入：`PermissionPolicy`/`PermissionPrompter`/`AuditSink`——副作用工具调用
-//! 必须经权限检查（C-01），决策落 `audit.log`（AGENTS.md §5.5）。
-//! M4 接入：`SandboxDriver`/`SandboxPolicy`/`Journal`——OS 沙箱第二道防线（C-22）。
-//! M5 接入：`HookRegistry`——PreToolUse/PostToolUse/PermissionRequest Hook 触发点
-//! （见 `hooks.md` §4）。Hook 在 `policy.check` 之后、工具执行前后运行，
-//! 可阻断/改写/注入上下文，但不可覆盖内置黑名单 Deny（C-21）。
-//! M5 接入：`PermissionMode`（Plan/AcceptEdits/Default/...）+ `PlanModeController`——
-//! Plan 模式硬门（C-25）+ `plan.exit` 预批准缓存（见 `design.md` §16）。
-//! 工具执行：无副作用并行、有副作用串行（串行段每个工具先过权限 + Hook）。
-//!
-//! 详见 `design.md` §2、§9、§16、§20。
+//! 整合权限策略/交互/审计（C-01）、OS 沙箱驱动（C-22）、生命周期 Hook 管道（C-21/C-26）、
+//! Plan 模式硬门与预批准缓存（C-25）、上下文压缩与工具波次调度（只读并行、副作用串行）。
 
 use super::actor::{SessionHandle, WorkspaceSnapshot};
 use super::plan_handle::PlanControllerHandle;
@@ -96,7 +87,7 @@ pub struct Runtime {
     pub(crate) ctx: Arc<dyn ContextManager>,
     pub(crate) storage: Arc<dyn Storage>,
     pub(crate) tools: ToolRegistry,
-    /// 运行期配置（锁保护，见 `tech-stack.md` §13 决策记录）。
+    /// 运行期配置（锁保护，支持 turn 边界白名单热更新）。
     ///
     /// turn 边界 `reload_safe_config` 做白名单热更新（`provider.model`/
     /// `context.turn_timeout_sec`/`tools.parallel_reads`），其余字段变更仅告警
@@ -171,20 +162,13 @@ pub struct Runtime {
     // 仅持有以控制生命周期（Drop 时停止后台 task），不需要读取字段值
     #[allow(dead_code)]
     pub(crate) config_watcher: Option<ConfigWatcher>,
-    /// 事件存储（Event Sourcing，可选，见 `design.md` §25）。
-    ///
-    /// `Some` 时 Runtime 在 `emit(Event)` 同时持久化 `PersistedEvent` 到事件流。
-    /// 未注入时（`NoopEventStore`）退化为 no-op，兼容旧会话。
+    /// 事件存储（Event Sourcing，未注入时为 `NoopEventStore`）。
     pub(crate) event_store: Arc<dyn EventStore>,
-    /// Snapshot 存储（Event Sourcing，可选，见 `design.md` §25.3）。
-    ///
-    /// `Some` 时 Runtime 在每 `SNAPSHOT_INTERVAL` 条 `MessageAppended` 事件后
-    /// 落盘 snapshot。未注入时（`NoopSnapshotStore`）退化为 no-op。
+    /// Snapshot 存储（Event Sourcing，未注入时为 `NoopSnapshotStore`）。
     pub(crate) snapshot_store: Arc<dyn SnapshotStore>,
-    /// 技能存储（声明式 SKILL.md，可选，见 `design.md` §22）。
+    /// 技能存储（声明式 `SKILL.md`，未注入时为 `NoopSkillStore`）。
     ///
-    /// 未注入时（`NoopSkillStore`）退化为空技能集。技能清单经 `skill_store()`
-    /// 暴露给 frontend，并在 prompt 构建时注入 `PromptContext.skills`（渐进披露）。
+    /// 技能清单经 `skill_store()` 暴露给宿主，并在 prompt 构建时注入 `PromptContext.skills`。
     pub(crate) skill_store: Arc<dyn crate::skill::SkillStore>,
     /// 当前会话的事件 seq 计数器（单调递增，从 1 开始）。
     ///
@@ -222,21 +206,18 @@ pub struct Runtime {
     pub(crate) session_allows: std::sync::Mutex<HashSet<String>>,
     /// 沙箱拒绝权威标记防伪 nonce。
     ///
-    /// 每次 `Runtime` 构造随机生成（UUID v4）。`build_denial_result` 合成权威
-    /// 标记时嵌入：`\x01MINICODING_DENIED_ERRNO=<errno>:<nonce>\x02`——子进程
-    /// stderr 可打印裸 `\x01MINICODING_DENIED_ERRNO=` 前缀（此前检测器对含前缀
-    /// 文本直接置 authoritative，恶意命令可伪造标记触发 C-30 熔断 DoS），但
-    /// **不知道本 nonce**，无法伪造完整标记；权威判定由 `build_denial_result`
-    /// 验证"Runtime 自己追加的标记行"决定，不再信任检测器的裸前缀匹配。
+    /// 每次 `Runtime` 构造随机生成（UUID v4）。`build_denial_result` 合成权威标记时
+    /// 嵌入 `\x01MINICODING_DENIED_ERRNO=<errno>:<nonce>\x02`，子进程无法伪造该每会话随机 nonce，
+    /// 避免借 stderr 伪造标记触发 C-30 熔断 `DoS`。
     pub(crate) denial_nonce: String,
     /// `SessionStart` Hook 是否已派发（每会话恰一次）。
     pub(crate) session_start_done: std::sync::atomic::AtomicBool,
     /// 单 turn 门闩：同一 Runtime 任意时刻至多允许一个 turn 执行，并发调用返回 `TurnInProgress`。
     pub(crate) turn_gate: TokioMutex<()>,
-    /// Mid-Turn Steering 队列（RFC-0003 Stage 3）：轮中接收的补充纠偏指令，在工具批次结束后
+    /// Mid-Turn Steering 队列：轮中接收的补充纠偏指令，在工具批次结束后
     /// 原子追加为正式 `Role::User` 消息，绝不破坏 `assistant(tool_calls)` / `tool_result` 配对。
     pub(crate) steering_queue: std::sync::Mutex<VecDeque<UserInput>>,
-    /// 独立 Shadow Git 工作区检查点存储（RFC-0003 Stage 4：支持撤销含 shell.run 改动）。
+    /// 独立 Shadow Git 工作区检查点存储（支持撤销含 `shell.run` 改动）。
     pub(crate) checkpoints: Arc<dyn crate::journal::CheckpointStore>,
     /// 本回合是否已懒触发 Shadow Git 工作区检查点（推迟至首个变更类工具执行前单次捕获，纯问答/只读探索零 TTFT 延迟）。
     pub(crate) turn_checkpoint_captured: std::sync::atomic::AtomicBool,
@@ -551,14 +532,9 @@ impl Runtime {
         Ok(())
     }
 
-    /// 返回 `EventStore` 引用（SSE cursor durable recovery 用，见 `design.md` §25.5）。
+    /// 返回 `EventStore` 引用（供 SSE cursor durable recovery 重放持久化事件）。
     ///
-    /// SSE handler 在 `Last-Event-ID` 已从内存 ring buffer evict 但 ≤ `durable_seq`
-    /// 时，通过此引用调 `EventStore::load_after` 重放持久化事件，避免发
-    /// `RehydrateRequired`（与协同）。
-    ///
-    /// 返回 `Arc<dyn EventStore>`：未注入 event sourcing 时为 `NoopEventStore`，
-    /// `load_after` 返回空 Vec（调用方据此回退到 `RehydrateRequired`）。
+    /// 未注入事件存储时为 `NoopEventStore`，`load_after` 返回空列表。
     #[must_use]
     pub fn event_store(&self) -> Arc<dyn EventStore> {
         self.event_store.clone()

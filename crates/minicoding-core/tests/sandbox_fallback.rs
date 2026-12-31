@@ -1,4 +1,4 @@
-//! 集成测试：沙箱初始化失败 → 询问沙箱外运行（C-22 fallback，见 `design.md` §20）。
+//! 集成测试：沙箱初始化失败 → 询问沙箱外运行（C-22 fallback，见 `docs/security.md`）。
 //!
 //! 场景：工具返回 `sandbox apply/post_spawn failed`（如 Windows Job Object 恢复线程
 //! 快照竞态）→ Runtime 发起 High risk 权限询问 → 用户 Allow 则以 `DangerFullAccess`

@@ -1,18 +1,15 @@
-//! `RmcpClient`：基于 `rmcp` 2.2 的 `McpClient` 实现（stdio + streamable HTTP 传输）。
+//! `RmcpClient`：基于 `rmcp` 的 `McpClient` 实现（stdio + streamable HTTP 传输）。
 //!
-//! 见 `design.md` §19、`api.md` §11、`modules.md` §8。
+//! 详见 `docs/security.md` 与 `docs/rules.md` C-24。
 //!
 //! ## 设计要点
 //!
-//! - **进程池**：`RwLock<HashMap<ServerId, ServerConnection>>`，连接跨 turn 复用
-//!   （见 `design.md` §19.5）。M4 仅实现基础进程池；后台预热/inflight merge 留给
-//!   M6+（依赖更复杂的 `Shared<Future>` 与 mpsc 事件流）。
-//! - **传输层**：stdio（`TokioChildProcess`）+ streamable HTTP
-//!   （`StreamableHttpClientTransport`，reqwest 后端）。HTTP 支持 bearer token 鉴权
-//!   （token 从环境变量读取，C-04）与自定义 headers（见 `design.md` §19.2）。
-//! - **凭证隔离**（C-04）：spawn 子进程时 `env_clear` 后仅注入白名单 + server 配置
-//!   的 `env`（`GITHUB_TOKEN` 等），绝不继承 `OPENAI_API_KEY`/`ANTHROPIC_API_KEY`
-//!   等凭证环境变量。HTTP 传输的 bearer token 仅传入 rmcp transport config，不落日志。
+//! - **进程池与请求合并**：`RwLock<HashMap<ServerId, ServerConnection>>` 跨 turn 复用连接，
+//!   并通过 `Shared<CallFuture>` 合并并发重复工具调用；
+//! - **传输层**：stdio（`TokioChildProcess`）与 streamable HTTP（`StreamableHttpClientTransport`），
+//!   支持从环境变量读取 bearer token（C-04）与自定义 headers；
+//! - **凭证隔离**（C-04）：spawn 子进程时 `env_clear` 后仅注入白名单与 server 配置的 `env`，
+//!   绝不继承宿主 `OPENAI_API_KEY` 等敏感环境变量；HTTP bearer token 不落日志；
 //! - **超时**：启动用 `startup_timeout_sec`，工具调用用 `tool_timeout_sec`，均通过
 //!   `tokio::time::timeout` 包裹。
 //! - **`required` 语义**：`required=true` 的 server 启动失败返回 `Err`，Runtime 拒绝
@@ -62,7 +59,7 @@ type CallFuture = Pin<Box<dyn StdFuture<Output = CallOutput> + Send>>;
 /// 共享 future：多个并发调用可 `.clone()` 同一份并共享一次实际请求结果。
 type SharedCallFuture = Shared<CallFuture>;
 
-/// 请求去重 key（同 server + tool + `input_hash` 视为同一请求，见 `design.md` §19.5 ）。
+/// 请求去重 key（同 server + tool + `input_hash` 视为同一 inflight 请求）。
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct RequestKey {
     /// MCP server 名（与 `ServerConnection` key 一致）。

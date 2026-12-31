@@ -1,21 +1,15 @@
-//! 进程内子 Agent runner（B1，见 `design.md` §7.3）。
+//! 进程内子 Agent runner（[`InProcessSubagentRunner`]）。
 //!
-//! [`InProcessSubagentRunner`] 经 [`minicoding_core::runtime::RuntimeBuilder`] 组装
-//! 嵌套子 `Runtime` 并跑完整 Agent 循环，替换生产链路上恒为 `NotConfigured` 的
-//! `NoopSubagentRunner` 兜底。生产组装点在 `crate::builder::build_runtime`：
-//! 内层 runner 外包 `WorktreeSubagentRunner`（worktree 隔离装饰器）后注入。
+//! 经 [`minicoding_core::runtime::RuntimeBuilder`] 组装嵌套子 `Runtime` 并运行独立 Agent 循环，
+//! 生产组装点由 `crate::sdk::builder` 与 `crate::server::runtime_builder` 外包
+//! `WorktreeSubagentRunner` 后注入。
 //!
-//! 深度防御（F1）：子 Agent 工具集经 `build_child_registry_for` 全新构造——只注册
-//! readonly/write/shell/git/web 组，**物理不注册** `task.spawn`/`plan.exit`/
-//! `task.*`/`memory.write`，即使 `spec.can_spawn_subagent` 被上层误置 `true`，
-//! 子 Agent 也无派发工具可用（杜绝无限嵌套的第二道防线）。
-//!
-//! 扇出上限（F2）：进程级 `tokio::sync::Semaphore`（[`MAX_CONCURRENT_SUBAGENTS`]），
-//! `try_acquire` 失败立即返回错误而非排队，防止父 Agent 无界并发派发耗尽资源。
-//!
-//! 权限与沙箱继承（C-01/C-22）：子 Runtime 复用父 `PermissionPolicy` +
-//! `PermissionPrompter`（弹窗冒泡到同一 UI）与 `SandboxDriver`/`SandboxPolicy`
-//! ——子 Agent 的副作用调用不因嵌套而绕过权限或失去 OS 沙箱。
+//! 安全边界：
+//! - 工具集隔离：经 `build_child_registry_for` 全新构造，物理不注册 `task.spawn`/`plan.exit`/
+//!   `task.create`/`task.update`/`memory.write`，杜绝无限嵌套与越权写入；
+//! - 扇出上限：进程级信号量（[`MAX_CONCURRENT_SUBAGENTS`]）超限立即返回错误；
+//! - 权限与沙箱继承（C-01/C-22）：复用父会话 `PermissionPolicy`、`PermissionPrompter`
+//!   与不可提权的 `SandboxPolicy`。
 
 use minicoding_core::agent::SubagentRunner;
 use minicoding_core::config::RuntimeConfig;

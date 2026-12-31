@@ -1,16 +1,12 @@
-//! Plan 模式工具（`plan.exit`/`plan.list`，见 `design.md` §16.4）。
+//! Plan 模式工具（`plan.exit`/`plan.list`，见 `docs/rules.md` C-25）。
 //!
-//! `plan.exit` 由模型在 Plan 阶段完成 plan.md 后调用，携带"预批准命令"清单。
-//! Runtime 接到调用后：
+//! `plan.exit` 由模型在 Plan 阶段完成规划后调用，携带预批准命令清单（需经人工受限单次确认）：
 //! 1. 校验当前 `PermissionMode == Plan`（否则 `InvalidStateTransition`，C-25）；
-//! 2. 切换 `PermissionMode` 为 `target_mode`（Default 或 `AcceptEdits`）；
-//! 3. 缓存 `allowed_prompts` 到会话级状态，执行期命中即 `Allow`。
+//! 2. 切换 `PermissionMode` 为 `target_mode`（`Default` 或 `Auto`）；
+//! 3. 缓存 `allowed_prompts` 到会话级状态，执行期命中前缀即 `Allow`。
 //!
-//! `plan.list`（新增）列出当前 Plan 模式状态（`mode` + `allowed_prompts`），
-//! 供模型在 Plan 阶段查询。
-//!
-//! 两工具均属 `Plan` 工具组，`SideEffect::None`（仅切换状态 + 缓存），可穿透
-//! Plan 模式硬门（`is_read_only() == true`，C-25）。
+//! `plan.list` 列出当前 Plan 模式状态（`mode` + `allowed_prompts`）。
+//! 两工具均属 `Plan` 工具组，`SideEffect::None`（仅切换状态与读取缓存），可穿透 Plan 模式硬门。
 
 mod exit;
 mod list;
