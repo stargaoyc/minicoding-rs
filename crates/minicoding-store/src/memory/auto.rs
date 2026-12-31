@@ -270,9 +270,7 @@ impl AutoMemory {
         confidence: f64,
         source: Option<String>,
     ) -> Result<usize, MemoryError> {
-        // 读-改-写全程持 save_lock——此前仅 save
-        // 半程持锁，并发 add_entry（Arc<AutoMemory> 跨会话共享）同基线各自
-        // 追加后串行落盘，后者整表覆盖前者丢更新。load_entries 不取锁，无死锁。
+        // 读-改-写全程持 `save_lock`，防止跨会话并发写入互相覆盖（`load_entries` 不取锁）。
         let _save_guard = self.save_lock.lock().await;
         let mut entries = self.load_entries().await?;
         let now = OffsetDateTime::now_utc();
@@ -282,10 +280,7 @@ impl AutoMemory {
         if let Some(existing) = entries.iter_mut().find(|e| e.topic == topic) {
             existing.content = content;
             existing.category = category;
-            //   此前更新分支固定 `+0.1` 递增并忽略调用方传入的
-            // confidence（工具层 LLM 评估值被丢弃）。改为确认递增与显式评估
-            // 取较大者——既有"多次确认递增（上限 1.0）"语义保留，同时调用方
-            // 基于新证据给出的更高置信度可表达。
+            // 置信度取“确认递增（+0.1）”与调用方评估值的较大者，上限 1.0。
             existing.confidence = (existing.confidence + 0.1).max(confidence).min(1.0);
             existing.updated = now;
             // 来源文件随新证据更新（新的记忆来自其它文件时切换）

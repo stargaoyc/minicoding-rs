@@ -27,9 +27,7 @@ use std::time::Duration;
 static REGISTRY: LazyLock<Mutex<BTreeMap<String, u64>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
-/// gauge 注册表：与 counter 分表——gauge 语义是
-/// "覆盖当前值"，此前 `set_active_sessions` 复用累加表，连续 set(5)、set(3)
-/// 得到 8 且被渲染成 `# TYPE counter`（语义双错）。
+/// Gauge 注册表：与 Counter 分表存储，保证覆盖语义并在 Prometheus 导出中渲染为 `# TYPE ... gauge`。
 static GAUGES: LazyLock<Mutex<BTreeMap<String, u64>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
@@ -236,7 +234,6 @@ pub fn record_error(category: &str) {
 /// - `tool`：工具名
 /// - `result`：执行结果（`ok`/`err`/`timeout`）
 pub fn record_mcp_tool_call(server: &str, tool: &str, result: &str) {
-    // 此前只发 tracing 事件、从不进注册表——/metrics 永远看不到 MCP 计数
     bump(
         "minicoding_mcp_tool_calls_total",
         &format!(r#"{{server="{server}",result="{result}"}}"#),

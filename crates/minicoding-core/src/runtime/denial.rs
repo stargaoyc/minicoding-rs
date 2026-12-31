@@ -385,9 +385,7 @@ mod tests {
     impl SandboxDenialDetector for FakeDetector {
         fn detect(&self, tool: &str, error_text: &str) -> Option<DenialMatch> {
             const PATTERN: &str = "Operation not permitted";
-            // 权威路径：Runtime 合成的内部 errno 标记（平台无关——Windows 上
-            // io::Error Display 不是 "Operation not permitted"，此前按 OS 文案
-            // 匹配导致 windows runner 测试失败）
+            // 权威路径：识别 Runtime 合成的平台无关内部 errno 标记。
             let authoritative = error_text.contains(crate::sandbox::DENIED_ERRNO_MARKER_PREFIX);
             if !authoritative && !error_text.contains(PATTERN) {
                 return None;

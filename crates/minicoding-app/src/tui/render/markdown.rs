@@ -192,10 +192,7 @@ fn parse_inline(text: &str) -> Vec<Span<'static>> {
             i = end + 1;
             continue;
         }
-        // 普通字符：按 UTF-8 字符边界解码追加到缓冲
-        // 此前 `buf.push(bytes[i] as char)` 逐字节
-        // 转 char——多字节 UTF-8（CJK/emoji）每个字节成一个乱码 char。marker
-        // 判定是 ASCII 字节安全，此处取完整字符并按其字节宽度推进游标。
+        // 普通字符：按完整 UTF-8 字符解码并按字节宽度推进游标（兼容 CJK/多字节字符）。
         match text[i..].chars().next() {
             Some(ch) => {
                 buf.push(ch);

@@ -122,10 +122,7 @@ impl TiktokenTokenizer {
         self.kind
     }
 
-    /// 判定模型是否使用 `o200k_base` 词表（统一事实源——此前
-    /// `tokenizer::new_for_model` 与 `openai::uses_max_completion_tokens` 各自
-    /// 维护一套模型族词表，`o4`/`gpt-5` 在 tokenizer 端落 `cl100k` 而推理系
-    /// 判定认定它们为推理族，两处标准不一致仅影响估算精度）。
+    /// 判定模型是否使用 `o200k_base` 词表（供分词器选择与推理模型族判定复用）。
     #[must_use]
     pub fn uses_o200k_vocab(model: &str) -> bool {
         let lower = model.to_ascii_lowercase();

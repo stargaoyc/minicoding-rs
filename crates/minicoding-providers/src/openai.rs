@@ -638,13 +638,8 @@ fn model_context_window(model: &str) -> usize {
     minicoding_core::provider::resolve_context_window(model, 128_000)
 }
 
-/// 解析 `OpenAI` `usage` 对象为 [`Usage`]。
-///
-/// 推理模型（o1/o3/o4/gpt-5）的
-/// `completion_tokens_details.reasoning_tokens` 计入计费 output——此前只读
-/// `completion_tokens`，推理模型输出 token 系统性低估 30-80%，压缩触发时机
-/// 与预算判定错误。折叠进 `output_tokens`（保持 `Usage` API 不变）：
-/// 计费口径 = 正文 + 推理 token。
+/// 解析 `OpenAI` `usage` 对象为 [`Usage`]：
+/// 将推理模型的 `completion_tokens_details.reasoning_tokens` 一并折叠进 `output_tokens` 计费口径。
 fn parse_usage(usage: &Value) -> Usage {
     let completion = usize_from_json(usage.get("completion_tokens"));
     let reasoning = usage

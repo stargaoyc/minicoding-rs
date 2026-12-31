@@ -73,11 +73,7 @@ pub struct Notification {
     pub params: Option<Value>,
 }
 
-/// JSON-RPC 响应。
-///
-/// JSON-RPC 2.0 规范：响应必须且只能含 `result` 或 `error` 二者之一。
-/// 此前派生 Deserialize 接受 result/error
-/// 同缺或同在的非法形态——自定义反序列化校验，非法形态报错（fail-closed）。
+/// JSON-RPC 2.0 响应：自定义反序列化严格校验 `result` 与 `error` 必须二选一（fail-closed）。
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Response {
@@ -265,9 +261,7 @@ mod tests {
 
     #[test]
     fn response_rejects_both_result_and_error() {
-        // JSON-RPC 2.0 要求 result/error 二选一，
-        // 二者同在是非法形态——此前派生反序列化接受，解析错误路径的响应
-        // 会静默取其一，掩盖协议错误。
+        // JSON-RPC 2.0 要求 result 与 error 互斥，二者同在必须拒绝。
         let json =
             r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true},"error":{"code":-1,"message":"x"}}"#;
         let result: Result<Response, _> = serde_json::from_str(json);

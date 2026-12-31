@@ -233,10 +233,8 @@ pub async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&cfg.bind)
         .await
         .map_err(|e| anyhow::anyhow!("bind {addr} 失败: {e}", addr = cfg.bind))?;
-    // 输出实际监听地址（端口 0 时由 OS 分配）。：
-    // 追加**机读行** `MINICODING_LISTENING_PORT=<port>`——desktop sidecar 此前
-    // 依赖 rfind(':') 启发式解析 tracing 日志文本，stdout fmt layer 未关 ANSI
-    // 时色码即可破坏提取。机读行与 `SERVER_TOKEN=` 同风格，解析方优先匹配。
+    // 输出机读端口行 `MINICODING_LISTENING_PORT=<port>`（与 `SERVER_TOKEN=` 同风格），
+    // 供桌面 sidecar 可靠解析实际监听端口，不受日志格式或 ANSI 颜色码影响。
     let local_addr = listener
         .local_addr()
         .map_err(|e| anyhow::anyhow!("获取监听地址失败: {e}"))?;
@@ -593,11 +591,8 @@ async fn send_message(
             message: "会话 turn 队列已满（最多 1 个运行中 + 4 个排队），请稍后重试".to_string(),
         });
     };
-    //  预占取消卡死 turn——若旧 turn 卡死（LLM 请求挂起/工具挂起，
-    // 前端已无流式反馈），新消息排队在 `turn_lock` 上永不执行（用户反馈
-    // "卡死之后再输入对话就立刻结束"）。此处先 graceful 取消在运行的 turn
-    //（C-13：已落盘消息保留，`Runtime::cancel` 幂等——无 turn 运行时直接
-    // 返回），新 turn 才能尽快获得 `turn_lock` 执行。
+    // 若存在挂起的旧 turn，先发出幂等取消信号释放 `turn_lock`（C-13：已落盘消息保留），
+    // 避免新提交的用户消息长时间阻塞在锁上。
     if session.runtime.turn_running() {
         tracing::warn!(session = %session_id, "preempting running turn for new user message");
         let _ = state.mgr.cancel(&session_id).await;

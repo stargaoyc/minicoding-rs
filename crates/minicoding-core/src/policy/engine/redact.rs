@@ -471,8 +471,7 @@ mod tests {
 
     #[test]
     fn redact_url_userinfo_password_with_at() {
-        // 密码含 `@` 时此前只脱敏到第一个 `@`，
-        // `word@host` 段裸露。放宽密码字符集后整段 userinfo 脱敏。
+        // 密码含 `@` 时整段 userinfo 均须脱敏，不得裸露后半段。
         let input = "DATABASE_URL=postgres://user:pass@word@db.example.com/app\n";
         let out = redact(input);
         assert!(!out.contains("pass@word"), "含 @ 的密码不得保留: {out}");
@@ -516,9 +515,7 @@ mod tests {
 
     #[test]
     fn redact_known_credential_prefixes() {
-        // sk-/ghp_/github_pat_/xoxb- 前缀凭证
-        // 在 policy::redact 路径（shell.background/output、fs.read）必须脱敏——
-        // 此前仅 shell.run 的本地 redact_secrets 覆盖，两套规则不同步。
+        // `sk-` / `ghp_` / `github_pat_` / `xoxb-` 前缀凭证统一由 `policy::redact` 脱敏。
         for (input, secret) in [
             (
                 "ghp_abcdef1234567890abcdef1234\n",

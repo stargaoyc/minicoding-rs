@@ -33,9 +33,7 @@ pub struct PendingPermissionEntry {
     pub tool: String,
     pub summary: String,
     pub risk: Risk,
-    /// prompt 提供的决策选项集——`GET /permissions/pending`
-    /// 快照原样返回，前端按 `options` 渲染按钮（此前恒返回空数组，Web 对
-    /// C-23 受限 prompt 也显示"始终允许"，core 折叠兜底无害化但 UI 误导）。
+    /// prompt 提供的决策选项集；`GET /permissions/pending` 原样返回供前端渲染合法按钮。
     pub options: Vec<PromptOption>,
     /// 可选紧凑行级 Diff 预览（供 Web/Desktop 断线重连后仍可渲染红绿审批 Diff）。
     pub preview: Option<String>,
@@ -91,7 +89,6 @@ pub async fn list_pending_permissions(pending: &PendingPermissions) -> Vec<Permi
             tool: e.tool.clone(),
             summary: e.summary.clone(),
             risk: e.risk,
-            // 原样返回真实 options（此前恒空数组）
             options: e.options.clone(),
             preview: e.preview.clone(),
         })

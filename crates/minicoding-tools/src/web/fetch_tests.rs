@@ -47,8 +47,7 @@ mod redirect_tests {
 
     #[test]
     fn uppercase_scheme_location_treated_as_absolute() {
-        // RFC 7230 scheme 大小写不敏感——
-        // `HTTPS://`/`HTTP://` 此前被误判为相对路径拼到 origin 前缀。
+        // RFC 7230 scheme 大小写不敏感：`HTTPS://` / `HTTP://` 应识别为绝对 URL。
         assert_eq!(
             join_redirect_url("https://a.com/x", "HTTPS://b.com/y").expect("upper https"),
             "HTTPS://b.com/y"

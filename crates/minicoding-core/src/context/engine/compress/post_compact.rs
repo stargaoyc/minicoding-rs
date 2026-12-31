@@ -113,9 +113,7 @@ pub async fn inject_post_compact(
     };
 
     for path_str in file_paths {
-        // 注入路径必须落在 workdir 内——绝对路径
-        // 此前直接读取，TOCTOU 窗口内被换成 symlink 可把任意文件内容回灌进
-        // system 段。组件级包含判定 + `..` 拒绝（与 journal validate 同口径）。
+        // C-03：所有注入路径必须落在 workdir 内（先组件级词法检查，再 canonicalize 防符号链接逃逸）。
         let joined = if Path::new(path_str).is_absolute() {
             Path::new(path_str).to_path_buf()
         } else {
@@ -177,9 +175,7 @@ pub async fn inject_post_compact(
         // 按 token 截断
         let truncated = truncate_to_tokens(&content, config.max_tokens_per_file, tokenizer);
         let section_tokens = tokenizer.count(&truncated);
-        // `--- {path} ---` 头部也计入预算——
-        // 此前只计内容 token，注入头随文件数线性累积、实际请求可超窗（与
-        //  同属"预算数学漏项"族）。
+        // 将 `--- {path} ---` 分隔头一并计入 token 预算，避免多文件头累积超窗。
         let header_tokens = tokenizer.count(&format!("--- {path_str} ---\n"));
 
         if total_tokens + section_tokens + header_tokens > config.token_budget {

@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn blocks_ipv4_mapped_ipv6_metadata() {
-        // ffff:169.254.169.254 → 云元数据；此前绕过全部检查
+        // IPv4-mapped IPv6（`::ffff:169.254.169.254`）指向云元数据，必须拦截。
         assert!(is_blocked_ip(&"::ffff:169.254.169.254".parse().unwrap()));
         assert!(is_blocked_ip(&"::ffff:10.0.0.1".parse().unwrap()));
     }

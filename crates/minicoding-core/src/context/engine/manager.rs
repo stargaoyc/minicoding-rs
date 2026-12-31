@@ -497,18 +497,8 @@ impl ContextManager for ContextManagerImpl {
         let priming = self.tokenizer.count_messages(&[]);
         let delta_no_priming = delta.saturating_sub(priming);
         Box::pin(async move {
-            // 先更新 token_cache 再 push 消息——
-            // 此前 push 后 fetch_add 间存在锁外窗口：并发 compress 读 token_cache
-            // 含新消息但未计入对应 token，预算系统性低估（超窗风险）。先更新
-            // 缓存再 push 使 compress 看到的 cache ≥ 真实值（方向保守，提前触发
-            // 压缩而非超窗）。
-            //
-            // 增量更新必须与 push 一起在写锁内
-            // 原子完成—— 修复后 fetch_add 仍在锁外，compress 的全量重算
-            // （`store` 覆盖缓存，见 compact/restore 路径）可插在 fetch_add 与
-            // push 之间：cache 被覆盖为"不含新消息"的旧值 → push 后缓存比真实
-            // 值少一条消息的 token（低估方向，可致超窗）。移入写锁后与 push
-            // 串行，compress 的 store 不可能吞掉本消息的增量。
+            // 在写锁内原子完成 token_cache/count 递增与消息 push，
+            // 防止并发 compress 的全量重算覆盖掉本条增量导致预算低估。
             let mut guard = self.messages.write().await;
             self.token_cache
                 .fetch_add(delta_no_priming, Ordering::SeqCst);
@@ -658,12 +648,8 @@ impl ContextManager for ContextManagerImpl {
                             },
                             |t| t.workdir.as_std_path().to_path_buf(),
                         );
-                    // post_compact 注入预算必须服从**剩余窗口**——
-                    // 此前独立用配置的 `post_compact_token_budget`（默认 50K token），
-                    // 压缩"成功"判据（仅计 base_system+tools）漏计注入内容，
-                    // 大文件重注入 + 小窗口模型下真实请求超窗且熔断检测不到。
-                    // 现按 `threshold - (压缩后 messages + fixed_overhead)` 收缩
-                    // token_budget（剩余窗口为 0 时跳过注入）。
+                    // post_compact 注入预算受剩余可用窗口约束（`threshold - (messages + fixed_overhead)`），
+                    // 剩余窗口为 0 时跳过注入以防超窗。
                     let tokens_after_compress = self.token_count();
                     let remaining_window = threshold
                         .saturating_sub(tokens_after_compress.saturating_add(fixed_overhead));

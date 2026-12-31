@@ -173,10 +173,8 @@ impl Message {
 
     /// 全量文本视图。
     ///
-    /// `Text` 块 + `ToolResult` 内容 + `tool_calls` 的 `name(args)` 摘要，按出现顺序
-    /// 拼接。供 token 计数与 L2 压缩摘要使用——此前两处只用 [`Self::text`]，
-    /// 工具结果（编码会话的上下文大头）完全不可见：预算系统性低估导致压缩
-    /// 永不触发；摘要失忆式续写。C-05 边界由调用方负责包裹。
+    /// `Text` 块、`ToolResult` 内容与 `tool_calls` 摘要按出现顺序拼接，
+    /// 供 token 计数与 L2 压缩摘要使用（C-05 边界由调用方负责包裹）。
     #[must_use]
     pub fn full_text(&self) -> String {
         let mut parts: Vec<String> = Vec::new();

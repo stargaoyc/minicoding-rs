@@ -117,12 +117,7 @@ pub fn replay_session_state(
         if snap_seq > 0 && record.seq <= snap_seq {
             continue;
         }
-        // seq 连续性检查（snapshot 之后首事件应为 `last_seq + 1`）。
-        //   SeqGap 不再硬失败——`parse_events` 会跳过中间坏行
-        // （崩溃残留/损坏），坏行跳过即 seq 跳跃。硬失败使**整会话报废**且无
-        // 降级（此前仅"events 全空"才回退消息列表）。对齐消息流"坏行跳过"
-        // 策略：warn + 继续重放（后续事件仍有效；丢失的事件仅是快照覆盖的
-        // 那几条），状态重建不中断。`last_seq` 以实际 record.seq 推进。
+        // seq 连续性检查：坏行跳过可能引起 seq 跳跃，按“warn + 继续重放”策略推进，不中断状态重建。
         let expected = last_seq + 1;
         if record.seq != expected {
             tracing::warn!(
@@ -309,8 +304,7 @@ mod tests {
 
     #[test]
     fn replay_seq_gap_continues_with_warning() {
-        //   中间坏行被 parse_events 跳过 → seq 跳跃，此前硬失败
-        // 报废整会话。现改为 warn + 继续重放（对齐消息流"坏行跳过"策略）。
+        // 中间坏行跳过导致的 seq 跳跃应记 warn 并继续重放后续事件。
         let id = "01GAP";
         let events = vec![
             make_session_created(1, id),

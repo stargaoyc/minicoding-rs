@@ -703,10 +703,7 @@ impl App {
                 self.handle_slash(cmd, &text);
                 return;
             }
-            // 此前在此**乐观入列** `ChatLine::User`，
-            // Runtime 的 `MessageAppended` 事件（rt.rs 用户消息落盘后广播）又
-            // 追加一次——用户消息双显。改由事件驱动（事件在消息落盘后毫秒级
-            // 到达，无感知延迟），消除重复。
+            // 由 Runtime 广播的 `MessageAppended` 事件统一渲染用户消息，避免本地乐观入列导致重复显示。
             let _ = self.ui_tx.try_send(UiCommand::Submit(text));
             //  输入历史持久化——每次提交后 best-effort 追加保存
             self.persist_input_history();

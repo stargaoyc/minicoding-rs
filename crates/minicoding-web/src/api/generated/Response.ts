@@ -5,10 +5,6 @@ import type { JsonValue } from "./bindings/serde_json/JsonValue";
 import type { Version } from "./Version";
 
 /**
- * JSON-RPC 响应。
- *
- * JSON-RPC 2.0 规范：响应必须且只能含 `result` 或 `error` 二者之一。
- * 此前派生 Deserialize 接受 result/error
- * 同缺或同在的非法形态——自定义反序列化校验，非法形态报错（fail-closed）。
+ * JSON-RPC 2.0 响应：自定义反序列化严格校验 `result` 与 `error` 必须二选一（fail-closed）。
  */
 export type Response = { jsonrpc: Version, id: Id, result: JsonValue | null, error: Error | null, };

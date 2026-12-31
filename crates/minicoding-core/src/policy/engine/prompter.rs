@@ -85,11 +85,7 @@ impl Default for InteractivePrompter {
 impl PermissionPrompter for InteractivePrompter {
     fn prompt(&self, req: PermissionPrompt) -> BoxFuture<'_, Decision> {
         Box::pin(async move {
-            // prompt 提供 Always 选项时开放 `a` 键（始终允许/拒绝）。
-            // Allow/Deny 选项独立判定——此前 `has_always` 把
-            // DenyAlways 也当总开关，仅提供 DenyAlways 的受限 prompt（C-23
-            // 类）仍显示 `[a]始终允许`，菜单承诺与 options 集不符；core 的
-            //  折叠兜底使其无实害，但每次误按都多一次无谓审计告警。
+            // 独立判定 AllowAlways / DenyAlways，确保受限 prompt（C-23）仅展示其实际允许的选项。
             let allow_always_offered = req
                 .options
                 .contains(&minicoding_core::policy::PromptOption::AllowAlways);

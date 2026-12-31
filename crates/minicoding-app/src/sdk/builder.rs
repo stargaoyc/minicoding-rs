@@ -750,9 +750,8 @@ pub fn build_runtime(
 
 /// 带沙箱 fail-closed 的构建入口（`minicoding exec` 默认落盘模式使用）。
 ///
-/// `sandbox_fail_closed = true` 时沙箱不可用/初始化失败**拒绝执行**而非询问
-/// 沙箱外运行——`exec` 是无人值守批量场景，`AutoApprovePrompter` 会对
-/// `maybe_sandbox_fallback` 弹窗恒 `Allow`，此前可静默降级为完全无隔离执行。
+/// `sandbox_fail_closed = true` 时，沙箱不可用或初始化失败直接拒绝执行，
+/// 不回退到沙箱外弹窗确认（避免无人值守 `exec` 搭配 `AutoApprovePrompter` 静默降级）。
 ///
 /// # Errors
 /// 同 `inner_build_runtime`。

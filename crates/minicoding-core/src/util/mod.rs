@@ -19,12 +19,9 @@ pub fn generate_auth_token() -> String {
     format!("{}{}", ulid::Ulid::new(), ulid::Ulid::new())
 }
 
-/// API token 掩码（前 4 字符 + `***`，C-04）。
+/// API token 掩码（前 4 字符 + `***`，`len <= 4` 时整体掩码，C-04）。
 ///
-///  单一事实来源——此前 `minicoding-server/main.rs`、
-/// `minicoding-cli/commands/serve.rs`、`minicoding-desktop/sidecar.rs` 三处
-/// 各自内联同语义掩码（可漂移）。日志/输出脱敏统一走此函数；`len <= 4`
-/// 时整体掩码。
+/// 供 CLI / Server / Desktop 统一复用的日志与终端脱敏入口。
 #[must_use]
 pub fn mask_token(token: &str) -> String {
     let cut = token.char_indices().nth(4).map_or(token.len(), |(i, _)| i);
@@ -37,18 +34,9 @@ pub fn mask_token(token: &str) -> String {
 
 /// 检测内容是否含指令性模式（C-27：Auto memory 指令注入降级 `Ask`）。
 ///
-/// 单一事实来源：此前 `minicoding-policy::builtin`
-/// 与 `minicoding-memory::auto` 各持一份同语义实现（领域 crate 不交叉的约束
-/// 下只能复制），任一侧加规则另一侧不同步即出现旁路。两 crate 均依赖 core，
-/// 下沉至此零新增依赖边。
-///
-/// 重写匹配算法：旧版仅做**行首字面前缀**
-/// 匹配，Markdown 列表（`- Never ...`，AGENTS.md 最常见形态）、有序列表、
-/// 加粗强调、多级标题、敬语前缀等常规写法全部漏检——auto.md 构成跨会话全局
-/// 持久注入通道。现版本先**剥离 Markdown 修饰前缀**（列表符/引用/任意级标题/
-/// 有序列表号），再对剥离后的行首做祈使词匹配；section 头判定同步放宽为
-/// 任意标题级别 + 扩充词表。中文 `应` 单字前缀误报率高（"应用服务器"），
-/// 收紧为双字以上组合。
+/// 由 `policy` 与 `store` 共同复用的单一事实来源：先剥离 Markdown 修饰前缀
+/// （列表符、引用、各级标题、有序列表号）及 Unicode `Cf` 格式控制字符，再对行首做祈使词匹配；
+/// 中文 `应` 收紧为双字以上组合以降低误报。
 ///
 /// 命中任一模式返回 `true`：
 /// - 英文祈使/模态（剥前缀后行首，忽略大小写）：`Always use`/`Never`/`Must`/
@@ -119,10 +107,7 @@ fn normalize_directive_line(line: &str) -> String {
     let mut out = String::with_capacity(trimmed.len());
     let mut prev_space = false;
     for c in trimmed.chars() {
-        // 剥离所有 Unicode `Cf`（Format）类
-        // 字符——此前仅硬编码 5 个零宽字符（ZWNJ/ZWJ/BOM/软连字符），`\u{2060}`
-        // WORD JOINER 等约 160 个 `Cf` 类成员可插入指令词中绕过祈使检测
-        // （`A\u{2060}lways use sudo` 写进 auto.md，C-27 降级通道被架空）。
+        // 剥离全部 Unicode `Cf` 格式控制字符（含零宽字符与 WORD JOINER），防止插字绕过祈使检测（C-27）。
         if is_format_control(c) {
             continue;
         }
@@ -240,9 +225,7 @@ pub fn test_now_utc() -> time::OffsetDateTime {
         .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
 }
 
-/// OS keyring 服务名（单一事实来源——此前
-/// cli/sdk/server/desktop 四处各自私有复制，一处改名即静默 split-brain，
-/// CLI 存的 key server 读不到且编译器无法捕获）。C-04 三端共享凭证语义。
+/// OS keyring 服务名（CLI / SDK / Server / Desktop 共享凭证单一事实来源，C-04）。
 pub const KEYRING_SERVICE: &str = "minicoding";
 
 /// OS keyring 账户名（OpenAI API key 条目；见 [`KEYRING_SERVICE`]）。

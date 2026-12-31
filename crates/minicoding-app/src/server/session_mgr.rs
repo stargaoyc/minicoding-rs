@@ -815,8 +815,7 @@ impl SessionManager {
         // 获取 turn 锁（串行化：同一 session 同时只有一个 turn）
         let _turn_guard = session.turn_lock.lock().await;
 
-        //  已删除会话不再执行 turn（DELETE 后置位 closed；此前排队的
-        // task 拿到锁后仍会跑完整 turn 并写存储——"已删除"后消息仍在产生）。
+        // 已删除会话不再执行排队的 turn（`DELETE` 置位 `closed` 后立即退出）。
         if session.closed.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(SessionManagerError::NotFound(session_id));
         }

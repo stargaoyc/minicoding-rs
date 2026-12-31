@@ -316,7 +316,7 @@ async fn run_interactive_inner(rt: &Runtime) -> i32 {
                     anstream::eprintln!("{DIM}已清屏（会话上下文保留）{DIM:#}");
                 }
                 Some(SlashCommand::Undo { steps }) => handle_undo_command(rt, steps).await,
-                // 行为保持：裸 "/" 此前静默跳过
+                // 裸 "/" 静默跳过
                 Some(SlashCommand::Unknown(name)) if name.is_empty() => {}
                 Some(SlashCommand::Unknown(name)) => {
                     anstream::eprintln!("{RED}未知命令: /{name}（help 查看可用命令）{RED:#}");
@@ -418,10 +418,7 @@ async fn run_interactive_inner(rt: &Runtime) -> i32 {
         turn_count += 1;
     }
 
-    // 会话退出前生成摘要——`SessionSummarizer`
-    // 在 Runtime 构造时已注入，但此前无任何调用方，index.json.summary 恒为
-    // None（特性"建成未通车"）。best-effort：失败不影响正常退出。
-    // 返回 `Ok(Some(summary))` 供 `/summary` 命令展示；退出路径忽略内容。
+    // 会话退出前 best-effort 生成会话摘要，供后续会话列表展示（失败不影响退出）。
     if let Err(e) = rt.summarize_session().await {
         tracing::warn!(error = %e, "session summary generation failed (best-effort)");
     }
