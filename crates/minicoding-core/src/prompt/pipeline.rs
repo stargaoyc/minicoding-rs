@@ -124,7 +124,7 @@ impl PromptPipeline {
         });
 
         // 3. 拼接：稳定可缓存段（1-6）与易变动态段（7-10）之间自动插入 `EPHEMERAL_SYSTEM_DELIMITER`，
-        //    保护稳定前缀字节完全不变，防止 Path-Scoped Rules / `@memory` / `progress.md` / `tool.search`
+        //    保护稳定前缀字节完全不变，防止路径规则 / `@memory` / 任务进度 / `tool.search`
         //    等每轮动态变化击穿系统与历史 KV Cache。
         let est_cap: usize = sections.iter().map(|s| s.content.len() + 32).sum::<usize>() + 64;
         let mut buf = String::with_capacity(est_cap);
@@ -143,7 +143,7 @@ impl PromptPipeline {
             if let Some(b) = s.boundary {
                 use std::fmt::Write as _;
                 // C-05 统一防线：所有带边界标签的 Prompt 段在拼装层强制大小写不敏感转义闭合标签，
-                // 防止不可信仓库文件（AGENTS.md / rules / progress.md / skills）提前逃逸出数据边界。
+                // 防止不可信仓库文件或动态上下文（AGENTS.md / rules / session_progress / skills）提前逃逸出数据边界。
                 let close_tag = format!("</{}>", b.to_ascii_lowercase());
                 let safe_content = crate::util::escape_closing_tag_ci(&s.content, &close_tag);
                 let _ = write!(buf, "<{b}>\n{safe_content}\n</{b}>\n\n");

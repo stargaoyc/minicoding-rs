@@ -1545,8 +1545,9 @@ def evaluate_invariants() -> dict[str, dict]:
         and "pub sha256: Option<String>" in mcp_trait_rs
         and "fn verify_stdio_binary_sha256(" in mcp_security
         and "pub struct ProgressContributor" in progress_contrib_rs
+        and "pub fn render_tasks_markdown(" in progress_contrib_rs
         and not (REPO_ROOT / "crates/minicoding-core/src/tool/progress.rs").exists()
-        and "fn sync_tasks_to_progress(" in task_mod_rs
+        and "fn sync_tasks_to_progress(" not in task_mod_rs
         and "ProgressContributor" in provider_setup_rs
         and "pub supports_vision: Option<bool>" in core_cfg
         and '"memory"' not in app_cargo_txt
@@ -2072,7 +2073,6 @@ def evaluate_invariants() -> dict[str, dict]:
         and "pub fn read_file_bounded_utf8(" in util_mod_rs
         and "pub fn escape_closing_tag_ci(" in util_mod_rs
         and "escape_closing_tag_ci(" in pipeline_rs
-        and "read_file_bounded_utf8(" in progress_contrib_rs
         and "read_file_bounded_utf8(" in scoped_rules_rs
         and "read_file_bounded_utf8(" in subagent_sdk_rs
         and "driver_bg.spawn_sandboxed(" in shell_run
@@ -3542,8 +3542,8 @@ def evaluate_invariants() -> dict[str, dict]:
         and '"external-sandbox" =>' not in exec_54
         and "const REVIEW_GIT_TIMEOUT:" in review_54
         and "trim_incomplete_utf8_tail_len(&stdout_buf, stream_capped)" in review_54
-        and "SandboxPolicy::ReadOnly" in task_create_54
-        and "SandboxPolicy::ReadOnly" in task_update_54
+        and "sync_tasks_to_progress" not in task_create_54
+        and "sync_tasks_to_progress" not in task_update_54
         and "refusing to open symlink sqlite database" in sqlite_54
         and "input_tokens.max(cache_read_tokens)" in metrics_54,
         "Invariant #163 failed: must escape </hook_context> in rt_stream.rs, use sanitize_xml_attr in hooks/registry.rs, reject external-sandbox in SKILL.md, enforce REVIEW_GIT_TIMEOUT + UTF-8 tail trim in review.rs, skip progress write under ReadOnly in task/{create,update}.rs, refuse symlink DB in sqlite/mod.rs, and fix cache hit ratio denominator in metrics.rs",

@@ -153,6 +153,7 @@ minicoding session migrate
 minicoding session list --limit 20
 minicoding session prune --older-than-days 30 --dry-run
 minicoding session export <session_id> --format markdown
+minicoding session export <session_id> --format tasks -o progress.md
 
 # 查看/批准项目级 .minicoding/mcp.json 服务器
 minicoding mcp list

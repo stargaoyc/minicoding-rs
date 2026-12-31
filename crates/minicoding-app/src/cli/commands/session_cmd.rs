@@ -46,11 +46,11 @@ pub enum SessionAction {
         #[arg(long)]
         dry_run: bool,
     },
-    /// 将指定会话导出为 JSONL 或 Markdown。
+    /// 将指定会话导出为 JSONL、Markdown 或任务进度 Markdown（`tasks`）。
     Export {
         /// 待导出会话 ID。
         id: String,
-        /// 导出格式：`jsonl`（默认）或 `md`。
+        /// 导出格式：`jsonl`（默认）、`md` 或 `tasks`（按需导出 SQLite 任务进度）。
         #[arg(long, default_value = "jsonl")]
         format: String,
         /// 可选输出文件路径（省略时打印到 stdout）。
@@ -246,7 +246,31 @@ fn redact_messages_for_export(
         .collect()
 }
 
-/// 将 SQLite 主库中的会话导出为 JSONL 或 Markdown。
+/// 将导出文本输出到 stdout 或安全写入目标文件（拒绝父目录或目标为符号链接，C-03）。
+fn write_export_output(
+    output: Option<&camino::Utf8Path>,
+    rendered: &str,
+    id: &str,
+    format: &str,
+) -> Result<()> {
+    if let Some(path) = output {
+        if let Some(parent) = path.parent()
+            && !parent.as_str().is_empty()
+            && std::fs::symlink_metadata(parent.as_std_path())
+                .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            anyhow::bail!("拒绝向符号链接目录写入导出文件: {path}");
+        }
+        minicoding_core::util::write_private(path.as_std_path(), rendered.as_bytes())
+            .with_context(|| format!("写入导出文件失败: {path}"))?;
+        println!("已导出会话 {id} ({format}) -> {path}");
+    } else {
+        print!("{rendered}");
+    }
+    Ok(())
+}
+
+/// 将 SQLite 主库中的会话导出为 JSONL、Markdown 或任务进度 Markdown（`tasks`）。
 fn export_session(
     storage: &StorageBundle,
     id: &str,
@@ -255,6 +279,26 @@ fn export_session(
     redact_output: bool,
 ) -> Result<()> {
     let sid = id.to_string();
+    let fmt_norm = format.trim().to_ascii_lowercase();
+    if fmt_norm == "tasks" {
+        const MAX_EXPORT_TASKS_BYTES: usize = 1024 * 1024;
+        let Some(sqlite) = storage.sqlite_store() else {
+            anyhow::bail!("当前存储后端不支持导出会话任务进度");
+        };
+        let tasks = sqlite
+            .load_tasks_for_session_sync(&sid)
+            .with_context(|| format!("读取会话 {id} 任务失败"))?;
+        if tasks.is_empty() {
+            anyhow::bail!("会话 {id} 不存在或无任务可导出");
+        }
+        let rendered =
+            minicoding_core::prompt::contributors::progress::render_tasks_markdown_capped(
+                &tasks,
+                MAX_EXPORT_TASKS_BYTES,
+            );
+        return write_export_output(output, &rendered, id, format);
+    }
+
     let messages = storage
         .load_messages_sync(&sid)
         .with_context(|| format!("读取会话 {id} 消息失败"))?;
@@ -268,7 +312,7 @@ fn export_session(
     } else {
         messages
     };
-    let rendered = match format.trim().to_ascii_lowercase().as_str() {
+    let rendered = match fmt_norm.as_str() {
         "jsonl" => minicoding_store::export_session_jsonl(&messages),
         "md" | "markdown" => {
             let created_at = messages
@@ -299,16 +343,9 @@ fn export_session(
             };
             minicoding_store::export_session_md(&messages, &meta)
         }
-        other => anyhow::bail!("不支持的导出格式 `{other}`（可选: jsonl | md）"),
+        other => anyhow::bail!("不支持的导出格式 `{other}`（可选: jsonl | md | tasks）"),
     };
-    if let Some(path) = output {
-        minicoding_core::util::write_private(path.as_std_path(), rendered.as_bytes())
-            .with_context(|| format!("写入导出文件失败: {path}"))?;
-        println!("已导出会话 {id} ({format}) -> {path}");
-    } else {
-        print!("{rendered}");
-    }
-    Ok(())
+    write_export_output(output, &rendered, id, format)
 }
 
 /// 格式化为 `YYYY-MM-DD HH:MM:SS`（UTC，带 `Z` 后缀）。
@@ -417,5 +454,49 @@ mod tests {
             !block_json.contains("sk-toolcall-secret-9999999999"),
             "ContentBlock::ToolUse input must be redacted: {block_json}"
         );
+    }
+
+    #[tokio::test]
+    async fn export_session_tasks_writes_redacted_markdown_on_demand() {
+        use minicoding_core::model::TaskStatus;
+        use minicoding_core::storage::{TaskPatch, TaskStore};
+
+        let bundle = StorageBundle::in_memory().expect("in-memory bundle");
+        let sqlite = bundle.sqlite_store().expect("sqlite store");
+        let sid: SessionId = "01TASKS000000000000000000".to_string();
+        let task_store = minicoding_store::SqliteTaskStore::new(sqlite, sid.clone());
+        let t = task_store
+            .create("Migrate task progress".to_string())
+            .await
+            .expect("create");
+        task_store
+            .update(
+                t.id.clone(),
+                TaskPatch {
+                    status: Some(TaskStatus::InProgress),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("in progress");
+        task_store
+            .update(
+                t.id,
+                TaskPatch {
+                    status: Some(TaskStatus::Completed),
+                    summary: Some("done with sk-secret-1234567890abcdef1234".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("completed");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out_file =
+            camino::Utf8PathBuf::from_path_buf(tmp.path().join("progress.md")).expect("utf8");
+        export_session(&bundle, &sid, "tasks", Some(&out_file), false).expect("export tasks");
+        let content = std::fs::read_to_string(out_file.as_std_path()).expect("read export");
+        assert!(content.contains("- [x] Migrate task progress"));
+        assert!(!content.contains("sk-secret-1234567890abcdef1234"));
     }
 }

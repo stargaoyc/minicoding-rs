@@ -248,15 +248,18 @@ pub fn build_runtime_with_storage(
     let has_custom_system = system.is_some();
     let base_system =
         system.unwrap_or_else(|| "You are minicoding, a terminal AI coding assistant.".to_string());
+    let progress_contrib =
+        Arc::new(minicoding_core::prompt::contributors::ProgressContributor::new());
     let prompt_pipeline = if has_custom_system {
         None
     } else {
-        crate::sdk::builder::build_prompt_pipeline(
+        Some(crate::sdk::builder::build_prompt_pipeline_with_progress(
             &workdir,
             auto_memory.clone(),
             &skill_store,
             &storage_bundle,
-        )
+            Arc::clone(&progress_contrib),
+        ))
     };
     let system_prompt = if prompt_pipeline.is_some() {
         base_system
@@ -427,6 +430,7 @@ pub fn build_runtime_with_storage(
                 rt.events().clone(),
             ));
         subagent_inner.set_task_store(Arc::clone(&task_store));
+        progress_contrib.set_task_store(Arc::clone(&task_store));
         rt.register_dynamic_tool(Arc::new(minicoding_tools::TaskCreate::new(
             task_store.clone(),
         )));

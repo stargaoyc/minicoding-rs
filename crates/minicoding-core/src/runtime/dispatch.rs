@@ -575,7 +575,7 @@ impl Runtime {
                 results.push(r?);
             }
         }
-        // `task.create` / `task.update` 归属只读桶（SideEffect::None），但会同步 `.minicoding/progress.md`；
+        // `task.create` / `task.update` 归属只读桶（SideEffect::None），但会更新 `TaskStore` 中的会话进度；
         // 成功执行后主动失效动态 system prompt 缓存，确保同 turn 后续推理步立即感知最新任务进度。
         let task_mutated = readonly.iter().any(|c| {
             matches!(c.name.as_str(), "task.create" | "task.update")

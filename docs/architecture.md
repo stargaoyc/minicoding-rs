@@ -72,7 +72,7 @@
 ### 3.1 System Prompt 顺序与缓存前缀
 `PromptPipeline` 按固定顺序拼装系统提示词：
 1. **稳定可缓存前缀（第 1–6 段，`cacheable = true`）**：`Identity` → `System` → `ProjectRules`（`AGENTS.md` 分层文档）→ `TaskGuidelines` → `Communication` → `Environment`。
-2. **动态尾段（第 7–9 段，`cacheable = false`）**：`ToolSummary`（含延迟工具单行索引）、`Extension`（路径作用域规则、SQLite `auto_memories` 实时记忆、由 `task.*` 同步的 `.minicoding/progress.md`、Hook 注入）、`Skills`。
+2. **动态尾段（第 7–9 段，`cacheable = false`）**：`ToolSummary`（含延迟工具单行索引）、`Extension`（路径作用域规则、SQLite `auto_memories` 实时记忆、直连 SQLite `session_tasks` 的任务进度段 `ProgressContributor`、Hook 注入）、`Skills`。
 3. 稳定前缀与动态尾段由 `EPHEMERAL_SYSTEM_DELIMITER` 分隔，避免每轮动态内容变化破坏 OpenAI Chat/Responses 前缀缓存（`prompt_cache_key`）；所有带边界标签的段在拼装层统一执行大小写不敏感闭合标签转义（C-05）。
 
 ### 3.2 路径作用域规则（Path-Scoped Rules）

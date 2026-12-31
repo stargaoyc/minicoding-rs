@@ -25,7 +25,6 @@ $MINICODING_HOME/                    # 默认 ~/.minicoding/（Unix 0700）
 项目工作区内的配置文件位于 `<workdir>/.minicoding/` 与 `<workdir>/.agents/`（均受 L0/C-23 写保护，Agent 不可静默修改）：
 - `.minicoding/permissions.toml`：项目级声明式白/黑名单规则；
 - `.minicoding/rules/*.md` 与 `.agents/rules/*.md`：路径作用域规则（YAML Frontmatter 支持 `paths:` / `globs:` / `priority:`）；
-- `.minicoding/progress.md`：跨会话任务进度单向导出视图（由 `task.create`/`task.update` 状态变更时自动原子同步）；
 - `.minicoding/handoff/*.md`：CLI `/handoff` 生成的会话交接文档；
 - `.minicoding/team/<key>.json`：子 Agent 轻量协作共享状态（64 KiB 上限、0600 原子写盘、C-04 脱敏、拒符号链接）；
 - `.minicoding/mcp.json`：项目级 MCP server 声明（支持可选 `sha256` 二进制锁定与首次审批）；
@@ -43,7 +42,7 @@ $MINICODING_HOME/                    # 默认 ~/.minicoding/（Unix 0700）
   - `sessions`：会话元数据、标题锁定标记与计数，支持 `delete_session_returning_deleted_sync` O(1) 主键原子删除；
   - `messages`：有序消息体，携带 `parent_id`（Session Tree 分支）与 `checkpoint_tree_sha`；
   - `events` / `snapshots`：单调递增 `seq` 的持久化事件流与快照（含 `permission_mode` 与 `compacted_through_message_id`），用于 SSE 断线持久化恢复与跨重启还原；
-  - `session_tasks`：按会话持久化的结构化任务列表（跨重启恢复 Web/ACP 任务面板）；
+  - `session_tasks`：按会话持久化的结构化任务列表（唯一任务真相源，供 `ProgressContributor` 实时注入、Web/ACP 任务面板恢复，并支持 `minicoding session export <id> --format tasks` 按需导出 Markdown，不自动写盘污染工作区）；
   - `auto_memories` / `memory_docs` / `memory_fts`（FTS5）：自动记忆单一真相源与带语料 SHA-256 指纹缓存的 BM25 全文检索索引。
 - **原子 Outbox（`AtomicSessionOutbox`）**：单 SQLite 事务内原子写入 `messages`、`sessions` 计数与 `events`，仅在 `commit()` 成功后更新内存上下文并发射 `EventBus::emit`。
 - **无痕模式（`exec --ephemeral`）**：使用 `StorageBundle::in_memory()` 内存 SQLite 且跳过 Shadow Git 写入，对磁盘零落盘。

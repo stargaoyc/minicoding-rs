@@ -3,6 +3,7 @@
 //! 组装顺序：config → provider → context → storage → tools → policy/prompter/audit
 //! → `RuntimeBuilder`。
 
+pub(crate) use super::provider_setup::build_prompt_pipeline_with_progress;
 pub use super::provider_setup::{build_hook_registry_with_audit, build_prompt_pipeline};
 pub use super::session_load::SessionLoadMode;
 
@@ -109,8 +110,7 @@ pub fn assemble_sdk_tool_registry(
     // web 工具组（web.fetch/search，需 `web` feature）
     #[cfg(feature = "web")]
     minicoding_tools::register_web_tools(&mut tools);
-    // 任务管理工具（SideEffect::None，单 in_progress 约束 + 依赖图成环检测）
-    // 注入 EventBus clone，task.create/update 成功后广播 TaskUpdated 并自动同步 .minicoding/progress.md
+    // 任务管理工具（SideEffect::None，单 in_progress 约束 + 依赖图成环检测；持久化至 SQLite `session_tasks`）
     register_task_tools(&mut tools, Some(event_bus.clone()));
     // 6b. 注册 memory.read（只读按需展开主题索引）与 memory.write（统一写入 SQLite `auto_memories` 单一记忆池，C-27 指令内容降级 Ask）
     let auto_adapter = Arc::new(AutoMemoryAdapter { inner: auto_memory });
@@ -127,7 +127,7 @@ pub fn assemble_sdk_tool_registry(
     minicoding_tools::register_repo_map_tool(&mut tools);
     #[cfg(feature = "lsp-client")]
     minicoding_tools::register_lsp_tools(&mut tools, minicoding_tools::LspClientManager::shared());
-    // 6f. 注册延迟工具展开元工具（tool.search）；跨会话进度由 `task.*` 状态变更自动同步至 `.minicoding/progress.md`
+    // 6f. 注册延迟工具展开元工具（tool.search）
     tools.register_tool_search();
     tools
 }
@@ -380,15 +380,18 @@ fn inner_build_runtime(
             Err(_) => Arc::new(minicoding_core::skill::NoopSkillStore),
         };
 
+    let progress_contrib =
+        Arc::new(minicoding_core::prompt::contributors::ProgressContributor::new());
     let prompt_pipeline = if system.is_some() {
         None
     } else {
-        build_prompt_pipeline(
+        Some(build_prompt_pipeline_with_progress(
             &workdir_path,
             auto_memory.clone(),
             &skill_store,
             &storage_bundle,
-        )
+            Arc::clone(&progress_contrib),
+        ))
     };
 
     // 4c. 预构造沙箱对 + Hook registry（提前到 ctx 构造前）：
@@ -684,6 +687,7 @@ fn inner_build_runtime(
                 rt.events().clone(),
             ));
         subagent_inner.set_task_store(Arc::clone(&task_store));
+        progress_contrib.set_task_store(Arc::clone(&task_store));
         rt.register_dynamic_tool(Arc::new(minicoding_tools::TaskCreate::new(
             task_store.clone(),
         )));

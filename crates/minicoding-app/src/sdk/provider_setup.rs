@@ -30,9 +30,10 @@ pub fn build_hook_registry_with_audit(
 
 /// 构造标准 `PromptPipeline` 与 `PromptContext` 模板（恒常启用，供 CLI/SDK/Server 复用）。
 ///
-/// 采用清晰的 2 层记忆与规则架构：
+/// 采用 2 层记忆与规则架构：
 /// - Layer 1（项目规则）：`AGENTS.md` 分层文档（`ProjectRulesContributor`）与路径作用域规则（`ScopedRulesContributor`）；
-/// - Layer 2（统一实时记忆与跨会话进度）：`AutoMemoryContributor` 直连 SQLite `auto_memories` + FTS5 检索（历史 `long_term.md` 自动一次性迁移导入），搭配 `ProgressContributor` 注入由 `task.*` 自动同步的 `.minicoding/progress.md`。
+/// - Layer 2（统一实时记忆与会话进度）：`AutoMemoryContributor` 直连 SQLite `auto_memories` + FTS5 检索，
+///   搭配 `ProgressContributor` 直连会话级 `TaskStore`（SQLite `session_tasks`），不向工作区写入 `.minicoding/progress.md`。
 #[must_use]
 pub fn build_prompt_pipeline(
     workdir: &Utf8PathBuf,
@@ -43,6 +44,28 @@ pub fn build_prompt_pipeline(
     Arc<minicoding_core::prompt::PromptPipeline>,
     minicoding_core::prompt::PromptContext,
 )> {
+    Some(build_prompt_pipeline_with_progress(
+        workdir,
+        auto_memory,
+        skill_store,
+        storage_bundle,
+        Arc::new(minicoding_core::prompt::contributors::ProgressContributor::new()),
+    ))
+}
+
+/// 构造带共享 [`minicoding_core::prompt::contributors::ProgressContributor`] 句柄的 `PromptPipeline`，
+/// 便于调用方在构建出 `Runtime` 与 `SqliteTaskStore` 后原地绑定当前会话任务存储。
+#[must_use]
+pub(crate) fn build_prompt_pipeline_with_progress(
+    workdir: &Utf8PathBuf,
+    auto_memory: Arc<AutoMemory>,
+    skill_store: &Arc<dyn minicoding_core::skill::SkillStore>,
+    storage_bundle: &minicoding_store::StorageBundle,
+    progress_contrib: Arc<minicoding_core::prompt::contributors::ProgressContributor>,
+) -> (
+    Arc<minicoding_core::prompt::PromptPipeline>,
+    minicoding_core::prompt::PromptContext,
+) {
     let project_rules = load_project_doc_sync(workdir);
     let identity = load_identity_content_sync();
     let ctx_template =
@@ -64,13 +87,11 @@ pub fn build_prompt_pipeline(
     contributors.push(Arc::new(
         minicoding_core::prompt::contributors::ScopedRulesContributor,
     ));
-    contributors.push(Arc::new(
-        minicoding_core::prompt::contributors::ProgressContributor,
-    ));
+    contributors.push(progress_contrib);
     let pipeline = Arc::new(minicoding_core::prompt::PromptPipeline::with_contributors(
         contributors,
     ));
-    Some((pipeline, ctx_template))
+    (pipeline, ctx_template)
 }
 
 /// 加载项目文档（AGENTS.md 分层）并包裹 `<project_doc>` 注入 system prompt（best effort）。
