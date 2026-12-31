@@ -9,7 +9,7 @@
 | 威胁类别 | 典型攻击面 | 防御实现 |
 | :--- | :--- | :--- |
 | Prompt Injection / 工具伪造 | 网页、文件或 MCP 返回中嵌入指令诱导写文件或执行命令 | `<tool_output>` / `<transcript_data>` / `<scoped_rules>` 边界及大小写不敏感闭合标签转义；`ScanMcpInjection` PostToolUse 钩子检测 MCP 注入；副作用必经 `PermissionPolicy` 与 `Prompter` |
-| 路径穿越与符号链接逃逸 | `../../etc/passwd`、指向工作区外 symlink、`git.apply` 写入 `120000` symlink | `path_sandbox::resolve_under`（读写全覆盖）；`patch_rules::patch_hits_blacklist` 拦截 `120000` 与 C-quoted 补丁；`write_private` 拒绝覆盖符号链接 |
+| 路径穿越与符号链接逃逸 | `../../etc/passwd`、指向工作区外 symlink、仓内 symlink 别名指向 `.git` / `.minicoding` / `.cargo/config.toml` / `infra/prod/**`、`git.apply` 写入 `120000` symlink | `path_sandbox::resolve_under`（读写全覆盖）；`BuiltinPolicy` 与规则归一化对字面路径及解链后工作区相对路径双重核验（防别名绕过 L0 黑名单、C-23 与 `permissions.toml` `deny`）；`patch_rules::patch_hits_blacklist` 拦截 `120000` 与 C-quoted 补丁；`write_private` 拒绝覆盖符号链接 |
 | Shell 混淆与编码绕过 | `\r\m -rf /`、`sh -c '...'`、`eval`、`find -exec`、`${x:-$(...)}`、`case` 模式替换、`base64 -d \| sh`、`powershell -enc`、包装器进程替换 | 零依赖纯 Rust `shell_ast` 递归解析器与 fail-closed 分析器（`policy/engine/shell_ast/`） |
 | Host-Side Handoff 与容器逃逸 | 在 `Auto`/`BypassPermissions` 下修改 `.minicoding/*`、`.agents/*`、`.claude/*`、`.cursor/*`、`.idea/*`、`.mcp.json`、`.venv/bin/*`、`node_modules/.bin/*`、`.cargo/config*`、`.github/workflows/*`；`docker run --privileged` / 挂载 `docker.sock` | `patch_rules::{in_harness_config_dir, targets_host_exec_config}` 与 `shell_ast` 覆盖重定向及 `cp`/`mv`/`ln`/`install`/`chmod`/`rm`/`tee` 等写命令；Linux Bubblewrap 与 macOS Seatbelt 同步只读/拒写保护 |
 | 供应链与恶意仓库配置 | 仓库携带 `.minicoding/mcp.json`、`.minicoding/worktree-setup.sh` 或声明式 `SKILL.md` `verify_command` | 项目级 MCP 按命令指纹首次显式批准（C-24）并支持 `sha256` 二进制锁定；Worktree 钩子默认关闭且启用时强制严格有界读 + L0 黑名单校验 + 进程组回收；`SKILL.md` 的 `verify_command` 仅在显式 `--auto-approve` 且通过 L0 黑名单后执行 |
@@ -87,6 +87,7 @@ deny = [
 
 - `.minicoding/` 受 `in_harness_config_dir` 保护，Agent 无法静默修改；
 - `shell.run:<prefix>` 经 Shell AST 校验，携带 `&&`、`;`、`|`、重定向或命令替换的变体绝不命中；
+- 文件路径匹配前经 `resolve_under` 解开仓内符号链接（含相对与绝对路径及父目录链接），防止借 `src/link -> ../infra/prod/db.tf` 绕过 `deny` 规则；
 - 拒绝无前缀 `allow = ["shell.run"]`；符号链接、非 UTF-8 或超过 64 KiB 的文件严格报错并回退人工确认。
 
 ---

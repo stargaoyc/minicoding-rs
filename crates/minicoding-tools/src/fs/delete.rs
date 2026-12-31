@@ -69,6 +69,9 @@ impl Tool for FsDelete {
             let args: DeleteInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
 
+            if args.path.trim_start().starts_with('~') {
+                return Err(ToolError::PathEscaped(args.path.clone()));
+            }
             // 若目标本身是位于 workdir 内的符号链接：直接删除链接条目本身而不跟随解引用误删目标原文件。
             let raw_candidate = if camino::Utf8Path::new(&args.path).is_absolute() {
                 camino::Utf8PathBuf::from(&args.path)

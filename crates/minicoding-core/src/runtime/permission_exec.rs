@@ -7,31 +7,23 @@ use crate::model::{RuntimeError, SideEffect, ToolCall, ToolCallId, ToolResult};
 use crate::policy::{Decision, Verdict};
 use std::time::Duration;
 
-/// 将工具输入路径归一为相对 `workdir` 的 `/` 分隔词法路径：
-/// 即使调用方传入工作区内的绝对路径（如 `/repo/infra/prod/db.tf` 或 `E:\repo\infra\prod\db.tf`），
-/// 也能正确剥离 `workdir` 前缀命中 `ProjectPermissions` / `PolicyPersist` 的相对路径规则，防止绝对路径绕过 `deny`。
+/// 将工具输入路径归一为相对 `workdir` 的 `/` 分隔真实相对路径：
+/// - 优先经 `policy::resolve_under` 规范化并解开仓内符号链接（含绝对路径与父目录链接），
+///   防止 `src/link.tf -> ../infra/prod/db.tf` 绕过 `ProjectPermissions` / `PolicyPersist` 的 `deny` 规则；
+/// - 仅在 `workdir` 尚不存在或路径越界等无法解链的场景回退纯词法归一化。
 pub(super) fn normalize_rule_rel_path(workdir: &camino::Utf8Path, raw: &str) -> String {
+    let wd_buf = workdir.to_path_buf();
+    if let Ok(resolved) = crate::policy::resolve_under(&wd_buf, raw)
+        && let Ok(canon_wd) = std::fs::canonicalize(workdir.as_std_path())
+        && let Ok(rel) = resolved.as_std_path().strip_prefix(&canon_wd)
+    {
+        return crate::util::normalize_lexical_rel_path(&rel.to_string_lossy().replace('\\', "/"));
+    }
     let raw_path = std::path::Path::new(raw);
-    if raw_path.is_absolute() {
-        if let Ok(rel) = raw_path.strip_prefix(workdir.as_std_path()) {
-            return crate::util::normalize_lexical_rel_path(
-                &rel.to_string_lossy().replace('\\', "/"),
-            );
-        }
-        if let Ok(canon_wd) = std::fs::canonicalize(workdir.as_std_path()) {
-            if let Ok(rel) = raw_path.strip_prefix(&canon_wd) {
-                return crate::util::normalize_lexical_rel_path(
-                    &rel.to_string_lossy().replace('\\', "/"),
-                );
-            }
-            if let Ok(canon_raw) = std::fs::canonicalize(raw_path)
-                && let Ok(rel) = canon_raw.strip_prefix(&canon_wd)
-            {
-                return crate::util::normalize_lexical_rel_path(
-                    &rel.to_string_lossy().replace('\\', "/"),
-                );
-            }
-        }
+    if raw_path.is_absolute()
+        && let Ok(rel) = raw_path.strip_prefix(workdir.as_std_path())
+    {
+        return crate::util::normalize_lexical_rel_path(&rel.to_string_lossy().replace('\\', "/"));
     }
     crate::util::normalize_lexical_rel_path(&raw.replace('\\', "/"))
 }
@@ -610,5 +602,30 @@ mod tests {
         assert!(!prompt.options.contains(&PromptOption::AllowAlways));
         assert_eq!(prompt.risk, Risk::High);
         assert!(prompt.summary.contains("src/b.rs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalize_rule_rel_path_resolves_relative_and_absolute_symlinks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let prod_dir = tmp.path().join("infra/prod");
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&prod_dir).expect("mkdir prod");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        let target = prod_dir.join("db.tf");
+        std::fs::write(&target, "resource {}").expect("write db.tf");
+        let link = src_dir.join("db_link.tf");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        let wd = camino::Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).expect("utf8");
+        assert_eq!(
+            normalize_rule_rel_path(&wd, "src/db_link.tf"),
+            "infra/prod/db.tf"
+        );
+        let abs_link = camino::Utf8PathBuf::from_path_buf(link).expect("utf8");
+        assert_eq!(
+            normalize_rule_rel_path(&wd, abs_link.as_str()),
+            "infra/prod/db.tf"
+        );
     }
 }

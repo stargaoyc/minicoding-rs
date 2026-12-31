@@ -258,6 +258,62 @@ pub(crate) fn patch_hits_blacklist(input: &Value) -> bool {
         .any(|p| in_vcs_metadata(p))
 }
 
+/// 将 `resolve_under` 产物相对规范化 `workdir` 转为 `/` 分隔相对路径。
+#[must_use]
+pub(super) fn rel_to_canon_workdir(
+    canon_wd: Option<&std::path::Path>,
+    resolved: &Utf8Path,
+) -> Option<String> {
+    let rel = resolved.as_std_path().strip_prefix(canon_wd?).ok()?;
+    Some(rel.to_string_lossy().replace('\\', "/"))
+}
+
+/// 解析仓内路径（含符号链接与不存在文件的最长存在祖先）为相对 `workdir` 的路径，防别名绕过保护。
+#[must_use]
+pub(super) fn resolve_rel_under_workdir(
+    workdir: &camino::Utf8PathBuf,
+    raw: &str,
+) -> Option<String> {
+    let resolved = super::path_sandbox::resolve_under(workdir, raw).ok()?;
+    let canon_wd = std::fs::canonicalize(workdir.as_std_path()).ok()?;
+    rel_to_canon_workdir(Some(&canon_wd), &resolved)
+}
+
+/// 判断工作区相对路径是否指向 C-23 / Host-Side Handoff 受保护写目标。
+#[must_use]
+pub(super) fn is_protected_write_rel(rel: &str) -> bool {
+    targets_project_doc(rel) || in_harness_config_dir(rel) || targets_host_exec_config(rel)
+}
+
+/// 检查仓内符号链接解链后的真实相对路径是否命中 L0 VCS 写入或受保护删除黑名单。
+#[must_use]
+pub(super) fn alias_hits_blacklist(
+    tool: &str,
+    input: &Value,
+    workdir: &camino::Utf8PathBuf,
+) -> bool {
+    let path_of = || input.get("path").and_then(Value::as_str);
+    match tool {
+        "fs.delete" => path_of()
+            .and_then(|p| resolve_rel_under_workdir(workdir, p))
+            .is_some_and(|r| {
+                targets_project_doc(&r) || in_vcs_metadata(&r) || in_harness_config_dir(&r)
+            }),
+        "fs.write" | "fs.edit" | "fs.multiedit" => path_of()
+            .and_then(|p| resolve_rel_under_workdir(workdir, p))
+            .is_some_and(|r| in_vcs_metadata(&r)),
+        "git.apply" => input
+            .get("patch")
+            .and_then(Value::as_str)
+            .is_some_and(|patch| {
+                extract_patch_targets(patch).iter().any(|t| {
+                    resolve_rel_under_workdir(workdir, t).is_some_and(|r| in_vcs_metadata(&r))
+                })
+            }),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::pedantic)]

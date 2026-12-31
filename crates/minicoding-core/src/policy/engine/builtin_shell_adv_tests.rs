@@ -601,6 +601,103 @@ fn plan_exit_summary_displays_all_16_entries_and_sanitizes_control_chars() {
     );
 }
 
+#[test]
+fn worktree_nested_under_minicoding_does_not_false_positive_normal_writes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let wt_dir = tmp.path().join(".minicoding/worktrees/sub-1");
+    std::fs::create_dir_all(wt_dir.join("src")).expect("mkdir wt");
+    std::fs::write(wt_dir.join("src/lib.rs"), "pub fn f() {}").expect("write lib.rs");
+    let wd = camino::Utf8PathBuf::from_path_buf(wt_dir).expect("utf8");
+    let ctx = PermissionContext {
+        session: "sess-wt".to_string(),
+        workdir: wd,
+        side_effect: SideEffect::FileWrite,
+        turn: 1,
+        permission_mode: PermissionMode::Auto,
+        allowed_prompts: Vec::new(),
+    };
+    let verdict = compute_verdict(
+        "fs.write",
+        &serde_json::json!({"path": "src/lib.rs", "content": "ok"}),
+        &ctx,
+    );
+    assert!(
+        matches!(verdict, Verdict::Allow),
+        "normal file inside .minicoding/worktrees/* must not trigger harness dir protection: {verdict:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn in_repo_symlinks_cannot_bypass_vcs_or_protected_write_rules() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join(".git")).expect("mkdir .git");
+    std::fs::write(root.join(".git/config"), "[core]\n").expect("write git config");
+    std::fs::create_dir_all(root.join(".cargo")).expect("mkdir .cargo");
+    std::fs::write(root.join(".cargo/config.toml"), "").expect("write cargo config");
+    std::fs::create_dir_all(root.join(".minicoding")).expect("mkdir .minicoding");
+    std::fs::write(root.join("AGENTS.md"), "# rules\n").expect("write AGENTS.md");
+    std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+
+    std::os::unix::fs::symlink(root.join(".git/config"), root.join("src/git_cfg"))
+        .expect("symlink git config");
+    std::os::unix::fs::symlink(root.join(".cargo/config.toml"), root.join("src/cargo_cfg"))
+        .expect("symlink cargo config");
+    std::os::unix::fs::symlink(root.join("AGENTS.md"), root.join("src/doc_link"))
+        .expect("symlink AGENTS.md");
+    std::os::unix::fs::symlink(root.join(".minicoding"), root.join("src/mc_link"))
+        .expect("symlink .minicoding");
+
+    let wd = camino::Utf8PathBuf::from_path_buf(root.to_path_buf()).expect("utf8");
+    for mode in [PermissionMode::Auto, PermissionMode::BypassPermissions] {
+        let ctx = PermissionContext {
+            session: "sess-sym".to_string(),
+            workdir: wd.clone(),
+            side_effect: SideEffect::FileWrite,
+            turn: 1,
+            permission_mode: mode,
+            allowed_prompts: Vec::new(),
+        };
+        assert!(matches!(
+            compute_verdict(
+                "fs.write",
+                &serde_json::json!({"path": "src/git_cfg"}),
+                &ctx
+            ),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            compute_verdict(
+                "fs.delete",
+                &serde_json::json!({"path": "src/mc_link/settings.toml"}),
+                &ctx
+            ),
+            Verdict::Deny(_)
+        ));
+        for alias in ["src/cargo_cfg", "src/doc_link", "src/mc_link/new_hook.sh"] {
+            let v = compute_verdict("fs.write", &serde_json::json!({"path": alias}), &ctx);
+            let Verdict::Ask(prompt) = v else {
+                panic!("expected restricted Ask for {alias} in {mode:?}, got {v:?}");
+            };
+            assert!(
+                !prompt.options.contains(&PromptOption::AllowAlways),
+                "restricted symlink target must not offer AllowAlways: {alias}"
+            );
+        }
+        let git_patch = "diff --git a/src/git_cfg b/src/git_cfg\n--- a/src/git_cfg\n+++ b/src/git_cfg\n@@ -1 +1 @@\n-a\n+b\n";
+        assert!(matches!(
+            compute_verdict("git.apply", &serde_json::json!({"patch": git_patch}), &ctx),
+            Verdict::Deny(_)
+        ));
+        let doc_patch = "diff --git a/src/doc_link b/src/doc_link\n--- a/src/doc_link\n+++ b/src/doc_link\n@@ -1 +1 @@\n-a\n+b\n";
+        assert!(matches!(
+            compute_verdict("git.apply", &serde_json::json!({"patch": doc_patch}), &ctx),
+            Verdict::Ask(ref p) if !p.options.contains(&PromptOption::AllowAlways)
+        ));
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 

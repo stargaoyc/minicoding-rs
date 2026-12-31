@@ -2,8 +2,8 @@
 //! Plan 模式硬门（C-25）、`plan.exit` 审批确认、`memory.write` 指令检测（C-27）与预批准缓存。
 
 use super::patch_rules::{
-    extract_patch_targets, in_harness_config_dir, in_vcs_metadata, patch_hits_blacklist,
-    targets_host_exec_config, targets_project_doc,
+    alias_hits_blacklist, extract_patch_targets, in_harness_config_dir, in_vcs_metadata,
+    is_protected_write_rel, patch_hits_blacklist, rel_to_canon_workdir, targets_project_doc,
 };
 use super::path_sandbox::resolve_under;
 #[cfg(test)]
@@ -59,21 +59,18 @@ impl PermissionPolicy for BuiltinPolicy {
 
 /// 同步决策核心：按副作用分级 + 黑名单产出 [`Verdict`]。
 fn compute_verdict(tool: &str, input: &Value, ctx: &PermissionContext) -> Verdict {
-    // 黑名单最高优先级（C-02）：在一切用户配置与 Hook 之前生效。
-    if is_blacklisted(tool, input) {
+    // 黑名单最高优先级（C-02）：同时校验字面路径与解链后的工作区相对路径，先于一切用户配置与 Hook。
+    if is_blacklisted(tool, input) || alias_hits_blacklist(tool, input, &ctx.workdir) {
         return Verdict::Deny(format!(
             "destructive op on project doc is blacklisted: {tool}"
         ));
     }
-    // Plan 模式硬门（C-25，design.md §16.1）：Plan 模式下所有 side_effect != None
-    // 工具直接 Deny。L0 扩展，不可被 L1/Hook 覆盖。`is_read_only()` 由 Tool trait
-    // 默认 `side_effect == None` 判定（MCP 工具可据 readOnlyHint 覆盖），此处用
-    // `side_effect != None` 同义判定（policy 不依赖 tools crate）。
+    // Plan 模式硬门（C-25）：Plan 模式下所有 side_effect != None 工具直接 Deny。
+    // `is_read_only()` 默认以 `side_effect == None` 判定，策略层保持零 tools 依赖。
     if ctx.permission_mode == PermissionMode::Plan && ctx.side_effect != SideEffect::None {
         return Verdict::Deny("plan mode: read-only".to_string());
     }
-    // 预批准缓存命中（design.md §16.4）：tool 与 prompt 子串匹配时直接 Allow，
-    // 跳过 Ask 与 prompter。这是 plan.exit 后用户一次性授权的便利点。
+    // 预批准缓存命中（C-25）：tool 与 prompt 前缀匹配时直接 Allow，跳过 Ask 与 prompter。
     if ctx.side_effect != SideEffect::None
         && matches_pre_approved(tool, input, &ctx.allowed_prompts)
     {
@@ -91,11 +88,8 @@ fn compute_verdict(tool: &str, input: &Value, ctx: &PermissionContext) -> Verdic
     match ctx.side_effect {
         SideEffect::None => check_file_read(input, ctx),
         SideEffect::FileWrite => check_file_write(tool, input, ctx),
-        // BypassPermissions（design.md §16.2）：全放行（仅隔离容器内使用，对齐 CC
-        // `bypassPermissions`）。文件写入仍走 `check_file_write` 保留 C-03 越界 Deny
-        // 与 C-23 项目约束文件 Ask——L0 硬约束不受用户模式影响。
-        // Spawn 派生子 Agent（可写可跑 shell）同属高危，BypassPermissions
-        // 下放行，否则 Ask（Plan 硬门在上方已 Deny，此处覆盖 Default/其它模式）。
+        // BypassPermissions 仅限隔离容器内使用：文件写入仍经 `check_file_write` 保留 C-03 越界 Deny
+        // 与 C-23 受保护目标强制单次 Ask；Spawn/Command/Network 放行。
         SideEffect::Command | SideEffect::Network | SideEffect::Spawn
             if ctx.permission_mode == PermissionMode::BypassPermissions =>
         {
@@ -250,22 +244,25 @@ fn check_file_read(input: &Value, ctx: &PermissionContext) -> Verdict {
     }
 }
 
-/// 文件写入类工具的权限判定。
+/// 文件写入类工具的权限判定（同时对字面路径与解链后真实相对路径执行 C-23 / Host-Side Handoff 检查）。
 fn check_file_write(tool: &str, input: &Value, ctx: &PermissionContext) -> Verdict {
+    let canon_wd = std::fs::canonicalize(ctx.workdir.as_std_path()).ok();
     if tool == "git.apply"
         && let Some(patch) = input.get("patch").and_then(|v| v.as_str())
     {
-        let targets = extract_patch_targets(patch);
         let mut touches_protected = false;
-        for target in &targets {
-            if targets_project_doc(target)
-                || in_harness_config_dir(target)
-                || targets_host_exec_config(target)
-            {
+        for target in extract_patch_targets(patch) {
+            if is_protected_write_rel(&target) {
                 touches_protected = true;
             }
-            if let Err(e) = resolve_under(&ctx.workdir, target) {
-                return Verdict::Deny(format!("patch target not allowed: {e}"));
+            let resolved = match resolve_under(&ctx.workdir, &target) {
+                Ok(p) => p,
+                Err(e) => return Verdict::Deny(format!("patch target not allowed: {e}")),
+            };
+            if let Some(rel) = rel_to_canon_workdir(canon_wd.as_deref(), &resolved)
+                && is_protected_write_rel(&rel)
+            {
+                touches_protected = true;
             }
         }
         if touches_protected {
@@ -287,9 +284,7 @@ fn check_file_write(tool: &str, input: &Value, ctx: &PermissionContext) -> Verdi
         ));
     };
 
-    if targets_project_doc(path) || in_harness_config_dir(path) || targets_host_exec_config(path) {
-        // C-23 & Host-Side Handoff 防护：项目约束、`.minicoding/` / `.agents/` 与宿主机隐式执行配置
-        // 绝不因 Auto/BypassPermissions 自动放行，且禁止 AllowAlways。
+    if is_protected_write_rel(path) {
         return Verdict::Ask(make_prompt(
             tool,
             format!("写入受保护约束/执行配置文件 {path}"),
@@ -298,9 +293,19 @@ fn check_file_write(tool: &str, input: &Value, ctx: &PermissionContext) -> Verdi
         ));
     }
 
-    // C-03：写入路径必须落在 workdir 之内，否则直接 Deny。
+    // C-03：写入路径必须落在 workdir 之内，并对解链后真实相对路径复查受保护目标（C-23）。
     match resolve_under(&ctx.workdir, path) {
-        Ok(_) => {
+        Ok(resolved) => {
+            if let Some(rel) = rel_to_canon_workdir(canon_wd.as_deref(), &resolved)
+                && is_protected_write_rel(&rel)
+            {
+                return Verdict::Ask(make_prompt(
+                    tool,
+                    format!("写入受保护约束/执行配置文件 {path} (真实目标: {rel})"),
+                    Risk::Medium,
+                    project_doc_options(),
+                ));
+            }
             if matches!(
                 ctx.permission_mode,
                 PermissionMode::Auto | PermissionMode::BypassPermissions
