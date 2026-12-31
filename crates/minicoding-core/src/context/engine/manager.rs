@@ -54,9 +54,7 @@ pub struct ContextManagerImpl {
     /// 可选 Prompt 管道（注入后 `build_chat_request` 动态构建 system prompt，
     /// 覆盖 `system_prompt` 静态字段；未注入时回退到 `system_prompt`）。
     ///
-    /// 设计：`PromptPipeline` 与 `PromptContext` 定义在 `minicoding-core`，
-    /// `ContextManagerImpl` 直接持有，无需引入 `extension-sdk` 依赖。
-    /// 9 个内置 contributor 由 CLI 组装后注入（`minicoding-extension-sdk::builtin_contributors`）。
+    /// 9 个内置 contributor 经 `crate::prompt::builtin_contributors` 组装后注入。
     pipeline: Option<Arc<PromptPipeline>>,
     /// `PromptContext` 模板（pipeline 启用时使用；支持 `set_workdir_hint` 动态更新）。
     prompt_ctx_template: std::sync::Mutex<Option<PromptContext>>,

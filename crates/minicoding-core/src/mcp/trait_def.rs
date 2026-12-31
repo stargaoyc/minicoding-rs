@@ -168,8 +168,7 @@ pub trait McpClient: Send + Sync {
 /// 所有方法返回空结果/`Ok`：`start`/`shutdown` 返回 `Ok(())`，
 /// `list_tools` 返回空 `Vec`，`call` 返回 `NotReady`，`health_check` 返回 `Ok(true)`。
 ///
-/// 仅用于测试或未启用 MCP feature 的场景（如 M1-M3）。真实 MCP 接入应由
-/// `minicoding-mcp::RmcpClient` 提供。
+/// 仅用于测试或未启用 MCP feature 的场景。生产路径由 `minicoding-tools::mcp::RmcpClient` 提供。
 pub struct NoopMcpClient;
 
 impl McpClient for NoopMcpClient {

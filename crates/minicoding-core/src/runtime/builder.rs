@@ -3,7 +3,7 @@
 //! 必填：`provider` / `ctx` / `storage` / `workdir`。
 //! 可选：`tools`（默认空）、`config`（默认 `RuntimeConfig::default()`）、`events`（默认新建）、
 //! `policy`/`prompter`/`audit`（默认 `NoopPolicy`/`NoopPrompter`/`NoopAudit` 兜底，
-//! 真实场景由 frontend 注入 `minicoding-policy`/`minicoding-storage` 实现，见 M2）。
+//! 生产路径由宿主注入 `BuiltinPolicy`、对应交互器与 `SqliteStore` 审计实现）。
 
 use crate::agent::{NoopSubagentRunner, SubagentRunner};
 use crate::config::{ConfigWatcher, RuntimeConfig};
@@ -225,24 +225,21 @@ impl RuntimeBuilder {
         self
     }
 
-    /// 设置权限策略（默认 `NoopPolicy` 恒 `Allow`，真实场景应注入
-    /// `minicoding-policy::BuiltinPolicy`，见 C-01）。
+    /// 设置权限策略（默认 `NoopPolicy` 恒 `Allow`，生产路径注入 `BuiltinPolicy`，C-01）。
     #[must_use]
     pub fn policy(mut self, p: Arc<dyn PermissionPolicy>) -> Self {
         self.policy = Some(p);
         self
     }
 
-    /// 设置权限交互器（默认 `NoopPrompter` 恒 `Allow`，真实场景应注入
-    /// `minicoding-policy::InteractivePrompter`/`NonInteractivePrompter`）。
+    /// 设置权限交互器（默认 `NoopPrompter` 恒 `Allow`，生产路径注入 `InteractivePrompter` / `NonInteractivePrompter` / `ServerPrompter`）。
     #[must_use]
     pub fn prompter(mut self, p: Arc<dyn PermissionPrompter>) -> Self {
         self.prompter = Some(p);
         self
     }
 
-    /// 设置审计 sink（默认 `NoopAudit` 空操作，真实场景应注入
-    /// `minicoding-storage::FileAuditSink`，见 AGENTS.md §5.5）。
+    /// 设置审计 sink（默认 `NoopAudit` 空操作，生产路径注入 SQLite 审计落盘实现）。
     #[must_use]
     pub fn audit(mut self, a: Arc<dyn AuditSink>) -> Self {
         self.audit = Some(a);

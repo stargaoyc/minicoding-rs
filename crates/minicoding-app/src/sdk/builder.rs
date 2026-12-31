@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 /// `AutoMemory` → `AutoMemoryWriter` 适配器。
 ///
-/// 桥接 `minicoding-tools` 的 `AutoMemoryWriter` trait 与 `minicoding-memory`
+/// 桥接 `minicoding-tools` 的 `AutoMemoryWriter` trait 与 `minicoding-store`
 /// 的 `AutoMemory` 具体实现（`MemoryCategory` → `AutoCategory` 转换）。
 struct AutoMemoryAdapter {
     inner: Arc<AutoMemory>,

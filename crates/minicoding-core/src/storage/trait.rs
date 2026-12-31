@@ -1,22 +1,15 @@
-//! `Storage` / `AuditSink` trait（见 `api.md` §3.5）。
+//! `Storage` / `AuditSink` / `AtomicSessionOutbox` 持久化契约（详见 `docs/data-model.md`）。
 //!
-//! 实现在 `minicoding-storage`（JSONL + audit.log）。
-//!
-//! 手动 `Pin<Box<dyn Future + Send>>` 返回类型保证 `dyn` 兼容。
+//! 生产实现位于 `minicoding-store::SqliteStore`（SQLite WAL + FTS5）；异步方法返回 `BoxFuture` 以保证 `dyn` 对象安全。
 
 use crate::model::{Message, SessionId};
 use crate::provider::BoxFuture;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-/// 会话列表项（存储层轻量列出，不加载消息）。
+/// 会话列表项（存储层轻量列出，不加载消息正文）。
 ///
-/// 与 `model::SessionMeta`（含 `tasks` 字段、前端 DTO/ts 导出）**同名异型**
-/// 曾造成混淆，故改名区分：本类型仅服务
-/// `Storage::list_sessions` 的磁盘索引场景；需要任务列表时使用
-/// `model::SessionMeta` / `Session`。命名亦与 `minicoding-storage` 的
-/// 磁盘索引条目类型 `SessionIndexEntry` 区分（后者含 `parent_uuid` 等
-/// 索引专有字段，经 `to_meta` 转换为本类型）。
+/// 仅用于 `Storage::list_sessions`；含任务列表与运行态的前端 DTO 使用 `model::SessionMeta`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionListItem {
     pub id: SessionId,
@@ -113,8 +106,7 @@ pub trait AuditSink: Send + Sync {
 
 /// 无操作审计 sink（兜底，未注入 audit 时使用）。
 ///
-/// `record` 为空操作——仅用于测试或未启用审计的场景，真实落盘应由
-/// `minicoding-storage::FileAuditSink` 提供（0600 权限，追加写）。
+/// `record` 为空操作——仅用于测试场景，生产落盘由 `minicoding-store::SqliteStore` 提供。
 pub struct NoopAudit;
 
 impl AuditSink for NoopAudit {

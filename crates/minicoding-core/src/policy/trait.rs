@@ -188,8 +188,7 @@ pub trait PlanModeController: Send + Sync {
 
 /// 无操作策略（兜底，未注入 policy 时使用，类似 `sandbox::NoopDriver`）。
 ///
-/// `check` 恒返回 `Verdict::Allow`——仅用于测试或未启用权限 feature 的场景，
-/// 真实决策应由 `minicoding-policy::BuiltinPolicy` 提供。
+/// `check` 恒返回 `Verdict::Allow`——仅用于测试场景，生产决策由 `BuiltinPolicy` 提供。
 pub struct NoopPolicy;
 
 impl PermissionPolicy for NoopPolicy {
@@ -205,8 +204,8 @@ impl PermissionPolicy for NoopPolicy {
 
 /// 无操作交互器（兜底，未注入 prompter 时使用）。
 ///
-/// `prompt` 恒返回 `Decision::Allow`——仅用于测试场景，真实交互应由
-/// `minicoding-policy::InteractivePrompter`/`NonInteractivePrompter` 提供。
+/// `prompt` 恒返回 `Decision::Allow`——仅用于测试场景，生产交互由
+/// `InteractivePrompter` / `NonInteractivePrompter` / `ServerPrompter` 提供。
 pub struct NoopPrompter;
 
 impl PermissionPrompter for NoopPrompter {

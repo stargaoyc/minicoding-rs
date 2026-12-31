@@ -22,8 +22,7 @@ use common::{
     InMemoryStorage, MockTool, ScriptedProvider, TestContext, text_deltas, tool_call_deltas,
 };
 
-/// 模拟 `BuiltinPolicy` 的 restricted-ask 契约（被测对象是 Runtime 决策入口，
-/// builtin 自身语义由 minicoding-policy 单测覆盖；core 不能反向依赖 policy crate）：
+/// 模拟 `BuiltinPolicy` 的 restricted-ask 契约（被测对象是 Runtime 决策入口）：
 /// - 无 `path` 输入 → `Ask`（**含** AllowAlways，模拟 `full_options`）；
 /// - `path: "AGENTS.md"` → `Ask`（**不含** AllowAlways，C-23 restricted）。
 struct RestrictedAskPolicy;

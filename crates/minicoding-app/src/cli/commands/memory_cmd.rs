@@ -50,7 +50,7 @@ async fn run_memory_command_async(cmd: &MemoryCommand) -> Result<()> {
     }
 }
 
-/// 记忆目录（与 `minicoding-memory` 默认一致：`MINICODING_HOME/memory`）。
+/// 记忆目录（默认 `$MINICODING_HOME/memory`）。
 fn memory_dir() -> Result<Utf8PathBuf> {
     minicoding_core::paths::memory_dir().context("无法确定记忆目录")
 }
