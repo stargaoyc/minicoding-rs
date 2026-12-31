@@ -1,16 +1,12 @@
-//! `SubagentRunner` trait + `NoopSubagentRunner`（见 `design.md` §7.3）。
+//! `SubagentRunner` trait 与 `NoopSubagentRunner` 兜底实现。
 //!
 //! Runtime 持有 `Arc<dyn SubagentRunner>`，`task.spawn` 工具通过它派发子 Agent。
-//! 默认 `NoopSubagentRunner` 返回 `NotConfigured` 错误——未启用子 Agent feature
-//! 或未注入实现时，`task.spawn` 调用直接失败（不静默 no-op，避免模型误以为已派发）。
+//! 默认 `NoopSubagentRunner` 返回 `RuntimeError::Config` 错误，避免未配置时静默成功。
 //!
 //! ## `OTel` span 传播
 //!
-//! 实现者需在 `spawn` 内开 `tracing::info_span!("subagent", ty = %spec.ty.as_str(),
-//! subagent.id = %task_id)`，并通过 `tracing` 的 span context 自动挂在父 turn span
-//! 下（design.md §15.2）。M5 不引入显式 Context 传播 API——`tracing` 的
-//! `info_span!` 已通过当前线程的 `Span::current()` 建立父子关系，调用方在 turn
-//! span 内调用 `task.spawn` 即可形成层级（C-13 `OTel` 一等公民）。
+//! 实现者在 `spawn` 内开启 `tracing::info_span!("subagent", ty = %spec.ty.as_str(), ...)`，
+//! 利用 `tracing` 的当前线程 span 上下文自动挂接在父 turn span 之下（详见 `docs/observability.md`）。
 
 use crate::model::{RuntimeError, SubagentResult, SubagentSpec};
 use crate::provider::BoxFuture;
@@ -29,7 +25,7 @@ use crate::provider::BoxFuture;
 /// - `RuntimeError::Llm`：子 Agent 调 LLM 失败；
 /// - `RuntimeError::Interrupted`：子 Agent 被取消（Ctrl-C 或父 turn 取消传播）。
 pub trait SubagentRunner: Send + Sync {
-    /// 派发子 Agent 并等待结果（同步等待，简化模型——并行 map-reduce 见 §7.4，MVP 不交付）。
+    /// 派发子 Agent 并等待结果返回。
     ///
     /// `input` 是父 Agent 给子 Agent 的任务描述（自然语言），由 `task.spawn`
     /// 工具入参 `prompt` 字段传入。

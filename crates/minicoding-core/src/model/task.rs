@@ -1,4 +1,4 @@
-//! 任务数据模型：`Task` / `TaskStatus`（见 `design.md` §18、`api.md` §10.1）。
+//! 任务数据模型：`Task` / `TaskStatus`（见 `docs/rules.md` C-31）。
 //!
 //! 任务管理工具（`task.create`/`task.update`/`task.list`）的数据模型。状态机
 //! `Pending → InProgress → Completed`/`Cancelled` 单向流转，不可跳跃（C-31）。

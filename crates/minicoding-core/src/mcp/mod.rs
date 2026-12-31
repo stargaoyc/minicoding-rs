@@ -1,12 +1,7 @@
-//! MCP client trait（见 `api.md` §11、`design.md` §19）。
+//! MCP client trait 与配置抽象（实现位于 `minicoding-tools::mcp`，基于 `rmcp`）。
 //!
-//! 实现在 `minicoding-mcp`（`RmcpClient`，基于官方 `rmcp` 2.2）。
-//!
-//! MCP client 抽象 MCP 消费侧：minicoding 作为 MCP client 连接外部 MCP server，
-//! 把其工具注册进 `ToolRegistry`，与内置工具统一调度。工具命名为
-//! `mcp__<server>__<tool>`（见 `design.md` §19.3），权限规则支持通配匹配。
-//!
-//! 手动 `Pin<Box<dyn Future + Send>>` 返回类型保证 `dyn` 兼容。
+//! 外部 MCP server 暴露的工具统一命名为 `mcp__<server>__<tool>` 并注册进 `ToolRegistry`，
+//! 权限规则与 Hook 匹配器支持通配匹配；异步方法返回 `BoxFuture` 保证 `dyn` 兼容。
 
 mod trait_def;
 

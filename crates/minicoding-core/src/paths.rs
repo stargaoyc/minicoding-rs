@@ -42,7 +42,7 @@ pub fn config_path() -> Result<Utf8PathBuf, std::io::Error> {
     Ok(minicoding_home()?.join("config.toml"))
 }
 
-/// last-known-good 配置回退路径（见 `design.md` §12）。
+/// last-known-good 配置回退路径（见 `docs/data-model.md`）。
 ///
 /// # Errors
 /// 当 home 目录无法确定时返回错误。

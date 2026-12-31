@@ -1,10 +1,9 @@
-//! Prompt 管道（9 个 `PromptContributor` 按固定顺序拼接，见 `design.md` §22、
-//! `api.md` §3.13）。
+//! Prompt 管道（9 个内置 `PromptContributor` 按固定顺序拼接，见 `docs/architecture.md`）。
 //!
 //! 设计目标：
 //! - **可组合**：每个来源是一个 `PromptContributor`，独立实现；
-//! - **可扩展**：第三方扩展可注册新 contributor（通过 `Registrar`，注入到 `Extension` 段）；
-//! - **prompt cache 友好**：稳定段（1-5）排前，易变段（6-9）排后。
+//! - **可扩展**：附加 contributor（路径规则、实时记忆、会话进度）通过 `Extension` 段注入；
+//! - **prompt cache 友好**：稳定段（1–6）排前，易变段（7–9）排后，以 `EPHEMERAL_SYSTEM_DELIMITER` 分隔。
 //!
 //! 9 段顺序（`PromptSectionOrder` 枚举）：`Identity` / `System` / `ProjectRules` /
 //! `TaskGuidelines` / `Communication` / `Environment` / `ToolSummary` / `Extension` / `Skills`。

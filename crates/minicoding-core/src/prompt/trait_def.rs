@@ -1,17 +1,13 @@
 //! `PromptContributor` trait + `PromptSection` + `PromptSectionOrder`。
 //!
-//! trait 定义集中在 core（§3.3），9 个内置 contributor 实现在
-//! `minicoding-extension-sdk`（first-party 进程内扩展）。第三方扩展通过 `Registrar`
-//! 注册的 contributor 注入到 `Extension` 段（顺序 9）。
-//!
-//! 与 `Hook`/`LlmProvider` 一致，异步方法用 `BoxFuture` 返回类型保证 `dyn` 兼容
-//! （`PromptPipeline` 持有 `Vec<Arc<dyn PromptContributor>>`）。
+//! 9 个内置 contributor 位于 `crate::prompt::contributors`；附加动态 contributor
+//! 通过 `Extension` 段注入。异步方法返回 `BoxFuture` 以保证 `dyn` 对象安全。
 
 use crate::model::PromptError;
 use crate::prompt::context::PromptContext;
 use crate::provider::BoxFuture;
 
-/// Prompt contributor：为 system prompt 组装贡献一个 section（见 `design.md` §22）。
+/// Prompt contributor：为 system prompt 组装贡献一个 section（见 `docs/architecture.md`）。
 ///
 /// 每个 contributor 独立实现 `build`，`PromptPipeline` 按固定顺序拼接。
 /// `order()` 返回 `PromptSectionOrder` 枚举，使拼接顺序不依赖注册顺序，且类型安全——

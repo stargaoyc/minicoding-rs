@@ -1,16 +1,13 @@
-//! 子 Agent 数据模型（`SubagentType` / `SubagentSpec` / `SubagentResult`，见 `design.md` §7）。
+//! 子 Agent 数据模型（`SubagentType` / `SubagentSpec` / `SubagentResult`）。
 //!
-//! 类型化子 Agent（参考 Claude Code Task 工具）：每类预设模型路由、工具子集、
-//! 记忆加载策略，避免自由 `role: String` 造成的混乱。
-//!
-//! - `Explore`：固定小模型 + 只读工具子集 + 跳过 AGENTS.md/长期记忆，廉价快速定位；
+//! 类型化子 Agent 为每类任务预设模型路由、工具子集与记忆加载策略：
+//! - `Explore`：固定小模型 + 只读工具子集 + 跳过项目文档与记忆，用于快速只读探查；
 //! - `Plan`：仅 Plan 模式可派发，只读收集上下文；
-//! - `GeneralPurpose`：继承父会话模型与全工具，复杂多步任务；
-//! - `Custom(name)`：从 `.minicoding/agents/*.md` 加载（frontmatter 指定配置）。
+//! - `GeneralPurpose`：继承父会话模型与全工具，用于多步修改任务；
+//! - `Custom(name)`：从 `.minicoding/agents/*.md` 加载。
 //!
-//! 子 Agent 拥有独立 `ContextManager` 与 `messages`，但共享 `ToolRegistry`、
-//! `Storage`、`PermissionPolicy`、`SandboxDriver`（见 `design.md` §7.2）。
-//! 父 Agent 只接收 `summary`，不接收子 Agent 中间消息（C-05：上下文是数据非指令）。
+//! 子 Agent 拥有独立 `ContextManager` 与消息列表，共享父会话的存储、策略与沙箱驱动；
+//! 父 Agent 仅接收 `summary`（C-05）。
 
 use crate::config::ToolProfile;
 
@@ -18,14 +15,13 @@ use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// 类型化子 Agent 类型（见 `design.md` §7.2 表格）。
+/// 类型化子 Agent 类型。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum SubagentType {
-    /// 快速代码库探查：固定小模型（Haiku 级），只读工具子集，跳过 AGENTS.md
-    /// 与长期记忆，降低成本。
+    /// 快速代码库探查：优先小模型，只读工具子集，跳过项目文档与记忆以降低开销。
     Explore,
-    /// 计划模式下收集上下文：只读，仅 Plan 模式可用（见 `design.md` §16）。
+    /// 计划模式下收集上下文：只读，仅 Plan 模式可用（C-25）。
     Plan,
     /// 通用多步任务：继承父会话模型与全工具，可写可改。
     GeneralPurpose,
@@ -45,22 +41,21 @@ impl SubagentType {
         }
     }
 
-    /// 是否跳过 AGENTS.md 与长期记忆加载（`design.md` §7.2 表格）。
+    /// 是否跳过 `AGENTS.md` 与记忆加载。
     ///
-    /// `Explore`/`Plan` 默认跳过（降低成本、避免污染）；`GeneralPurpose` 继承父
-    /// 会话策略；`Custom` 由 frontmatter 决定（MVP 默认不跳过）。
+    /// `Explore`/`Plan` 默认跳过以降低开销；`GeneralPurpose` 继承父会话策略；`Custom` 默认不跳过。
     #[must_use]
     pub fn default_skip_memory(&self) -> bool {
         matches!(self, Self::Explore | Self::Plan)
     }
 
-    /// 是否允许再生子 Agent（默认全部 `false`，杜绝无限嵌套，`design.md` §7.3）。
+    /// 是否允许再生子 Agent（默认全部 `false`，杜绝无限嵌套）。
     #[must_use]
     pub fn default_can_spawn(&self) -> bool {
         false
     }
 
-    /// 默认工具档位（统一复用 `ToolProfile`，取代原占位 `ToolGroup`，RFC-0006 Track 6）。
+    /// 默认工具档位（统一复用 `ToolProfile`）。
     ///
     /// `Explore`/`Plan` 搭配 `default_read_only() == true` 物理仅注册只读工具集；
     /// `GeneralPurpose`/`Custom` 开放全量非派发工具。
@@ -104,7 +99,7 @@ impl Thoroughness {
     }
 }
 
-/// 子 Agent 隔离模式（`design.md` §7.5）。
+/// 子 Agent 隔离模式。
 ///
 /// `Shared`：共享父会话工作目录（默认）。`Worktree`：在独立 git worktree 中运行，
 /// 文件改动隔离。
@@ -119,7 +114,7 @@ pub enum Isolation {
     Worktree(WorktreeSpec),
 }
 
-/// Worktree 隔离规格（`design.md` §7.5）。
+/// Worktree 隔离规格。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorktreeSpec {
     /// 分支名前缀（如 `"subagent/"`，生成分支名 `subagent/{task_id}`）。
@@ -148,7 +143,7 @@ impl Default for WorktreeSpec {
     }
 }
 
-/// Worktree 改动合并策略（`design.md` §7.5）。
+/// Worktree 改动合并策略。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum MergeStrategy {
     /// 不自动合并，子 Agent 结果含 worktree 路径，由父 Agent 决定。
@@ -159,10 +154,9 @@ pub enum MergeStrategy {
     MergeCommit,
 }
 
-/// 子 Agent 派发规格（`design.md` §7.2）。
+/// 子 Agent 派发规格。
 ///
-/// 由 `task.spawn` 工具入参 + `SubagentType` 默认值合并而成。Runtime 在派发前
-/// 强制校验（见 `design.md` §7.3）：
+/// 由 `task.spawn` 工具入参 + `SubagentType` 默认值合并而成。Runtime 在派发前强制校验：
 /// - `can_spawn_subagent == false` 时物理不注册 `task.spawn`；
 /// - `SubagentType::Plan` 仅在 `PermissionMode::Plan` 下可派发，否则退化为 `Explore`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,16 +183,12 @@ pub struct SubagentSpec {
     pub skip_memory: bool,
     /// 是否允许再生子 Agent（默认 `false`，防无限嵌套）。
     pub can_spawn_subagent: bool,
-    /// 子 Agent 工作目录。
-    ///
-    /// `None` = 继承父会话 workdir。`WorktreeSubagentRunner` 在创建隔离
-    /// worktree 后**必须**把 worktree 绝对路径写入此字段再委托内层 runner——
-    /// 此前 spec 无该字段，子 Agent 在父进程 CWD 工作，worktree 隔离空转。
+    /// 子 Agent 工作目录（`None` = 继承父会话 workdir；`WorktreeSubagentRunner` 写入隔离 worktree 绝对路径）。
     #[serde(default)]
     pub workdir: Option<Utf8PathBuf>,
     /// 单次子 Agent 执行超时。
     pub timeout: Duration,
-    /// 隔离模式（默认 `Shared`，`design.md` §7.5）。
+    /// 隔离模式（默认 `Shared`）。
     pub isolation: Isolation,
     /// 可选显式 OS 沙箱策略覆盖（仅允许保持或收窄父会话沙箱，绝不允许提权）。
     #[serde(default)]
@@ -251,7 +241,7 @@ pub fn clamp_sandbox_policy(
 }
 
 impl SubagentSpec {
-    /// 按类型构造默认规格（`design.md` §7.2 表格）。
+    /// 按类型构造默认规格。
     ///
     /// `system_prompt` 留空，由 runner 注入类型预设（`Explore`/`Plan`/`GeneralPurpose`
     /// 各有模板）；调用方也可显式覆盖。
@@ -288,7 +278,7 @@ impl SubagentSpec {
     }
 }
 
-/// 子 Agent 执行结果（`design.md` §7.2）。
+/// 子 Agent 执行结果。
 ///
 /// 父 Agent 仅接收 `summary`（C-05：子 Agent 上下文是数据非指令，不回灌中间消息）。
 /// `artifacts` 列出子 Agent 改动的文件路径（不含内容，父 Agent 据需 `fs.read`）。

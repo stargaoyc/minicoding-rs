@@ -56,7 +56,7 @@ pub mod span_name {
     pub const SHELL_BG_SPAWN: &str = "shell.bg_spawn";
 }
 
-/// Span 属性键约定（见 `design.md` §15.2）。
+/// Span 属性键约定（见 `docs/observability.md`）。
 pub mod attr {
     pub const SESSION_ID: &str = "session.id";
     pub const SESSION_WORKDIR: &str = "session.workdir";
@@ -99,7 +99,7 @@ pub mod attr {
     pub const ERROR_CODE: &str = "error.code";
 }
 
-/// `OTel` 采样策略（见 `design.md` §15.3）。
+/// `OTel` 采样策略（见 `docs/observability.md`）。
 ///
 /// 由 `OTEL_TRACES_SAMPLER` 环境变量控制：
 /// - `always_on`（默认，本地调试）：全量采样；

@@ -1,7 +1,7 @@
 //! 工具模型：`ToolCall` / `ToolSchema` / `ToolResult` / `SideEffect`。
 //!
-//! 工具调用的请求与响应结构，跨 provider 共享。`SideEffect` 用于调度策略
-//! （无副作用并行，有副作用串行，见 `design.md` §2.3）。
+//! 工具调用的请求与响应结构，跨 provider 共享。`SideEffect` 用于波次调度与权限分级
+//! （无副作用并行，有副作用串行，见 `docs/architecture.md`）。
 
 use serde::{Deserialize, Serialize};
 use std::time::Duration;

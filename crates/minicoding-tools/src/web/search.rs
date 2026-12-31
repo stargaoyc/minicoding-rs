@@ -244,7 +244,7 @@ fn parse_ddg_results(html: &str, max: usize) -> Vec<SearchResult> {
             let title = strip_tags(t);
             let url = DDG_HREF_RE
                 .captures(t)
-                .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
+                .and_then(|c| c.get(1).map(|m| normalize_ddg_href(m.as_str())))
                 .unwrap_or_default();
             let snippet = strip_tags(s);
             SearchResult {
@@ -254,6 +254,34 @@ fn parse_ddg_results(html: &str, max: usize) -> Vec<SearchResult> {
             }
         })
         .collect()
+}
+
+/// 解码 `DuckDuckGo` 结果链接中的 HTML 实体并剥离 `/l/?uddg=...` 跳转封装，还原真实目标 URL。
+fn normalize_ddg_href(raw: &str) -> String {
+    let decoded = raw
+        .trim()
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'");
+    let full = if decoded.starts_with("//") {
+        format!("https:{decoded}")
+    } else {
+        decoded
+    };
+    if let Ok(parsed) = url::Url::parse(&full)
+        && parsed.host_str().is_some_and(|h| {
+            h.eq_ignore_ascii_case("duckduckgo.com") || h.ends_with(".duckduckgo.com")
+        })
+        && parsed.path().starts_with("/l/")
+        && let Some((_, target)) = parsed.query_pairs().find(|(k, _)| k == "uddg")
+    {
+        let target_str = target.trim();
+        if target_str.starts_with("http://") || target_str.starts_with("https://") {
+            return target_str.to_string();
+        }
+    }
+    full
 }
 
 /// Strip HTML tags and decode basic entities.
@@ -356,5 +384,20 @@ mod tests {
     #[test]
     fn strip_tags_no_tags_returns_trimmed() {
         assert_eq!(strip_tags("  plain text  "), "plain text");
+    }
+
+    #[test]
+    fn parse_ddg_results_decodes_entities_and_unwraps_uddg_redirect() {
+        let html = r#"
+        <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.rs%2Ftokio%3Fa%3D1%26b%3D2&amp;rut=abc">Tokio Docs</a>
+        <a class="result__snippet">Async runtime</a>
+        "#;
+        let results = parse_ddg_results(html, 5);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "https://docs.rs/tokio?a=1&b=2");
+
+        let direct = r#"<a class="result__a" href="https://example.com/q?a=1&amp;b=2">Direct</a>"#;
+        let direct_res = parse_ddg_results(direct, 5);
+        assert_eq!(direct_res[0].url, "https://example.com/q?a=1&b=2");
     }
 }

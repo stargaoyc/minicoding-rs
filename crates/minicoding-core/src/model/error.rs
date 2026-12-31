@@ -181,7 +181,7 @@ pub enum PromptError {
     Io(#[from] std::io::Error),
 }
 
-/// 记忆错误（长期/Auto/项目文档加载与写入，见 `design.md` §8）。
+/// 记忆与项目文档加载/写入错误。
 #[derive(thiserror::Error, Debug)]
 pub enum MemoryError {
     #[error("io: {0}")]
@@ -196,7 +196,7 @@ pub enum MemoryError {
     Path(String),
 }
 
-/// 文件改动 journal 错误（见 `design.md` §17、`rules.md` C-28）。
+/// 检查点与工作区回滚错误（见 `docs/rules.md` C-28）。
 ///
 /// `Conflict` 用于 `/undo` 冲突检测：文件已被外部编辑，当前内容与 `after` 不一致，
 /// 不强行覆盖（C-28）。调用方将冲突文件记入 `UndoReport::failed_files`。
@@ -215,7 +215,7 @@ pub enum JournalError {
     PathEscaped(String),
 }
 
-/// MCP client 错误（见 `design.md` §19、`api.md` §11）。
+/// MCP client 错误（见 `docs/security.md` 与 `docs/rules.md` C-24）。
 #[derive(thiserror::Error, Debug)]
 pub enum McpError {
     /// server 启动/握手失败（`required=true` 时 Runtime 拒绝启动）。

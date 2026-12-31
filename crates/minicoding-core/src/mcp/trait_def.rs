@@ -1,4 +1,4 @@
-//! `McpClient` trait 与 MCP 配置数据结构（见 `api.md` §11、`design.md` §19）。
+//! `McpClient` trait 与 MCP 配置数据结构（详见 `docs/security.md` 与 `docs/rules.md` C-24）。
 
 use crate::model::{McpError, ToolResult, ToolSchema};
 use crate::provider::BoxFuture;
@@ -6,7 +6,7 @@ use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// MCP server 作用域（见 `design.md` §19.4）。
+/// MCP server 作用域（C-24）。
 ///
 /// `project` 作用域 server 首次使用需逐人批准（防恶意仓库植入，C-24）；
 /// `local`/`user` 直接可用。
@@ -21,7 +21,7 @@ pub enum McpScope {
     User,
 }
 
-/// MCP 传输协议（见 `design.md` §19.2）。
+/// MCP 传输协议。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "transport", rename_all = "snake_case")]
 pub enum McpTransport {
@@ -29,7 +29,7 @@ pub enum McpTransport {
     Stdio {
         command: String,
         args: Vec<String>,
-        /// 环境变量（值支持 `${VAR}` / `${VAR:-fallback}` 展开，见 `design.md` §19.2）。
+        /// 环境变量（值支持 `${VAR}` / `${VAR:-fallback}` 展开）。
         env: HashMap<String, String>,
         cwd: Option<Utf8PathBuf>,
     },
@@ -58,7 +58,7 @@ pub enum ToolHint {
     Unknown,
 }
 
-/// MCP server 配置（见 `design.md` §19.2）。
+/// MCP server 配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerConfig {
     /// server 名称（唯一 key，用于 `mcp__<server>__<tool>` 命名）。
@@ -103,11 +103,9 @@ fn default_enabled() -> bool {
     true
 }
 
-/// MCP client trait（`dyn` 兼容，见 `api.md` §11）。
+/// MCP client trait（`dyn` 兼容）。
 ///
-/// 实现为 `RmcpClient`（`minicoding-mcp`，基于 `rmcp` 2.2）。Runtime 在启动时
-/// 根据配置构建实例并注入 `RuntimeBuilder`。MCP server 子进程不继承凭证环境变量
-/// （C-04）。
+/// 生产实现为 `minicoding-tools::mcp::RmcpClient`；子进程不继承凭证环境变量（C-04）。
 pub trait McpClient: Send + Sync {
     /// 启动所有已配置且 `enabled` 的 MCP server，握手 + `list_tools`。
     ///
@@ -121,12 +119,7 @@ pub trait McpClient: Send + Sync {
     /// 返回所有已就绪 server 的工具 schema，命名为 `mcp__<server>__<tool>`。
     fn list_tools(&self) -> BoxFuture<'_, Vec<ToolSchema>>;
 
-    /// 各工具的 [`ToolHint`]（按 `mcp__<server>__<tool>` 全名索引）。
-    ///
-    /// 供 wrapper 决定 `side_effect`/`is_read_only`（C-25：hint 是远端
-    /// 自我声明，默认不信任）。未实现时返回空 map（全部按 Unknown 处理）。
-    /// 断线重启：用最近一次 `start` 的配置重建全部
-    /// 连接。默认不支持（`NoopMcpClient` 等返回 `Unsupported`）。
+    /// 断线重启：用最近一次 `start` 的配置重建全部连接。默认不支持（`NoopMcpClient` 返回配置错误）。
     ///
     /// # Errors
     /// 重启失败（含无历史配置）时返回 `McpError`。
@@ -138,6 +131,10 @@ pub trait McpClient: Send + Sync {
         })
     }
 
+    /// 各工具的 [`ToolHint`]（按 `mcp__<server>__<tool>` 全名索引）。
+    ///
+    /// 供 wrapper 决定 `side_effect`/`is_read_only`（C-25：hint 是远端自我声明，默认不信任）。
+    /// 未实现时返回空 map（全部按 `Unknown` 处理）。
     fn tool_hints(&self) -> BoxFuture<'_, std::collections::HashMap<String, ToolHint>> {
         Box::pin(async { std::collections::HashMap::new() })
     }
@@ -153,7 +150,7 @@ pub trait McpClient: Send + Sync {
         input: serde_json::Value,
     ) -> BoxFuture<'_, Result<ToolResult, McpError>>;
 
-    /// 健康检查（进程池模式，见 `design.md` §19.5）。
+    /// 健康检查。
     ///
     /// # Errors
     /// 健康检查本身失败（如 IO）时返回 `Err`；返回 `Ok(false)` 表示有 server 不健康。
