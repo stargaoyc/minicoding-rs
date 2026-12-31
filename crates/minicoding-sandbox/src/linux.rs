@@ -19,22 +19,15 @@
 //! 探测进程）。内核 < 5.13 或 Landlock 未启用时返回 `false`，`detect_driver()`
 //! 据此降级 `NoopDriver` + warn（C-22）。
 //!
-//! **分级降级**：5.13 ≤ 内核 < 6.7 时，FS 限制按
-//! 实际支持的 ABI 生效（V1/V2/V3 逐级试探，`build_ruleset` 只 handle 探测通过
-//! 的访问集），网络 TCP 拒绝（需 ABI≥4）自动跳过并 warn——此前 ruleset 以
-//! BestEffort 同时 handle FS(V3)+Net(ABI4)，pre_exec 对 `PartiallyEnforced`
-//! 直接报错，导致这些内核**每次 spawn 必失败**并把用户推向关闭沙箱。现在：
-//! 全部 handle 均为探测确认可全量执行的能力，pre_exec 的 `FullyEnforced`
-//! 严格校验保持成立（fail-closed 不变式不放松）。
+//! **分级降级**：5.13 ≤ 内核 < 6.7 时按实际探测通过的 ABI 启用 FS 限制（V3/V2/V1 逐级试探），
+//! 跳过需 ABI≥4 的 TCP 网络拒绝并记录 warn。全部 handle 均为探测确认可全量执行的能力，
+//! 因此 `pre_exec` 的 `FullyEnforced` 严格校验保持不变。
 //!
 //! ## VCS 保护限制
 //!
-//! Landlock 规则是"白名单并集"语义：workdir 可写会让其下 `.git` 也继承可写
-//! （无法在可写父目录下做子目录只读）。故 VCS 目录（`.git`/`.hg`/`.svn`）的
-//! 写保护由应用层 `policy::builtin` 黑名单补充（已落地：fs/shell 写 .git
-//! 与约束文件硬 Deny，见 `security.md` §19.1），landlock
-//! 仅做粗粒度"workdir 可写、其余只读"隔离。这是 OS 层第二道防线与应用层第一道
-//! 防线的分工（见 `security.md` §8）。
+//! Landlock 规则为白名单并集语义：workdir 可写会让其下 `.git` 继承可写，
+//! 因此工作区可写场景下的 VCS 目录与受保护规则写保护由 `BuiltinPolicy` 与 `shell_ast`
+//! 在应用层强制补充，Linux 上可进一步叠加 `bwrap` 只读覆盖（详见 `docs/security.md`）。
 
 use crate::hardening::vcs_protected_dirs;
 use landlock::{RulesetAttr, RulesetCreatedAttr};
@@ -118,9 +111,7 @@ pub fn landlock_available() -> bool {
 /// 探测内核实际支持的 Landlock FS ABI（分级降级）。
 ///
 /// 从高到低逐级 `HardRequirement` 试探 V3/V2/V1，返回最高可用版本；全不支持
-/// 返回 `None`（调用方应走 `NoopDriver` 路径）。探测仅 create ruleset 不约束
-/// 当前进程。`pub` 供 doctor 如实报告（此前固定宣称 "V3 target ABI" 与实际
-/// 执行的 ABI 不符）。
+/// 返回 `None`（调用方应走 `NoopDriver` 路径）。仅创建 ruleset 不约束当前进程。
 #[must_use]
 pub fn probe_fs_abi() -> Option<landlock::ABI> {
     use landlock::{Access, CompatLevel, Compatible, Ruleset};

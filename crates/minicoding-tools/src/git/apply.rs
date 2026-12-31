@@ -147,6 +147,7 @@ fn patch_side_target_valid(raw: &str) -> bool {
         || touches_vcs
         || rel.split('/').any(|seg| seg == "..")
         || rel.contains('\\')
+        || rel.chars().any(char::is_control)
         || rel.is_empty())
 }
 
@@ -314,16 +315,16 @@ impl Tool for GitApply {
             let stdin_pipe = child.stdin.take();
             let stdout_pipe = child.stdout.take();
             let stderr_pipe = child.stderr.take();
-            let stdin_task = tokio::spawn(async move {
+            let mut stdin_task = tokio::spawn(async move {
                 if let Some(mut stdin) = stdin_pipe {
                     use tokio::io::AsyncWriteExt;
                     let _ = stdin.write_all(patch.as_bytes()).await;
                     let _ = stdin.shutdown().await;
                 }
             });
-            let stdout_task =
+            let mut stdout_task =
                 tokio::spawn(async move { read_pipe_capped(stdout_pipe, max_output_bytes).await });
-            let stderr_task =
+            let mut stderr_task =
                 tokio::spawn(async move { read_pipe_capped(stderr_pipe, max_output_bytes).await });
 
             let status = tokio::select! {
@@ -346,6 +347,7 @@ impl Tool for GitApply {
                             )));
                         }
                         Ok(Err(e)) => {
+                            let _ = child.start_kill();
                             stdin_task.abort();
                             stdout_task.abort();
                             stderr_task.abort();
@@ -355,12 +357,36 @@ impl Tool for GitApply {
                     }
                 }
             };
-            let _ = stdin_task.await;
-            let _ = stdout_task.await;
-            let stderr_bytes = stderr_task.await.unwrap_or_default();
+            let drain_grace = std::time::Duration::from_secs(2);
+            if tokio::time::timeout(drain_grace, &mut stdin_task)
+                .await
+                .is_err()
+            {
+                stdin_task.abort();
+            }
+            if tokio::time::timeout(drain_grace, &mut stdout_task)
+                .await
+                .is_err()
+            {
+                stdout_task.abort();
+            }
+            let (stderr_bytes, stderr_capped) =
+                match tokio::time::timeout(drain_grace, &mut stderr_task).await {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(_)) => (Vec::new(), false),
+                    Err(_) => {
+                        stderr_task.abort();
+                        (Vec::new(), false)
+                    }
+                };
             if !status.success() {
-                let safe_stderr =
-                    minicoding_core::policy::redact(&String::from_utf8_lossy(&stderr_bytes));
+                let valid = minicoding_core::util::trim_incomplete_utf8_tail_len(
+                    &stderr_bytes,
+                    stderr_capped,
+                );
+                let safe_stderr = minicoding_core::policy::redact(&String::from_utf8_lossy(
+                    &stderr_bytes[..valid],
+                ));
                 return Err(ToolError::Exec(format!(
                     "git apply 失败 (exit {}): {safe_stderr}",
                     status.code().unwrap_or(-1),
@@ -455,18 +481,21 @@ async fn apply_patch_in_sandboxed_process(
         let _ = handle.kill();
         stdout_task.abort();
     }
-    let stderr_bytes =
+    let (stderr_bytes, stderr_capped) =
         match tokio::time::timeout(std::time::Duration::from_secs(2), &mut stderr_task).await {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(_)) => Vec::new(),
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => (Vec::new(), false),
             Err(_) => {
                 let _ = handle.kill();
                 stderr_task.abort();
-                Vec::new()
+                (Vec::new(), false)
             }
         };
     if exit_code != Some(0) {
-        let safe_stderr = minicoding_core::policy::redact(&String::from_utf8_lossy(&stderr_bytes));
+        let valid =
+            minicoding_core::util::trim_incomplete_utf8_tail_len(&stderr_bytes, stderr_capped);
+        let safe_stderr =
+            minicoding_core::policy::redact(&String::from_utf8_lossy(&stderr_bytes[..valid]));
         return Err(ToolError::Exec(format!(
             "git apply 失败 (exit {}): {safe_stderr}",
             exit_code.unwrap_or(-1),
@@ -475,19 +504,22 @@ async fn apply_patch_in_sandboxed_process(
     Ok(ToolResult::ok_text("patch 已应用"))
 }
 
-fn read_std_pipe_capped(pipe: Option<std::fs::File>, cap: usize) -> Vec<u8> {
+fn read_std_pipe_capped(pipe: Option<std::fs::File>, cap: usize) -> (Vec<u8>, bool) {
     let Some(mut f) = pipe else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
-    minicoding_core::util::read_std_pipe_capped(&mut f, cap).0
+    minicoding_core::util::read_std_pipe_capped(&mut f, cap)
 }
 
 /// 带字节上限的异步管道读取（委托 `minicoding_core::util::read_pipe_capped` 单一事实源，C-07）。
-async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>, cap: usize) -> Vec<u8> {
+async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(
+    pipe: Option<R>,
+    cap: usize,
+) -> (Vec<u8>, bool) {
     let Some(mut r) = pipe else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
-    minicoding_core::util::read_pipe_capped(&mut r, cap).await.0
+    minicoding_core::util::read_pipe_capped(&mut r, cap).await
 }
 
 #[cfg(test)]

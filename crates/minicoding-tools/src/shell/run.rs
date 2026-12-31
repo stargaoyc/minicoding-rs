@@ -1,8 +1,6 @@
-//! `shell.run`：执行 shell 命令（受超时、输出截断、env 过滤、OS 沙箱约束）。
+//! `shell.run`：执行 shell 命令（受超时、输出截断、env 过滤与 OS 沙箱约束）。
 //!
-//! M4 接入：spawn 子进程前调 `SandboxDriver::apply` 应用内核级沙箱（第二道防线，
-//! C-22）。沙箱策略由 `ToolContext::sandbox_policy` 提供（`Runtime` 注入）。
-//! 未注入时退化为无 OS 隔离（兼容 M1-M3 测试）。
+//! 当 `ToolContext` 注入 `sandbox_driver` 与 `sandbox_policy` 时，子进程受内核级沙箱限制（C-22）。
 
 use minicoding_core::model::{SideEffect, ToolError, ToolResult, ToolSchema};
 use minicoding_core::otel::span_name;
@@ -96,12 +94,8 @@ impl Tool for ShellRun {
             let args: RunInput = serde_json::from_value(input)
                 .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
 
-            // C-07/：超时默认取 ToolContext（120s）；工具入参只能**缩短**不能超过
-            // 上限——防 LLM 传 `timeout_ms: u64::MAX` 使超时约束形同虚设。
-            //  `timeout_ms=0` 导致立即超时 kill（schema 允许 minimum 0），
-            // 可被 LLM 用作 DoS——钳位到 50ms 最小非零值（CI 修正：1ms 在
-            // 慢速 CI（macOS）上连 `echo ok` 的进程创建+管道读取都完不成，
-            // 测试偶发失败；50ms 仍远小于任何有效超时，DoS 防护不受影响）。
+            // 超时默认取 ToolContext（120s），工具入参只能缩短不能超过上限；
+            // 下限钳位到 50ms，避免 `timeout_ms=0` 引发立即超时 kill。
             let timeout = args
                 .timeout_ms
                 .map(Duration::from_millis)
@@ -165,7 +159,7 @@ impl Tool for ShellRun {
                 }
             }
 
-            // M4：OS 沙箱（第二道防线，C-22）。在 stdio/进程组配置前应用，兼容 bwrap 包装替换 `*cmd`。
+            // OS 沙箱（C-22）：在 stdio/进程组配置前应用，兼容 bwrap 包装替换 `*cmd`。
             let has_sandbox = sandbox_driver.is_some() && sandbox_policy.is_some();
             let mut spawn_handle = None;
             if let (Some(driver), Some(policy)) = (sandbox_driver.as_ref(), sandbox_policy.as_ref())
@@ -242,14 +236,22 @@ impl Tool for ShellRun {
                     return Err(ToolError::Cancelled);
                 }
                 waited = tokio::time::timeout(timeout, child.wait()) => {
-                    if let Ok(r) = waited {
-                        r.map_err(ToolError::Io)?
-                    } else {
-                        kill_process_tree(child_pid).await;
-                        let _ = child.start_kill();
-                        let _ = drain_pipes(stdout_task, child_pid).await;
-                        let _ = drain_pipes(stderr_task, child_pid).await;
-                        return Err(ToolError::Timeout(timeout));
+                    match waited {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => {
+                            kill_process_tree(child_pid).await;
+                            let _ = child.start_kill();
+                            stdout_task.abort();
+                            stderr_task.abort();
+                            return Err(ToolError::Io(e));
+                        }
+                        Err(_) => {
+                            kill_process_tree(child_pid).await;
+                            let _ = child.start_kill();
+                            let _ = drain_pipes(stdout_task, child_pid).await;
+                            let _ = drain_pipes(stderr_task, child_pid).await;
+                            return Err(ToolError::Timeout(timeout));
+                        }
                     }
                 }
             };

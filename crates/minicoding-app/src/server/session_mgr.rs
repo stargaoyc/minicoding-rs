@@ -482,7 +482,7 @@ impl SessionManager {
         })
     }
 
-    /// 从磁盘恢复历史会话（懒加载，见 `design.md` §25 事件流重放）。
+    /// 从磁盘恢复历史会话（懒加载，基于快照与事件流重放）。
     ///
     /// 流程：磁盘加载 `Session`（snapshot + 事件流重放优先，消息日志回退）→
     /// `build_runtime` 预加载该会话 → `restore_history` 回填上下文 →
@@ -614,6 +614,45 @@ impl SessionManager {
         removed
     }
 
+    /// 仅当会话既无在跑 turn（`turn_lock` 未被占用）又无活跃 SSE 订阅者时原子摘除并关闭，
+    /// 消除空闲驱逐检查与删除之间的 TOCTOU 竞态。
+    pub(super) fn delete_if_idle(&self, session_id: &str) -> bool {
+        let mut guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(session) = guard.get(session_id) else {
+            drop(guard);
+            self.last_activity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(session_id);
+            return false;
+        };
+        let busy = session.turn_lock.try_lock().is_err();
+        let has_subscriber = session
+            .sse_subscribers
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0;
+        if busy || has_subscriber {
+            return false;
+        }
+        session
+            .closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        session.actor.shutdown();
+        session.runtime.root_cancel_token().cancel();
+        session.shutdown.cancel();
+        guard.remove(session_id);
+        metrics::set_active_sessions(guard.len() as u64);
+        drop(guard);
+        self.last_activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
+        true
+    }
+
     /// 优雅关闭全部活跃内存会话（HTTP Server 收到 Ctrl-C / SIGTERM 停机时调用，回收所有 Actor 与 MCP/SSE 任务）。
     pub fn shutdown_all(&self) {
         let drained: Vec<Arc<ServerSession>> = {
@@ -674,7 +713,7 @@ impl SessionManager {
         removed_mem || removed_disk
     }
 
-    /// 持久化设置会话标题（支持冷会话免懒加载直接改名，对齐 2026-12 ACP `session/set_title` 规范）。
+    /// 持久化设置会话标题（支持冷会话免懒加载直接改名，对齐 ACP `session/set_title`）。
     ///
     /// 返回 `Ok(true)` 表示已持久化；`Ok(false)` 表示会话不存在。
     ///

@@ -28,29 +28,9 @@ impl SessionManager {
         }
         let mut evicted = 0usize;
         for id in &candidates {
-            let (busy, has_subscriber) = {
-                let sessions = self
-                    .sessions
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let s = sessions.get(id);
-                (
-                    s.is_some_and(|s| s.turn_lock.try_lock().is_err()),
-                    s.is_some_and(|s| {
-                        s.sse_subscribers.load(std::sync::atomic::Ordering::Relaxed) > 0
-                    }),
-                )
-            };
-            if busy || has_subscriber {
-                continue;
-            }
-            if self.delete(id) {
+            if self.delete_if_idle(id) {
                 evicted += 1;
             }
-            self.last_activity
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(id);
         }
         if evicted > 0 {
             tracing::info!(

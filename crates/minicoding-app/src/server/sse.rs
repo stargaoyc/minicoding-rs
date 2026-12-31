@@ -3,12 +3,8 @@
 //! 把 `EventBus` 的 `Event` 转为 SSE 格式（`id:`/`data:`），
 //! 支持 `Last-Event-ID` header cursor 恢复。
 //!
-//! 事件类型约定：**不使用 `event:` 命名事件字段**，所有事件走默认
-//! `message` 类型（浏览器 `EventSource.onmessage` 即可接收）。若发送
-//! `event: <kind>` 命名事件，浏览器只触发对应的 `addEventListener(kind)`
-//! 回调，`onmessage` 收不到——曾导致前端 token/工具/权限事件全部丢失
-//! （权限弹窗不出现 → 300s 超时静默 Deny）。事件类型由 `data` JSON 的
-//! `type` 字段区分。
+//! 事件类型约定：不发送 `event:` 命名事件字段，全部走默认 `message` 类型，
+//! 由 `data` JSON 的 `type` 字段区分，以兼容浏览器 `EventSource.onmessage`。
 //!
 //! SSE 协议格式：
 //! ```text
@@ -17,7 +13,7 @@
 //!
 //! ```
 //!
-//! cursor 恢复流程（见 `design.md` §25.5）：
+//! cursor 恢复流程（见 `docs/architecture.md`）：
 //! 1. 客户端连接时携带 `Last-Event-ID: <seq>` header；
 //! 2. **内存 ring buffer 命中**：Server 从 `EventCursor` 重放 `seq+1..` 的事件；
 //! 3. **durable recovery**：若 `seq` 已从 ring buffer evict 但 ≤ `durable_seq`，
@@ -38,12 +34,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-/// 解析 `Last-Event-ID` header 为 seq。
-///
-/// 返回 `None` 表示 header 缺失或**畸形**（非数字）。 ：畸形值此前
-/// 回退 `0` 触发全量重放——历史 `permission_requested` 事件重放会让前端弹窗
-/// pid 错乱（与首次连接 `sse_live` 想避免的场景同源）。畸形 header 视为
-/// "无 cursor"，由调用方走 `sse_live`（只推新事件）。
+/// 解析 `Last-Event-ID` header 为 seq；缺失或非数字时返回 `None`（走 `sse_live` 仅推新事件，避免回退 `0` 误放历史弹窗）。
 #[must_use]
 pub fn parse_last_event_id(header: Option<&str>) -> Option<u64> {
     header?.trim().parse::<u64>().ok()
@@ -51,14 +42,8 @@ pub fn parse_last_event_id(header: Option<&str>) -> Option<u64> {
 
 /// 构造单条 SSE 事件块（`id:`/`data:` + 空行终止符）。
 ///
-/// 不发送 `event:` 命名事件字段：浏览器 `onmessage` 只能收到默认
-/// `message` 类型事件，命名事件会静默丢失（见模块注释）。
-///
-///  `data:` 载荷除 `EventKind` 外**注入 `seq` 字段**——`EventDto`
-/// 类型声明 `seq` 必填，但此前 seq 仅在 `id:` 字段（前端 `dto.seq` 恒
-/// `undefined`，与生成类型契约漂移）。`id:` 仍保留（浏览器 `EventSource`
-/// 用 `Last-Event-ID` 自动重连恢复），`data:` 补 seq 使载荷与 `EventDto`
-/// 序列化形态一致，前端可直接消费 cursor。
+/// 不发送 `event:` 命名事件字段；`data:` 载荷内嵌 `seq` 以对齐 `EventDto` 契约，
+/// 同时保留 `id:` 供浏览器 `EventSource` 自动重连。
 /// 直接序列化 `EventDto { seq, kind }` 为单条 SSE 事件块（单遍序列化，无中间 `Value` 克隆）。
 fn format_sse_dto(seq: u64, kind: EventKind) -> String {
     let dto = EventDto { seq, kind };
