@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "hygiene": {
-    "rust_file_count": 352,
-    "total_rust_loc": 110641,
+    "rust_file_count": 356,
+    "total_rust_loc": 111837,
     "god_files_gt_1000_loc": 0,
     "prod_god_files_gt_1000_loc": 0,
     "prod_god_files_list": [],
-    "large_files_501_1000_loc": 75,
+    "large_files_501_1000_loc": 77,
     "max_file": {
       "path": "crates/minicoding-core/src/policy/engine/builtin_tests.rs",
-      "loc": 969
+      "loc": 956
     },
     "ai_diary_comment_lines": 0,
     "top_ai_diary_files": [],
@@ -372,7 +372,7 @@
       },
       "windows_job_memory_limit_smart_init_ablation_and_hygiene": {
         "passed": true,
-        "detail": "Windows sandbox must enforce Job memory cap, doctor must probe WSL/Docker, init must detect stack, ablation.py must exist, and builtin.rs must be <500 LOC (found 394)"
+        "detail": "Windows sandbox must enforce Job memory cap, doctor must probe WSL/Docker, init must detect stack, ablation.py must exist, and builtin.rs must be <500 LOC (found 399)"
       },
       "v2_3_deep_security_and_telemetry_closure": {
         "passed": true,
@@ -436,7 +436,7 @@
       },
       "rfc0010_legacy_jsonl_consolidation_god_file_split_sse_sync_and_unwrap_hygiene": {
         "passed": true,
-        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (678 LOC) and sqlite/mod.rs (777 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 0: [])"
+        "detail": "RFC-0010: sse_live must subscribe before tokio::spawn, legacy JSONL must be consolidated into single legacy_jsonl.rs, rt.rs (654 LOC) and sqlite/mod.rs (700 LOC) must be <=800 LOC, and non-test unwrap/expect must be <=10 (found 0: [])"
       },
       "production_hardening_retry_countdown_symbol_index_micro_compact_and_unified_memory": {
         "passed": true,

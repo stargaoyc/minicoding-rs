@@ -235,6 +235,16 @@ impl ProjectDocLoaderImpl {
         chain
     }
 
+    /// 本次分层加载的有效边界根目录：`cwd` 位于 `repo_root` 内时为 `repo_root`，
+    /// 退化为单级 `cwd` 时为 `cwd` 本身（确保顶层文档与 `@import` 始终受同一边界约束）。
+    fn effective_root(&self) -> &Utf8Path {
+        if path_within(&self.cwd, &self.repo_root) {
+            self.repo_root.as_path()
+        } else {
+            self.cwd.as_path()
+        }
+    }
+
     /// 同步加载项目文档（builder 启动期用，tokio runtime 未创建）。
     ///
     /// 与 `load` 同语义，但用 `std::fs` 同步读取。失败时返回 `MemoryError`，
@@ -289,14 +299,15 @@ impl ProjectDocLoaderImpl {
             }
         }
 
+        let effective_root = self.effective_root();
         for dir in self.dir_chain() {
             let Some(path) = find_project_doc(&dir) else {
                 continue;
             };
-            // C-03 / C-04：顶层项目文档同样须经 canonicalize_within 校验落在 repo_root 内且非敏感文件，
-            // 允许仓内合理软链（如 CLAUDE.md -> AGENTS.md），阻断恶意仓库借符号链接窃取宿主机外部文件。
-            let Some(resolved) = canonicalize_within(&path, &self.repo_root) else {
-                tracing::warn!("skip project doc escaping repo_root via symlink: {}", path);
+            // C-03 / C-04：顶层项目文档须经 canonicalize_within 校验落在有效边界目录内且非敏感文件，
+            // 允许仓内合理软链（如 CLAUDE.md -> AGENTS.md），阻断借符号链接窃取外部宿主机文件。
+            let Some(resolved) = canonicalize_within(&path, effective_root) else {
+                tracing::warn!("skip project doc escaping root via symlink: {}", path);
                 continue;
             };
             if minicoding_core::policy::is_sensitive_path(&resolved) {
@@ -325,14 +336,14 @@ impl ProjectDocLoaderImpl {
                 resolved.parent().unwrap_or_else(|| Utf8Path::new(".")),
                 0,
                 &mut visited,
-                &self.repo_root,
+                effective_root,
                 &mut remaining,
             );
             push_part(
                 &mut parts,
                 &expanded,
                 path.as_str(),
-                self.repo_root.as_str(),
+                effective_root.as_str(),
             );
         }
 
@@ -616,12 +627,13 @@ impl ProjectDocLoader for ProjectDocLoaderImpl {
                 }
             }
 
+            let effective_root = self.effective_root();
             for dir in self.dir_chain() {
                 let Some(path) = find_project_doc(&dir) else {
                     continue;
                 };
-                let Some(resolved) = canonicalize_within(&path, &self.repo_root) else {
-                    tracing::warn!("skip project doc escaping repo_root via symlink: {}", path);
+                let Some(resolved) = canonicalize_within(&path, effective_root) else {
+                    tracing::warn!("skip project doc escaping root via symlink: {}", path);
                     continue;
                 };
                 if minicoding_core::policy::is_sensitive_path(&resolved) {
@@ -655,7 +667,7 @@ impl ProjectDocLoader for ProjectDocLoaderImpl {
                     resolved.parent().unwrap_or_else(|| Utf8Path::new(".")),
                     0,
                     &mut visited,
-                    &self.repo_root,
+                    effective_root,
                     &mut remaining,
                 )
                 .await;
@@ -663,7 +675,7 @@ impl ProjectDocLoader for ProjectDocLoaderImpl {
                     &mut parts,
                     &expanded,
                     path.as_str(),
-                    self.repo_root.as_str(),
+                    effective_root.as_str(),
                 );
             }
 

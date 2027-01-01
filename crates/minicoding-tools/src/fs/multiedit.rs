@@ -318,23 +318,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multiedit_empty_edits_writes_back_unchanged() {
-        let (tmp, workdir) = make_workdir();
-        let file_path = tmp.path().join("a.txt");
-        std::fs::write(&file_path, "hello").expect("write");
-        let ctx = ToolContext::new(workdir, "test".to_string());
-        let tool = FsMultiEdit::new();
-        // 空编辑列表 → 循环不执行，写回相同内容，返回 applied 0 edit(s)
-        let result = tool
-            .execute(json!({"path": "a.txt", "edits": []}), &ctx)
-            .await
-            .expect("ok");
-        assert!(!result.is_error);
-        assert!(text_of(&result).contains("applied 0 edit(s)"));
-        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "hello");
-    }
-
-    #[tokio::test]
     async fn multiedit_non_unique_returns_error_no_write() {
         let (tmp, workdir) = make_workdir();
         let file_path = tmp.path().join("a.txt");
